@@ -1,0 +1,9 @@
+#ifndef _MOBIUS_CONFIG_
+#define _MOBIUS_CONFIG_
+
+#define MOBIUS_VERSION_MAJOR @mobius_VERSION_MAJOR@
+#define MOBIUS_VERSION_MINOR @mobius_VERSION_MINOR@
+#define MOBIUS_VERSION_PATCH @mobius_VERSION_PATCH@
+#define VERISON_STRING "@mobius_VERSION@"
+
+#endif

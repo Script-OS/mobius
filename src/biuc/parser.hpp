@@ -1,0 +1,351 @@
+#pragma once
+
+#include <bits/stdc++.h>
+#include "tokenizer.hpp"
+
+namespace biuc
+{
+    struct AST;
+    using ASTSub = std::variant<std::monostate, TokenStream::Token, AST>;
+    using RuleKey = std::tuple<std::u8string, std::u8string>;
+
+    struct AST
+    {
+        RuleKey rule;
+        size_t subId;
+        std::shared_ptr<std::string> filename;
+        Tokenizer::CodePosition position;
+        std::vector<ASTSub> subNodes;
+        std::string debug(size_t indent = 0, std::shared_ptr<std::stringstream> stream = nullptr) const
+        {
+            bool streamValid = stream != nullptr;
+            if (!streamValid)
+            {
+                stream = std::make_shared<std::stringstream>();
+            }
+            (*stream) << std::string(indent * 2, ' ') << std::format("{}/{}<{}> at {}:{}:{} [\n", std::string(std::get<0>(rule).begin(), std::get<0>(rule).end()), std::string(std::get<1>(rule).begin(), std::get<1>(rule).end()), subId, *filename, position.row, position.col);
+            for (const auto &sub : subNodes)
+            {
+                if (std::holds_alternative<AST>(sub))
+                {
+                    std::get<AST>(sub).debug(indent + 1, stream);
+                }
+                else if (std::holds_alternative<TokenStream::Token>(sub))
+                {
+                    (*stream) << std::string(indent * 2 + 2, ' ') << std::get<TokenStream::Token>(sub).debug() << "\n";
+                }
+                else
+                {
+                    (*stream) << std::string(indent * 2 + 2, ' ') << "<nil>\n";
+                }
+            }
+            (*stream) << std::string(indent * 2, ' ') << "]\n";
+            if (!streamValid)
+            {
+                return stream->str();
+            }
+            return "";
+        }
+    };
+
+    inline std::runtime_error error(const std::string &filename, const Tokenizer::CodePosition &position, const std::string &reason)
+    {
+        return std::runtime_error(std::format("{}:{}:{}: {}", filename, position.row, position.col, reason));
+    }
+
+    struct StmtRule;
+
+    struct BlockRule
+    {
+        RuleKey rule;
+        using Ptr = std::shared_ptr<BlockRule>;
+        std::vector<std::shared_ptr<StmtRule>> subRules;
+
+        BlockRule(std::initializer_list<std::shared_ptr<StmtRule>> stmts) : subRules(stmts) {}
+        BlockRule(const BlockRule &) = default;
+        BlockRule &operator=(const BlockRule &) = default;
+        BlockRule(BlockRule &&) = default;
+        BlockRule &operator=(BlockRule &&) = default;
+
+        AST parse(TokenStream &stream, size_t level);
+    };
+
+    std::optional<ASTSub> parseNode(const std::any &node, TokenStream &stream);
+
+    struct Expression
+    {
+        using Ptr = std::shared_ptr<Expression>;
+
+        enum class OpType
+        {
+            VarLike,
+            PostUnary,
+            PreUnary,
+            Binary,
+        };
+
+        struct OpDesc
+        {
+            OpType type;
+            size_t subId; // TODO: 支持下表达式宏？
+            std::any subRule;
+        };
+
+        struct OpDescInStack
+        {
+            const OpDesc *desc;
+            Tokenizer::CodePosition position;
+        };
+
+        using OpSymbol = std::variant<OpDescInStack, AST>;
+
+        RuleKey rule;
+        std::vector<std::vector<OpDesc>> opTable;
+        std::map<std::pair<Tokenizer::TokenType, uint64_t>, size_t> wordMap;
+        std::set<Tokenizer::TokenType> wordTypes;
+
+        std::optional<AST> parse(TokenStream &stream);
+
+        std::optional<AST> parseWord(const TokenStream::Token &token, const TokenStream &stream)
+        {
+            auto key = std::make_pair(token.type, token.subtype);
+            if (wordMap.count(key) == 0)
+            {
+                return std::nullopt;
+            }
+            return AST{
+                .rule = rule,
+                .subId = wordMap.at(key),
+                .filename = stream.filename,
+                .position = token.position,
+                .subNodes = {token},
+            };
+        }
+    };
+
+    struct TokenNode
+    {
+        Tokenizer::TokenType type;
+        uint64_t subtype;
+        std::u8string specValue;
+#ifndef NDEBUG
+        std::optional<std::function<void()>> inspector;
+#endif
+        std::optional<ASTSub> parse(TokenStream &stream)
+        {
+#ifndef NDEBUG
+            if (inspector.has_value())
+                inspector.value()();
+#endif
+            AST ast{
+                .rule = {},
+                .filename = stream.filename,
+                .position = {},
+                .subNodes = {},
+            };
+            auto startPos = stream.getPos();
+            auto next = stream.next();
+            ast.position = next.position;
+            if (next.type == type && next.subtype == subtype && (specValue.empty() || next.data == specValue))
+            {
+                return next;
+            }
+            stream.reset(startPos);
+            return std::nullopt;
+        }
+    };
+
+    struct SeqNode
+    {
+        std::vector<std::any> nodes;
+#ifndef NDEBUG
+        std::optional<std::function<void()>> inspector;
+#endif
+        std::optional<ASTSub> parse(TokenStream &stream)
+        {
+#ifndef NDEBUG
+            if (inspector.has_value())
+                inspector.value()();
+#endif
+            AST ast{
+                .rule = {},
+                .filename = stream.filename,
+                .position = {},
+                .subNodes = {},
+            };
+            auto startPos = stream.getPos();
+            auto next = stream.next();
+            ast.position = next.position;
+            stream.reset(startPos);
+            for (const auto &node : nodes)
+            {
+                auto res = parseNode(node, stream);
+                if (!res.has_value())
+                {
+                    stream.reset(startPos);
+                    return std::nullopt;
+                }
+                ast.subNodes.push_back(res.value());
+            }
+            return ast;
+        }
+    };
+
+    struct SelectNode
+    {
+        std::vector<std::any> nodes;
+#ifndef NDEBUG
+        std::optional<std::function<void()>> inspector;
+#endif
+        std::optional<ASTSub> parse(TokenStream &stream)
+        {
+#ifndef NDEBUG
+            if (inspector.has_value())
+                inspector.value()();
+#endif
+            auto startPos = stream.getPos();
+            for (const auto &node : nodes)
+            {
+                auto res = parseNode(node, stream);
+                if (res.has_value())
+                {
+                    return res;
+                }
+            }
+            stream.reset(startPos);
+            return std::nullopt;
+        }
+    };
+
+    struct RepeatNode
+    {
+        std::any node;
+        size_t min;
+        size_t max;
+#ifndef NDEBUG
+        std::optional<std::function<void()>> inspector;
+#endif
+        std::optional<ASTSub> parse(TokenStream &stream)
+        {
+#ifndef NDEBUG
+            if (inspector.has_value())
+                inspector.value()();
+#endif
+            AST ast{
+                .rule = {},
+                .filename = stream.filename,
+                .position = {},
+                .subNodes = {},
+            };
+            auto startPos = stream.getPos();
+            auto next = stream.next();
+            ast.position = next.position;
+            stream.reset(startPos);
+            while (true)
+            {
+                auto res = parseNode(node, stream);
+                if (!res.has_value())
+                {
+                    if (ast.subNodes.size() >= min && ast.subNodes.size() <= max)
+                    {
+                        break;
+                    }
+                    stream.reset(startPos);
+                    return std::nullopt;
+                }
+                ast.subNodes.push_back(res.value());
+                if (ast.subNodes.size() == max)
+                {
+                    break;
+                }
+            }
+            return ast;
+        }
+    };
+
+    inline std::optional<ASTSub> parseNode(const std::any &node, TokenStream &stream)
+    {
+        const auto &type = node.type();
+        if (type == typeid(Expression::Ptr))
+        {
+            return std::any_cast<Expression::Ptr>(node)->parse(stream);
+        }
+        else if (type == typeid(TokenNode))
+        {
+            return std::any_cast<TokenNode>(node).parse(stream);
+        }
+        else if (type == typeid(SeqNode))
+        {
+            return std::any_cast<SeqNode>(node).parse(stream);
+        }
+        else if (type == typeid(SelectNode))
+        {
+            return std::any_cast<SelectNode>(node).parse(stream);
+        }
+        else if (type == typeid(RepeatNode))
+        {
+            return std::any_cast<RepeatNode>(node).parse(stream);
+        }
+        return std::nullopt;
+    }
+
+    struct StmtRule
+    {
+        using Ptr = std::shared_ptr<StmtRule>;
+        RuleKey rule;
+        size_t category;
+        std::any rootNode;
+        BlockRule::Ptr subBlock;
+#ifndef NDEBUG
+        std::optional<std::function<void()>> inspector;
+#endif
+
+        StmtRule(const RuleKey &rule, size_t category, std::any rootNode, BlockRule::Ptr subBlock) : rule(rule), category(category), rootNode(rootNode), subBlock(subBlock) {}
+
+        std::optional<AST> parse(TokenStream &stream, size_t level)
+        {
+#ifndef NDEBUG
+            if (inspector.has_value())
+                inspector.value()();
+#endif
+            AST ast{
+                .rule = rule,
+                .filename = stream.filename,
+                .position = {},
+                .subNodes = {},
+            };
+            auto startPos = stream.getPos();
+            auto next = stream.next();
+            ast.position = next.position;
+            stream.reset(startPos);
+            auto res = parseNode(rootNode, stream);
+            if (!res.has_value())
+            {
+                stream.reset(startPos);
+                return std::nullopt;
+            }
+            ast.subNodes.push_back(res.value());
+            if (subBlock != nullptr)
+            {
+                next = stream.next();
+                if (next.data != u8":") {
+                    stream.reset(startPos);
+                    return std::nullopt;
+                }
+                next = stream.next();
+                if (next.type != Tokenizer::TokenType::EOL) {
+                    stream.reset(startPos);
+                    return std::nullopt;
+                }
+                ast.subNodes.push_back(subBlock->parse(stream, level + 1));
+            } else {
+                next = stream.next();
+                if (next.type != Tokenizer::TokenType::EOL) {
+                    stream.reset(startPos);
+                    return std::nullopt;
+                }
+            }
+            return ast;
+        }
+    };
+}
