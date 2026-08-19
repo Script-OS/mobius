@@ -126,6 +126,7 @@ namespace biuc
             nullptr));
 
         // Keyword("macro") + Identifier("stmt") + Identifier() + (qualifiedName | None) + ruleExp
+        // 无 `:`、无子块：根节点匹配后直接以行尾 EOL 结束
         commonBlock->subRules.push_back(std::make_shared<StmtRule>(
             RuleKey(u8"builtin", u8"macro_stmt"),
             0,
@@ -139,6 +140,6 @@ namespace biuc
                 }},
                 ruleExp,
             }},
-            commonBlock));
+            nullptr));
     }
 }

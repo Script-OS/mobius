@@ -2,11 +2,12 @@
 //
 // 测试基准（oracle）：
 //   docs/grammar/macro.md
-//     §3  终结符子类型（keyword = macro/pass；block/stmt/None/inf 为 subtype-0 标识符）
-//     §4  语句文法（macro_block / macro_block_add / macro_stmt，匹配序）
-//     §5  宏表达式文法（优先级表与 MacroExpId）
-//     §7  demo.biu 实测 token 流与 AST
-//     §8  已知问题（空子块边界、去缩进）
+//     §2    语句文法（macro_block / macro_block_add / macro_stmt，匹配序）
+//     §2.6  宏表达式文法（优先级表与 MacroExpId）
+//     §3.1  demo.biu 实测 token 流与 AST
+//     §3.2  已知问题与限制
+//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword = macro/pass 词表；
+//     block/stmt/None/inf 为 subtype-0 标识符）
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配 / §10.1）
 //
 // 本文件只测宏文法与顶层装配的集成行为（断言 builtin/* 规则键、MacroExpId、
@@ -14,7 +15,7 @@
 // 自包含迷你文法）的单元测试见 test/parser_test.cpp。
 //
 // 所有输入统一带尾随换行（与 tokenizer 测试同一约定）。
-// 装配 helper 复刻 main.cpp 的顶层装配（oracle: parser.md §8 / macro.md §9）。
+// 装配 helper 复刻 main.cpp 的顶层装配（oracle: parser.md §8 / macro.md §3.3）。
 //
 // 测试框架：Catch2 v3（Catch2::Catch2WithMain）；std::u8string /
 // char8_t 字符串的打印特化见 test/catch2_u8string_maker.hpp。
@@ -52,7 +53,7 @@ namespace
     }
 
     // 复刻 main.cpp 的顶层装配：commonBlock（expression-stmt + pass + 宏规则）
-    // （main.cpp 装配细节见 docs/grammar/parser.md §8 与 docs/grammar/macro.md §9；
+    // （main.cpp 装配细节见 docs/grammar/parser.md §8 与 docs/grammar/macro.md §3.3；
     //   关键词谓词按值捕获 keywords，故解析期间须保持集合存活）
     BlockRule::Ptr makeStandardBlock(std::shared_ptr<std::set<std::u8string>> &keywords)
     {
@@ -139,10 +140,10 @@ namespace
                            std::string(std::get<1>(ast.rule).begin(), std::get<1>(ast.rule).end()));
     }
 
-    // 解析 "macro stmt t None <exp>:"，取根 SeqNode 的第 5 个子节点（macro_exp 节点）
+    // 解析 "macro stmt t None <exp>"，取根 SeqNode 的第 5 个子节点（macro_exp 节点）
     AST macroExpOf(const std::string &expText)
     {
-        auto ast = parseAll(std::format("macro stmt t None {}:\n", expText));
+        auto ast = parseAll(std::format("macro stmt t None {}\n", expText));
         const AST *stmt = subAst(ast, 0);
         REQUIRE(stmt != nullptr);
         const AST *root = subAst(*stmt, 0);
@@ -155,17 +156,16 @@ namespace
 } // namespace
 
 // ---------------------------------------------------------------------------
-// demo.biu 集成（oracle: macro.md §7 实测 token 流与 AST）
+// demo.biu 集成（oracle: macro.md §3.1 实测 token 流与 AST）
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Macro_DemoBiu.FullTokenStreamAndAst", "[Macro_DemoBiu]")
 {
     const std::string demo =
         "macro block demo\n"
-        "macro stmt dbgStmt None Keyword(\"debugger\"):\n"
-        "    pass\n";
+        "macro stmt dbgStmt None Keyword(\"debugger\")\n";
 
-    // 完整 token 流（macro.md §7，19 个 token）
+    // 完整 token 流（macro.md §3.1，14 个 token；无 `:`、无子块行）
     CHECK(collectTokenStream(demo, "demo.biu") == std::vector<std::string>({
                                                         "<Word,1@1:1> `macro`",
                                                         "<Word,0@1:7> `block`",
@@ -179,16 +179,11 @@ TEST_CASE("Macro_DemoBiu.FullTokenStreamAndAst", "[Macro_DemoBiu]")
                                                         "<Symbol,0@2:32> `(`",
                                                         "<Str,0@2:33> `\"debugger\"`",
                                                         "<Symbol,0@2:43> `)`",
-                                                        "<Symbol,0@2:44> `:`",
-                                                        "<EOL,0@2:45> ``",
-                                                        "<Indent,0@3:5> ``",
-                                                        "<Word,1@3:5> `pass`",
-                                                        "<EOL,0@3:9> ``",
-                                                        "<Dedent,0@3:9> ``",
-                                                        "<EndOfFile,0@3:9> ``",
+                                                        "<EOL,0@2:44> ``",
+                                                        "<EndOfFile,0@2:44> ``",
                                                     }));
 
-    // 完整 AST（macro.md §7 树全文，逐字符等值）
+    // 完整 AST（macro.md §3.1 树全文，逐字符等值）
     auto ast = parseAll(demo, "demo.biu");
     CHECK(ast.debug() ==
           R"(builtin/commonBlock<0> at demo.biu:1:1 [
@@ -218,25 +213,15 @@ TEST_CASE("Macro_DemoBiu.FullTokenStreamAndAst", "[Macro_DemoBiu]")
         ]
       ]
     ]
-    builtin/commonBlock<0> at demo.biu:3:5 [
-      builtin/pass<0> at demo.biu:3:5 [
-        <Word,1@3:5> `pass`
-      ]
-    ]
   ]
 ]
 )");
 
-    // 结构性断言（独立于全文文本）：`:` 与 EOL 不入 AST、子块位置
+    // 结构性断言（独立于全文文本）：无 `:`、无子块（macro_stmt 仅含根 SeqNode）
     const AST *stmt = subAst(ast, 1);
     REQUIRE(stmt != nullptr);
     CHECK(ruleOf(*stmt) == "builtin/macro_stmt");
-    REQUIRE(stmt->subNodes.size() == 2); // 根 SeqNode + 子块；`:`(2:44) 与 EOL 被消费不入 AST
-    const AST *subBlock = subAst(*stmt, 1);
-    REQUIRE(subBlock != nullptr);
-    CHECK(ruleOf(*subBlock) == "builtin/commonBlock");
-    CHECK(subBlock->position.row == 3);
-    CHECK(subBlock->position.col == 5);
+    REQUIRE(stmt->subNodes.size() == 1); // 仅根 SeqNode；`:` 与子块已从文法移除
 }
 
 // 解析前完整 dump token 后再 reset(0) 重解析（main.cpp 的驱动流程），AST 应一致
@@ -244,8 +229,7 @@ TEST_CASE("Macro_DemoBiu.ParseAfterFullTokenDump", "[Macro_DemoBiu]")
 {
     const std::string demo =
         "macro block demo\n"
-        "macro stmt dbgStmt None Keyword(\"debugger\"):\n"
-        "    pass\n";
+        "macro stmt dbgStmt None Keyword(\"debugger\")\n";
 
     auto tok = makeTok(demo, "demo.biu");
     TokenStream stream(std::move(tok));
@@ -266,7 +250,7 @@ TEST_CASE("Macro_DemoBiu.ParseAfterFullTokenDump", "[Macro_DemoBiu]")
 }
 
 // ---------------------------------------------------------------------------
-// §6/§10.1 BlockRule（oracle: parser.md §6、§10.1；macro.md §4、§8.2）
+// §6/§10.1 BlockRule（oracle: parser.md §6、§10.1；macro.md §2）
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Macro_Block.MultiLineAtLevelZero", "[Macro_Block]")
@@ -275,24 +259,6 @@ TEST_CASE("Macro_Block.MultiLineAtLevelZero", "[Macro_Block]")
     REQUIRE(ast.subNodes.size() == 2);
     CHECK(ruleOf(*subAst(ast, 0)) == "builtin/macro_block");
     CHECK(ruleOf(*subAst(ast, 1)) == "builtin/macro_block");
-}
-
-TEST_CASE("Macro_Block.SingleLineBlockLevelOne", "[Macro_Block]")
-{
-    // macro_stmt 子块（level 1、首 token 非 Indent）按单行块只解析一条语句
-    auto ast = parseAll("macro stmt a None x:\nmacro block demo\n");
-    REQUIRE(ast.subNodes.size() == 1);
-    const AST *stmt = subAst(ast, 0);
-    REQUIRE(stmt != nullptr);
-    CHECK(ruleOf(*stmt) == "builtin/macro_stmt");
-    REQUIRE(stmt->subNodes.size() == 2);
-    const AST *subBlock = subAst(*stmt, 1);
-    REQUIRE(subBlock != nullptr);
-    CHECK(ruleOf(*subBlock) == "builtin/commonBlock");
-    CHECK(subBlock->position.row == 2); // 子块 position = 首 token（macro@2:1）
-    CHECK(subBlock->position.col == 1);
-    REQUIRE(subBlock->subNodes.size() == 1);
-    CHECK(ruleOf(*subAst(*subBlock, 0)) == "builtin/macro_block");
 }
 
 TEST_CASE("Macro_Block.ReverseOrderMatching", "[Macro_Block]")
@@ -323,53 +289,9 @@ TEST_CASE("Macro_Block.BlockParseFailed", "[Macro_Block]")
     CHECK(parseError("macro block demo foo\n") == "test.biu:1:1: block parse failed.");
 }
 
-TEST_CASE("Macro_Block.UnexplainedDedent", "[Macro_Block]")
-{
-    // parser.md §10.1 / macro.md §8.2：子块内再嵌套子块后直接回到 0 缩进 → 非多行块遇 Dedent
-    CHECK(parseError("macro stmt a None x:\n    macro stmt b None y:\nz\n") ==
-          "test.biu:3:1: unexplained dedent.");
-}
-
-TEST_CASE("Macro_Block.EmptySubBlockOnlyAtEof", "[Macro_Block]")
-{
-    auto ast = parseAll("macro stmt a None x:\n");
-    REQUIRE(ast.subNodes.size() == 1);
-    const AST *stmt = subAst(ast, 0);
-    REQUIRE(stmt != nullptr);
-    REQUIRE(stmt->subNodes.size() == 2);
-    const AST *subBlock = subAst(*stmt, 1);
-    REQUIRE(subBlock != nullptr);
-    CHECK(ruleOf(*subBlock) == "builtin/commonBlock");
-    // 空子块 position = 子块首 token（EndOfFile）；tokenizer 将 EOF 记录在末行
-    // 行尾（与 EOL 同位），故为 1:21 而非 2:1
-    CHECK(subBlock->position.row == 1);
-    CHECK(subBlock->position.col == 21);
-    CHECK(subBlock->subNodes.empty());
-}
-
 // ---------------------------------------------------------------------------
-// §5 StmtRule 与 §4 宏语句规则（oracle: parser.md §5、macro.md §4/§3）
+// §5 StmtRule 与 §2 宏语句规则（oracle: parser.md §5、macro.md §2）
 // ---------------------------------------------------------------------------
-
-TEST_CASE("Macro_Stmt.ColonEolRequired", "[Macro_Stmt]")
-{
-    // 有子块的语句（macro_stmt）：根节点后必须紧跟 `:`；`:` 后必须紧跟 EOL
-    CHECK(parseError("macro stmt a None x pass\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("macro stmt a None x: pass\n") == "test.biu:1:1: block parse failed.");
-}
-
-TEST_CASE("Macro_Stmt.ColonEolConsumedNotInAst", "[Macro_Stmt]")
-{
-    auto ast = parseAll("macro stmt a None x:\n");
-    const AST *stmt = subAst(ast, 0);
-    REQUIRE(stmt != nullptr);
-    const AST *root = subAst(*stmt, 0);
-    REQUIRE(root != nullptr);
-    // 根 SeqNode 恰含 5 个节点（macro/stmt/a/None/macro_exp），`:` 与 EOL 不进入 AST
-    REQUIRE(root->subNodes.size() == 5);
-    CHECK(subToken(*root, 4) == nullptr); // 第 5 个是 AST（macro_exp），不是 Token
-    CHECK(ruleOf(*subAst(*root, 4)) == "builtin/macro_exp");
-}
 
 TEST_CASE("Macro_Stmt.MacroBlockShape", "[Macro_Stmt]")
 {
@@ -408,7 +330,7 @@ TEST_CASE("Macro_Stmt.MacroBlockAddShape", "[Macro_Stmt]")
     CHECK(subToken(*root, 0)->data == u8"macro");
     CHECK(subToken(*root, 1)->data == u8"block");
 
-    // qualified-name = RepeatNode{ id . } + id（0..n 次）
+    // qualified_name = RepeatNode{ id . } + id（0..n 次）
     const AST *q1 = subAst(*root, 2);
     REQUIRE(q1 != nullptr);
     REQUIRE(q1->subNodes.size() == 2);
@@ -435,7 +357,7 @@ TEST_CASE("Macro_Stmt.MacroBlockAddShape", "[Macro_Stmt]")
 
 TEST_CASE("Macro_Stmt.MacroStmtCategories", "[Macro_Stmt]")
 {
-    auto noneAst = parseAll("macro stmt t None x:\n");
+    auto noneAst = parseAll("macro stmt t None x\n");
     const AST *rootNone = subAst(*subAst(noneAst, 0), 0);
     REQUIRE(rootNone != nullptr);
     const TokenStream::Token *cat = subToken(*rootNone, 3);
@@ -443,29 +365,41 @@ TEST_CASE("Macro_Stmt.MacroStmtCategories", "[Macro_Stmt]")
     CHECK(cat->data == u8"None");
     CHECK(cat->subtype == IdentifierTokenId);
 
-    auto qnameAst = parseAll("macro stmt t A.B x:\n");
+    auto qnameAst = parseAll("macro stmt t A.B x\n");
     const AST *rootQ = subAst(*subAst(qnameAst, 0), 0);
     REQUIRE(rootQ != nullptr);
     const AST *qname = subAst(*rootQ, 3);
     REQUIRE(qname != nullptr);
-    CHECK(qname->subNodes.size() == 2); // qualified-name 包装（A. + B）
+    CHECK(qname->subNodes.size() == 2); // qualified_name 包装（A. + B）
 }
 
-TEST_CASE("Macro_Stmt.MacroStmtSubBlockReuse", "[Macro_Stmt]")
+TEST_CASE("Macro_Stmt.MacroStmtNoColonNoSubBlock", "[Macro_Stmt]")
 {
-    // 子块复用 commonBlock：块内可再出现宏语句（macro.md §1）
-    auto ast = parseAll("macro stmt t None x:\n    macro block demo\n");
+    // macro_stmt 无 `:`、无子块：根节点匹配后直接以行尾 EOL 结束（macro.md §2）
+    auto ast = parseAll("macro stmt t None x\n");
     const AST *stmt = subAst(ast, 0);
     REQUIRE(stmt != nullptr);
-    const AST *subBlock = subAst(*stmt, 1);
-    REQUIRE(subBlock != nullptr);
-    CHECK(ruleOf(*subBlock) == "builtin/commonBlock");
-    REQUIRE(subBlock->subNodes.size() == 1);
-    CHECK(ruleOf(*subAst(*subBlock, 0)) == "builtin/macro_block");
+    CHECK(ruleOf(*stmt) == "builtin/macro_stmt");
+    // 语句 AST 仅含根 SeqNode（无 `:` 消费、无子块节点）
+    REQUIRE(stmt->subNodes.size() == 1);
+    const AST *root = subAst(*stmt, 0);
+    REQUIRE(root != nullptr);
+    // 根 SeqNode 恰含 5 个节点（macro/stmt/t/None/macro_exp），无尾随 `:`
+    REQUIRE(root->subNodes.size() == 5);
+    CHECK(subToken(*root, 4) == nullptr); // 第 5 个是 AST（macro_exp），不是 Token
+    CHECK(ruleOf(*subAst(*root, 4)) == "builtin/macro_exp");
+}
+
+TEST_CASE("Macro_Stmt.MacroStmtEolRequired", "[Macro_Stmt]")
+{
+    // macro_stmt 根节点后必须直接是行尾 EOL（无 `:` 槽位）
+    CHECK(parseError("macro stmt t None x pass\n") == "test.biu:1:1: block parse failed.");
+    // 旧式 `:` 语法已移除：`:` 使行尾 EOL 检查落空
+    CHECK(parseError("macro stmt t None x:\n") == "test.biu:1:1: block parse failed.");
 }
 
 // ---------------------------------------------------------------------------
-// §5 宏表达式（oracle: macro.md §5；经 macro_stmt 集成）
+// §2.6 宏表达式（oracle: macro.md §2.6；经 macro_stmt 集成）
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Macro_Exp.Atoms", "[Macro_Exp]")
@@ -593,11 +527,11 @@ TEST_CASE("Macro_Exp.BinaryAndPrecedence", "[Macro_Exp]")
 TEST_CASE("Macro_Exp.InvalidForms", "[Macro_Exp]")
 {
     // 二元缺右操作数
-    CHECK(parseError("macro stmt t None x +:\n") == "test.biu:1:1: block parse failed.");
-    // `x(2)`：Def 与 Repeat 均失败，`(` 无其他匹配 → 表达式只消费 x，随后 `:` 检查落空
-    CHECK(parseError("macro stmt t None x(2):\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("macro stmt t None x +\n") == "test.biu:1:1: block parse failed.");
+    // `x(2)`：Def 与 Repeat 均失败，`(` 无其他匹配 → 表达式只消费 x，随后行尾 EOL 检查落空
+    CHECK(parseError("macro stmt t None x(2)\n") == "test.biu:1:1: block parse failed.");
     // 表达式处出现关键字（subtype 1，如 macro/pass）：Identifier 原子只认 (Word, 0) → 匹配失败
     // （`block`/`stmt` 是 subtype-0 标识符，可作原子，故不在此列）
-    CHECK(parseError("macro stmt t None macro:\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("macro stmt t None pass:\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("macro stmt t None macro\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("macro stmt t None pass\n") == "test.biu:1:1: block parse failed.");
 }

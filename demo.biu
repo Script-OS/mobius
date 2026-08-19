@@ -1,3 +1,2 @@
 macro block demo
-macro stmt dbgStmt None Keyword("debugger"):
-    pass
+macro stmt dbgStmt None Keyword("debugger")

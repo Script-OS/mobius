@@ -12,133 +12,154 @@
 在 Mobius 语言的语句体系中，除**表达式语句**与**语法块**之外，**宏语句（macro）是最基础、最通用的语句形态**——它的主要功能是**定义新语法**：
 
 - 后续所有语句表示（关键字语句、控制流、声明等）都应通过宏语句定义（或能以宏语句表述）；
-- **自举不是目标**：宏语法自身的规则同样以 macro 语句格式在本文档中自描述（见 §4.1），但这只是**文档层面的约定**，不是"由宏定义宏"的实现目标；
-- **文档约定**：新定义的语法一律以 macro 语句格式记录（见 §4.2），不再使用 EBNF。
+- **自举不是目标**：宏语法自身的规则同样以 macro 语句格式在本文档中自描述（见 §2 各节的「macro 格式」），但这只是**文档层面的约定**，不是"由宏定义宏"的实现目标；
+- **文档约定**：新定义的语法一律以 macro 语句格式记录，不再使用 EBNF。
 
-当前实现仍由 C++ 硬编码注册三条宏语句规则（`initMacrosStmt`），语义层的名字解析与类别绑定是未来工作；但**语法结构上已经具备递归性**——`macro_stmt` 的缩进子块就是同一个通用语句块（`commonBlock`），块内可以再出现宏语句（见 §7 示例中的 `pass`，同理可放任意宏语句）。
+**注意事项**：除 `macro_exp` 是 expression 规则（§2.6）外，`macro_block` / `macro_block_add` / `macro_stmt` 都是 **stmt 规则**（`StmtRule`），全部挂入通用语句块 `commonBlock`。文档中的文法规则名一律使用 snake_case（`macro_block`、`qualified_name` 等），符合 tokenizer 的 word 规则（`IdentifierRE`，见 [tokenizer.md](tokenizer.md) §4）。
+
+当前实现仍由 C++ 硬编码注册三条宏语句规则（`initMacrosStmt`），语义层的名字解析与类别绑定是未来工作。语法结构上的递归性由解析框架的 `StmtRule.subBlock` 机制提供（见 [parser.md](parser.md) §5），但**当前宏语句均无子块**——子块形式的语句语法属未来扩展（见 §3.2）。
 
 ---
 
-## 2. 文法记号
+## 2. 语句文法
+
+当前注册三条宏语句规则与一条宏表达式规则（宏语句全部为 stmt 规则，挂入通用语句块 `commonBlock`），另有共享派生规则 `qualified_name`（§2.2）。**全部 5 条规则及其规则键一览**：
+
+| 规则（小节） | 类型 | 规则键 | 语法 | 子块 |
+|---|---|---|---|---|
+| `qualified_name`（§2.2） | 派生规则（组合子子节点，不单独注册） | 无 | `( identifier + "." )(0, inf) + identifier` | — |
+| `macro_block`（§2.3） | stmt 规则 | `builtin/macro_block` | `macro block <identifier>` | 无 |
+| `macro_block_add`（§2.4） | stmt 规则 | `builtin/macro_block_add` | `macro block <qualified_name> + <qualified_name>` | 无 |
+| `macro_stmt`（§2.5） | stmt 规则 | `builtin/macro_stmt` | `macro stmt <identifier> ( None / <qualified_name> ) <macro_exp>` | 无 |
+| `macro_exp`（§2.6） | expression 规则 | `builtin/macro_exp` | 见 §2.6 优先级表 | — |
+
+- **行结构**：每条宏语句以行尾 `EOL` 结束（`macro_stmt` 无 `:`、无子块，与其他两条行结构一致）。
+- **匹配优先级（逆序）**：`BlockRule` 对子规则逆序遍历，**后注册者优先匹配**，因此顺序为 `macro_stmt` > `macro_block_add` > `macro_block` > `pass` > 表达式语句。
+
+### 2.1 文法记号
 
 - `"..."` —— 字面终结符（token 原文）
-- `identifier` / `keyword` / `str` / `int` —— 终结符类别（见 §3）
+- `identifier` / `keyword` / `str` / `int` —— 终结符类别（定义见 [tokenizer.md](tokenizer.md) §3.1）
 - `A / B` —— 选择（为避免与语言的 `|` 运算符混淆，本文档用 `/` 表示文法选择）
 - `( ... )` —— 分组
 - `x*` —— 零次或多次；`x?` —— 零次或一次
 
----
+### 2.2 共享派生规则：qualified_name
 
-## 3. 终结符（token 基础）
+`macro_block_add`（§2.4）与 `macro_stmt`（§2.5）共用的派生规则——限定名（允许带 `.` 的标识符序列）。
 
-| 终结符 | token 类型 / 子类型 | 说明 |
-|---|---|---|
-| `identifier` | `Word`，subtype `0` | 标识符（正则全文见 [tokenizer.md](tokenizer.md) §4） |
-| `keyword` | `Word`，subtype `1` | 关键词词表成员（当前词表：`macro`、`pass`） |
-| `str` | `Str`，subtype `0` | 单/双引号字符串字面量 |
-| `int` | `Int`，subtype `0` | 十进制整数（正则见 [tokenizer.md](tokenizer.md) §4） |
+**规则键**：无——`qualified_name` 由组合子子节点（`RepeatNode` + `SeqNode`，见 [parser.md](parser.md) §4）构成，**不单独注册**为规则；它作为子节点被 `macro_block_add` / `macro_stmt` 的根 `SeqNode` 引用。
 
-派生终结符：
+**EBNF 格式的定义**：
 
 ```
-qualified-name := identifier ( "." identifier )*
+qualified_name := identifier ( "." identifier )*
 ```
 
-注意：关键词词表只有 `macro`、`pass`（subtype 1）；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。文法对它们的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
-
-> token 类型 / 子类型机制、终结符正则全文、缩进与注释处理详见 [tokenizer.md](tokenizer.md)。
-
----
-
-## 4. 语句文法
-
-当前注册三条宏语句规则，全部挂入通用语句块 `commonBlock`：
-
-| 规则键 | 语法 | 子块 |
-|---|---|---|
-| `builtin/macro_block` | `macro block <identifier>` | 无 |
-| `builtin/macro_block_add` | `macro block <qualified-name> + <qualified-name>` | 无 |
-| `builtin/macro_stmt` | `macro stmt <identifier> ( None / <qualified-name> ) <macro-exp> : <block>` | 有（`commonBlock` 递归） |
-
-EBNF：
+**macro_exp 格式的定义**：
 
 ```
-macro-block     := "macro" "block" identifier
-macro-block-add := "macro" "block" qualified-name "+" qualified-name
-macro-stmt      := "macro" "stmt" identifier ( "None" / qualified-name ) macro-exp ":" block
-
-block           := 零条或多条语句（缩进层次由 tokenizer 的 Indent/Dedent 维护）
+qualified_name := ( identifier + "." )(0, inf) + identifier
 ```
+
+其中 `( ... )(0, inf)` 为 Repeat 运算符（§2.6，优先级 1），`+` 为 Seq 序列（§2.6，优先级 2）。与实现 `RepeatNode{SeqNode{Word/id, Symbol/"."}, 0, npos} + Word/id`（`src/biuc/macro.hpp` 中 `qualifiedName`）一致。
+
+### 2.3 macro_block 语句
+
+**规则键**：`builtin/macro_block`（`macro.hpp` 中注册为 `StmtRule`，挂入 `commonBlock`）。
+
+**EBNF 格式的定义**：
+
+```
+macro_block := "macro" "block" identifier
+```
+
+**macro 格式的定义**：
+
+```
+macro stmt macro_block None "macro" + "block" + identifier
+```
+
+**主要功能**：**声明一个命名的 block 规则**——名称由 `identifier` 给出。
 
 要点：
 
-- **行结构**：每条宏语句以行尾 `EOL` 结束；`macro_stmt` 在根节点之后必须以 `:`（Symbol）+ `EOL` 结束，随后解析缩进子块。`:` 与 `EOL` 仅被消费，**不进入 AST 子节点**。
-- **子块**：`macro_stmt` 的子块解析为 `level+1` 的 `commonBlock`，内容必须缩进（或多行）。空子块仅在文件末尾合法（紧随的非缩进行会报 `unexplained dedent.`，见 §8.2）。
-- **匹配优先级（逆序）**：`BlockRule` 对子规则逆序遍历，**后注册者优先匹配**，因此顺序为 `macro_stmt` > `macro_block_add` > `macro_block` > `pass` > 表达式语句。
-- **`macro_block` 与 `macro_block_add` 的区分**：`macro block demo` 先试 `macro_block_add`，因缺 `+` 而失败复位，再匹配 `macro_block`。
-- **语义定位**（语法已实现、语义未实现）：`macro_block` 声明一个宏块；`macro_block_add` 表示块的"相加"（继承/扩展）；`macro_stmt` 声明一条语句宏，`None` 表示无类别，`qualified-name` 表示所属类别/父块。
+- 与 `macro_block_add` 的区分：`macro block demo` 先试 `macro_block_add`，因缺 `+` 失败复位，再匹配 `macro_block`。
 
-### 4.1 自举定义（macro 格式）
+### 2.4 macro_block_add 语句
 
-三条宏规则自身以 macro 语句格式表述（与上文 EBNF 等价）。此为**文档层面的自描述约定**——自举不是目标（见 §1/§8.1），以下并非当前可运行的实现：
+**规则键**：`builtin/macro_block_add`（`macro.hpp` 中注册为 `StmtRule`，挂入 `commonBlock`）。
+
+**EBNF 格式的定义**：
 
 ```
-macro stmt macro_block None "macro" + "block" + identifier:
-macro stmt macro_block_add None "macro" + "block" + qualified-name + "+" + qualified-name:
-macro stmt macro_stmt None "macro" + "stmt" + identifier + ( "None" | qualified-name ) + macro-exp + ":":
-    -- macro_stmt 的子块即上文的 block（commonBlock 递归）
+macro_block_add := "macro" "block" qualified_name "+" qualified_name
 ```
 
-说明：
-
-- 定义形如 `macro stmt <名称> <类别> <根节点文法> : <子块文法>`，`<根节点文法>` 以宏表达式书写（`+` = 序列、`|` = 选择，见 §5）；`identifier` / `qualified-name` / `macro-exp` 为 §3/§4 的非终结符引用。
-- `macro_stmt` 自身的根节点以 `:`（`":"`）结束，其子块即 `block` 文法（`commonBlock` 递归）。
-- `macro_block` / `macro_block_add` 无子块，宏格式中 `:` 后子块槽位为空——当前文法 `:` + 子块为必选，空子块仅在文件末尾合法（见 §8.2），这是宏格式在表达"无子块语句"上的局限。
-
-### 4.2 其他语句的宏格式定义
-
-当前已注册的非宏语句（由 `main.cpp` 装配，见 [parser.md](parser.md) §8）以宏格式记录如下：
+**macro 格式的定义**：
 
 ```
-macro stmt pass None "pass":
-macro stmt expression-stmt None common-exp:
+macro stmt macro_block_add None "macro" + "block" + qualified_name + "+" + qualified_name
 ```
 
-- `pass`：空语句，根节点为关键字 `pass`（无子块）。
-- `expression-stmt`：表达式语句，根节点为表达式规则 `common-exp`（未配置文法，当前不可用，见 [parser.md](parser.md) §8）。
-- **约定**：后续新增语句（关键字语句、控制流、声明等）一律以本节格式定义并记录于文档，**不再使用 EBNF**。
+**主要功能**：**向指定 block 规则增加一条已声明的 stmt 规则**——左操作数为目标 block，右操作数为被加入的 stmt 规则。
 
----
+要点：
 
-## 5. 宏表达式文法（`macro-exp`）
+- `qualified_name` 为共享派生规则（定义见 §2.2），允许带 `.` 限定。
+- 语义层未实现：`+` 的"继承/扩展"含义与名字解析当前仅做语法匹配（见 §3.2）。
 
-表达式由 `Expression` 引擎解析（规则键 `builtin/macro_exp`），采用优先级表 + Pratt 风格折叠（`symbolStack` + `opLevelStack`）。
+### 2.5 macro_stmt 语句
 
-> 注：`builtin/macro_exp` **仅用于宏语句**（`macro_stmt` 的 `<macro-exp>` 槽位）；表达式语句使用另一条表达式规则 `commonExp`（未配置文法，当前不可用，见 [parser.md](parser.md) §8）。单一文件可配置多条 `Expression` 规则（见 [parser.md](parser.md) §1/§7）。
+**规则键**：`builtin/macro_stmt`（`macro.hpp` 中注册为 `StmtRule`，挂入 `commonBlock`）。
+
+**EBNF 格式的定义**：
+
+```
+macro_stmt := "macro" "stmt" identifier ( "None" / qualified_name ) macro_exp
+```
+
+**macro 格式的定义**：
+
+```
+macro stmt macro_stmt None "macro" + "stmt" + identifier + ( "None" | qualified_name ) + macro_exp
+```
+
+**主要功能**：**声明一个命名的 stmt 规则**——名称由 `identifier` 给出；`None` 表示无类别，`qualified_name` 表示所属类别/父块；该规则的根节点文法由 `<macro_exp>`（§2.6）给出。
+
+要点：
+
+- **无 `:`、无子块**：根节点匹配后必须直接以行尾 `EOL` 结束（与 `macro_block` / `macro_block_add` 的行结构一致）；旧式 `macro stmt ... : <子块>` 语法已移除，`:` 会使行尾检查落空并报 `block parse failed.`。
+
+### 2.6 macro_exp 规则（expression）
+
+**规则键**：`builtin/macro_exp`（`macro.hpp` 中 `ruleExp`）。
+
+表达式规则，**仅用于宏语句**（`macro_stmt` 的 `<macro_exp>` 槽位）；由 `Expression` 引擎解析，采用优先级表 + Pratt 风格折叠（`symbolStack` + `opLevelStack`）。
+
+原子词形（`wordMap`，按 `{token类型, 子类型}` 映射）：`identifier` → `0`，`str` → `1`，`int` → `2`。
 
 EBNF：
 
 ```
-macro-exp   := postfix-exp ( ( "+" / "|" ) postfix-exp )*      -- 二元运算，左结合
-postfix-exp := primary postfix*
-primary     := identifier / str / int / "(" macro-exp ")"      -- SubExp（括号分组）
+macro_exp   := postfix_exp ( ( "+" / "|" ) postfix_exp )*      -- 二元运算，左结合
+postfix_exp := primary postfix*
+primary     := identifier / str / int / "(" macro_exp ")"      -- SubExp（括号分组）
 postfix     := "(" str? ")"                                    -- Def：定义/调用，可选字符串参数
              / "(" int "," ( int / "inf" ) ")"                 -- Repeat：重复 min..max 次
              / "." identifier                                  -- Member：成员访问
 ```
 
-优先级表（`opTable` 下标 0 为最高优先级）：
+按优先级（`opTable` 下标 0 为最高优先级）列举支持的运算符规则：
 
-| 优先级 | 形式 | `MacroExpId`（AST `subId`） | 说明 |
+| 优先级 | 运算符形式 | `MacroExpId`（AST `subId`） | 说明 |
 |---|---|---|---|
-| 0 | `( macro-exp )` | `3` `SubExp` | 子表达式 / 括号分组 |
-| 1 | `macro-exp "(" str? ")"` | `4` `Def` | 定义/调用，带可选字符串参数 |
-| 1 | `macro-exp "(" int "," ( int / "inf" ) ")"` | `5` `Repeat` | 重复 min..max 次，max 可为 `inf`（对应组合子 `RepeatNode{min, max}`） |
-| 1 | `macro-exp "." identifier` | `6` `Member` | 成员访问 |
-| 2 | `macro-exp "+" macro-exp` | `7` `Seq` | 序列连接（左结合） |
-| 3 | `macro-exp "\|" macro-exp` | `8` `Select` | 选择/分支（左结合） |
-
-原子词形（`wordMap`，按 `{token类型, 子类型}` 映射）：`identifier` → `0`，`str` → `1`，`int` → `2`。
+| 0 | `( macro_exp )` | `3` `SubExp` | 子表达式 / 括号分组 |
+| 1 | `macro_exp "(" str? ")"` | `4` `Def` | 定义/调用，带可选字符串参数 |
+| 1 | `macro_exp "(" int "," ( int / "inf" ) ")"` | `5` `Repeat` | 重复 min..max 次，max 可为 `inf`（对应组合子 `RepeatNode{min, max}`） |
+| 1 | `macro_exp "." identifier` | `6` `Member` | 成员访问 |
+| 2 | `macro_exp "+" macro_exp` | `7` `Seq` | 序列连接（左结合） |
+| 3 | `macro_exp "\|" macro_exp` | `8` `Select` | 选择/分支（左结合） |
 
 要点：
 
@@ -146,26 +167,22 @@ postfix     := "(" str? ")"                                    -- Def：定义/�
 - **`Def` 参数可省略**：`Name()` 与 `Name("debugger")` 均合法（`RepeatNode{Str, 0, 1}`）。
 - **`Def` 与 `Repeat` 的区分**：都以 `(` 开头，按 `opTable[1]` 内顺序先试 `Def`（`(` + 可选 `str` + `)`），失败后试 `Repeat`。
 - **`Repeat` 可用**：`( int , ( int / "inf" ) )` 的两个 `int` 位由 `Int` token 提供（`inf` 本身为普通标识符 `<Word,0>`），语义为重复 min..max 次，对应组合子 `RepeatNode{min, max}`。
+- **表达式不跨行**：宏表达式在行内消费，行尾 `EOL` 终止（见 §3.2）。
 
 ---
 
-## 6. 解析机制要点
+## 3. 其他内容、已知问题与限制
 
-> 解析引擎机制（逆序匹配、失败复位、表达式折叠、块与行关系、`:` + EOL 与 AST 结构）为解析框架通用行为，详见 [parser.md](parser.md) §4-§7/§9。宏文法特有的行结构与匹配序见 §4 要点。
+### 3.1 示例与验证输出
 
----
-
-## 7. 示例与验证输出
-
-`demo.biu`（当前唯一示例）：
+`demo.biu`（当前唯一示例，2026-08-19 由当前实现实测输出）：
 
 ```
 macro block demo
-macro stmt dbgStmt None Keyword("debugger"):
-    pass
+macro stmt dbgStmt None Keyword("debugger")
 ```
 
-Token 流（2026-08-15 由当前实现实测输出）：
+Token 流（实测）：
 
 ```
 <Word,1@1:1> `macro`
@@ -180,16 +197,11 @@ Token 流（2026-08-15 由当前实现实测输出）：
 <Symbol,0@2:32> `(`
 <Str,0@2:33> `"debugger"`
 <Symbol,0@2:43> `)`
-<Symbol,0@2:44> `:`
-<EOL,0@2:45> ``
-<Indent,0@3:5> ``
-<Word,1@3:5> `pass`
-<EOL,0@3:9> ``
-<Dedent,0@3:9> ``
-<EndOfFile,0@3:9> ``
+<EOL,0@2:44> ``
+<EndOfFile,0@2:44> ``
 ```
 
-AST（实测输出）：
+AST（实测）：
 
 ```
 builtin/commonBlock<0> at demo.biu:1:1 [
@@ -201,7 +213,7 @@ builtin/commonBlock<0> at demo.biu:1:1 [
     ]
   ]
   builtin/macro_stmt<0> at demo.biu:2:1 [
-    /<0> at demo.biu:2:1 [                     -- 根节点 SeqNode
+    /<0> at demo.biu:2:1 [                     -- 根节点 SeqNode（无 `:`、无子块）
       <Word,1@2:1> `macro`
       <Word,0@2:7> `stmt`
       <Word,0@2:12> `dbgStmt`
@@ -218,33 +230,25 @@ builtin/commonBlock<0> at demo.biu:1:1 [
           <Symbol,0@2:43> `)`
         ]
       ]
-    ]                                          -- `:`(2:44) 与 EOL 被消费，不进入 AST
-    builtin/commonBlock<0> at demo.biu:3:5 [    -- 缩进子块
-      builtin/pass<0> at demo.biu:3:5 [
-        <Word,1@3:5> `pass`
-      ]
     ]
   ]
 ]
 ```
 
----
+### 3.2 已知问题与限制
 
-## 8. 已知问题与限制
+1. **自举不是目标**：三条宏规则由 `initMacrosStmt()` C++ 硬编码注册（§2 各节的 macro 格式自描述仅是文档约定，不构成实现目标）；`macro_block` / `macro_stmt` 的名字解析、`+` 的继承/扩展语义、`None` / `qualified_name` 的类别绑定均属未来语义层工作，当前仅做语法匹配。
+2. **表达式不跨行**：宏表达式在行内消费，行尾 `EOL` 终止；不支持跨行宏表达式。
+3. **宏语句均无子块**：`StmtRule.subBlock` 机制框架已实现（见 [parser.md](parser.md) §5），但宏语法层面暂无对应形式——带子块的语句（如旧版 `macro stmt ... : <block>`）当前无法用宏语句表达，属未来扩展。
 
-1. **自举不是目标**：三条宏规则由 `initMacrosStmt()` C++ 硬编码注册（§4.1 的 macro 格式自描述仅是文档约定，不构成实现目标）；`macro_block` / `macro_stmt` 的名字解析、`+` 的继承/扩展语义、`None` / `qualified-name` 的类别绑定均属未来语义层工作，当前仅做语法匹配。
-2. **空子块边界**：`macro_stmt` 的缩进子块若以去缩进行开头则报 `unexplained dedent.`（机制见 [parser.md](parser.md) §10.1）；空子块仅在文件末尾合法。
-3. **表达式不跨行**：宏表达式在行内消费，行尾 `EOL` 终止；不支持跨行宏表达式。
-
----
-
-## 9. 实现参考索引
+### 3.3 实现参考索引
 
 | 内容 | 位置 |
 |---|---|
 | 宏语句/宏表达式规则注册（`initMacrosStmt`） | `src/biuc/macro.hpp` |
 | `MacroExpId` 枚举（`Identifier`…`Select`） | `src/biuc/macro.hpp` |
 | 组合子与表达式引擎（`TokenNode` / `SeqNode` / `SelectNode` / `RepeatNode` / `Expression` / `StmtRule` / `BlockRule`；框架说明见 [parser.md](parser.md)） | `src/biuc/parser.hpp`、`src/biuc/parser.cpp` |
-| token 类型与子类型（`TokenType`、Identifier/Keyword 子类型；详见 [tokenizer.md](tokenizer.md)） | `src/biuc/tokenizer.hpp` |
+| 终结符定义（`identifier` / `keyword` / `str` / `int`） | [tokenizer.md](tokenizer.md) §3.1 |
+| 派生规则 `qualified_name`（macro_exp 格式定义） | 本文 §2.2 |
 | 文法装配（词表 `macro`/`pass`、`commonBlock`、表达式语句） | `src/biuc/main.cpp` |
-| 单元测试（宏文法与顶层装配集成：`macro_block`/`macro_block_add`/`macro_stmt` 三规则形态、`macro_exp` 全部表达式形态、demo.biu 全流程、子块边界；本文档与 parser.md 为测试基准） | `test/macro_test.cpp` |
+| 单元测试（宏文法与顶层装配集成：`macro_block`/`macro_block_add`/`macro_stmt` 三规则形态、`macro_exp` 全部表达式形态、demo.biu 全流程；本文档与 parser.md 为测试基准） | `test/macro_test.cpp` |

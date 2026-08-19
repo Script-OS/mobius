@@ -47,7 +47,7 @@ add_executable(unit_test
     test/parser_test.cpp
     test/macro_test.cpp)
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain)
-catch_discover_tests(unit_test)                             # ctest 逐个注册 68 个用例
+catch_discover_tests(unit_test)                             # ctest 逐个注册 64 个用例
 # std::u8string / char8_t 打印特化：test/catch2_u8string_maker.hpp（Catch2 StringMaker）
 ```
 
@@ -77,7 +77,7 @@ catch_discover_tests(unit_test)                             # ctest 逐个注册
 │   ├── parser_test.cpp          # 单元测试源（parser 引擎 27 用例，oracle: docs/grammar/parser.md，自包含迷你文法）
 │   ├── macro_test.cpp           # 单元测试源（宏文法与顶层装配集成 21 用例，oracle: docs/grammar/macro.md + parser.md）
 │   └── catch2_u8string_maker.hpp  # Catch2 StringMaker 特化：std::u8string / char8_t 字面量打印（header-only）
-│                                # （以上三源文件统一编译为 build/unit_test，共 68 用例）
+│                                # （以上三源文件统一编译为 build/unit_test，共 64 用例）
 └── build/                    # Debug+Ninja 构建产物（biuc 二进制、config.h、CTest 日志）
 ```
 
@@ -176,11 +176,11 @@ AST（RuleKey = {模块名, 规则名} + subId + 位置 + 子节点，debug() �
 | 2 | `<exp> + <exp>` | Seq：序列连接（Binary） |
 | 3 | `<exp> \| <exp>` | Select：选择分支（Binary） |
 
-宏语句规则（注册进通用语句块 `commonBlock`）：
+宏语句规则（注册进通用语句块 `commonBlock`；除 macro_exp 外均为 stmt 规则）：
 
-- `macro block <name>` —— 声明一个宏块（名称标识符）；
-- `macro block <qualifiedName> + <qualifiedName>` —— 块"相加"（继承/扩展，限定名可含 `.`）；
-- `macro stmt <name> <None|qualifiedName> <macro-exp>:` —— 声明语句宏，可带缩进子块（如 `demo.biu` 中 `macro stmt dbgStmt None Keyword("debugger"):` 后跟 `pass`）。
+- `macro block <name>` —— 声明一个命名的 block 规则（名称标识符）；
+- `macro block <qualifiedName> + <qualifiedName>` —— 向指定 block 规则增加一条已声明的 stmt 规则（继承/扩展，限定名可含 `.`）；
+- `macro stmt <name> <None|qualified_name> <macro_exp>` —— 声明一个命名的 stmt 规则（无 `:`、无子块，如 `demo.biu` 中 `macro stmt dbgStmt None Keyword("debugger")`）。
 
 完整文法见 [macro.md](grammar/macro.md)；解析机制基于 §5.4 所述的语法框架（见 [parser.md](grammar/parser.md)）。
 
@@ -197,8 +197,7 @@ AST（RuleKey = {模块名, 规则名} + subId + 位置 + 子节点，debug() �
 
 ```
 macro block demo
-macro stmt dbgStmt None Keyword("debugger"):
-    pass
+macro stmt dbgStmt None Keyword("debugger")
 ```
 
 ---
@@ -208,10 +207,10 @@ macro stmt dbgStmt None Keyword("debugger"):
 - ✅ Tokenizer：缩进/去缩进、注释、字符串/符号/词/数字正则、REPL 模式、位置报错——实现完整（头文件内联）。
 - ✅ Parser 框架：AST、组合子、块/语句规则、按优先级表表达式解析——实现完整。
 - ✅ 宏文法：`macro block` / `macro block A + B` / `macro stmt` 已注册，可在 `demo.biu` 上走通 token 打印与 AST 解析流程。
-- ✅ 单元测试框架：三个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 68 个，全部通过）。
+- ✅ 单元测试框架：三个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 64 个，全部通过）。
 - ✅ 单元测试（tokenizer）：`test/tokenizer_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 20 个用例，ctest 全绿。覆盖：文档 4 行示例完整 token 流、多字符符号、字符串与转义、整数负向前瞻、注释（行尾/整行）、缩进矩阵（同级/Indent/Dedent 缓存/wrong indent/多级跳变/文件结束补发 Dedent）、REPL（EOF/缩进回退）、空文件、末行无换行、I/O 错误、TokenStream（子类型/illegal token/缓存回溯/debug 格式）。
 - ✅ 单元测试（parser 引擎）：`test/parser_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 27 个用例，ctest 全绿。覆盖：组合子各 Node 的 parse 直接用例（TokenNode 类型/子类型/specValue/通配值、SeqNode 顺序与中途失败复位、SelectNode 分支优先与全失败复位、RepeatNode min/max/npos/min=0 零次匹配）、表达式引擎（优先级/左结合/前后缀/子表达式/失败复位）、块（多行/单行/逆序匹配/`block parse failed.`/`unexplained dedent.`/空子块）、语句（行尾 EOL、`:`+EOL 消费不入 AST）。全部用自包含迷你文法驱动，不依赖宏文法（oracle: parser.md §4-§7/§9/§10.1）。
-- ✅ 单元测试（宏文法与顶层装配）：`test/macro_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 21 个用例，ctest 全绿。覆盖：demo.biu 全 token 流与全 AST 精确匹配（oracle: macro.md §7）、宏语句三规则形态与匹配序、宏表达式全部 MacroExpId 形态/优先级链/非法形式、子块边界（空子块/去缩进）、关键字/标识符子类型区分（oracle: macro.md + parser.md）。
+- ✅ 单元测试（宏文法与顶层装配）：`test/macro_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 17 个用例，ctest 全绿。覆盖：demo.biu 全 token 流与全 AST 精确匹配（oracle: macro.md §3.1）、宏语句三规则形态与匹配序（macro_block / macro_block_add / macro_stmt，均无 `:`、无子块）、宏表达式全部 MacroExpId 形态/优先级链/非法形式、关键字/标识符子类型区分（oracle: macro.md + parser.md + tokenizer.md §3.1）。
 - ⚠️ 无 CLI：`main.cpp` 硬编码输入文件与文法，`biuc` 尚不能作为通用命令行编译器使用。
 - ❌ 无语义分析 / 代码生成：`llvm_libs` 为空，LLVM 未接入。
 
@@ -235,14 +234,14 @@ macro stmt dbgStmt None Keyword("debugger"):
 cmake -S . -B build -G Ninja
 cmake --build build
 
-# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎与宏文法全部 68 个用例）
+# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎与宏文法全部 64 个用例）
 ctest --test-dir build --output-on-failure
 
 # 运行测试驱动（注意：main.cpp 硬编码了原始 demo.biu 路径）
 ./build/biuc
 ```
 
-预期输出：先打印 `demo.biu` 的全部 token（`Indent`/`EOL`/`Word`/`Symbol`/`Str`/`EndOfFile` 等），随后打印 `macro block demo`、`macro stmt ...`、`pass` 等节点的 AST 树（`builtin/...<subId> at row:col [...]` 格式）。
+预期输出：先打印 `demo.biu` 的全部 token（`EOL`/`Word`/`Symbol`/`Str`/`EndOfFile` 等），随后打印 `macro block demo`、`macro stmt ...` 等节点的 AST 树（`builtin/...<subId> at row:col [...]` 格式）。
 
 ---
 

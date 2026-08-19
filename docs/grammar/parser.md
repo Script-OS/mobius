@@ -18,7 +18,7 @@
 
 1. **同一文件可配置多条 `Expression` 规则**：表达式文法**不是**全局唯一——每条规则有自己的词表、优先级与组合方式，语句 / 块按需引用其一（当前语言注册两条：`builtin/macro_exp` 与 `commonExp`，见 §7/§8）。
 2. **不同场景使用不同的 `Block` 规则**：同一语言可以在不同场景（顶层块、宏子块、局部块…）使用不同的块；块之间的差异**主要在于允许的 `StmtRule` 集合不同**——用块来约束"此处能写哪些语句"。
-3. **块可以嵌套**：`StmtRule.subBlock` 使块递归构成层次；嵌套块可以是另一个 `BlockRule`（限制不同的 stmt 集合），也可以复用同一块（当前宏实现即复用 `commonBlock`）。
+3. **块可以嵌套**：`StmtRule.subBlock` 使块递归构成层次；嵌套块可以是另一个 `BlockRule`（限制不同的 stmt 集合），也可以复用同一块。当前已注册的语句均无子块（机制保留，供后续宏语句/块语法使用）。
 
 ---
 
@@ -111,15 +111,15 @@ Expression = { rule, opTable, wordMap, wordTypes }
 - **`wordMap`**：`{TokenType, subtype} → subId`，把特定 token 映射为表达式原子节点。
 - **`wordTypes`**：参与原子的 token 类型集合（如 `Word` / `Str` / `Int`）。
 - **解析**：Pratt 风格——`symbolStack` + `opLevelStack` 完成左结合折叠；当前 token 类型在 `wordTypes` 中且 `{类型, 子类型}` 在 `wordMap` 中时作为原子入栈，否则按优先级表逐层尝试运算符；`Binary` 折叠需 ≥3 元素、`PreUnary` 需 ≥2 元素，不足则整体失败复位。匹配为**确定性单遍**进行，第一个 token 即可识别具体规则，失败不回退重试（设计决策，见 §9.1）。
-- **设计定位**：表达式是**可定义的**——通过配置定义出一种文法；**同一文件可配置多条 `Expression` 规则**（各自独立词表 / 优先级，见 §1 设计原则 1）。当前语言注册两条：`builtin/macro_exp`（**仅用于宏语句**，具体配置见 [macro.md](macro.md) §5）与 `commonExp`（表达式语句的根节点，未配置文法，见 §8）。
+- **设计定位**：表达式是**可定义的**——通过配置定义出一种文法；**同一文件可配置多条 `Expression` 规则**（各自独立词表 / 优先级，见 §1 设计原则 1）。当前语言注册两条：`builtin/macro_exp`（**仅用于宏语句**，具体配置见 [macro.md](macro.md) §2.6）与 `commonExp`（表达式语句的根节点，未配置文法，见 §8）。
 
 ---
 
 ## 8. 当前实现状态
 
-- **装配**（`main.cpp`）：`commonBlock`（顶层块：`pass` 语句 + `expression-stmt` 规则 + `initMacrosStmt` 注册的宏规则）+ `initStandardTokenStream`（关键词表）；`demo.biu` 的完整 token 流与 AST 见 [macro.md](macro.md) §7。
-- **表达式**：当前语言注册两条 `Expression` 规则：`builtin/macro_exp`（`macro.hpp` 中 `ruleExp`，**仅用于宏语句**的 `<macro-exp>` 槽位）是当前**唯一定义了文法**（`rule` + `wordTypes` + `wordMap` + `opTable`）的 `Expression`；`commonExp`（`expression-stmt` 的根节点）是未配置的空占位（无 `wordTypes` / `opTable`），表达式语句当前不可用（实测裸数字文件报 `block parse failed.`）。
-- **块**：当前仅有一个块 `commonBlock`，顶层与 `macro_stmt` 子块**复用同一块**（子块因此也能写宏语句）；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作。
+- **装配**（`main.cpp`）：`commonBlock`（顶层块：`pass` 语句 + `expression-stmt` 规则 + `initMacrosStmt` 注册的宏规则）+ `initStandardTokenStream`（关键词表）；`demo.biu` 的完整 token 流与 AST 见 [macro.md](macro.md) §3.1。
+- **表达式**：当前语言注册两条 `Expression` 规则：`builtin/macro_exp`（`macro.hpp` 中 `ruleExp`，**仅用于宏语句**的 `<macro_exp>` 槽位）是当前**唯一定义了文法**（`rule` + `wordTypes` + `wordMap` + `opTable`）的 `Expression`；`commonExp`（`expression-stmt` 的根节点）是未配置的空占位（无 `wordTypes` / `opTable`），表达式语句当前不可用（实测裸数字文件报 `block parse failed.`）。
+- **块**：当前仅有一个块 `commonBlock`（顶层块）；`StmtRule.subBlock` 机制已实现但当前无语句使用——宏语句均无子块（见 [macro.md](macro.md) §2）；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作。
 
 ---
 
@@ -133,13 +133,13 @@ Expression = { rule, opTable, wordMap, wordTypes }
    - 两者都不中则整体失败——**不存在"匹配失败后回退重新匹配"**。
    - 失败时（折叠失败或收尾 `symbolStack` 非 1）仅**整体复位到表达式起点**返回 `std::nullopt`，交由上层（`StmtRule` / `BlockRule`）决定是否尝试其他规则。
    - `Expression::parse` 中被注释的 `ctx.mark/reset`（上下文回滚）即因这一设计而不再需要——表达式解析不修改、不依赖上下文；代价是上下文相关文法（如嵌套宏）暂不支持（属未来语义层工作）。
-2. **块规则逆序匹配（设计功能）**：`BlockRule` 对 `subRules` **从后向前**尝试，**后注册者优先匹配**——新语句规则追加到块尾即自动获得更高优先级（可覆盖/细化先注册的同形规则），无需调整已有注册顺序。当前 `commonBlock` 的匹配顺序即由此决定：`macro_stmt` > `macro_block_add` > `macro_block` > `pass` > `expression-stmt`（见 [macro.md](macro.md) §4）。
+2. **块规则逆序匹配（设计功能）**：`BlockRule` 对 `subRules` **从后向前**尝试，**后注册者优先匹配**——新语句规则追加到块尾即自动获得更高优先级（可覆盖/细化先注册的同形规则），无需调整已有注册顺序。当前 `commonBlock` 的匹配顺序即由此决定：`macro_stmt` > `macro_block_add` > `macro_block` > `pass` > `expression-stmt`（见 [macro.md](macro.md) §2）。
 
 ---
 
 ## 10. 已知问题与注意事项
 
-1. **`unexplained dedent.` 触发点**：非多行块解析中遇到 `Dedent` 即抛错——典型场景是子块（`macro_stmt` 的 `:` + `EOL` 之后）以**去缩进行**开头（如 `demo.biu` 的 `macro_stmt` 子块内再嵌套子块后直接回到 0 缩进），相关症状见 [macro.md](macro.md) §8.2。
+1. **`unexplained dedent.` 触发点**：非多行块解析中遇到 `Dedent` 即抛错——典型场景是 `:` + `EOL` 之后带子块的语句以**去缩进行**开头。当前宏语句均无子块，该场景不再由宏文法触发（由 `test/parser_test.cpp` 的自包含迷你文法覆盖）。
 
 ---
 
