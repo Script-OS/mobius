@@ -11,10 +11,24 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR})
 configure_file(src/config.h.in config.h)
 
 file(GLOB_RECURSE biuc_src "src/biuc/*.cpp")
-add_executable(compiler ${biuc_src})
+list(REMOVE_ITEM biuc_src "${CMAKE_CURRENT_SOURCE_DIR}/src/biuc/main.cpp")
 
-target_link_libraries(compiler pcre2-8 ${llvm_libs})
+add_library(biuc_core STATIC ${biuc_src})
+target_link_libraries(biuc_core PUBLIC pcre2-8)
+target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+
+add_executable(compiler src/biuc/main.cpp)
+target_link_libraries(compiler PRIVATE biuc_core ${llvm_libs})
 set_target_properties(compiler PROPERTIES OUTPUT_NAME "biuc")
+
+# --- tests ---
+find_package(Catch2 3 REQUIRED)
+include(Catch)
+
+file(GLOB_RECURSE biuc_test_src "test/*.cpp")
+add_executable(unit_test ${biuc_test_src})
+target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain)
+catch_discover_tests(unit_test)
 
 set(CPACK_PROJECT_NAME ${PROJECT_NAME})
 set(CPACK_PROJECT_VERSION ${PROJECT_VERSION})

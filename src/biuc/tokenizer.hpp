@@ -82,7 +82,7 @@ namespace biuc
                     .type = TokenType::Symbol,
                 },
                 Rule{
-                    .reg = WordRE,
+                    .reg = IdentifierRE,
                     .type = TokenType::Word,
                 },
                 Rule{
@@ -225,10 +225,10 @@ namespace biuc
                         .position = getCursor(),
                     };
                 }
-                else
+                else if (blankLen > indent + 1)
                 {
                     // process more indent?
-                    break;
+                    throw error("more than one indent in once.");
                 }
             }
             // trim

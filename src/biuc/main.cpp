@@ -12,9 +12,9 @@ int main()
     initStandardTokenStream(stream, keywords);
 
     auto commonExp = std::make_shared<Expression>();
-    auto expStmt = std::make_shared<StmtRule>(RuleKey{u8"builtin", u8"expresion-stmt"}, 0, commonExp, nullptr);
+    auto expStmt = std::make_shared<StmtRule>(RuleKey{u8"builtin", u8"expression-stmt"}, 0, commonExp, nullptr);
     auto commonBlock = std::make_shared<BlockRule>(BlockRule{expStmt});
-    commonBlock->rule = {u8"builtin", u8"cmmonBlock"};
+    commonBlock->rule = {u8"builtin", u8"commonBlock"};
 
     keywords->insert(u8"pass");
     commonBlock->subRules.push_back(std::make_shared<StmtRule>(
