@@ -13,8 +13,10 @@ configure_file(src/config.h.in config.h)
 file(GLOB_RECURSE biuc_src "src/biuc/*.cpp")
 list(REMOVE_ITEM biuc_src "${CMAKE_CURRENT_SOURCE_DIR}/src/biuc/main.cpp")
 
+find_package(yaml-cpp 0.7 REQUIRED)
+
 add_library(biuc_core STATIC ${biuc_src})
-target_link_libraries(biuc_core PUBLIC pcre2-8)
+target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp)
 target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 
 add_executable(compiler src/biuc/main.cpp)

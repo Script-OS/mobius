@@ -21,8 +21,8 @@
 | 语言标准 | C++20（`-std=gnu++20`，`#include <bits/stdc++.h>` 风格） |
 | 构建系统 | CMake ≥ 3.30 + Ninja |
 | 编译器 | GCC 13（g++-13 / gcc-13，Debug 模式 `-g`） |
-| 外部依赖 | PCRE2（8 位码宽，UTF-8 模式，链接 `pcre2-8`） |
-| 测试框架 | Catch2（v3.14.0，装于 `/usr/local`，`find_package(Catch2)` 链接 `Catch2::Catch2WithMain`；无构建期网络依赖；基础单元测试合并为单一目标 `unit_test`，由 `test/tokenizer_test.cpp`、`test/parser_test.cpp`（parser 引擎）、`test/macro_test.cpp`（宏文法集成）三个源文件组成） |
+| 外部依赖 | PCRE2（8 位码宽，UTF-8 模式，链接 `pcre2-8`）；yaml-cpp（v0.7.0，系统安装，解析 `package.yaml`，链接 `yaml-cpp`） |
+| 测试框架 | Catch2（v3.14.0，装于 `/usr/local`，`find_package(Catch2)` 链接 `Catch2::Catch2WithMain`；无构建期网络依赖；基础单元测试合并为单一目标 `unit_test`，由 `test/tokenizer_test.cpp`、`test/parser_test.cpp`（parser 引擎）、`test/macro_test.cpp`（宏文法集成）、`test/package_test.cpp`（module/package 解析）四个源文件组成） |
 | 目标产物 | 可执行文件 `biuc`（CMake target 名 `compiler`） |
 | 版本宏 | 由 `src/config.h.in` 经 `configure_file` 生成 `build/config.h` |
 
@@ -34,20 +34,19 @@ project(mobius VERSION 0.1.0)
 set(CMAKE_CXX_STANDARD 20)
 file(GLOB_RECURSE biuc_src "src/biuc/*.cpp")
 list(REMOVE_ITEM biuc_src "${CMAKE_CURRENT_SOURCE_DIR}/src/biuc/main.cpp")
+find_package(yaml-cpp 0.7 REQUIRED)                        # package.yaml 解析（yaml-cpp 0.7.0，目标名 yaml-cpp）
 add_library(biuc_core STATIC ${biuc_src})                       # 核心库：全部 src/biuc/*.cpp（不含 main.cpp）
-target_link_libraries(biuc_core PUBLIC pcre2-8)
+target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp)
 add_executable(compiler src/biuc/main.cpp)                      # 测试驱动可执行文件
 target_link_libraries(compiler PRIVATE biuc_core ${llvm_libs})  # llvm_libs 未定义 → 实际仅链接 biuc_core
 set_target_properties(compiler PROPERTIES OUTPUT_NAME "biuc")
 find_package(Catch2 3 REQUIRED)                             # Catch2 v3.14.0（/usr/local）
 include(Catch)
-# 基础单元测试合并为单一 target：tokenizer / parser 引擎 / 宏文法集成 → build/unit_test
-add_executable(unit_test
-    test/tokenizer_test.cpp
-    test/parser_test.cpp
-    test/macro_test.cpp)
+# 基础单元测试合并为单一 target：GLOB 收集 test/*.cpp（tokenizer / parser 引擎 / 宏文法 / module·package）→ build/unit_test
+file(GLOB_RECURSE biuc_test_src "test/*.cpp")   # 新增测试源文件无需改 CMakeLists（重新 configure 生效）
+add_executable(unit_test ${biuc_test_src})
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain)
-catch_discover_tests(unit_test)                             # ctest 逐个注册 64 个用例
+catch_discover_tests(unit_test)                             # ctest 逐个注册 83 个用例
 # std::u8string / char8_t 打印特化：test/catch2_u8string_maker.hpp（Catch2 StringMaker）
 ```
 
@@ -67,6 +66,8 @@ catch_discover_tests(unit_test)                             # ctest 逐个注册
 │       ├── constants.cpp     # token 正则常量定义（PCRE2 UTF-8 模式串）
 │       ├── macro.hpp         # 内置宏文法（macro block / macro stmt + 宏表达式文法）
 │       ├── main.cpp          # 测试驱动：token 化 + 解析 demo.biu 并打印 AST
+│       ├── package.cpp       # module/package 解析实现（ModuleResolver，见 module.md §6）
+│       ├── package.hpp       # module/package 系统 API（Prefix / Package / ModulePath / ModuleResolver）
 │       ├── parser.hpp        # AST、BlockRule/StmtRule/Expression、节点组合子声明
 │       ├── parser.cpp        # BlockRule::parse 与 Expression::parse 实现
 │       ├── tokenizer.hpp     # LineStream / Tokenizer / TokenStream 全实现（头文件内联）
@@ -75,9 +76,10 @@ catch_discover_tests(unit_test)                             # ctest 逐个注册
 ├── test/
 │   ├── tokenizer_test.cpp       # 单元测试源（20 用例，oracle: docs/grammar/tokenizer.md）
 │   ├── parser_test.cpp          # 单元测试源（parser 引擎 27 用例，oracle: docs/grammar/parser.md，自包含迷你文法）
-│   ├── macro_test.cpp           # 单元测试源（宏文法与顶层装配集成 21 用例，oracle: docs/grammar/macro.md + parser.md）
+│   ├── macro_test.cpp           # 单元测试源（宏文法与顶层装配集成 17 用例，oracle: docs/grammar/macro.md + parser.md）
+│   ├── package_test.cpp         # 单元测试源（module/package 解析 19 用例，oracle: docs/grammar/module.md §2/§4/§5/§6）
 │   └── catch2_u8string_maker.hpp  # Catch2 StringMaker 特化：std::u8string / char8_t 字面量打印（header-only）
-│                                # （以上三源文件统一编译为 build/unit_test，共 64 用例）
+│                                # （以上四源文件统一编译为 build/unit_test，共 83 用例）
 └── build/                    # Debug+Ninja 构建产物（biuc 二进制、config.h、CTest 日志）
 ```
 
@@ -200,6 +202,20 @@ macro block demo
 macro stmt dbgStmt None Keyword("debugger")
 ```
 
+### 5.7 `src/biuc/package.hpp` + `package.cpp` — module/package 解析
+
+module/package 系统的完整定义与解析语义见 [module.md](grammar/module.md)（§1 名定义、§2 module 实现、§3 package、§4 package.yaml、§5 解析语义、§6 API）。要点：
+
+- **`Package`**：package 根目录 + `package.yaml` 的 `name`；规范 module 名 = `name + "." + parts.join(".")`。
+- **`ModulePath`**：解析结果 = 所属 package + module 名各段（**不含** package 名段；空 = 包根 module）+ 实现形态——`sourceFile`（实际实现文件 `*.biu`；目录形态无同名 biu / 包根为 `nullopt`）与 `isDir`（是否目录形态 module）。
+- **`ModuleResolver::resolveModule(current, prefix, query)`** 三分支：
+  - `ROOT`：相对当前 package 根；空 parts = 包根 module（需 `package.yaml`）；否则形态判定；
+  - `LIBS`：parts[0] 为 package 名，在依赖库根**直接子目录**中按 yaml `name` 索引（与目录名无关），余段形态判定，余段空 = 包根；
+  - `UNKNOWN`：普通 module 名引用，ROOT 优先 → LIBS 兜底 → 全部失败 `nullopt`（空 parts → `nullopt`）。
+- module 形态判定（file-wins 严格级联）：自前缀逐级检查——`<base>/p1/.../pi.biu` 为文件则 module 为文件形态（`isDir=false`，`sourceFile` = 该文件，且**文件 module 无子 module**，更长路径 → 失败）；否则 `<base>/p1/.../pi` 为目录则继续；全路径均为目录 → 目录形态（`isDir=true`，`sourceFile` = 目录内同名 biu，无则 `nullopt`）。**同名文件/目录并存时仅文件格式合法**，目录格式子树整体不可解析（严格）。
+- 段校验：`IdentifierRE` 全匹配 + 非关键字（当前词表 `{macro, pass}`，与 tokenizer 一致，词表扩展需同步）。
+- `package.yaml` 为标准 YAML，由 **libyaml-cpp** 解析：仅读取 `name` 字段（其余忽略）；文件缺失 / YAML 错误 / `name` 非标量或空 → 不可索引；`name` 须为合法 identifier。
+
 ---
 
 ## 6. 当前实现状态
@@ -207,10 +223,11 @@ macro stmt dbgStmt None Keyword("debugger")
 - ✅ Tokenizer：缩进/去缩进、注释、字符串/符号/词/数字正则、REPL 模式、位置报错——实现完整（头文件内联）。
 - ✅ Parser 框架：AST、组合子、块/语句规则、按优先级表表达式解析——实现完整。
 - ✅ 宏文法：`macro block` / `macro block A + B` / `macro stmt` 已注册，可在 `demo.biu` 上走通 token 打印与 AST 解析流程。
-- ✅ 单元测试框架：三个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 64 个，全部通过）。
+- ✅ 单元测试框架：四个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 83 个，全部通过）。
 - ✅ 单元测试（tokenizer）：`test/tokenizer_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 20 个用例，ctest 全绿。覆盖：文档 4 行示例完整 token 流、多字符符号、字符串与转义、整数负向前瞻、注释（行尾/整行）、缩进矩阵（同级/Indent/Dedent 缓存/wrong indent/多级跳变/文件结束补发 Dedent）、REPL（EOF/缩进回退）、空文件、末行无换行、I/O 错误、TokenStream（子类型/illegal token/缓存回溯/debug 格式）。
 - ✅ 单元测试（parser 引擎）：`test/parser_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 27 个用例，ctest 全绿。覆盖：组合子各 Node 的 parse 直接用例（TokenNode 类型/子类型/specValue/通配值、SeqNode 顺序与中途失败复位、SelectNode 分支优先与全失败复位、RepeatNode min/max/npos/min=0 零次匹配）、表达式引擎（优先级/左结合/前后缀/子表达式/失败复位）、块（多行/单行/逆序匹配/`block parse failed.`/`unexplained dedent.`/空子块）、语句（行尾 EOL、`:`+EOL 消费不入 AST）。全部用自包含迷你文法驱动，不依赖宏文法（oracle: parser.md §4-§7/§9/§10.1）。
 - ✅ 单元测试（宏文法与顶层装配）：`test/macro_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 17 个用例，ctest 全绿。覆盖：demo.biu 全 token 流与全 AST 精确匹配（oracle: macro.md §3.1）、宏语句三规则形态与匹配序（macro_block / macro_block_add / macro_stmt，均无 `:`、无子块）、宏表达式全部 MacroExpId 形态/优先级链/非法形式、关键字/标识符子类型区分（oracle: macro.md + parser.md + tokenizer.md §3.1）。
+- ✅ 单元测试（module/package 解析）：`test/package_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 19 个用例，ctest 全绿。覆盖：段校验（数字开头/连字符/空段/关键字 macro/pass → 各 prefix 均 nullopt）、ROOT 分支（包根/文件 module/嵌套文件/纯目录/目录内同名 biu 为实际实现/同名文件目录并存 file-wins 严格级联/不存在）、LIBS 分支（按 yaml name 索引而非目录名/包根 module/无 yaml 目录不算 package/未找到/空 parts → nullopt）、UNKNOWN 分支（ROOT 优先、失败转 LIBS 兜底、两者皆失败、空 parts）、package.yaml 解析变体（前导空格/引号/行内注释/未知字段/缺 name/关键字名/非标量 name/畸形 YAML）（oracle: module.md §2/§4/§5/§6）。
 - ⚠️ 无 CLI：`main.cpp` 硬编码输入文件与文法，`biuc` 尚不能作为通用命令行编译器使用。
 - ❌ 无语义分析 / 代码生成：`llvm_libs` 为空，LLVM 未接入。
 
@@ -222,19 +239,21 @@ macro stmt dbgStmt None Keyword("debugger")
 2. **硬编码绝对路径**：`main.cpp` 读取 `/home/azurity/projects/toys/mobius-bootstrap/cbiuc-2026-2/demo.biu`（原始路径），在本工作区/其他机器上运行会找不到文件。
 3. **拼写错误**：`VERISON_STRING`（`config.h.in`）为历史拼写错误（当前未被源码引用，改名无破坏性）；`expression-stmt`（`main.cpp` 规则键）已修正为正确拼写。
 4. **`runeCount` 为字节级近似**：多字节 UTF-8 字符只按"非 0x80 开头字节"计数，非真正码点数；对缩进/列号统计在多字节场景下可能偏差。
+5. **module/package 系统限制**：`package.yaml` 由 libyaml-cpp 解析但仅读取 `name` 字段（其余忽略）；同名文件/目录并存时仅文件格式合法，目录格式子树整体不可解析（严格，file-wins）；依赖库根仅**直接子目录**视为 package（嵌套 package 不递归、不检测）；重名 package 属定义错误（行为取排序首个）；关键字词表 `{macro, pass}` 在 `package.cpp` 硬编码，语言词表扩展需同步（详见 module.md §6）。
+6. **GLOB 拾取新源文件需重新 configure**：`CMakeLists.txt` 用 `file(GLOB_RECURSE ...)` 收集 `src/biuc/*.cpp` 与 `test/*.cpp`，新增文件不触发自动重配，需 `cmake -S . -B build` 后再构建。
 
 ---
 
 ## 8. 构建与运行
 
-依赖：PCRE2 开发包（`libpcre2-dev`，pcre2-8）、Catch2（v3，装于 `/usr/local`，`find_package(Catch2)`）、CMake ≥ 3.30、Ninja、GCC 13。
+依赖：PCRE2 开发包（`libpcre2-dev`，pcre2-8）、yaml-cpp 开发包（`libyaml-cpp-dev`，v0.7，`find_package(yaml-cpp)` 链接 `yaml-cpp`）、Catch2（v3，装于 `/usr/local`，`find_package(Catch2)`）、CMake ≥ 3.30、Ninja、GCC 13。
 
 ```bash
 # 配置 + 构建（生成可执行文件 build/biuc 与单元测试程序 build/unit_test）
 cmake -S . -B build -G Ninja
 cmake --build build
 
-# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎与宏文法全部 64 个用例）
+# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎、宏文法与 module/package 解析全部 83 个用例）
 ctest --test-dir build --output-on-failure
 
 # 运行测试驱动（注意：main.cpp 硬编码了原始 demo.biu 路径）
@@ -253,10 +272,12 @@ ctest --test-dir build --output-on-failure
 | `src/biuc/parser.hpp` | ~355 |
 | `src/biuc/parser.cpp` | ~295 |
 | `src/biuc/macro.hpp` | ~150 |
+| `src/biuc/package.cpp` | ~180 |
+| `src/biuc/package.hpp` | ~50 |
 | `src/biuc/utils/regexp.hpp` | ~90 |
 | `src/biuc/main.cpp` | ~45 |
 | `CMakeLists.txt` | ~25 |
 | `src/biuc/constants.cpp` | ~12 |
 | `src/config.h.in` | ~9 |
 | `demo.biu` | 3 |
-| **合计** | **约 1400 行** |
+| **合计** | **约 1630 行** |
