@@ -11,7 +11,7 @@
 
 - module 名形如 `foo.bar.xxx`，以 `.` 分隔，**每段**须满足：
   - 是合法的 identifier——即 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`，见 [tokenizer.md](tokenizer.md) §4）**全匹配**整段；
-  - **不是关键字**——关键字集合与语言当前实现一致（当前词表：`macro`、`pass`，见 [tokenizer.md](tokenizer.md) §3.1）。
+  - **不是关键字**——关键字集合由 `ModuleResolver` 构造注入（§6），默认与语言当前词表一致（`macro`、`pass`，见 [tokenizer.md](tokenizer.md) §3.1）。
 - module 名的**第一段**如果是 `ROOT` 或 `LIBS` 具有特殊含义：
   - `ROOT`：表示项目根 module；
   - `LIBS`：表示依赖库根 module。
@@ -200,14 +200,17 @@ struct ModulePath {
 ```cpp
 class ModuleResolver {
 public:
-    explicit ModuleResolver(const std::filesystem::path &libraryPath);   // libraryPath = 依赖库根（LIBS）
+    // keywords：语言关键字集合（std::shared_ptr，可与语言词表共享同一对象）；
+    // nullptr 等价空集合 = 无关键字限制。libraryPath = 依赖库根（LIBS）
+    ModuleResolver(const std::filesystem::path &libraryPath, std::shared_ptr<std::set<std::u8string>> keywords);
     std::optional<ModulePath> resolveModule(const ModulePath &current, Prefix prefix, const ModulePath &query);
 };
 ```
 
-- `ModuleResolver` 构造时记录 `libraryPath`，解析时按其直接子目录（每个应为一个 package）查找。
+- `ModuleResolver` 构造时记录 `libraryPath` 与 `keywords`；解析时在 `libraryPath` 直接子目录（每个应为一个 package）中查找。
 - `resolveModule` 的完整语义见 §5；失败（结构非法 / module 或 package 不存在）返回 `std::nullopt`。查询侧（`current` / `query`）的 `sourceFile` / `isDir` 字段被忽略，返回结果中的值由解析器按 §2/§5 填充。
-- 关键字集合在实现中硬编码为当前词表 `{macro, pass}`（与 [tokenizer.md](tokenizer.md) §3.1 一致），词表扩展时需同步。
+- 段校验（§1）：每段须 `IdentifierRE` 全匹配且**不在 `keywords` 集合中**；`keywords` 为 `nullptr` 时只要求 identifier 匹配（无关键字限制）。
+- 关键字集合通过构造参数注入，不再在 `package.cpp` 中硬编码——词表扩展只需更新调用方（默认传与语言词表一致的对象，如 `{macro, pass}`，见 [tokenizer.md](tokenizer.md) §3.1）。
 
 ### 当前限制
 
@@ -226,7 +229,7 @@ public:
 | package/module 解析 API（`biuc::package`：`Prefix` / `Package` / `ModulePath` / `ModuleResolver`） | `src/biuc/package.hpp`、`src/biuc/package.cpp` |
 | 标识符判定正则 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`） | `src/biuc/constants.cpp`（见 [tokenizer.md](tokenizer.md) §4） |
 | 正则匹配封装 `biuc::regexp` | `src/biuc/utils/regexp.hpp` |
-| 关键字词表（`macro`、`pass`） | `src/biuc/main.cpp`、`src/biuc/macro.hpp`（见 [tokenizer.md](tokenizer.md) §3.1） |
+| 关键字词表（`macro`、`pass`） | `src/biuc/main.cpp`、`src/biuc/macro.hpp`（见 [tokenizer.md](tokenizer.md) §3.1）；构造注入 `ModuleResolver`（本文 §6） |
 | module 名文法（EBNF 单表述，段约束同 identifier） | 本文 §1 |
 | 解析语义（`resolveModule` 三分支 + UNKNOWN 兜底 + file-wins 严格级联） | 本文 §5 |
 | `package.yaml` 解析（libyaml-cpp，`readPackageName`） | `src/biuc/package.cpp` |

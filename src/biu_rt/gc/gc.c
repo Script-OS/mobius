@@ -1,4 +1,5 @@
 #include "gc.h"
+#include <stdatomic.h>
 #include <string.h>
 #include <time.h>
 
@@ -50,7 +51,7 @@ biu_ref *createGCRef(GCState *state, bool pin, biu_ptr getter, biu_ptr setter)
     biu_ref *ret = mm_alloc_aligned(state->heap, sizeof(biu_ref), PTR_ALIGNMENT);
     ret->head.type = GC_TYPE_REF;
     ret->getter = getter;
-    ret->getter = setter;
+    ret->setter = setter;
     addGCItem(state, (biu_ptr)ret, pin);
     return ret;
 }
@@ -114,11 +115,11 @@ void releaseGCItem(GCState *state, biu_ptr ptr, void *context)
         {
             obj->finalizer(NULL, context);
         }
-        mm_free(state->heap, ptr, sizeof(biu_object));
+        mm_free(state->heap, ptr, sizeof(biu_object) + obj->size * sizeof(biu_field));
+        break;
     }
     case GC_TYPE_IFACE:
         mm_free(state->heap, ptr, sizeof(biu_iface));
-        break;
         break;
     }
 }
@@ -142,7 +143,9 @@ GCState *createGCState()
 {
     mm_heap_ptr heap = mm_create_heap(mmGCHook, NULL);
     mm_heap_ptr queueHeap = mm_create_heap(NULL, NULL);
-    GCState *ret = mm_alloc_aligned(heap, sizeof(GCState), PTR_ALIGNMENT);
+    // GCState 从默认堆分配：GCState 自身不是 GC 对象，且必须先挂好 hook_ctx，
+    // 否则首次 GC 堆分配触发 mmGCHook 时解引用 NULL（也符合 PERFECT_HEAP「堆上只有 GC 对象」）。
+    GCState *ret = mm_default_alloc(sizeof(GCState));
     heap->hook_ctx = ret;
     ret->heap = heap;
     ret->queueHeap = queueHeap;
@@ -163,7 +166,15 @@ GCState *createGCState()
 void releaseGCState(GCState *state)
 {
     cnd_signal(&state->loopCond);
-    cnd_wait(&state->loopCond, &state->loopCondMtx);
+    // GCLoop 线程的 join 属未来多线程工作：这里用有界等待（1s）替代无条件等待，
+    // 避免 GCLoop 未运行/已退出时永久挂起（cnd_signal 不排队）。
+    // cnd_timedwait 要求调用前持有对应互斥锁（C11 规范），故先 mtx_lock。
+    struct timespec tm;
+    timespec_get(&tm, TIME_UTC);
+    tm.tv_sec += 1;
+    mtx_lock(&state->loopCondMtx);
+    cnd_timedwait(&state->loopCond, &state->loopCondMtx, &tm);
+    mtx_unlock(&state->loopCondMtx);
     cnd_destroy(&state->loopCond);
     mtx_destroy(&state->loopCondMtx);
     cnd_destroy(&state->gcCond);
@@ -171,13 +182,17 @@ void releaseGCState(GCState *state)
     // easy free all, maybe release others
     mm_release_heap(&state->queueHeap);
     mm_release_heap(&state->heap);
+    mm_default_free(state, sizeof(GCState));
 }
 
 void gc_gray(GCState *state, biu_ptr ptr)
 {
     if (ptr != NULL && (ptr->gcInfo.mark ^ state->currentWhite) != GC_MARK)
     {
-        ptr->gcInfo.mark ^= GC_MARKING;
+        // 非黑色对象一律显式赋灰并入队：白/灰/旧黑 → 灰（cw ^ GC_MARKING）。
+        // 黑色（本周期已标记，mark == cw ^ GC_MARK）跳过，避免重复遍历。
+        // 由此建立不变量：灰队列内元素必为灰色。
+        ptr->gcInfo.mark = state->currentWhite ^ GC_MARKING;
         LockFreeEnQueue(state->grayQueue, ptr);
     }
 }
@@ -262,6 +277,7 @@ void gc_prepare_step(GCState *state)
     while (it != NULL)
     {
         biu_ptr data = it->data;
+        it = it->next.ptr; // 先推进，保证 data == NULL 时 continue 不造成死循环
         if (data == NULL)
             continue;
         if (!data->gcInfo.unpin)
@@ -284,7 +300,8 @@ void gc_sweep_step(GCState *state, void *context)
     biu_ptr it = LockFreeDeQueue(oldObjects);
     while (it != NULL)
     {
-        if (it->gcInfo.mark == state->currentWhite && it->gcInfo.unpin)
+        // 存活判定：本周期被标记为黑（mark == cw ^ GC_MARK）；其余（白/灰/旧黑）且未 pin 则回收
+        if ((it->gcInfo.mark ^ state->currentWhite) != GC_MARK && it->gcInfo.unpin)
         {
             releaseGCItem(state, it, context);
         }
@@ -292,6 +309,7 @@ void gc_sweep_step(GCState *state, void *context)
         {
             LockFreeEnQueue(newObjects, it);
         }
+        it = LockFreeDeQueue(oldObjects);
     }
     releaseQueue(&oldObjects);
 }
@@ -332,7 +350,8 @@ bool gc_sweep_scan(const mi_heap_t *heap, const mi_heap_area_t *area, void *bloc
     GCHeapScanCtx *ctx = (GCHeapScanCtx *)arg;
     GCState *state = ctx->state;
     biu_ptr data = (biu_ptr)block;
-    if (data->gcInfo.mark == state->currentWhite && data->gcInfo.unpin)
+    // 存活判定同 gc_sweep_step：本周期被标记为黑才存活
+    if ((data->gcInfo.mark ^ state->currentWhite) != GC_MARK && data->gcInfo.unpin)
         releaseGCItem(state, data, ctx->context);
     return true;
 }
@@ -340,7 +359,7 @@ bool gc_sweep_scan(const mi_heap_t *heap, const mi_heap_area_t *area, void *bloc
 void gc_sweep_step(GCState *state, void *context)
 {
     atomic_store(&state->stage, GC_STAGE_SWEEP);
-    GCHeapScanCtx ctx = {state, NULL};
+    GCHeapScanCtx ctx = {state, context};
     mi_heap_visit_blocks(state->heap->impl, true, &gc_sweep_scan, &ctx);
 }
 #endif
@@ -366,13 +385,20 @@ void GCLoop(GCState *state, void *context)
     while (true)
     {
         timespec_get(&tm, TIME_UTC);
-        if (cnd_timedwait(&state->loopCond, &state->loopCondMtx, &tm) == thrd_success)
+        tm.tv_sec += 1; // 1s 轮询窗口：cnd_signal 不排队，tm=now 会瞬时超时导致停止信号丢失
+        mtx_lock(&state->loopCondMtx);
+        int loopRet = cnd_timedwait(&state->loopCond, &state->loopCondMtx, &tm);
+        mtx_unlock(&state->loopCondMtx);
+        if (loopRet == thrd_success)
         {
             cnd_signal(&state->loopCond);
             return;
         }
+        timespec_get(&tm, TIME_UTC); // 重新取时间：上一轮 cnd_timedwait 已消费 tm，不能在其基础上累加
         tm.tv_sec += GC_MAX_SPAN;
+        mtx_lock(&state->gcCondMtx);
         int waitRet = cnd_timedwait(&state->gcCond, &state->gcCondMtx, &tm);
+        mtx_unlock(&state->gcCondMtx);
         if (waitRet != thrd_timedout)
         {
             if (state->gcSize < state->lastSize * 2)

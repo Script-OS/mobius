@@ -1,7 +1,22 @@
 #pragma once
 
-#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include "mm.h"
+
+#ifdef __cplusplus
+// libstdc++ 的 <stdatomic.h> 未映射 atomic_uintptr_t；此处用等价类型补全
+// （stdatomic.h 对 _Atomic(T) 的映射即 std::atomic<T>）
+#include <atomic>
+typedef std::atomic<uintptr_t> atomic_uintptr_t;
+#else
+#include <stdatomic.h>
+#endif
+
+#ifdef __cplusplus
+extern "C"
+{
+#endif
 
 struct QueueNode;
 
@@ -34,3 +49,7 @@ void *DeQueue(Queue *q);
 
 void LockFreeEnQueue(Queue *q, void *data);
 void *LockFreeDeQueue(Queue *q);
+
+#ifdef __cplusplus
+}
+#endif

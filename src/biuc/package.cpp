@@ -8,27 +8,6 @@ namespace biuc::package
 {
     namespace
     {
-        // 关键字集合：与 tokenizer 当前词表一致（main.cpp 注册 pass、macro.hpp 注册 macro）。
-        // 语言词表扩展时需同步此集合（module.md §1/§6）。
-        const std::set<std::u8string> &keywords()
-        {
-            static const std::set<std::u8string> kw = {u8"macro", u8"pass"};
-            return kw;
-        }
-
-        // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）且非关键字
-        bool isValidSegment(const std::u8string &segment)
-        {
-            if (segment.empty())
-                return false;
-            regexp::MatchResult result;
-            if (!regexp::regexp_match(segment, result, constants::IdentifierRE))
-                return false;
-            if (result.empty() || result[0].first != 0 || result[0].second != segment.size())
-                return false;
-            return keywords().count(segment) == 0;
-        }
-
         // 解析 package.yaml 的 name 字段（module.md §4）：
         // 标准 YAML（libyaml-cpp）——根节点须为映射，name 须为标量且取值非空；
         // 文件缺失 / YAML 解析失败 / 类型不符 → nullopt。
@@ -97,7 +76,23 @@ namespace biuc::package
         }
     }
 
-    ModuleResolver::ModuleResolver(const std::filesystem::path &libraryPath) : libraryPath(libraryPath) {}
+    ModuleResolver::ModuleResolver(const std::filesystem::path &libraryPath, std::shared_ptr<std::set<std::u8string>> keywords)
+        : libraryPath(libraryPath), keywords(std::move(keywords))
+    {
+    }
+
+    // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）且非关键字；keywords 为 nullptr 时无关键字限制
+    bool ModuleResolver::isValidSegment(const std::u8string &segment) const
+    {
+        if (segment.empty())
+            return false;
+        regexp::MatchResult result;
+        if (!regexp::regexp_match(segment, result, constants::IdentifierRE))
+            return false;
+        if (result.empty() || result[0].first != 0 || result[0].second != segment.size())
+            return false;
+        return !keywords || keywords->count(segment) == 0;
+    }
 
     std::optional<ModulePath> ModuleResolver::resolveFromLibs(const ModulePath &query) const
     {

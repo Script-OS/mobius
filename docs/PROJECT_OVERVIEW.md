@@ -21,9 +21,9 @@
 | 语言标准 | C++20（`-std=gnu++20`，`#include <bits/stdc++.h>` 风格） |
 | 构建系统 | CMake ≥ 3.30 + Ninja |
 | 编译器 | GCC 13（g++-13 / gcc-13，Debug 模式 `-g`） |
-| 外部依赖 | PCRE2（8 位码宽，UTF-8 模式，链接 `pcre2-8`）；yaml-cpp（v0.7.0，系统安装，解析 `package.yaml`，链接 `yaml-cpp`） |
-| 测试框架 | Catch2（v3.14.0，装于 `/usr/local`，`find_package(Catch2)` 链接 `Catch2::Catch2WithMain`；无构建期网络依赖；基础单元测试合并为单一目标 `unit_test`，由 `test/tokenizer_test.cpp`、`test/parser_test.cpp`（parser 引擎）、`test/macro_test.cpp`（宏文法集成）、`test/package_test.cpp`（module/package 解析）四个源文件组成） |
-| 目标产物 | 可执行文件 `biuc`（CMake target 名 `compiler`） |
+| 外部依赖 | PCRE2（8 位码宽，UTF-8 模式，链接 `pcre2-8`）；yaml-cpp（v0.7.0，系统安装，解析 `package.yaml`，链接 `yaml-cpp`）；mimalloc（GC 堆分配，链接 `mimalloc`） |
+| 测试框架 | Catch2（v3.14.0，装于 `/usr/local`，`find_package(Catch2)` 链接 `Catch2::Catch2WithMain`；无构建期网络依赖；基础单元测试合并为单一目标 `unit_test`，由 `test/tokenizer_test.cpp`、`test/parser_test.cpp`（parser 引擎）、`test/macro_test.cpp`（宏文法集成）、`test/package_test.cpp`（module/package 解析）、`test/queue_test.cpp`（无锁队列）、`test/gc_test.cpp`（GC）六个源文件组成） |
+| 目标产物 | 可执行文件 `biuc`（CMake target 名 `compiler`）；运行时动态库 `libbiu_rt.so`（target `biu_rt`，纯 C 实现、导出 C ABI，含 GC 组件，见 [runtime.md](grammar/runtime.md) 与 [gc.md](grammar/gc.md)） |
 | 版本宏 | 由 `src/config.h.in` 经 `configure_file` 生成 `build/config.h` |
 
 `CMakeLists.txt` 要点：
@@ -40,13 +40,19 @@ target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp)
 add_executable(compiler src/biuc/main.cpp)                      # 测试驱动可执行文件
 target_link_libraries(compiler PRIVATE biuc_core ${llvm_libs})  # llvm_libs 未定义 → 实际仅链接 biuc_core
 set_target_properties(compiler PROPERTIES OUTPUT_NAME "biuc")
+# 运行时动态库 biu_rt（纯 C 实现，导出 C ABI；含 GC 组件，见 docs/grammar/runtime.md 与 docs/grammar/gc.md）
+add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c)
+target_include_directories(biu_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)  # gc.h 依赖 runtime.h
+target_link_libraries(biu_rt PRIVATE mimalloc atomic)                              # GC 堆分配 + 16 字节 CAS
+set_target_properties(biu_rt PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
 find_package(Catch2 3 REQUIRED)                             # Catch2 v3.14.0（/usr/local）
 include(Catch)
-# 基础单元测试合并为单一 target：GLOB 收集 test/*.cpp（tokenizer / parser 引擎 / 宏文法 / module·package）→ build/unit_test
+# 基础单元测试合并为单一 target：GLOB 收集 test/*.cpp（tokenizer / parser 引擎 / 宏文法 / module·package / queue / gc）→ build/unit_test
 file(GLOB_RECURSE biuc_test_src "test/*.cpp")   # 新增测试源文件无需改 CMakeLists（重新 configure 生效）
 add_executable(unit_test ${biuc_test_src})
-target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain)
-catch_discover_tests(unit_test)                             # ctest 逐个注册 83 个用例
+target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)   # 测试包含 biu_rt 头（queue.h / gc.h）
+target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt)      # 链接运行时动态库（GC 测试用）
+catch_discover_tests(unit_test)                             # ctest 逐个注册 99 个用例
 # std::u8string / char8_t 打印特化：test/catch2_u8string_maker.hpp（Catch2 StringMaker）
 ```
 
@@ -62,6 +68,16 @@ catch_discover_tests(unit_test)                             # ctest 逐个注册
 ├── demo.biu                  # 演示源码：macro block demo + macro stmt dbgStmt
 ├── src/
 │   ├── config.h.in           # 版本宏模板（生成 build/config.h）
+│   ├── biu_rt/
+│   │   ├── runtime.c       # 运行时动态库入口翻译单元（libbiu_rt.so，纯 C 实现、导出 C ABI，见 runtime.md）
+│   │   ├── runtime.h       # 运行时公共类型：gc_head / 六类型结构 / biu_field / BIU_FN / biu_runtime_create_module 声明
+│   │   └── gc/             # GC 组件（对象结构、三色标记、pin/unpin、mm 封装、无锁队列，见 gc.md）
+│   │       ├── gc.h        # GCState / GCType / 标记编码 / createGC* / GCCollect / GCLoop 等 API
+│   │       ├── gc.c        # GC 实现：createGCState、三阶段（prepare/mark/sweep）、releaseGCItem
+│   │       ├── mm.h        # mm_heap（used/hook/impl）与分配/释放 API
+│   │       ├── mm.c        # mm 封装：默认堆 / GC 堆、used 记账、钩子触发
+│   │       ├── queue.h     # 无锁 Michael–Scott 队列（QueueCountPtr / Queue / QueueNode）
+│   │       └── queue.c     # LockFreeEnQueue / LockFreeDeQueue / 简单版 EnQueue/DeQueue
 │   └── biuc/
 │       ├── constants.cpp     # token 正则常量定义（PCRE2 UTF-8 模式串）
 │       ├── macro.hpp         # 内置宏文法（macro block / macro stmt + 宏表达式文法）
@@ -77,9 +93,11 @@ catch_discover_tests(unit_test)                             # ctest 逐个注册
 │   ├── tokenizer_test.cpp       # 单元测试源（20 用例，oracle: docs/grammar/tokenizer.md）
 │   ├── parser_test.cpp          # 单元测试源（parser 引擎 27 用例，oracle: docs/grammar/parser.md，自包含迷你文法）
 │   ├── macro_test.cpp           # 单元测试源（宏文法与顶层装配集成 17 用例，oracle: docs/grammar/macro.md + parser.md）
-│   ├── package_test.cpp         # 单元测试源（module/package 解析 19 用例，oracle: docs/grammar/module.md §2/§4/§5/§6）
+│   ├── package_test.cpp         # 单元测试源（module/package 解析 20 用例，oracle: docs/grammar/module.md §2/§4/§5/§6）
+│   ├── queue_test.cpp           # 单元测试源（无锁队列 7 用例，oracle: docs/grammar/gc.md §8，单线程契约）
+│   ├── gc_test.cpp              # 单元测试源（三色标记-清扫 GC 8 用例，oracle: docs/grammar/gc.md §3）
 │   └── catch2_u8string_maker.hpp  # Catch2 StringMaker 特化：std::u8string / char8_t 字面量打印（header-only）
-│                                # （以上四源文件统一编译为 build/unit_test，共 83 用例）
+│                                # （以上六源文件统一编译为 build/unit_test，共 99 用例）
 └── build/                    # Debug+Ninja 构建产物（biuc 二进制、config.h、CTest 日志）
 ```
 
@@ -213,8 +231,18 @@ module/package 系统的完整定义与解析语义见 [module.md](grammar/modul
   - `LIBS`：parts[0] 为 package 名，在依赖库根**直接子目录**中按 yaml `name` 索引（与目录名无关），余段形态判定，余段空 = 包根；
   - `UNKNOWN`：普通 module 名引用，ROOT 优先 → LIBS 兜底 → 全部失败 `nullopt`（空 parts → `nullopt`）。
 - module 形态判定（file-wins 严格级联）：自前缀逐级检查——`<base>/p1/.../pi.biu` 为文件则 module 为文件形态（`isDir=false`，`sourceFile` = 该文件，且**文件 module 无子 module**，更长路径 → 失败）；否则 `<base>/p1/.../pi` 为目录则继续；全路径均为目录 → 目录形态（`isDir=true`，`sourceFile` = 目录内同名 biu，无则 `nullopt`）。**同名文件/目录并存时仅文件格式合法**，目录格式子树整体不可解析（严格）。
-- 段校验：`IdentifierRE` 全匹配 + 非关键字（当前词表 `{macro, pass}`，与 tokenizer 一致，词表扩展需同步）。
+- 段校验：`IdentifierRE` 全匹配 + 非关键字——关键字集合由 `ModuleResolver` **构造注入**（`std::shared_ptr<std::set<std::u8string>>`，可与语言词表共享；`nullptr` 等价空集合 = 无关键字限制），默认词表 `{macro, pass}` 与 tokenizer 一致（module.md §1/§6）。
 - `package.yaml` 为标准 YAML，由 **libyaml-cpp** 解析：仅读取 `name` 字段（其余忽略）；文件缺失 / YAML 错误 / `name` 非标量或空 → 不可索引；`name` 须为合法 identifier。
+
+### 5.8 `src/biu_rt/` — 语言运行时（含 GC 组件）
+
+运行时动态库 `biu_rt`（产物 `libbiu_rt.so`）为编译后的 `.biu` 程序提供运行时支持的载体，完整定义见 [runtime.md](grammar/runtime.md)；**GC 组件**（对象底层结构、三色标记算法、pin/unpin 协议、mm 封装与无锁队列）详见 [gc.md](grammar/gc.md)。要点：
+
+- **纯 C 实现**：运行时以 C 编写（`-std=gnu17`，`runtime.h` 的 `asm` 导出符号标签为 GNU 扩展），导出 **C ABI**（无 C++ 名称修饰），便于与编译产物 / 外部工具链直接链接。
+- **GC 组件已实现**（`src/biu_rt/gc/`）：基于 mimalloc 的六类 GC 对象（native / bytes / tuple / ref / object / iface）创建与标记-清扫回收、三色标记（双缓冲周期计数器 `currentWhite`）、pin/unpin 构造协议（新对象首周期灰队列保护 + 显式 unpin）、mm 分配封装（used 记账 + 钩子触发收集）、无锁 Michael–Scott 队列（16 字节 CAS）。
+- **对外 API**：`createGCState` / `releaseGCState`、`createGC*` 系列、`pinGCItem` / `unpinGCItem` / `object_set_field_unpin`、`GCCollect` / `GCLoop` 等。
+- **边界**：与编译器前端（`biuc_core` / `biuc`）相互独立，编译前端不依赖它；将来由代码生成产物链接。
+- **构建**：CMake 目标 `biu_rt`（`SHARED`，`VERSION` / `SOVERSION` 版本化），源列表含 `runtime.c` 与 `gc/` 四文件（`gc.c` / `mm.c` / `queue.c`），链接 `mimalloc` 与 `atomic`，产物 `build/libbiu_rt.so`（含 `.so.0` / `.so.0.1.0` 符号链接）。
 
 ---
 
@@ -223,11 +251,14 @@ module/package 系统的完整定义与解析语义见 [module.md](grammar/modul
 - ✅ Tokenizer：缩进/去缩进、注释、字符串/符号/词/数字正则、REPL 模式、位置报错——实现完整（头文件内联）。
 - ✅ Parser 框架：AST、组合子、块/语句规则、按优先级表表达式解析——实现完整。
 - ✅ 宏文法：`macro block` / `macro block A + B` / `macro stmt` 已注册，可在 `demo.biu` 上走通 token 打印与 AST 解析流程。
-- ✅ 单元测试框架：四个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 83 个，全部通过）。
+- ✅ 单元测试框架：六个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 99 个，全部通过）。
 - ✅ 单元测试（tokenizer）：`test/tokenizer_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 20 个用例，ctest 全绿。覆盖：文档 4 行示例完整 token 流、多字符符号、字符串与转义、整数负向前瞻、注释（行尾/整行）、缩进矩阵（同级/Indent/Dedent 缓存/wrong indent/多级跳变/文件结束补发 Dedent）、REPL（EOF/缩进回退）、空文件、末行无换行、I/O 错误、TokenStream（子类型/illegal token/缓存回溯/debug 格式）。
 - ✅ 单元测试（parser 引擎）：`test/parser_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 27 个用例，ctest 全绿。覆盖：组合子各 Node 的 parse 直接用例（TokenNode 类型/子类型/specValue/通配值、SeqNode 顺序与中途失败复位、SelectNode 分支优先与全失败复位、RepeatNode min/max/npos/min=0 零次匹配）、表达式引擎（优先级/左结合/前后缀/子表达式/失败复位）、块（多行/单行/逆序匹配/`block parse failed.`/`unexplained dedent.`/空子块）、语句（行尾 EOL、`:`+EOL 消费不入 AST）。全部用自包含迷你文法驱动，不依赖宏文法（oracle: parser.md §4-§7/§9/§10.1）。
 - ✅ 单元测试（宏文法与顶层装配）：`test/macro_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 17 个用例，ctest 全绿。覆盖：demo.biu 全 token 流与全 AST 精确匹配（oracle: macro.md §3.1）、宏语句三规则形态与匹配序（macro_block / macro_block_add / macro_stmt，均无 `:`、无子块）、宏表达式全部 MacroExpId 形态/优先级链/非法形式、关键字/标识符子类型区分（oracle: macro.md + parser.md + tokenizer.md §3.1）。
-- ✅ 单元测试（module/package 解析）：`test/package_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 19 个用例，ctest 全绿。覆盖：段校验（数字开头/连字符/空段/关键字 macro/pass → 各 prefix 均 nullopt）、ROOT 分支（包根/文件 module/嵌套文件/纯目录/目录内同名 biu 为实际实现/同名文件目录并存 file-wins 严格级联/不存在）、LIBS 分支（按 yaml name 索引而非目录名/包根 module/无 yaml 目录不算 package/未找到/空 parts → nullopt）、UNKNOWN 分支（ROOT 优先、失败转 LIBS 兜底、两者皆失败、空 parts）、package.yaml 解析变体（前导空格/引号/行内注释/未知字段/缺 name/关键字名/非标量 name/畸形 YAML）（oracle: module.md §2/§4/§5/§6）。
+- ✅ 单元测试（module/package 解析）：`test/package_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 20 个用例，ctest 全绿。覆盖：段校验（数字开头/连字符/空段/关键字 macro/pass → 各 prefix 均 nullopt）、关键字集合注入（nullptr 等价空集合无限制 / 自定义集合仅该集合生效 / 默认词表）、ROOT 分支（包根/文件 module/嵌套文件/纯目录/目录内同名 biu 为实际实现/同名文件目录并存 file-wins 严格级联/不存在）、LIBS 分支（按 yaml name 索引而非目录名/包根 module/无 yaml 目录不算 package/未找到/空 parts → nullopt）、UNKNOWN 分支（ROOT 优先、失败转 LIBS 兜底、两者皆失败、空 parts）、package.yaml 解析变体（前导空格/引号/行内注释/未知字段/缺 name/关键字名/非标量 name/畸形 YAML）（oracle: module.md §2/§4/§5/§6）。
+- ✅ 单元测试（无锁队列）：`test/queue_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 7 个用例，ctest 全绿。覆盖：空队列返回 NULL、FIFO 出入队、LockFree 出入队、混合访问（EnQueue/DeQueue/LockFree* 交替）、哨兵复位与队列复用（drain 后 head==tail 且可继续使用）、releaseQueue 契约、顺序压力（1000 项 FIFO 全对）。仅单线程用例（oracle: gc.md §8；队列节点分配走 q->heap，mimalloc 堆仅限创建线程，跨线程共享即未定义行为，见 gc.md §1/§9）。
+- ✅ 单元测试（GC）：`test/gc_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 8 个用例，ctest 全绿。覆盖：状态生命周期（currentWhite 0→1→0 翻转、stage 复位）、对象创建与字段（六类型、pin 语义、初始灰、字段清零）、两周期回收（垃圾 finalizer 计数为 1）、首轮保护与多周期精确回收（c2/c3/c4 各代恰回收一次）、可达性链存活（root→tuple→native/bytes）、标记经各类型传播（object 体/iface vTable·data/ref getter·setter）、pin-unpin 协议、堆占用记账（heap->used 0→>0→0）（oracle: gc.md §3）。
+- ✅ 运行时 `biu_rt`：动态库 target 已建立（`libbiu_rt.so`，纯 C 实现、导出 C ABI）；**GC 组件已实现**——六类对象创建、三色标记-清扫回收（finalizer 计数冒烟验证通过）、pin/unpin 构造协议、无锁队列与 mm 封装，见 [runtime.md](grammar/runtime.md) 与 [gc.md](grammar/gc.md)。
 - ⚠️ 无 CLI：`main.cpp` 硬编码输入文件与文法，`biuc` 尚不能作为通用命令行编译器使用。
 - ❌ 无语义分析 / 代码生成：`llvm_libs` 为空，LLVM 未接入。
 
@@ -239,21 +270,21 @@ module/package 系统的完整定义与解析语义见 [module.md](grammar/modul
 2. **硬编码绝对路径**：`main.cpp` 读取 `/home/azurity/projects/toys/mobius-bootstrap/cbiuc-2026-2/demo.biu`（原始路径），在本工作区/其他机器上运行会找不到文件。
 3. **拼写错误**：`VERISON_STRING`（`config.h.in`）为历史拼写错误（当前未被源码引用，改名无破坏性）；`expression-stmt`（`main.cpp` 规则键）已修正为正确拼写。
 4. **`runeCount` 为字节级近似**：多字节 UTF-8 字符只按"非 0x80 开头字节"计数，非真正码点数；对缩进/列号统计在多字节场景下可能偏差。
-5. **module/package 系统限制**：`package.yaml` 由 libyaml-cpp 解析但仅读取 `name` 字段（其余忽略）；同名文件/目录并存时仅文件格式合法，目录格式子树整体不可解析（严格，file-wins）；依赖库根仅**直接子目录**视为 package（嵌套 package 不递归、不检测）；重名 package 属定义错误（行为取排序首个）；关键字词表 `{macro, pass}` 在 `package.cpp` 硬编码，语言词表扩展需同步（详见 module.md §6）。
+5. **module/package 系统限制**：`package.yaml` 由 libyaml-cpp 解析但仅读取 `name` 字段（其余忽略）；同名文件/目录并存时仅文件格式合法，目录格式子树整体不可解析（严格，file-wins）；依赖库根仅**直接子目录**视为 package（嵌套 package 不递归、不检测）；重名 package 属定义错误（行为取排序首个）；关键字集合不再硬编码，由 `ModuleResolver` 构造注入（默认 `{macro, pass}`，与语言词表共享；详见 module.md §6）。
 6. **GLOB 拾取新源文件需重新 configure**：`CMakeLists.txt` 用 `file(GLOB_RECURSE ...)` 收集 `src/biuc/*.cpp` 与 `test/*.cpp`，新增文件不触发自动重配，需 `cmake -S . -B build` 后再构建。
 
 ---
 
 ## 8. 构建与运行
 
-依赖：PCRE2 开发包（`libpcre2-dev`，pcre2-8）、yaml-cpp 开发包（`libyaml-cpp-dev`，v0.7，`find_package(yaml-cpp)` 链接 `yaml-cpp`）、Catch2（v3，装于 `/usr/local`，`find_package(Catch2)`）、CMake ≥ 3.30、Ninja、GCC 13。
+依赖：PCRE2 开发包（`libpcre2-dev`，pcre2-8）、yaml-cpp 开发包（`libyaml-cpp-dev`，v0.7，`find_package(yaml-cpp)` 链接 `yaml-cpp`）、mimalloc 开发包（`libmimalloc-dev`，GC 堆分配，链接 `mimalloc`）、Catch2（v3，装于 `/usr/local`，`find_package(Catch2)`）、CMake ≥ 3.30、Ninja、GCC 13。`biu_rt` 另链接 `atomic`（16 字节 CAS 回退）并依赖 pthread（`cnd_*` 线程原语），均随系统自带。
 
 ```bash
-# 配置 + 构建（生成可执行文件 build/biuc 与单元测试程序 build/unit_test）
+# 配置 + 构建（生成可执行文件 build/biuc、运行时动态库 build/libbiu_rt.so 与单元测试程序 build/unit_test）
 cmake -S . -B build -G Ninja
 cmake --build build
 
-# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎、宏文法与 module/package 解析全部 83 个用例）
+# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎、宏文法、module/package 解析、queue 与 GC 全部 99 个用例）
 ctest --test-dir build --output-on-failure
 
 # 运行测试驱动（注意：main.cpp 硬编码了原始 demo.biu 路径）
@@ -276,8 +307,16 @@ ctest --test-dir build --output-on-failure
 | `src/biuc/package.hpp` | ~50 |
 | `src/biuc/utils/regexp.hpp` | ~90 |
 | `src/biuc/main.cpp` | ~45 |
-| `CMakeLists.txt` | ~25 |
+| `src/biu_rt/runtime.c` | ~15 |
+| `src/biu_rt/runtime.h` | ~100 |
+| `src/biu_rt/gc/gc.c` | ~410 |
+| `src/biu_rt/gc/gc.h` | ~105 |
+| `src/biu_rt/gc/mm.c` | ~105 |
+| `src/biu_rt/gc/mm.h` | ~40 |
+| `src/biu_rt/gc/queue.c` | ~150 |
+| `src/biu_rt/gc/queue.h` | ~35 |
+| `CMakeLists.txt` | ~30 |
 | `src/biuc/constants.cpp` | ~12 |
 | `src/config.h.in` | ~9 |
 | `demo.biu` | 3 |
-| **合计** | **约 1630 行** |
+| **合计** | **约 2600 行** |

@@ -52,15 +52,17 @@ void EnQueue(Queue *q, void *data)
 
 void *DeQueue(Queue *q)
 {
-    if (q->head.ptr == q->tail.ptr)
+    // 头节点为哨兵（data == NULL）：跳过哨兵取首个真实节点
+    QueueCountPtr head = q->head;
+    QueueNode *first = head.ptr->next.ptr;
+    if (first == NULL)
     {
         return NULL;
     }
-    QueueCountPtr n = q->head;
-    q->head = n.ptr->next;
-    void *ret = n.ptr->data;
-    n.ptr->data = NULL;
-    mm_free(q->heap, n.ptr, sizeof(QueueNode));
+    void *ret = first->data;
+    q->head.ptr = first;
+    q->head.counter = head.counter + 1;
+    mm_free(q->heap, head.ptr, sizeof(QueueNode));
     return ret;
 }
 
@@ -105,22 +107,29 @@ void LockFreeEnQueue(Queue *q, void *data)
 
 void *LockFreeDeQueue(Queue *q)
 {
-    QueueCountPtr head;
+    // 标准 Michael–Scott 出队：
+    //   head 稳定时——head==tail 且 next==NULL → 空；head==tail 且 next!=NULL → 帮助推进 tail；
+    //   head!=tail → 取 next 节点数据，CAS 推进 head 成功后释放旧头节点；
+    //   head 不稳定（被并发修改）→ 重试。
+    // 所有终止路径（空队 / 成功出队）统一经 result + break 收束，
+    // 函数仅有一个返回值出口，保证所有分支都有返回值。
     void *ret = NULL;
     while (true)
     {
-        head = q->head;
+        QueueCountPtr head = q->head;
         QueueCountPtr tail = q->tail;
         QueueCountPtr next = head.ptr->next;
-        if (compareCountPtr(&head, &q->head))
+        if (!compareCountPtr(&head, &q->head))
         {
-            if (head.ptr == tail.ptr)
+            continue; // head 不稳定，重试
+        }
+        if (head.ptr == tail.ptr)
+        {
+            if (next.ptr == NULL)
             {
-                if (next.ptr == NULL)
-                {
-                    return NULL;
-                }
+                break; // 队列为空，result 保持 NULL
             }
+            // tail 落后于 head：帮助推进 tail
             QueueCountPtr newPtr = {
                 .ptr = next.ptr,
                 .counter = tail.counter + 1,
@@ -136,11 +145,10 @@ void *LockFreeDeQueue(Queue *q)
             };
             if (atomic_compare_exchange_strong(&q->head, &head, newPtr))
             {
-                break;
+                mm_free(q->heap, head.ptr, sizeof(QueueNode));
+                break; // 成功出队
             }
         }
     }
-    head.counter = 0; // force clear memory
-    mm_free(q->heap, head.ptr, sizeof(QueueNode));
     return ret;
 }

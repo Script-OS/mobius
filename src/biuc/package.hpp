@@ -36,14 +36,20 @@ namespace biuc::package
     class ModuleResolver
     {
     public:
-        explicit ModuleResolver(const std::filesystem::path &libraryPath);
+        // keywords：语言关键字集合（与 tokenizer 共享词表的 shared_ptr）；
+        // 段为关键字则解析失败。nullptr 等价于空集合（无关键字限制）。
+        ModuleResolver(const std::filesystem::path &libraryPath, std::shared_ptr<std::set<std::u8string>> keywords);
 
         std::optional<ModulePath> resolveModule(const ModulePath &current, Prefix prefix, const ModulePath &query);
 
     private:
+        // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）且非关键字
+        bool isValidSegment(const std::u8string &segment) const;
+
         // LIBS 分支：parts[0] 视为 package 名，在 libraryPath 直接子目录中按 package.yaml 的 name 查找
         std::optional<ModulePath> resolveFromLibs(const ModulePath &query) const;
 
         std::filesystem::path libraryPath;
+        std::shared_ptr<std::set<std::u8string>> keywords;
     };
 }

@@ -9,8 +9,8 @@
 //
 // 约定：
 //   - 每个用例使用 RAII 临时目录（TempDir，析构递归删除），互不污染。
-//   - 段校验依赖 IdentifierRE 与关键字词表（macro/pass），与 tokenizer 一致
-//     （module.md §1/§6；package.cpp 中硬编码集合，词表扩展需同步）。
+//   - 段校验依赖 IdentifierRE 与注入的关键字集合（默认 {macro, pass}，与 tokenizer 一致；
+//     nullptr 等价空集合 = 无关键字限制，module.md §1/§6）。
 //   - UNKNOWN = ROOT 优先 → LIBS 兜底 → 全部失败 nullopt（module.md §5.2）。
 //
 // 测试框架：Catch2 v3（Catch2::Catch2WithMain）；std::u8string /
@@ -21,7 +21,9 @@
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,6 +66,12 @@ namespace
     void writePackage(const std::filesystem::path &dir, const std::string &name)
     {
         writeFile(dir / "package.yaml", "name: " + name + "\n");
+    }
+
+    // 默认关键字集合（与 tokenizer 当前词表一致：main.cpp 注册 pass、macro.hpp 注册 macro）
+    std::shared_ptr<std::set<std::u8string>> defaultKeywords()
+    {
+        return std::make_shared<std::set<std::u8string>>(std::set<std::u8string>{u8"macro", u8"pass"});
     }
 
     bool operator==(const Package &a, const Package &b)
@@ -158,7 +166,7 @@ TEST_CASE("Package_Resolver.InvalidSegments", "[Package_Resolver]")
     auto appDir = tmp.path / "app";
     writePackage(appDir, "app");
     Package current{appDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs"); // 库目录不存在亦可
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords()); // 库目录不存在亦可
 
     const std::vector<std::u8string> invalid[] = {
         {u8"1abc"},  // 数字开头
@@ -185,7 +193,7 @@ TEST_CASE("Package_Resolver.RootEmptyParts", "[Package_Resolver]")
     TempDir tmp;
     auto pkgDir = tmp.path / "app";
     writePackage(pkgDir, "app");
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     Package current{pkgDir, "app"};
     auto res = resolver.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {}});
@@ -211,7 +219,7 @@ TEST_CASE("Package_Resolver.RootFileModule", "[Package_Resolver]")
     writePackage(pkgDir, "app");
     writeFile(pkgDir / "foo.biu", "");
     Package current{pkgDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     checkModule(resolver.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"foo"}}),
                 pkgDir, "app", {u8"foo"}, pkgDir / "foo.biu", false);
@@ -227,7 +235,7 @@ TEST_CASE("Package_Resolver.RootNestedFile", "[Package_Resolver]")
     writePackage(pkgDir, "app");
     writeFile(pkgDir / "foo/bar.biu", "");
     Package current{pkgDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     checkModule(resolver.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"foo", u8"bar"}}),
                 pkgDir, "app", {u8"foo", u8"bar"}, pkgDir / "foo/bar.biu", false);
@@ -243,7 +251,7 @@ TEST_CASE("Package_Resolver.RootDirModule", "[Package_Resolver]")
     writePackage(pkgDir, "app");
     std::filesystem::create_directories(pkgDir / "baz");
     Package current{pkgDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     checkModule(resolver.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"baz"}}),
                 pkgDir, "app", {u8"baz"}, std::nullopt, true);
@@ -261,7 +269,7 @@ TEST_CASE("Package_Resolver.RootDirWithSameNameBiu", "[Package_Resolver]")
     std::filesystem::create_directories(pkgDir / "qux");
     writeFile(pkgDir / "qux/qux.biu", "");
     Package current{pkgDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     checkModule(resolver.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"qux"}}),
                 pkgDir, "app", {u8"qux"}, pkgDir / "qux/qux.biu", true);
@@ -280,7 +288,7 @@ TEST_CASE("Package_Resolver.RootFileWinsOverDir", "[Package_Resolver]")
     writeFile(pkgDir / "foo/foo.biu", "");
     writeFile(pkgDir / "foo/bar.biu", "");
     Package current{pkgDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     // foo → 文件形态（file-wins，sourceFile = foo.biu）
     checkModule(resolver.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"foo"}}),
@@ -301,7 +309,7 @@ TEST_CASE("Package_Resolver.RootNotFound", "[Package_Resolver]")
     auto pkgDir = tmp.path / "app";
     writePackage(pkgDir, "app");
     Package current{pkgDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     CHECK_FALSE(resolver.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"missing"}}).has_value());
 
@@ -322,7 +330,7 @@ TEST_CASE("Package_Resolver.LibsByName", "[Package_Resolver]")
     writePackage(p1, "vec"); // yaml name = vec
     writeFile(p1 / "mod.biu", "");
     Package current{appDir, "app"};
-    ModuleResolver resolver(libDir);
+    ModuleResolver resolver(libDir, defaultKeywords());
 
     // LIBS.vec.mod → 目录 p1（按 yaml name 索引）
     checkModule(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"vec", u8"mod"}}),
@@ -345,7 +353,7 @@ TEST_CASE("Package_Resolver.LibsRootModule", "[Package_Resolver]")
     auto p1 = libDir / "p1";
     writePackage(p1, "vec");
     Package current{appDir, "app"};
-    ModuleResolver resolver(libDir);
+    ModuleResolver resolver(libDir, defaultKeywords());
 
     checkModule(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"vec"}}),
                 p1, "vec", {}, std::nullopt, true);
@@ -364,7 +372,7 @@ TEST_CASE("Package_Resolver.LibsNoYaml", "[Package_Resolver]")
     std::filesystem::create_directories(p2);
     writeFile(p2 / "m.biu", "");
     Package current{appDir, "app"};
-    ModuleResolver resolver(libDir);
+    ModuleResolver resolver(libDir, defaultKeywords());
 
     CHECK_FALSE(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"p2"}}).has_value());
     CHECK_FALSE(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"p2", u8"m"}}).has_value());
@@ -383,11 +391,11 @@ TEST_CASE("Package_Resolver.LibsNotFound", "[Package_Resolver]")
     // 空库目录
     auto emptyLib = tmp.path / "empty_libs";
     std::filesystem::create_directories(emptyLib);
-    ModuleResolver emptyResolver(emptyLib);
+    ModuleResolver emptyResolver(emptyLib, defaultKeywords());
     CHECK_FALSE(emptyResolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"vec"}}).has_value());
 
     // 库目录不存在
-    ModuleResolver noLibResolver(tmp.path / "no_such_libs");
+    ModuleResolver noLibResolver(tmp.path / "no_such_libs", defaultKeywords());
     CHECK_FALSE(noLibResolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"vec"}}).has_value());
 }
 
@@ -400,7 +408,7 @@ TEST_CASE("Package_Resolver.LibsEmptyParts", "[Package_Resolver]")
     auto appDir = tmp.path / "app";
     writePackage(appDir, "app");
     Package current{appDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     CHECK_FALSE(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {}}).has_value());
 }
@@ -419,7 +427,7 @@ TEST_CASE("Package_Resolver.UnknownRootPriority", "[Package_Resolver]")
     auto lp = libDir / "lp";
     writePackage(lp, "foo");
     Package current{appDir, "app"};
-    ModuleResolver resolver(libDir);
+    ModuleResolver resolver(libDir, defaultKeywords());
 
     checkModule(resolver.resolveModule(atRoot(current), Prefix::UNKNOWN, ModulePath{current, {u8"foo"}}),
                 appDir, "app", {u8"foo"}, appDir / "foo.biu", false);
@@ -438,7 +446,7 @@ TEST_CASE("Package_Resolver.UnknownFallbackToLibs", "[Package_Resolver]")
     writePackage(p1, "vec");
     writeFile(p1 / "mod.biu", "");
     Package current{appDir, "app"};
-    ModuleResolver resolver(libDir);
+    ModuleResolver resolver(libDir, defaultKeywords());
 
     // 当前 package 无 vec.biu / vec 目录 → 转 LIBS
     checkModule(resolver.resolveModule(atRoot(current), Prefix::UNKNOWN, ModulePath{current, {u8"vec", u8"mod"}}),
@@ -459,12 +467,12 @@ TEST_CASE("Package_Resolver.UnknownBothFail", "[Package_Resolver]")
     auto libDir = tmp.path / "libs";
     std::filesystem::create_directories(libDir);
     Package current{appDir, "app"};
-    ModuleResolver resolver(libDir);
+    ModuleResolver resolver(libDir, defaultKeywords());
 
     CHECK_FALSE(resolver.resolveModule(atRoot(current), Prefix::UNKNOWN, ModulePath{current, {u8"xyz"}}).has_value());
 
     // 库目录不存在时同样 nullopt
-    ModuleResolver noLibResolver(tmp.path / "no_such_libs");
+    ModuleResolver noLibResolver(tmp.path / "no_such_libs", defaultKeywords());
     CHECK_FALSE(noLibResolver.resolveModule(atRoot(current), Prefix::UNKNOWN, ModulePath{current, {u8"xyz"}}).has_value());
 }
 
@@ -477,7 +485,7 @@ TEST_CASE("Package_Resolver.UnknownEmptyParts", "[Package_Resolver]")
     auto appDir = tmp.path / "app";
     writePackage(appDir, "app");
     Package current{appDir, "app"};
-    ModuleResolver resolver(tmp.path / "libs");
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
 
     CHECK_FALSE(resolver.resolveModule(atRoot(current), Prefix::UNKNOWN, ModulePath{current, {}}).has_value());
 }
@@ -495,7 +503,7 @@ TEST_CASE("Package_Resolver.YamlNameNotIdentifier", "[Package_Resolver]")
     writeFile(p1 / "package.yaml", "name: my-pkg\n"); // 连字符非法
     writeFile(p1 / "m.biu", "");
     Package current{appDir, "app"};
-    ModuleResolver resolver(libDir);
+    ModuleResolver resolver(libDir, defaultKeywords());
 
     // 段校验：my-pkg 非法 identifier → nullopt
     CHECK_FALSE(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"my-pkg", u8"m"}}).has_value());
@@ -513,7 +521,7 @@ TEST_CASE("Package_Resolver.YamlParsingVariants", "[Package_Resolver]")
     writePackage(appDir, "app");
     auto libDir = tmp.path / "libs";
     Package current{appDir, "app"};
-    ModuleResolver resolver(libDir);
+    ModuleResolver resolver(libDir, defaultKeywords());
 
     // 前导空格（统一缩进）+ 双引号 + 行内注释 + 前面有未知字段（标准 YAML）
     auto q1 = libDir / "q1";
@@ -557,4 +565,36 @@ TEST_CASE("Package_Resolver.YamlParsingVariants", "[Package_Resolver]")
     writeFile(q7 / "package.yaml", "name: [a, b\n");
     writeFile(q7 / "m.biu", "");
     CHECK_FALSE(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"q7"}}).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 关键字集合注入：nullptr 等价空集合（无关键字限制）；自定义集合仅该集合生效
+// ---------------------------------------------------------------------------
+TEST_CASE("Package_Resolver.InjectedKeywords", "[Package_Resolver]")
+{
+    TempDir tmp;
+    auto pkgDir = tmp.path / "app";
+    writePackage(pkgDir, "app");
+    writeFile(pkgDir / "macro.biu", "");
+    writeFile(pkgDir / "pass.biu", "");
+    Package current{pkgDir, "app"};
+
+    // nullptr：无关键字限制，macro / pass 均可解析
+    ModuleResolver noKw(tmp.path / "libs", nullptr);
+    checkModule(noKw.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"macro"}}),
+                pkgDir, "app", {u8"macro"}, pkgDir / "macro.biu", false);
+    checkModule(noKw.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"pass"}}),
+                pkgDir, "app", {u8"pass"}, pkgDir / "pass.biu", false);
+
+    // 自定义集合 {pass}：pass 为关键字 → nullopt；macro 不受限
+    auto onlyPassKw = std::make_shared<std::set<std::u8string>>(std::set<std::u8string>{u8"pass"});
+    ModuleResolver onlyPass(tmp.path / "libs", onlyPassKw);
+    CHECK_FALSE(onlyPass.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"pass"}}).has_value());
+    checkModule(onlyPass.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"macro"}}),
+                pkgDir, "app", {u8"macro"}, pkgDir / "macro.biu", false);
+
+    // 默认词表 {macro, pass}：二者均为关键字 → nullopt
+    ModuleResolver def(tmp.path / "libs", defaultKeywords());
+    CHECK_FALSE(def.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"macro"}}).has_value());
+    CHECK_FALSE(def.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"pass"}}).has_value());
 }
