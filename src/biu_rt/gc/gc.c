@@ -272,12 +272,14 @@ void gc_prepare_step(GCState *state)
 {
     // search lock objects to preparing gray-queue
     atomic_store(&state->stage, GC_STAGE_PREPARE);
-    QueueNode *it = state->objectQueue->head.ptr;
-    it = it->next.ptr;
+    // head/tail/next 为 _Atomic(QueueCountPtr)：统一经 atomic_load 读整值，不做成员访问
+    Queue *oq = atomic_load(&state->objectQueue);
+    QueueNode *it = atomic_load(&oq->head).ptr;
+    it = atomic_load(&it->next).ptr;
     while (it != NULL)
     {
         biu_ptr data = it->data;
-        it = it->next.ptr; // 先推进，保证 data == NULL 时 continue 不造成死循环
+        it = atomic_load(&it->next).ptr; // 先推进，保证 data == NULL 时 continue 不造成死循环
         if (data == NULL)
             continue;
         if (!data->gcInfo.unpin)

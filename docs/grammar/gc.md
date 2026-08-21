@@ -333,19 +333,21 @@ typedef struct
     mm_heap_ptr heap;       // GC 对象堆（独立 mi_heap_t，hook = mmGCHook）
     mm_heap_ptr queueHeap;  // 队列节点堆（hook = NULL）
 #ifndef PERFECT_HEAP
-    Queue *objectQueue;     // 对象登记表（见 §8.2）
+    ATOMIC(Queue *) objectQueue; // 对象登记表（见 §8.2；非 PERFECT_HEAP 下 SWEEP 原子换表）
 #endif
     Queue *grayQueue;       // 灰队列（工作队列，见 §8.2）
-    uint8_t stage;          // GCStage（BLANK/PREPARE/MARK/SWEEP）
-    uint8_t currentWhite;   // 双缓冲周期计数器（§3.1）
+    ATOMIC(uint8_t) stage;          // GCStage（BLANK/PREPARE/MARK/SWEEP）
+    ATOMIC(uint8_t) currentWhite;   // 双缓冲周期计数器（§3.1）
 
     cnd_t gcCond;  mtx_t gcCondMtx;   // mmGCHook 阈值唤醒（分配增长 → 触发收集）
-    size_t lastSize;                   // 上次收集时的堆用量
-    size_t gcSize;                     // 当前堆用量（hook 写入）
+    ATOMIC(size_t) lastSize;          // 上次收集时的堆用量
+    ATOMIC(size_t) gcSize;            // 当前堆用量（hook 写入）
 
     cnd_t loopCond;  mtx_t loopCondMtx; // GCLoop 停止协议（§6.3）
 } GCState;
 ```
+
+> **`ATOMIC(T)` 宏**：`gc.h` 顶部按语言定义——C 为 `_Atomic(T)`、C++ 为 `std::atomic<T>`（C++20 下 libstdc++ 的 `<stdatomic.h>` 不映射 C 原子类型，故测试以 C++ 包含该头时走 `std::atomic` 分支）。上述字段全部声明为原子类型，`atomic_load/store` 等操作不再落在非原子对象上。
 
 - `GCState` 本身**从默认堆分配**（`mm_default_alloc`），不是 GC 对象；`heap->hook_ctx` 在**任何 GC 堆分配之前**挂好（否则首次分配触发 `mmGCHook` 时解引用 NULL 崩溃，也违反 PERFECT_HEAP「堆上只有 GC 对象」的约束）。
 - `createGCState()` 无参：每线程 / 每逻辑单元一个，对象不跨 GCState 共享。
@@ -378,10 +380,10 @@ typedef struct
 ```c
 typedef struct
 {
-    size_t used;        // 已分配总量记账（原子）
-    mm_hook hook;       // 分配/释放钩子（可为 NULL）
-    void *hook_ctx;     // 钩子上下文（GCState*）
-    mi_heap_t *impl;    // 底层 mimalloc 堆
+    ATOMIC(size_t) used;    // 已分配总量记账（原子，见 §7.3）
+    mm_hook hook;           // 分配/释放钩子（可为 NULL）
+    void *hook_ctx;         // 钩子上下文（GCState*）
+    mi_heap_t *impl;        // 底层 mimalloc 堆
 } mm_heap;
 ```
 
@@ -408,18 +410,19 @@ typedef struct
 typedef struct
 {
     struct QueueNode *ptr;   // 后继节点指针
-    atomic_uintptr_t counter; // ABA 防护计数（每次推进 +1）
+    uintptr_t counter;       // ABA 防护计数（每次推进 +1）
 } QueueCountPtr;
 
 typedef struct QueueNode
 {
-    QueueCountPtr next;
+    ATOMIC(QueueCountPtr) next;
     void *data;              // 载荷（GC 对象指针 / 队列内部哨兵为 NULL）
 } QueueNode;
 ```
 
-- `QueueCountPtr` 为 16 字节：`head` / `tail` / `next` 的推进都经 `atomic_compare_exchange_strong`（**16 字节 CAS**，CPU 无 `cmpxchg16b` 时回退 libatomic 锁实现）→ 需链接 **`-latomic`**。
-- `Queue` 结构：`head`（哨兵）、`tail`、`heap`（节点分配堆）。
+- `QueueCountPtr` 为 16 字节：`head` / `tail` / `next` 均声明为 `ATOMIC(QueueCountPtr)`，**整个 (ptr, counter) 对作为单一原子单元**，推进都经 `atomic_compare_exchange_strong`（**16 字节 CAS**，CPU 无 `cmpxchg16b` 时回退 libatomic 锁实现）→ 需链接 **`-latomic`**（`biu_rt` 与 `unit_test` 均已链接）。
+- counter 不再单独原子：它只在 CAS 的整个 16 字节值中随 ptr 一起读改写（ABA 防护），无独立访问路径。
+- `Queue` 结构：`head`（哨兵）、`tail`、`heap`（节点分配堆），`head` / `tail` 亦为 `ATOMIC(QueueCountPtr)`。
 
 ### 8.2 两个队列的职责
 
@@ -444,6 +447,5 @@ typedef struct QueueNode
 - **PERFECT_HEAP 默认关闭**：开启路径（`mi_heap_visit_blocks` 内释放块）尚未经 bring-up 验证，后续按 §5 注意事项验证后默认开启。
 - **GCLoop 尚未独立线程化**：当前单线程直接调用 `GCCollect`；`GCLoop` 独立线程 + `releaseGCState` 负责 join 属多线程工作（§6.3）。
 - **多 GCState 扩展**：跨线程共享对象暂不支持（§1 单线程隔离模型）；未来按每线程 GCState 扩展。
-- **`_Atomic` 化**：`currentWhite` / `stage` / `lastSize` 当前为非 `_Atomic` 字段上做原子操作（GCC 下可编译）；后续可显式 `_Atomic` 化。
 - **`extendType != 0` 不遍历子引用**：内部扩展对象目前不被 GC 追踪其内部引用（设计约定，§3.4）；后续由扩展对象机制接管。
 - **`biu_runtime_create_module` 未实现**：仅声明导出符号（§2.6）。

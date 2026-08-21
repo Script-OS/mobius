@@ -1,23 +1,29 @@
 #include "queue.h"
 
-bool compareCountPtr(QueueCountPtr *a, QueueCountPtr *b)
+// 比较两个 QueueCountPtr 值（ptr + counter 均等）
+// 结构体字段为 _Atomic(QueueCountPtr)（16 字节原子单元），
+// 不直接做成员访问（GCC 会对 _Atomic 结构体成员访问告警），统一经 atomic_load 读整值后按值比较。
+static bool compareCountPtr(QueueCountPtr a, QueueCountPtr b)
 {
-    return a->ptr == b->ptr && a->counter == b->counter;
+    return a.ptr == b.ptr && a.counter == b.counter;
 }
 
 Queue *createQueue(mm_heap_ptr heap)
 {
     Queue *q = mm_alloc_aligned(heap, sizeof(Queue), sizeof(QueueCountPtr));
     QueueNode *n = mm_alloc(heap, sizeof(QueueNode));
-    n->next.ptr = NULL;
-    n->next.counter = 0;
+    QueueCountPtr zero = {
+        .ptr = NULL,
+        .counter = 0,
+    };
+    atomic_store(&n->next, zero);
     n->data = NULL;
     QueueCountPtr ptr = {
         .ptr = n,
         .counter = 0,
     };
-    q->head = ptr;
-    q->tail = ptr;
+    atomic_store(&q->head, ptr);
+    atomic_store(&q->tail, ptr);
     q->heap = heap;
     return q;
 }
@@ -26,11 +32,13 @@ bool releaseQueue(Queue **q)
 {
     if (q == NULL)
         return true;
-    if ((*q)->head.ptr != (*q)->tail.ptr)
+    QueueCountPtr head = atomic_load(&(*q)->head);
+    QueueCountPtr tail = atomic_load(&(*q)->tail);
+    if (head.ptr != tail.ptr)
     {
         return false;
     }
-    mm_free((*q)->heap, (*q)->head.ptr, sizeof(QueueNode));
+    mm_free((*q)->heap, head.ptr, sizeof(QueueNode));
     mm_free((*q)->heap, *q, sizeof(Queue));
     *q = NULL;
     return true;
@@ -39,45 +47,55 @@ bool releaseQueue(Queue **q)
 void EnQueue(Queue *q, void *data)
 {
     QueueNode *n = mm_alloc(q->heap, sizeof(QueueNode));
-    n->next.ptr = NULL;
-    n->next.counter = 0;
+    QueueCountPtr zero = {
+        .ptr = NULL,
+        .counter = 0,
+    };
+    atomic_store(&n->next, zero);
+    QueueCountPtr tail = atomic_load(&q->tail);
     QueueCountPtr ptr = {
         .ptr = n,
-        .counter = q->tail.counter + 1,
+        .counter = tail.counter + 1,
     };
     n->data = data;
-    q->tail.ptr->next = ptr;
-    q->tail = ptr;
+    atomic_store(&tail.ptr->next, ptr);
+    atomic_store(&q->tail, ptr);
 }
 
 void *DeQueue(Queue *q)
 {
     // 头节点为哨兵（data == NULL）：跳过哨兵取首个真实节点
-    QueueCountPtr head = q->head;
-    QueueNode *first = head.ptr->next.ptr;
+    QueueCountPtr head = atomic_load(&q->head);
+    QueueNode *first = atomic_load(&head.ptr->next).ptr;
     if (first == NULL)
     {
         return NULL;
     }
     void *ret = first->data;
-    q->head.ptr = first;
-    q->head.counter = head.counter + 1;
+    QueueCountPtr newHead = {
+        .ptr = first,
+        .counter = head.counter + 1,
+    };
+    atomic_store(&q->head, newHead);
     mm_free(q->heap, head.ptr, sizeof(QueueNode));
     return ret;
 }
 
 void LockFreeEnQueue(Queue *q, void *data)
 {
-    QueueCountPtr tail;
     QueueNode *n = mm_alloc(q->heap, sizeof(QueueNode));
     n->data = data;
-    n->next.ptr = NULL;
-    n->next.counter = 0;
+    QueueCountPtr zero = {
+        .ptr = NULL,
+        .counter = 0,
+    };
+    atomic_store(&n->next, zero);
+    QueueCountPtr tail;
     while (true)
     {
-        tail = q->tail;
-        QueueCountPtr next = tail.ptr->next;
-        if (compareCountPtr(&tail, &q->tail))
+        tail = atomic_load(&q->tail);
+        QueueCountPtr next = atomic_load(&tail.ptr->next);
+        if (compareCountPtr(tail, atomic_load(&q->tail)))
         {
             if (next.ptr == NULL)
             {
@@ -116,10 +134,10 @@ void *LockFreeDeQueue(Queue *q)
     void *ret = NULL;
     while (true)
     {
-        QueueCountPtr head = q->head;
-        QueueCountPtr tail = q->tail;
-        QueueCountPtr next = head.ptr->next;
-        if (!compareCountPtr(&head, &q->head))
+        QueueCountPtr head = atomic_load(&q->head);
+        QueueCountPtr tail = atomic_load(&q->tail);
+        QueueCountPtr next = atomic_load(&head.ptr->next);
+        if (!compareCountPtr(head, atomic_load(&q->head)))
         {
             continue; // head 不稳定，重试
         }

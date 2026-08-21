@@ -7,6 +7,14 @@
 #include "mm.h"
 #include "queue.h"
 
+#ifdef __cplusplus
+#include <atomic>
+#define ATOMIC(T) std::atomic<T>
+#else
+#include <stdatomic.h>
+#define ATOMIC(T) _Atomic (T)
+#endif
+
 // #define PERFECT_HEAP
 
 #ifdef __cplusplus
@@ -47,16 +55,16 @@ extern "C"
         mm_heap_ptr heap;
         mm_heap_ptr queueHeap;
 #ifndef PERFECT_HEAP
-        Queue *objectQueue;
+        ATOMIC(Queue*) objectQueue;
 #endif
         Queue *grayQueue;
-        uint8_t stage;
-        uint8_t currentWhite;
+        ATOMIC(uint8_t) stage;
+        ATOMIC(uint8_t) currentWhite;
 
         cnd_t gcCond;
         mtx_t gcCondMtx;
-        size_t lastSize;
-        size_t gcSize;
+        ATOMIC(size_t) lastSize;
+        ATOMIC(size_t) gcSize;
 
         cnd_t loopCond;
         mtx_t loopCondMtx;
@@ -104,3 +112,5 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#undef ATOMIC

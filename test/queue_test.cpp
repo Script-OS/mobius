@@ -52,6 +52,12 @@ namespace
     {
         return reinterpret_cast<intptr_t>(p);
     }
+
+    // 单线程下读取队列原子字段：head/tail/next 均为 16 字节原子单元
+    // （std::atomic<QueueCountPtr> 无 operator->，成员访问经 load() 解出底层值）
+    inline QueueCountPtr headOf(Queue *q) { return q->head.load(); }
+    inline QueueCountPtr tailOf(Queue *q) { return q->tail.load(); }
+    inline QueueCountPtr nextOf(QueueNode *n) { return n->next.load(); }
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -65,11 +71,11 @@ TEST_CASE("Queue.EmptyReturnsNull", "[queue]")
     CHECK(LockFreeDeQueue(f.q) == nullptr);
 
     // 哨兵不变量：head == tail（指向 data==NULL 的哨兵节点），counter 均为 0
-    CHECK(f.q->head.ptr == f.q->tail.ptr);
-    CHECK(f.q->head.ptr->data == nullptr);
-    CHECK(f.q->head.ptr->next.ptr == nullptr);
-    CHECK(f.q->head.counter == 0); // std::atomic<uintptr_t> 隐式转换即原子读
-    CHECK(f.q->tail.counter == 0);
+    CHECK(headOf(f.q).ptr == tailOf(f.q).ptr);
+    CHECK(headOf(f.q).ptr->data == nullptr);
+    CHECK(nextOf(headOf(f.q).ptr).ptr == nullptr);
+    CHECK(headOf(f.q).counter == 0);
+    CHECK(tailOf(f.q).counter == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -152,10 +158,10 @@ TEST_CASE("Queue.SentinelRestoredAfterDrain", "[queue]")
     // 排空后哨兵恢复：head == tail（指向哨兵节点），next 为空；
     // 两次成功出队各推进 head counter 一次（data 字段在旧头节点上已无意义，
     // 出队判空看的是 next.ptr == NULL，故此处不断言 data）
-    CHECK(f.q->head.ptr == f.q->tail.ptr);
-    CHECK(f.q->head.ptr->next.ptr == nullptr);
-    CHECK(f.q->head.counter == 2);
-    CHECK(f.q->tail.counter == 2);
+    CHECK(headOf(f.q).ptr == tailOf(f.q).ptr);
+    CHECK(nextOf(headOf(f.q).ptr).ptr == nullptr);
+    CHECK(headOf(f.q).counter == 2);
+    CHECK(tailOf(f.q).counter == 2);
     CHECK(DeQueue(f.q) == nullptr);
     CHECK(LockFreeDeQueue(f.q) == nullptr);
 

@@ -37,7 +37,7 @@ include(Catch)
 file(GLOB_RECURSE biuc_test_src "test/*.cpp")
 add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
-target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt)
+target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic)  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）
 catch_discover_tests(unit_test)
 
 set(CPACK_PROJECT_NAME ${PROJECT_NAME})

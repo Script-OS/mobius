@@ -5,12 +5,13 @@
 #include "mm.h"
 
 #ifdef __cplusplus
-// libstdc++ 的 <stdatomic.h> 未映射 atomic_uintptr_t；此处用等价类型补全
-// （stdatomic.h 对 _Atomic(T) 的映射即 std::atomic<T>）
+// C++20 下 libstdc++ 的 <stdatomic.h> 不映射 C 原子类型（仅 C++23 生效），
+// 这里统一用 std::atomic<T> / _Atomic(T) 表达原子类型。
 #include <atomic>
-typedef std::atomic<uintptr_t> atomic_uintptr_t;
+#define ATOMIC(T) std::atomic<T>
 #else
 #include <stdatomic.h>
+#define ATOMIC(T) _Atomic (T)
 #endif
 
 #ifdef __cplusplus
@@ -23,19 +24,19 @@ struct QueueNode;
 typedef struct
 {
     struct QueueNode *ptr;
-    atomic_uintptr_t counter;
+    uintptr_t counter; // ABA 防护计数（每次推进 +1）；与 ptr 共同构成 16 字节原子单元
 } QueueCountPtr;
 
 typedef struct QueueNode
 {
-    QueueCountPtr next;
+    ATOMIC(QueueCountPtr) next;
     void *data;
 } QueueNode;
 
 typedef struct
 {
-    QueueCountPtr head;
-    QueueCountPtr tail;
+    ATOMIC(QueueCountPtr) head;
+    ATOMIC(QueueCountPtr) tail;
     mm_heap_ptr heap;
 } Queue;
 
@@ -53,3 +54,5 @@ void *LockFreeDeQueue(Queue *q);
 #ifdef __cplusplus
 }
 #endif
+
+#undef ATOMIC

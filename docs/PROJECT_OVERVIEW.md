@@ -51,7 +51,7 @@ include(Catch)
 file(GLOB_RECURSE biuc_test_src "test/*.cpp")   # 新增测试源文件无需改 CMakeLists（重新 configure 生效）
 add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)   # 测试包含 biu_rt 头（queue.h / gc.h）
-target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt)      # 链接运行时动态库（GC 测试用）
+target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic) # 链接运行时动态库 + libatomic（16 字节 CAS）
 catch_discover_tests(unit_test)                             # ctest 逐个注册 99 个用例
 # std::u8string / char8_t 打印特化：test/catch2_u8string_maker.hpp（Catch2 StringMaker）
 ```
