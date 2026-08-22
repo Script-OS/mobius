@@ -1,6 +1,6 @@
 // 单元测试：biu_rt 布局层（src/biu_rt/layout.h + layout.c）
 //
-// 测试基准（oracle）：docs/grammar/layout.md
+// 测试基准（oracle）：docs/runtime/layout.md
 //   - 虚拟栈帧 = biu_tuple，固定大小（size >= BIU_FRAME_VAR_BASE），槽位零初始化；
 //   - value[0]=下一个栈帧（调用期间挂链/复位）、value[1]=closure、value[2]=args 临时、
 //     value[3] 起 = var_desc 变量存储；

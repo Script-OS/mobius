@@ -12,7 +12,7 @@ extern "C"
     //   value[1] closure 对象
     //   value[2] 用于调用功能的 args 临时对象（不用时保持 NULL）
     //   value[3] 起 具体变量存储（var_desc 对象）
-    // 详见 docs/grammar/layout.md。
+    // 详见 docs/runtime/layout.md。
 #define BIU_FRAME_NEXT     0
 #define BIU_FRAME_CLOSURE  1
 #define BIU_FRAME_ARGS     2
@@ -29,7 +29,7 @@ extern "C"
     // 创建 var_desc 对象（biu_tuple；具体定义细节暂时保留）
     biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);
 
-    // module 对象布局与编译产物入口（docs/grammar/layout.md §6）：
+    // module 对象布局与编译产物入口（docs/runtime/layout.md §6）：
     //   运行时 module 对象 = biu_object：extendType = BIU_MODULE_EXTEND_TYPE（非 0，
     //     GC 标记与普通对象一致——全部对象统一遍历 type + body[0..size)，见 gc.md §3.4）；
     //     type = builtin.Module 类型对象；body[0] = biu_bytes（含包名在内的完整 module 名）；

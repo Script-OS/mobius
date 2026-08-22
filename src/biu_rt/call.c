@@ -1,5 +1,5 @@
 // 函数调用协议（call）：BIU_FN 标准接口的调用方侧实现（biu_call）与类型检查占位。
-// 协议约定见 docs/grammar/call.md；BIU_FN 类型定义见 runtime.h（三参，同时作为 finalizer 类型）。
+// 协议约定见 docs/runtime/call.md；BIU_FN 类型定义见 runtime.h（三参，同时作为 finalizer 类型）。
 
 #include "call.h"
 #include <string.h>

@@ -32,9 +32,9 @@ extern "C"
     typedef gc_head *biu_ptr;
 
     // 「未填」哨兵指针（全 F）：biu_call 装配期写入 final tuple 槽位标记「未填」
-    // （docs/grammar/call.md §4.1 步骤 4）。与真实 GC 指针不可能冲突——mm 堆分配
+    // （docs/runtime/call.md §4.1 步骤 4）。与真实 GC 指针不可能冲突——mm 堆分配
     // 按 8 字节对齐，0xFF..FF 不可能是合法堆指针；GC 标记遍历 tuple 槽位时须显式
-    // 跳过该值（gc_mark_step 的 GC_TYPE_TUPLE 分支，见 docs/grammar/gc.md §3.4）。
+    // 跳过该值（gc_mark_step 的 GC_TYPE_TUPLE 分支，见 docs/runtime/gc.md §3.4）。
 #define BIU_PTR_UNFILLED ((biu_ptr)UINTPTR_MAX)
 
     typedef struct
@@ -57,10 +57,10 @@ extern "C"
         biu_ptr value[];
     } biu_tuple;
 
-    // 函数调用基础上下文（前置声明）：完整定义见 call.h（函数调用协议，docs/grammar/call.md）
+    // 函数调用基础上下文（前置声明）：完整定义见 call.h（函数调用协议，docs/runtime/call.md）
     typedef struct call_ctx call_ctx;
 
-    // 标准函数接口（函数调用协议，docs/grammar/call.md）：
+    // 标准函数接口（函数调用协议，docs/runtime/call.md）：
     //   ctx    函数调用基础上下文，用于传递各类需全局传递的信息（调用时非 NULL）
     //   callee 实际被调用的对象（调用时非 NULL）
     //   args   按顺序填充的全部实际调用参数（biu_tuple，调用时非 NULL）

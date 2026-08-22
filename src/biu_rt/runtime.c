@@ -1,7 +1,7 @@
 /* biu_rt：Mobius（.biu 语言）运行时动态库（占位）。
  *
  * 当前状态：空占位，不提供任何运行时功能（无导出符号、无可调用 API）。
- * 文档：docs/grammar/runtime.md（§2 当前功能清单为空）。
+ * 文档：docs/runtime/runtime.md（§2 当前功能清单为空）。
  *
  * 实现语言：纯 C（C17）。运行时导出 C ABI（无 C++ 名称修饰/mangling），
  * 便于与编译后的 .biu 程序及外部工具链直接链接（runtime.md §1）。

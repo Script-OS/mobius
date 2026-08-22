@@ -1,6 +1,6 @@
 // 单元测试：biu_rt 函数调用协议（src/biu_rt/call.h + call.c）
 //
-// 测试基准（oracle）：docs/grammar/call.md
+// 测试基准（oracle）：docs/runtime/call.md
 //   - BIU_FN 标准接口：biu_ptr (*BIU_FN)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
 //   - biu_call 辅助函数：位置填充（不越界）→ 命名填充（不覆盖）→ 默认值工厂补齐；
 //     每个参数按参数描述做类型检查（biu_obj_is_type 占位恒 false）；

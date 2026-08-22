@@ -23,7 +23,7 @@
 | 编译器 | GCC 13（g++-13 / gcc-13，Debug 模式 `-g`） |
 | 外部依赖 | PCRE2（8 位码宽，UTF-8 模式，链接 `pcre2-8`）；yaml-cpp（v0.7.0，系统安装，解析 `package.yaml`，链接 `yaml-cpp`）；mimalloc（GC 堆分配，链接 `mimalloc`） |
 | 测试框架 | Catch2（v3.14.0，装于 `/usr/local`，`find_package(Catch2)` 链接 `Catch2::Catch2WithMain`；无构建期网络依赖；基础单元测试合并为单一目标 `unit_test`，由 `test/tokenizer_test.cpp`、`test/parser_test.cpp`（parser 引擎）、`test/macro_test.cpp`（宏文法集成）、`test/package_test.cpp`（module/package 解析）、`test/queue_test.cpp`（无锁队列）、`test/gc_test.cpp`（GC）、`test/layout_test.cpp`（布局层）、`test/call_test.cpp`（调用协议）八个源文件组成） |
-| 目标产物 | 可执行文件 `biuc`（CMake target 名 `compiler`）；运行时动态库 `libbiu_rt.so`（target `biu_rt`，纯 C 实现、导出 C ABI，含 GC / 布局层 / 调用协议组件，见 [runtime.md](grammar/runtime.md)、[gc.md](grammar/gc.md)、[layout.md](grammar/layout.md) 与 [call.md](grammar/call.md)） |
+| 目标产物 | 可执行文件 `biuc`（CMake target 名 `compiler`）；运行时动态库 `libbiu_rt.so`（target `biu_rt`，纯 C 实现、导出 C ABI，含 GC / 布局层 / 调用协议组件，见 [runtime.md](runtime/runtime.md)、[gc.md](runtime/gc.md)、[layout.md](runtime/layout.md) 与 [call.md](runtime/call.md)） |
 | 版本宏 | 由 `src/config.h.in` 经 `configure_file` 生成 `build/config.h` |
 
 `CMakeLists.txt` 要点：
@@ -40,7 +40,7 @@ target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp)
 add_executable(compiler src/biuc/main.cpp)                      # 测试驱动可执行文件
 target_link_libraries(compiler PRIVATE biuc_core ${llvm_libs})  # llvm_libs 未定义 → 实际仅链接 biuc_core
 set_target_properties(compiler PROPERTIES OUTPUT_NAME "biuc")
-# 运行时动态库 biu_rt（纯 C 实现，导出 C ABI；含 GC / 布局层 / 调用协议组件，见 docs/grammar/runtime.md、gc.md、layout.md 与 call.md）
+# 运行时动态库 biu_rt（纯 C 实现，导出 C ABI；含 GC / 布局层 / 调用协议组件，见 docs/runtime/runtime.md、gc.md、layout.md 与 call.md）
 add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c)
 target_include_directories(biu_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)  # gc.h 依赖 runtime.h；layout.h 依赖 gc/gc.h；call.h 依赖 layout.h
 target_link_libraries(biu_rt PRIVATE mimalloc atomic)                              # GC 堆分配 + 16 字节 CAS
@@ -97,11 +97,11 @@ catch_discover_tests(unit_test)                             # ctest 逐个注册
 │   ├── tokenizer_test.cpp       # 单元测试源（20 用例，oracle: docs/grammar/tokenizer.md）
 │   ├── parser_test.cpp          # 单元测试源（parser 引擎 27 用例，oracle: docs/grammar/parser.md，自包含迷你文法）
 │   ├── macro_test.cpp           # 单元测试源（宏文法与顶层装配集成 17 用例，oracle: docs/grammar/macro.md + parser.md）
-│   ├── package_test.cpp         # 单元测试源（module/package 解析 20 用例，oracle: docs/grammar/module.md §2/§4/§5/§6）
-│   ├── queue_test.cpp           # 单元测试源（无锁队列 7 用例，oracle: docs/grammar/gc.md §8，单线程契约）
-│   ├── gc_test.cpp              # 单元测试源（三色标记-清扫 GC 8 用例，oracle: docs/grammar/gc.md §3）
-│   ├── layout_test.cpp          # 单元测试源（布局层 5 用例，oracle: docs/grammar/layout.md：帧创建清零/链接复位/closure/var_desc/帧链 GC）
-│   ├── call_test.cpp            # 单元测试源（调用协议 15 用例，oracle: docs/grammar/call.md：填充/默认值/类型检查占位/GC 固定/帧链接）
+│   ├── package_test.cpp         # 单元测试源（module/package 解析 20 用例，oracle: docs/module.md §2/§4/§5/§6）
+│   ├── queue_test.cpp           # 单元测试源（无锁队列 7 用例，oracle: docs/runtime/gc.md §8，单线程契约）
+│   ├── gc_test.cpp              # 单元测试源（三色标记-清扫 GC 8 用例，oracle: docs/runtime/gc.md §3）
+│   ├── layout_test.cpp          # 单元测试源（布局层 5 用例，oracle: docs/runtime/layout.md：帧创建清零/链接复位/closure/var_desc/帧链 GC）
+│   ├── call_test.cpp            # 单元测试源（调用协议 15 用例，oracle: docs/runtime/call.md：填充/默认值/类型检查占位/GC 固定/帧链接）
 │   └── catch2_u8string_maker.hpp  # Catch2 StringMaker 特化：std::u8string / char8_t 字面量打印（header-only）
 │                                # （以上八源文件统一编译为 build/unit_test，共 119 用例）
 └── build/                    # Debug+Ninja 构建产物（biuc 二进制、config.h、CTest 日志）
@@ -228,7 +228,7 @@ macro stmt dbgStmt None Keyword("debugger")
 
 ### 5.7 `src/biuc/package.hpp` + `package.cpp` — module/package 解析
 
-module/package 系统的完整定义与解析语义见 [module.md](grammar/module.md)（§1 名定义、§2 module 实现、§3 package、§4 package.yaml、§5 解析语义、§6 API）。要点：
+module/package 系统的完整定义与解析语义见 [module.md](module.md)（§1 名定义、§2 module 实现、§3 package、§4 package.yaml、§5 解析语义、§6 API）。要点：
 
 - **`Package`**：package 根目录 + `package.yaml` 的 `name`；规范 module 名 = `name + "." + parts.join(".")`。
 - **`ModulePath`**：解析结果 = 所属 package + module 名各段（**不含** package 名段；空 = 包根 module）+ 实现形态——`sourceFile`（实际实现文件 `*.biu`；目录形态无同名 biu / 包根为 `nullopt`）与 `isDir`（是否目录形态 module）。
@@ -242,12 +242,12 @@ module/package 系统的完整定义与解析语义见 [module.md](grammar/modul
 
 ### 5.8 `src/biu_rt/` — 语言运行时（含 GC 组件）
 
-运行时动态库 `biu_rt`（产物 `libbiu_rt.so`）为编译后的 `.biu` 程序提供运行时支持的载体，完整定义见 [runtime.md](grammar/runtime.md)；**GC 组件**（对象底层结构、三色标记算法、pin/unpin 协议、mm 封装与无锁队列）详见 [gc.md](grammar/gc.md)。要点：
+运行时动态库 `biu_rt`（产物 `libbiu_rt.so`）为编译后的 `.biu` 程序提供运行时支持的载体，完整定义见 [runtime.md](runtime/runtime.md)；**GC 组件**（对象底层结构、三色标记算法、pin/unpin 协议、mm 封装与无锁队列）详见 [gc.md](runtime/gc.md)。要点：
 
 - **纯 C 实现**：运行时以 C 编写（`-std=gnu17`，`runtime.h` 的 `asm` 导出符号标签为 GNU 扩展），导出 **C ABI**（无 C++ 名称修饰），便于与编译产物 / 外部工具链直接链接。
 - **GC 组件已实现**（`src/biu_rt/gc/`）：基于 mimalloc 的六类 GC 对象（native / bytes / tuple / ref / object / iface）创建与标记-清扫回收、三色标记（双缓冲周期计数器 `currentWhite`）、pin/unpin 构造协议（新对象首周期灰队列保护 + 显式 unpin）、mm 分配封装（used 记账 + 钩子触发收集）、无锁 Michael–Scott 队列（16 字节 CAS）；终结器采用新三参 `BIU_FN`，GC 以 `(context, obj, emptyTuple)` 调用（ctx 为 `GCCollect` 传入的 `context` 透传；args 为非 NULL 空元组）。
-- **布局层已实现**（`src/biu_rt/layout.h` / `layout.c`）：虚拟栈帧 / closure 对象 / var_desc 对象的布局约定——帧为固定大小 `biu_tuple`，`value[0..2]` 为 next 帧链 / closure / args 临时槽（常量 `BIU_FRAME_NEXT` / `BIU_FRAME_CLOSURE` / `BIU_FRAME_ARGS` / `BIU_FRAME_VAR_BASE`），`value[3]` 起为变量存储；提供 `biu_frame_create` / `biu_frame_link` / `biu_frame_unlink` / `biu_closure_create` / `biu_var_create`；函数对象 / 函数描述对象 / 参数描述对象的 body[] / value[] 槽位布局约定亦属布局层（详见 [layout.md](grammar/layout.md)，函数相关对象见 §5）；module 对象布局与编译入口宏约定（`BIU_MODULE_*`，定义于 `layout.h`，见 [layout.md](grammar/layout.md) §6）。
-- **调用协议已实现**（`src/biu_rt/call.h` / `call.c`）：新三参 `BIU_FN(call_ctx*, biu_ptr, biu_ptr)` 标准函数接口（同时为 finalizer 类型）、`struct call_ctx`（state / callerFrame / builtinFunc / error）、`biu_call` 辅助函数（位置/命名参数填充、默认值工厂、类型检查占位、args 自装配开始经帧 `value[2]` 挂载、全程可达）、`biu_obj_is_type` / `biu_type_is_type` 占位（函数对象 / 函数描述对象 / 参数描述对象布局见 [layout.md](grammar/layout.md) §5；协议详见 [call.md](grammar/call.md)）。
+- **布局层已实现**（`src/biu_rt/layout.h` / `layout.c`）：虚拟栈帧 / closure 对象 / var_desc 对象的布局约定——帧为固定大小 `biu_tuple`，`value[0..2]` 为 next 帧链 / closure / args 临时槽（常量 `BIU_FRAME_NEXT` / `BIU_FRAME_CLOSURE` / `BIU_FRAME_ARGS` / `BIU_FRAME_VAR_BASE`），`value[3]` 起为变量存储；提供 `biu_frame_create` / `biu_frame_link` / `biu_frame_unlink` / `biu_closure_create` / `biu_var_create`；函数对象 / 函数描述对象 / 参数描述对象的 body[] / value[] 槽位布局约定亦属布局层（详见 [layout.md](runtime/layout.md)，函数相关对象见 §5）；module 对象布局与编译入口宏约定（`BIU_MODULE_*`，定义于 `layout.h`，见 [layout.md](runtime/layout.md) §6）。
+- **调用协议已实现**（`src/biu_rt/call.h` / `call.c`）：新三参 `BIU_FN(call_ctx*, biu_ptr, biu_ptr)` 标准函数接口（同时为 finalizer 类型）、`struct call_ctx`（state / callerFrame / builtinFunc / error）、`biu_call` 辅助函数（位置/命名参数填充、默认值工厂、类型检查占位、args 自装配开始经帧 `value[2]` 挂载、全程可达）、`biu_obj_is_type` / `biu_type_is_type` 占位（函数对象 / 函数描述对象 / 参数描述对象布局见 [layout.md](runtime/layout.md) §5；协议详见 [call.md](runtime/call.md)）。
 - **对外 API**：`createGCState` / `releaseGCState`、`createGC*` 系列、`pinGCItem` / `unpinGCItem` / `object_set_field_unpin`、`GCCollect` / `GCLoop`、`biu_frame_*` / `biu_closure_create` / `biu_var_create`、`biu_call` 等。
 - **边界**：与编译器前端（`biuc_core` / `biuc`）相互独立，编译前端不依赖它；将来由代码生成产物链接。
 - **构建**：CMake 目标 `biu_rt`（`SHARED`，`VERSION` / `SOVERSION` 版本化），源列表含 `runtime.c`、`gc/` 三文件（`gc.c` / `mm.c` / `queue.c`）及布局层 / 调用协议（`layout.c` / `call.c`），链接 `mimalloc` 与 `atomic`，产物 `build/libbiu_rt.so`（含 `.so.0` / `.so.0.1.0` 符号链接）。
@@ -266,9 +266,9 @@ module/package 系统的完整定义与解析语义见 [module.md](grammar/modul
 - ✅ 单元测试（module/package 解析）：`test/package_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 20 个用例，ctest 全绿。覆盖：段校验（数字开头/连字符/空段/关键字 macro/pass → 各 prefix 均 nullopt）、关键字集合注入（nullptr 等价空集合无限制 / 自定义集合仅该集合生效 / 默认词表）、ROOT 分支（包根/文件 module/嵌套文件/纯目录/目录内同名 biu 为实际实现/同名文件目录并存 file-wins 严格级联/不存在）、LIBS 分支（按 yaml name 索引而非目录名/包根 module/无 yaml 目录不算 package/未找到/空 parts → nullopt）、UNKNOWN 分支（ROOT 优先、失败转 LIBS 兜底、两者皆失败、空 parts）、package.yaml 解析变体（前导空格/引号/行内注释/未知字段/缺 name/关键字名/非标量 name/畸形 YAML）（oracle: module.md §2/§4/§5/§6）。
 - ✅ 单元测试（无锁队列）：`test/queue_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 7 个用例，ctest 全绿。覆盖：空队列返回 NULL、FIFO 出入队、LockFree 出入队、混合访问（EnQueue/DeQueue/LockFree* 交替）、哨兵复位与队列复用（drain 后 head==tail 且可继续使用）、releaseQueue 契约、顺序压力（1000 项 FIFO 全对）。仅单线程用例（oracle: gc.md §8；队列节点分配走 q->heap，mimalloc 堆仅限创建线程，跨线程共享即未定义行为，见 gc.md §1/§9）。
 - ✅ 单元测试（GC）：`test/gc_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 8 个用例，ctest 全绿。覆盖：状态生命周期（currentWhite 0→1→0 翻转、stage 复位）、对象创建与字段（六类型、pin 语义、初始灰、字段清零）、两周期回收（垃圾 finalizer 计数为 1，args 非 NULL 空元组保证）、首轮保护与多周期精确回收（c2/c3/c4 各代恰回收一次）、可达性链存活（root→tuple→native/bytes）、标记经各类型传播（object 体/iface vTable·data/ref getter·setter）、pin-unpin 协议、堆占用记账（heap->used 基线 >0 → 增长 → 回收归位）（oracle: gc.md §3）。
-- ✅ 单元测试（布局层）：`test/layout_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 5 个用例，ctest 全绿。覆盖：帧创建与槽位清零（size<3 → NULL）、帧链接与复位（value[0] 挂/断）、closure 创建（全元素 NULL）、var_desc 创建、帧链 GC 存活（底部帧 pin 固定，链上帧两周期存活；unlink 后回收，heap->used 记账断言）（oracle: docs/grammar/layout.md）。
-- ✅ 单元测试（调用协议）：`test/call_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 18 个用例，ctest 全绿。覆盖：函数对象布局导航（type→描述→native/参数描述）、位置/命名参数填充、越界与未知名/覆盖报错、默认值工厂（args 为非 NULL 空元组）、装配期帧挂载（工厂内观测 value[2] 持有 final、未 pin 工厂产物经受后续工厂 GC 存活）、缺少必需参数、类型检查跳过与占位、类型特化拒绝、args 经帧 value[2] 全程可达（BIU_FN 内 GCCollect）、帧链接（入口挂链/出口复位）、NULL callee/args 防御（oracle: docs/grammar/call.md）。
-- ✅ 运行时 `biu_rt`：动态库 target 已建立（`libbiu_rt.so`，纯 C 实现、导出 C ABI）；**GC 组件已实现**——六类对象创建、三色标记-清扫回收（终结器为新三参 `BIU_FN`，args 非 NULL 空元组）、pin/unpin 构造协议、无锁队列与 mm 封装；**布局层与调用协议已实现**——虚拟栈帧 / closure / var_desc 与函数相关对象布局（见 [layout.md](grammar/layout.md)）、`biu_call` 调用协议（见 [call.md](grammar/call.md)），总览见 [runtime.md](grammar/runtime.md) 与 [gc.md](grammar/gc.md)。
+- ✅ 单元测试（布局层）：`test/layout_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 5 个用例，ctest 全绿。覆盖：帧创建与槽位清零（size<3 → NULL）、帧链接与复位（value[0] 挂/断）、closure 创建（全元素 NULL）、var_desc 创建、帧链 GC 存活（底部帧 pin 固定，链上帧两周期存活；unlink 后回收，heap->used 记账断言）（oracle: docs/runtime/layout.md）。
+- ✅ 单元测试（调用协议）：`test/call_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 18 个用例，ctest 全绿。覆盖：函数对象布局导航（type→描述→native/参数描述）、位置/命名参数填充、越界与未知名/覆盖报错、默认值工厂（args 为非 NULL 空元组）、装配期帧挂载（工厂内观测 value[2] 持有 final、未 pin 工厂产物经受后续工厂 GC 存活）、缺少必需参数、类型检查跳过与占位、类型特化拒绝、args 经帧 value[2] 全程可达（BIU_FN 内 GCCollect）、帧链接（入口挂链/出口复位）、NULL callee/args 防御（oracle: docs/runtime/call.md）。
+- ✅ 运行时 `biu_rt`：动态库 target 已建立（`libbiu_rt.so`，纯 C 实现、导出 C ABI）；**GC 组件已实现**——六类对象创建、三色标记-清扫回收（终结器为新三参 `BIU_FN`，args 非 NULL 空元组）、pin/unpin 构造协议、无锁队列与 mm 封装；**布局层与调用协议已实现**——虚拟栈帧 / closure / var_desc 与函数相关对象布局（见 [layout.md](runtime/layout.md)）、`biu_call` 调用协议（见 [call.md](runtime/call.md)），总览见 [runtime.md](runtime/runtime.md) 与 [gc.md](runtime/gc.md)。
 - ⚠️ 无 CLI：`main.cpp` 硬编码输入文件与文法，`biuc` 尚不能作为通用命令行编译器使用。
 - ❌ 无语义分析 / 代码生成：`llvm_libs` 为空，LLVM 未接入。
 

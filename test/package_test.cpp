@@ -1,7 +1,7 @@
 // 单元测试：module/package 系统解析（biuc::package::ModuleResolver）
 //
 // 测试基准（oracle）：
-//   docs/grammar/module.md
+//   docs/module.md
 //     §2    module 实现的定义（文件 *.biu / 目录两种形态；同名冲突 file-wins 严格级联；sourceFile/isDir）
 //     §4    package.yaml 解析（libyaml-cpp，name 字段）
 //     §5    解析语义（ROOT / LIBS / UNKNOWN 分支与优先级）

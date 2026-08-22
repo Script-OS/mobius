@@ -2,16 +2,16 @@
 
 > 状态：反映当前实现（Mobius v0.1.0，`biuc`）。以源码为准，本文档为规则说明书。
 > 实现位置：`src/biuc/package.hpp` / `package.cpp`（`biuc::package` 命名空间）。
-> 词法部分（tokenizer：token 类型、子类型、终结符正则 `IdentifierRE` 等）见 [tokenizer.md](tokenizer.md)。
-> 解析框架与表达式规则见 [parser.md](parser.md)；宏语法与 macro_exp 格式约定见 [macro.md](macro.md)。
+> 词法部分（tokenizer：token 类型、子类型、终结符正则 `IdentifierRE` 等）见 [tokenizer.md](grammar/tokenizer.md)。
+> 解析框架与表达式规则见 [parser.md](grammar/parser.md)；宏语法与 macro_exp 格式约定见 [macro.md](grammar/macro.md)。
 
 ---
 
 ## 1. module 名的定义
 
 - module 名形如 `foo.bar.xxx`，以 `.` 分隔，**每段**须满足：
-  - 是合法的 identifier——即 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`，见 [tokenizer.md](tokenizer.md) §4）**全匹配**整段；
-  - **不是关键字**——关键字集合由 `ModuleResolver` 构造注入（§6），默认与语言当前词表一致（`macro`、`pass`，见 [tokenizer.md](tokenizer.md) §3.1）。
+  - 是合法的 identifier——即 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`，见 [tokenizer.md](grammar/tokenizer.md) §4）**全匹配**整段；
+  - **不是关键字**——关键字集合由 `ModuleResolver` 构造注入（§6），默认与语言当前词表一致（`macro`、`pass`，见 [tokenizer.md](grammar/tokenizer.md) §3.1）。
 - module 名的**第一段**如果是 `ROOT` 或 `LIBS` 具有特殊含义：
   - `ROOT`：表示项目根 module；
   - `LIBS`：表示依赖库根 module。
@@ -100,7 +100,7 @@ P/
 
 ## 4. `package.yaml` 定义
 
-package 根目录下要求存在 `package.yaml`。`package.yaml` 是**标准 YAML 文件**，由 **libyaml-cpp** 解析（`find_package(yaml-cpp 0.7 REQUIRED)` 链接 `yaml-cpp`，见 [PROJECT_OVERVIEW](../PROJECT_OVERVIEW.md) §2）。当前实现**仅读取 `name` 字段**，其他字段忽略：
+package 根目录下要求存在 `package.yaml`。`package.yaml` 是**标准 YAML 文件**，由 **libyaml-cpp** 解析（`find_package(yaml-cpp 0.7 REQUIRED)` 链接 `yaml-cpp`，见 [PROJECT_OVERVIEW](PROJECT_OVERVIEW.md) §2）。当前实现**仅读取 `name` 字段**，其他字段忽略：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -210,7 +210,7 @@ public:
 - `ModuleResolver` 构造时记录 `libraryPath` 与 `keywords`；解析时在 `libraryPath` 直接子目录（每个应为一个 package）中查找。
 - `resolveModule` 的完整语义见 §5；失败（结构非法 / module 或 package 不存在）返回 `std::nullopt`。查询侧（`current` / `query`）的 `sourceFile` / `isDir` 字段被忽略，返回结果中的值由解析器按 §2/§5 填充。
 - 段校验（§1）：每段须 `IdentifierRE` 全匹配且**不在 `keywords` 集合中**；`keywords` 为 `nullptr` 时只要求 identifier 匹配（无关键字限制）。
-- 关键字集合通过构造参数注入，不再在 `package.cpp` 中硬编码——词表扩展只需更新调用方（默认传与语言词表一致的对象，如 `{macro, pass}`，见 [tokenizer.md](tokenizer.md) §3.1）。
+- 关键字集合通过构造参数注入，不再在 `package.cpp` 中硬编码——词表扩展只需更新调用方（默认传与语言词表一致的对象，如 `{macro, pass}`，见 [tokenizer.md](grammar/tokenizer.md) §3.1）。
 
 ### 当前限制
 
@@ -227,9 +227,9 @@ public:
 | 内容 | 位置 |
 |---|---|
 | package/module 解析 API（`biuc::package`：`Prefix` / `Package` / `ModulePath` / `ModuleResolver`） | `src/biuc/package.hpp`、`src/biuc/package.cpp` |
-| 标识符判定正则 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`） | `src/biuc/constants.cpp`（见 [tokenizer.md](tokenizer.md) §4） |
+| 标识符判定正则 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`） | `src/biuc/constants.cpp`（见 [tokenizer.md](grammar/tokenizer.md) §4） |
 | 正则匹配封装 `biuc::regexp` | `src/biuc/utils/regexp.hpp` |
-| 关键字词表（`macro`、`pass`） | `src/biuc/main.cpp`、`src/biuc/macro.hpp`（见 [tokenizer.md](tokenizer.md) §3.1）；构造注入 `ModuleResolver`（本文 §6） |
+| 关键字词表（`macro`、`pass`） | `src/biuc/main.cpp`、`src/biuc/macro.hpp`（见 [tokenizer.md](grammar/tokenizer.md) §3.1）；构造注入 `ModuleResolver`（本文 §6） |
 | module 名文法（EBNF 单表述，段约束同 identifier） | 本文 §1 |
 | 解析语义（`resolveModule` 三分支 + UNKNOWN 兜底 + file-wins 严格级联） | 本文 §5 |
 | `package.yaml` 解析（libyaml-cpp，`readPackageName`） | `src/biuc/package.cpp` |

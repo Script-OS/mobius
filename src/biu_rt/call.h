@@ -7,7 +7,7 @@ extern "C"
 {
 #endif
 
-    // 函数调用基础上下文（runtime.h 前置声明，此处完成定义；docs/grammar/call.md）：
+    // 函数调用基础上下文（runtime.h 前置声明，此处完成定义；docs/runtime/call.md）：
     //   state        GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
     //   callerFrame  调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
     //   builtinFunc  builtin.Func 等常用内建对象的 biu_ptr（暂独立存储；
@@ -21,7 +21,7 @@ extern "C"
         biu_ptr error;
     };
 
-    // 简化函数调用时的参数填充（docs/grammar/call.md）：
+    // 简化函数调用时的参数填充（docs/runtime/call.md）：
     //   1) 校验 ctx / callee / args 非 NULL（协议要求）；callee 须为函数对象（biu_object，
     //      type 指向函数描述对象；类型特化函数对象暂不支持）。
     //   2) 从函数描述对象取实际函数指针与参数描述；按序填充非命名参数（不允许越界，

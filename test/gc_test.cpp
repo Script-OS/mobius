@@ -1,7 +1,7 @@
 // 单元测试：biu_rt GC（src/biu_rt/gc/gc.h + gc.c + mm.c + queue.c）
 //
 // 测试基准（oracle）：
-//   docs/grammar/gc.md §2（对象结构）/ §3（三色标记语义）/ §4（pin-unpin 协议）
+//   docs/runtime/gc.md §2（对象结构）/ §3（三色标记语义）/ §4（pin-unpin 协议）
 //
 // 关键语义（与 gc.md §3 一致）：
 //   - 新建对象在创建时即入灰队列（addGCItem）→ 首个 GC 周期被保护（第一周期保护）；

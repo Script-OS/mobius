@@ -1,6 +1,6 @@
 // 类型布局层（layout）：虚拟栈帧 / closure 对象 / var_desc 对象的布局与辅助函数。
 // 全部对象经 GC 分配接口（createGCTuple）创建，不直接触碰 mm 层；
-// 布局约定见 docs/grammar/layout.md。
+// 布局约定见 docs/runtime/layout.md。
 
 #include "layout.h"
 

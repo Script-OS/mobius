@@ -3,7 +3,7 @@
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt`）。以源码为准。
 > 实现位置：`src/biu_rt/runtime.c`、`src/biu_rt/runtime.h`（纯 C 实现；运行时动态库目标 `biu_rt`，见 `CMakeLists.txt`）。
 > GC 组件（对象底层结构、三色标记算法、pin/unpin 协议、队列与 mm 封装）见 [gc.md](gc.md)——**GC 底层类型结构只在 gc.md 解释**。
-> 语言前端（tokenizer / parser / macro / module·package）见 [tokenizer.md](tokenizer.md)、[parser.md](parser.md)、[macro.md](macro.md)、[module.md](module.md)。
+> 语言前端（tokenizer / parser / macro / module·package）见 [tokenizer.md](../grammar/tokenizer.md)、[parser.md](../grammar/parser.md)、[macro.md](../grammar/macro.md)、[module.md](../module.md)。
 
 ---
 
@@ -60,7 +60,7 @@ ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 - 程序入口与启动初始化（运行时启动例程）；
 - 内建函数与内置库（语言级内建操作的运行时实现；**函数调用协议已落地**——函数对象 / 描述对象 / 参数描述对象布局（见 [layout.md](layout.md) §5）与 `biu_call` 装配（见 [call.md](call.md)）已实现，内建函数实现可基于此协议展开）；
 - 类型系统（类型描述对象与 `biu_obj_is_type` / `biu_type_is_type` 的实现——当前为占位，见 [call.md](call.md) §5；参数类型描述与返回值类型字段本阶段留空）；
-- 模块加载与 package 资源访问（与 [module.md](module.md) §6 的 `ModuleResolver` / `Package` 对接方向）；
+- 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向）；
 - `biu_runtime_create_module`（模块对象创建，仅声明导出符号，见 [gc.md](gc.md) §2.6）；
 - 与编译器代码生成阶段的链接约定（符号命名）——module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`，见 [layout.md](layout.md) §6 与 layout.h 宏），其余符号约定待代码生成阶段展开；运行时导出 C ABI（纯 C 实现），编译产物 / 后端可直接链接 `libbiu_rt.so`。
 

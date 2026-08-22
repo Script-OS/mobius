@@ -1,14 +1,14 @@
 // 单元测试：biu_rt 无锁队列（src/biu_rt/gc/queue.h + queue.c）
 //
 // 测试基准（oracle）：
-//   docs/grammar/gc.md §8（队列：哨兵节点、Michael–Scott 无锁出入队、16 字节 CAS、counter 防 ABA）
+//   docs/runtime/gc.md §8（队列：哨兵节点、Michael–Scott 无锁出入队、16 字节 CAS、counter 防 ABA）
 //
 // 约定：
 //   - 每个用例经 QueueFixture 独立建堆（mm_create_heap）+ 独立队列，互不污染；
 //     析构先 releaseQueue（空队列才释放）再 mm_release_heap。
 //   - 负载数据一律使用伪指针值（intptr_t 强转 void*），队列不解释、不解引用负载。
 //   - 结构字段（head/tail/next/data/counter）由 queue.h 公开，可直接断言不变量。
-//   - 线程边界：队列按 docs/grammar/gc.md §1/§9 仅限**单 GCState 单线程**使用——
+//   - 线程边界：队列按 docs/runtime/gc.md §1/§9 仅限**单 GCState 单线程**使用——
 //     LockFree* 出入队内部的节点分配走 q->heap（mimalloc 每线程堆，2.0.5 头注释明确
 //     「只能由创建它的线程分配」），跨线程共享同一队列即未定义行为。
 //     因此本文件不设跨线程竞争用例；并发由「每线程独立 GCState」模型扩展（§9）。

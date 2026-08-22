@@ -2,7 +2,7 @@
 
 #include <bits/stdc++.h>
 
-// Mobius module/package 系统 API（文档见 docs/grammar/module.md §6）。
+// Mobius module/package 系统 API（文档见 docs/module.md §6）。
 //
 // 命名空间 biuc::package：
 //   - Prefix        引用首段解析方式（ROOT / LIBS / UNKNOWN）
