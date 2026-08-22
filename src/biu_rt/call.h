@@ -11,7 +11,7 @@ extern "C"
     //   state        GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
     //   callerFrame  调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
     //   builtinFunc  builtin.Func 等常用内建对象的 biu_ptr（暂独立存储；
-    //                待 module 对象结构定义后替换为 builtin-module 的 biu_ptr）
+    //                module 对象结构见 layout.md §6，builtin-module 接入留待后续）
     //   error        错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
     struct call_ctx
     {

@@ -29,6 +29,30 @@ extern "C"
     // 创建 var_desc 对象（biu_tuple；具体定义细节暂时保留）
     biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);
 
+    // module 对象布局与编译产物入口（docs/grammar/layout.md §6）：
+    //   运行时 module 对象 = biu_object：extendType = BIU_MODULE_EXTEND_TYPE（非 0，
+    //     GC 标记与普通对象一致——全部对象统一遍历 type + body[0..size)，见 gc.md §3.4）；
+    //     type = builtin.Module 类型对象；body[0] = biu_bytes（含包名在内的完整 module 名）；
+    //     body[1] = closure 对象（模块实际变量环境）。
+#define BIU_MODULE_NAME_FIELD  0
+#define BIU_MODULE_VARS_FIELD  1
+#define BIU_MODULE_EXTEND_TYPE 1
+
+    // 编译产物入口符号（标准 BIU_FN，call.md §2）：
+    //   BIU_MODULE_INIT_FN(name)  → 源标识符 biu_module_init_fn_##name，
+    //     以 asm(BIU_MODULE_INIT_SYMBOL(name)) 将导出符号强制命名为 biu_module$init$name
+    //   BIU_MODULE_MACRO_FN(name) → 源标识符 biu_module_macro_fn_##name，
+    //     以 asm(BIU_MODULE_MACRO_SYMBOL(name)) 将导出符号强制命名为 biu_module$macro$name
+    // name 须为「完整 module 名点号转下划线」后的段名（foo.bar → foo_bar），转换由代码生成阶段完成
+    // （C 预处理不做字符串处理）。asm 标签须置于**前置声明**的完整声明符/参数表之后；
+    // 定义不可携带（GCC 禁止 asm 规格出现在函数定义上），经前置声明完成符号绑定。
+    // $ 仅出现在 asm 符号串中（与 biu_runtime$create_module 同机制，见 gc.md §6.4），
+    // 不再依赖 GNU 标识符扩展；C++ 翻译单元须 extern "C"。
+#define BIU_MODULE_INIT_SYMBOL(name)  "biu_module$init$" #name
+#define BIU_MODULE_INIT_FN(name)      biu_module_init_fn_##name
+#define BIU_MODULE_MACRO_SYMBOL(name) "biu_module$macro$" #name
+#define BIU_MODULE_MACRO_FN(name)     biu_module_macro_fn_##name
+
 #ifdef __cplusplus
 }
 #endif

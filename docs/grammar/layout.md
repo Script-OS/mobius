@@ -8,7 +8,7 @@
 
 ## 1. 定位与设计约束
 
-**类型布局**（layout）是运行时**位于 GC 六类型之上的约定层**：不新增任何底层类型，而是规定**特殊类型对象**如何用 GC 的 `biu_tuple` / `biu_object` 等既有结构组织内部槽位。本层解决「对象内部怎么看、怎么建、怎么链接」，GC 的可达性语义（tuple 全元素标记、object body 字段标记，见 [gc.md](gc.md) §3.4）原样生效，**GC 组件无需任何改动**。
+**类型布局**（layout）是运行时**位于 GC 六类型之上的约定层**：不新增任何底层类型，而是规定**特殊类型对象**如何用 GC 的 `biu_tuple` / `biu_object` 等既有结构组织内部槽位。本层解决「对象内部怎么看、怎么建、怎么链接」，GC 的可达性语义（tuple 全元素标记、object body 字段标记，见 [gc.md](gc.md) §3.4）原样生效；GC 对 `extendType` 不做区分——全部 `biu_object` 统一遍历 `type` + `body[0..size)`（module 对象即依赖此语义，见 §6 与 [gc.md](gc.md) §3.4）。
 
 本层覆盖的**特殊类型对象**：
 
@@ -20,6 +20,7 @@
 | 函数对象 | `biu_object` | 可调用对象：`type` 指向函数描述对象，`body[1]` 存 self（成员方法有效），见 §5.1 |
 | 函数描述对象 | `biu_object` | 函数元数据：`type` 指向 `builtin.Func`，`body[0]`=biu_native 函数指针、`body[1]`=返回值类型、`body[2]`=参数描述对象，见 §5.2 |
 | 参数描述对象 | `biu_tuple` | 参数签名：`value` 长度 3 的倍数（参数名 / 类型描述 / 默认值工厂），见 §5.3 |
+| module 对象 | `biu_object` | 模块运行时表示：`extendType = BIU_MODULE_EXTEND_TYPE`（非 0）、`type` 指向 `builtin.Module`、`body[0]`=biu_bytes 完整 module 名、`body[1]`=closure 变量环境，见 §6 |
 
 设计约束：
 
@@ -111,7 +112,72 @@
 - 函数对象 / 函数描述对象的 `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入（§1 设计约束），GC 自动标记。
 - 这些对象供调用协议装配使用：`biu_call` 按上述槽位约定读取函数指针、参数描述并完成参数装配（见 [call.md](call.md) §4）。
 
-## 6. 辅助函数（layout.h）
+## 6. module 对象与编译产物
+
+### 6.1 运行时 module 对象布局
+
+module 对象是一个 `biu_object`（§1 表格），布局如下：
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_MODULE_EXTEND_TYPE`（**非 0**；GC 标记与 `extendType == 0` 的对象**完全一致**——GC 对全部对象统一遍历 `type` + `body[0..size)`，与 extendType 无关，见 [gc.md](gc.md) §3.4） |
+| `type` | 指向 `builtin.Module` 类型对象 |
+| `body[0]`（`BIU_MODULE_NAME_FIELD`） | `biu_bytes` 类型对象，存储**含包名在内的完整 module 名**（如 `foo.bar`） |
+| `body[1]`（`BIU_MODULE_VARS_FIELD`） | closure 对象（§3），存储模块的**实际变量** |
+
+- `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记（见 [gc.md](gc.md) §3.4）。
+- **构造期不完全**：init 入口构造 module 对象时 `body[1]` 尚未填充；构造 `builtin` module 时 `type` 也可能尚未填充（此时 `extendType != 0` 是区分 module 对象与普通对象的可靠标记）。
+
+### 6.2 编译产物入口函数
+
+编译后的 module 产生**两个**标准 `BIU_FN`（见 [call.md](call.md) §2）入口函数。符号名由「完整 module 名点号转下划线」参与组成（如 `foo.bar` → `foo_bar`）。
+
+**初始化入口**（宏 `BIU_MODULE_INIT_FN(name)` + `asm(BIU_MODULE_INIT_SYMBOL(name))` → 导出符号 `biu_module$init$foo_bar`）：
+
+| 参数 | 约定 |
+|---|---|
+| `callee` | **不完全的 module 对象**：`body[1]` 未填充（构造 `builtin` module 时 `type` 可能也未填充） |
+| `args` | 保持为一个**空的 `biu_tuple`** 对象 |
+| 返回值 | **构造好的 module 对象**（即 callee 本身） |
+
+**宏入口**（宏 `BIU_MODULE_MACRO_FN(name)` + `asm(BIU_MODULE_MACRO_SYMBOL(name))` → 导出符号 `biu_module$macro$foo_bar`）：
+
+| 参数 | 约定 |
+|---|---|
+| `callee` | **已经初始化好的 module 对象** |
+| `args` | 一个 `biu_tuple`，**包含一个 `biu_native`**；该 `biu_native` 实际指向一个**编译器上下文** |
+| 返回值 | 由宏实现决定（本规格不限定） |
+
+- **编译器上下文的结构不在运行时环境中定义**：宏入口是编译期宏机制与运行时之间的桥，`biu_native` 只承载编译器传入的不透明指针；其内容与运行时无关。
+
+### 6.3 宏（layout.h）
+
+```c
+#define BIU_MODULE_NAME_FIELD  0   // body[0]: biu_bytes 完整 module 名
+#define BIU_MODULE_VARS_FIELD  1   // body[1]: closure 变量环境
+#define BIU_MODULE_EXTEND_TYPE 1   // 非 0 extendType（GC 不读取该值，见 6.1）
+
+#define BIU_MODULE_INIT_SYMBOL(name)  "biu_module$init$" #name
+#define BIU_MODULE_INIT_FN(name)      biu_module_init_fn_##name
+#define BIU_MODULE_MACRO_SYMBOL(name) "biu_module$macro$" #name
+#define BIU_MODULE_MACRO_FN(name)     biu_module_macro_fn_##name
+```
+
+- 宏定义于 `layout.h`（布局层约定集中存放于布局头文件；`biu_runtime_create_module` 为运行时工厂 API，声明于 `runtime.h`，见 [runtime.md](runtime.md) §2）。
+- `BIU_MODULE_INIT_FN` / `BIU_MODULE_MACRO_FN` 的 `name` 参数须是**点号已转下划线后的段名**（如 `foo.bar` → `foo_bar`）；转换由代码生成阶段完成（C 预处理不做字符串处理）。
+- `BIU_MODULE_*_FN(name)` 展开为**普通 C 标识符**（`biu_module_init_fn_##name` / `biu_module_macro_fn_##name`），导出符号名由 **asm 标签**（GNU 扩展）`asm(BIU_MODULE_*_SYMBOL(name))` 强制命名为 `biu_module$init$name` / `biu_module$macro$name`——与 `runtime.h` 的 `biu_runtime$create_module` 同机制（见 [gc.md](gc.md) §6.4）；`$` 仅出现在汇编符号串中，不依赖 GNU 标识符扩展。asm 标签须置于**前置声明**的完整声明符/参数表之后；**定义不可携带**（GCC 禁止 asm 规格出现在函数定义上），符号绑定经前置声明完成（GCC 实测，C 与 C++ 一致）。C++ 翻译单元须以 `extern "C"` 声明/定义（无 C++ 名称修饰）：
+
+```c
+// 使用示例（foo.bar → foo_bar）：前置声明携带 asm 标签，定义不可携带
+biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    asm(BIU_MODULE_INIT_SYMBOL(foo_bar));   // 前置声明：导出符号 biu_module$init$foo_bar
+biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    return callee;                          // 定义：经前置声明绑定 asm 符号
+}
+```
+
+## 7. 辅助函数（layout.h）
 
 ```c
 #define BIU_FRAME_NEXT     0   // value[0]: 下一个栈帧（调用期间有效，由被调用方挂链/复位）
@@ -129,9 +195,10 @@ biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);     // 创建 
 - 全部经 `createGCTuple` 分配（不触碰 mm 层）；`pin` 参数语义与 GC 构造协议一致（[gc.md](gc.md) §4.3）。
 - `biu_frame_link` / `biu_frame_unlink` 只写 `caller->value[BIU_FRAME_NEXT]` 一个槽位，其余槽位不受影响。
 
-## 7. 交叉引用与测试基准
+## 8. 交叉引用与测试基准
 
 - **函数调用协议**：[call.md](call.md)——帧的创建/挂链/复位由被调用方 BIU_FN 实现；`value[2]`（args）自装配开始由 `biu_call` 挂载；临时 callee/self 由调用方挂载于调用方帧的空闲 var 槽。
 - **函数相关对象布局的使用**：`biu_call` 的参数装配（[call.md](call.md) §4）按 §5 的槽位约定读取函数描述对象 / 参数描述对象；`test/call_test.cpp` 的布局导航用例以 §5 为 oracle。
-- **GC 可达性**：[gc.md](gc.md) §3.4（tuple 全元素标记）与 §3.5（两周期回收）是本层 GC 语义的依据。
-- **测试基准**：`test/layout_test.cpp`（Catch2，5 用例，oracle 本节）覆盖帧创建/槽位清零/非法尺寸、帧链接与断链、closure/var_desc 创建、帧链从 pin 底部帧两周期存活与断链后回收（`heap->used` 记账断言）。
+- **module 对象与编译产物入口**：§6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏定义于 `layout.h`）。
+- **GC 可达性**：[gc.md](gc.md) §3.4（tuple 全元素标记；`GC_TYPE_OBJECT` 统一遍历 `type` + `body[0..size)`，与 extendType 无关）与 §3.5（两周期回收）是本层 GC 语义的依据。
+- **测试基准**：`test/layout_test.cpp`（Catch2，6 用例，oracle 本节）覆盖帧创建/槽位清零/非法尺寸、帧链接与断链、closure/var_desc 创建、帧链从 pin 底部帧两周期存活与断链后回收（`heap->used` 记账断言）、module 布局宏与入口符号宏（字段索引 / extendType 常量 / `biu_module$init$*`、`biu_module$macro$*` 符号编译链接）。

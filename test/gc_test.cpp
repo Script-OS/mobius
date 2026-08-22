@@ -134,6 +134,8 @@ TEST_CASE("GC.CreateObjectFields", "[gc]")
         CHECK(biu_field_get_ptr(o->body[i]) == 0); // body 字段零初始化
     }
 
+    // 内部扩展对象（extendType != 0）：body[0] 为原生指针 n。本用例只断言字段、不触发收集——
+    // 统一遍历（gc.md §3.4）下原生 body[0] 若在收集期间可达会被当作 GC 指针（见 GC.ExtendTypeUniformTraversal）。
     biu_object *io = createInternalObject(f.state, true, 7, countFinalizer, (biu_ptr)n);
     CHECK(io->head.type == GC_TYPE_OBJECT);
     CHECK(io->extendType == 7);
@@ -148,6 +150,30 @@ TEST_CASE("GC.CreateObjectFields", "[gc]")
     // pin=false → 未固定（unpin==true）
     biu_native *g = createGCNative(f.state, false, 0);
     CHECK(g->head.gcInfo.unpin == true);
+}
+
+// ---------------------------------------------------------------------------
+// 统一遍历：extendType != 0 的对象与 extendType == 0 的标记方式一致（gc.md §3.4、layout.md §6）——
+// module 对象（extendType != 0、body[0]=biu_bytes 名、body[1]=closure 变量环境）依赖此语义。
+// 经 createInternalObject 构造 extendType != 0、body[0] 指向 GC 对象的对象，两轮收集后
+// body[0] 引用必须存活（finalizer 未触发）；若 MARK 跳过 extendType != 0 的 body 则被回收。
+// ---------------------------------------------------------------------------
+TEST_CASE("GC.ExtendTypeUniformTraversal", "[gc]")
+{
+    GCTestFixture f;
+
+    biu_object *x = createGCObject(f.state, false, nullptr, countFinalizer, 0); // 仅经 io.body[0] 可达
+    biu_object *io = createInternalObject(f.state, true, 7, nullptr, (biu_ptr)x); // extendType != 0，pin 固定根
+    REQUIRE(x != nullptr);
+    REQUIRE(io != nullptr);
+    REQUIRE((biu_ptr)biu_field_get_ptr(io->body[0]) == (biu_ptr)x);
+
+    // 两周期：io 每轮经 PREPARE 重标（pinned）；x 必须经 io.body[0] 的遍历存活
+    GCCollect(f.state, &f.finalizes);
+    GCCollect(f.state, &f.finalizes);
+
+    CHECK(f.finalizes.value == 0);                       // x 未被回收（finalizer 未调用）
+    CHECK((biu_ptr)biu_field_get_ptr(io->body[0]) == (biu_ptr)x); // io.body[0] 引用保持
 }
 
 // ---------------------------------------------------------------------------

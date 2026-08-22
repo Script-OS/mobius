@@ -247,17 +247,18 @@ void gc_mark_step(GCState *state)
             }
             case GC_TYPE_OBJECT:
             {
+                // 统一遍历：extendType 与 GC 标记无关（0 或非 0 一律遍历
+                // type + body[0..size)）——module 对象（extendType != 0、
+                // body[0]=biu_bytes 名、body[1]=closure 变量环境，见 layout.md §6）
+                // 的标记方式与普通对象一致（gc.md §3.4）。
                 biu_object *cased = (biu_object *)it;
-                if (cased->extendType == 0)
+                if (!isPtrNone(cased->type))
+                    gc_gray(state, cased->type);
+                for (int i = 0; i < cased->size; i++)
                 {
-                    if (!isPtrNone(cased->type))
-                        gc_gray(state, cased->type);
-                    for (int i = 0; i < cased->size; i++)
-                    {
-                        biu_ptr item = (biu_ptr)biu_field_get_ptr(cased->body[i]);
-                        if (!isPtrNone(item))
-                            gc_gray(state, item);
-                    }
+                    biu_ptr item = (biu_ptr)biu_field_get_ptr(cased->body[i]);
+                    if (!isPtrNone(item))
+                        gc_gray(state, item);
                 }
                 break;
             }

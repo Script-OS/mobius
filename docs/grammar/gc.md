@@ -83,7 +83,7 @@ typedef struct
 typedef struct
 {
     gc_head head;
-    uint16_t extendType;  // 0 = 普通对象；非 0 = 内部扩展对象（§3.4 遍历规则）
+    uint16_t extendType;  // 扩展类型标识：0 = 普通对象；非 0 = 扩展对象（module 等，见 [layout.md](layout.md) §6）；与 GC 标记无关——全部对象统一遍历（§3.4）
     uint32_t size;        // body 字段数
     biu_ptr type;         // 类型对象引用（extendType == 0 时遍历）
     BIU_FN finalizer;     // 终结器（三参 BIU_FN，见 §2.5 与 call.md §2.2），回收前调用（可为 NULL）
@@ -98,10 +98,12 @@ typedef struct
 } biu_iface;
 ```
 
-#### 2.2.1 `biu_object` 的两种形态
+#### 2.2.1 `biu_object` 的构造形态与 GC 标记
 
-- **普通对象**（`extendType == 0`）：`type` 指向类型对象；`body[0..size)` 是 `biu_field` 标记指针数组，全部按子引用遍历（§3.4）。
-- **内部扩展对象**（`extendType != 0`，由 `createInternalObject` 创建）：`type == NULL`、`size == 1`，`body[0]` 存扩展体指针；**GC 约定不遍历其子引用**（§3.4、§9）。
+- **普通对象**（`createGCObject` 创建，`extendType == 0`）：`type` 指向类型对象；`body[0..size)` 是 `biu_field` 标记指针数组。
+- **扩展对象**（`createInternalObject` 创建，`extendType != 0`）：`type == NULL`、`size == 1`，`body[0]` 存扩展体指针。
+- **GC 标记对两者一视同仁**：MARK 阶段对全部 `GC_TYPE_OBJECT` 统一遍历 `type` + `body[0..size)`（§3.4）——`extendType` 与可达性无关。module 对象（`extendType != 0`、`body[0]`=biu_bytes 名、`body[1]`=closure 变量环境，见 [layout.md](layout.md) §6）即依赖此语义。
+- **扩展对象约束**：`createInternalObject` 的 `body[0]` 扩展体指针若为**原生指针**（非 GC 对象），统一遍历下该对象在收集期间**不得可达**（否则原生指针被当作 GC 指针遍历，解引用即 UB）；module 对象 `body[0]` / `body[1]` 均为 GC 对象，不受此限（§9）。
 
 ### 2.3 `GCType` 枚举对应表
 
@@ -167,6 +169,7 @@ biu_ptr biu_runtime_create_module(uint32_t size, void *context) asm("biu_runtime
 
 - 规划用于从编译产物创建运行时 module 对象；`asm` 标签固定导出符号名 `biu_runtime$create_module`（C ABI 无名称修饰）。
 - 因含 GNU `asm` 扩展，相关翻译单元需以 **gnu17**（而非严格 c17）编译（见 §6.4）。
+- module 对象布局与编译产物入口约定见 [layout.md](layout.md) §6（宏 `BIU_MODULE_*` 定义于 `layout.h`）。
 
 ---
 
@@ -251,7 +254,7 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 |---|---|
 | `GC_TYPE_TUPLE` | `value[0..size)` 全部元素（NULL 与「未填」哨兵除外，见下） |
 | `GC_TYPE_REF` | `getter`、`setter` |
-| `GC_TYPE_OBJECT` | `extendType == 0` 时：`type` + `body[0..size)` 各字段（经 `biu_field_get_ptr` 取指针）；`extendType != 0` **不遍历**（设计约定，§9） |
+| `GC_TYPE_OBJECT` | `type` + `body[0..size)` 各字段（经 `biu_field_get_ptr` 取指针）；与 `extendType` 无关——全部对象统一遍历（§2.2.1） |
 | `GC_TYPE_IFACE` | `vTable`、`data` |
 | `GC_TYPE_NATIVE` / `GC_TYPE_BYTES` | 无（值语义，不持 GC 引用） |
 
@@ -266,7 +269,7 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 
 两模式（非 PERFECT_HEAP / PERFECT_HEAP）在修正后语义完全统一（§5）。
 
-> **测试基准**：`test/gc_test.cpp`（Catch2，8 用例，oracle 本节）覆盖 cw 翻转生命周期、对象创建字段与初始灰、两周期回收（finalizer 计数）、首轮保护与多周期精确回收（c2/c3/c4）、可达性链与各类型标记传播、pin-unpin 协议、堆占用记账（基线含固定 emptyTuple，见 §6.1）。终结器为三参 `BIU_FN`（[call.md](call.md) §2.2），每个 GC 用例的每次终结器调用都验证 `ctx` 即 `GCCollect` 传入的 `context`、`args` 非 NULL（GC 以 `(context, obj, emptyTuple)` 调用）。
+> **测试基准**：`test/gc_test.cpp`（Catch2，9 用例，oracle 本节）覆盖 cw 翻转生命周期、对象创建字段与初始灰、两周期回收（finalizer 计数）、首轮保护与多周期精确回收（c2/c3/c4）、可达性链与各类型标记传播、pin-unpin 协议、堆占用记账（基线含固定 emptyTuple，见 §6.1）、extendType 统一遍历（module 布局的 GC 语义，§2.2.1）。终结器为三参 `BIU_FN`（[call.md](call.md) §2.2），每个 GC 用例的每次终结器调用都验证 `ctx` 即 `GCCollect` 传入的 `context`、`args` 非 NULL（GC 以 `(context, obj, emptyTuple)` 调用）。
 
 ---
 
@@ -381,7 +384,7 @@ typedef struct
 
 ### 6.4 编译要求
 
-- GC 相关翻译单元使用 **gnu17**（`-std=gnu17`）：`runtime.h` 的 `asm("biu_runtime$create_module")` 是 GNU 扩展，严格 `-std=c17` 编译失败。
+- GC 相关翻译单元使用 **gnu17**（`-std=gnu17`）：`runtime.h` 的 `asm("biu_runtime$create_module")` 是 GNU 扩展，严格 `-std=c17` 编译失败。module 入口宏（`BIU_MODULE_INIT_FN` / `BIU_MODULE_MACRO_FN`，见 [layout.md](layout.md) §6）同样以 **asm 标签**重命名导出符号（`asm(BIU_MODULE_INIT_SYMBOL(name))` / `asm(BIU_MODULE_MACRO_SYMBOL(name))`，与 `biu_runtime$create_module` 同机制），要求 gnu 方言（测试以 gnu++20 编译）。
 - 动态库 `biu_rt` 链接 `mimalloc` 与 `atomic`（`target_link_libraries(biu_rt PRIVATE mimalloc atomic)`），头文件搜索路径含 `src/biu_rt`（`gc.h` 依赖 `runtime.h`）。
 
 ---
@@ -460,5 +463,5 @@ typedef struct QueueNode
 - **PERFECT_HEAP 默认关闭**：开启路径（`mi_heap_visit_blocks` 内释放块）尚未经 bring-up 验证，后续按 §5 注意事项验证后默认开启。
 - **GCLoop 尚未独立线程化**：当前单线程直接调用 `GCCollect`；`GCLoop` 独立线程 + `releaseGCState` 负责 join 属多线程工作（§6.3）。
 - **多 GCState 扩展**：跨线程共享对象暂不支持（§1 单线程隔离模型）；未来按每线程 GCState 扩展。
-- **`extendType != 0` 不遍历子引用**：内部扩展对象目前不被 GC 追踪其内部引用（设计约定，§3.4）；后续由扩展对象机制接管。
+- **扩展对象（`createInternalObject`）的 `body[0]` 指针约束**：统一遍历（§3.4）下 `body[0]` 会被当作 GC 指针遍历——若存原生扩展体指针，该对象在收集期间不得可达（或须存放 GC 指针）；module 对象（`body[0]`=biu_bytes、`body[1]`=closure，均为 GC 对象）不受此限。扩展对象机制的后续设计须纳入此约束。
 - **`biu_runtime_create_module` 未实现**：仅声明导出符号（§2.6）。

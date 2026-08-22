@@ -143,3 +143,47 @@ TEST_CASE("Layout.FrameChainGC", "[layout]")
     CHECK(bottom->value[BIU_FRAME_NEXT] == nullptr);
     CHECK(f.state->heap->used == afterBottom);
 }
+
+// ---------------------------------------------------------------------------
+// module 布局宏与编译产物入口宏（BIU_MODULE_*，layout.h；oracle: layout.md §6）：
+// 字段索引 / 非 0 extendType 常量 / 入口符号（FN 宏展开为普通标识符，导出符号经
+// asm 标签（BIU_MODULE_*_SYMBOL）强制命名为 biu_module$init$* / biu_module$macro$*，
+// 与 biu_runtime$create_module 同机制，见 gc.md §6.4；**前置声明携带 asm 标签**
+// （定义不可携带，GCC 禁止 asm 规格出现在函数定义上），C++ 翻译单元须 extern "C"）。
+// 声明见下方、定义见文件底部。
+// ---------------------------------------------------------------------------
+extern "C" biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    asm(BIU_MODULE_INIT_SYMBOL(foo_bar));
+extern "C" biu_ptr BIU_MODULE_MACRO_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    asm(BIU_MODULE_MACRO_SYMBOL(foo_bar));
+
+// 符号串宏经 #name 字符串化，编译期验证展开结果（layout.md §6.3）
+static_assert(sizeof(BIU_MODULE_INIT_SYMBOL(foo_bar)) == sizeof("biu_module$init$foo_bar"));
+static_assert(sizeof(BIU_MODULE_MACRO_SYMBOL(foo_bar)) == sizeof("biu_module$macro$foo_bar"));
+
+TEST_CASE("Layout.ModuleMacros", "[layout]")
+{
+    // 布局常量（layout.md §6.1 / §6.3）
+    CHECK(BIU_MODULE_NAME_FIELD == 0);   // body[0]: biu_bytes 完整 module 名
+    CHECK(BIU_MODULE_VARS_FIELD == 1);   // body[1]: closure 变量环境
+    CHECK(BIU_MODULE_EXTEND_TYPE != 0);  // 非 0 extendType（GC 不读取）
+
+    // 入口符号宏：模块名 foo.bar → 段名 foo_bar（点号转下划线由代码生成阶段完成）；
+    // 取址验证宏展开后的符号已编译链接（标准 BIU_FN 接口，layout.md §6.2）
+    CHECK(BIU_MODULE_INIT_FN(foo_bar) != nullptr);
+    CHECK(BIU_MODULE_MACRO_FN(foo_bar) != nullptr);
+}
+
+extern "C" biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    (void)ctx;
+    (void)args;
+    return callee; // 返回构造好的 module 对象（即 callee 本身），见 layout.md §6.2
+}
+
+extern "C" biu_ptr BIU_MODULE_MACRO_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    (void)ctx;
+    (void)args;
+    return callee; // 宏入口：callee 为已初始化 module，args 含指向编译器上下文的 biu_native
+}

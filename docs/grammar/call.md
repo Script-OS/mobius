@@ -56,7 +56,7 @@ struct call_ctx
 {
     GCState *state;         // GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
     biu_tuple *callerFrame; // 调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
-    biu_ptr builtinFunc;    // builtin.Func 等常用内建对象的 biu_ptr（暂独立存储；待 module 对象结构定义后替换为 builtin-module 的 biu_ptr）
+    biu_ptr builtinFunc;    // builtin.Func 等常用内建对象的 biu_ptr（暂独立存储；module 对象结构见 [layout.md](layout.md) §6，builtin-module 接入留待后续）
     biu_ptr error;          // 错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
 };
 ```
@@ -116,11 +116,12 @@ bool biu_type_is_type(biu_ptr type, biu_ptr base); // type 是否是 base 的扩
 2. **命名可变参数暂不支持**：未知名参数的正确行为是构造字典类型可变参数对象——**功能留空，暂不支持**（当前报错）。
 3. **类型特化函数对象暂不支持**：`desc->type != ctx->builtinFunc` 时当前报错；特化分派逻辑留空（函数描述对象布局见 [layout.md](layout.md) §5.2）。
 4. **类型检查未实现**：`biu_obj_is_type` / `biu_type_is_type` 为占位（恒 false）；参数类型描述（`value[n*3+1]`）与返回值类型（描述对象 `body[1]`）留空（参数描述对象 / 函数描述对象布局见 [layout.md](layout.md) §5.3 / §5.2）。
-5. **`builtinFunc` 独立存储**：`call_ctx.builtinFunc` 暂以独立 `biu_ptr` 存储；待 module 对象结构定义后替换为 builtin-module 的 `biu_ptr`。
+5. **`builtinFunc` 独立存储**：`call_ctx.builtinFunc` 暂以独立 `biu_ptr` 存储；module 对象结构见 [layout.md](layout.md) §6，builtin-module 接入留待后续。
 6. **`error` 为哨兵**：现阶段仅作非 NULL 标志，未来替换为真实异常对象。
 
 ## 7. 交叉引用与测试基准
 
 - **特殊类型对象布局**：[layout.md](layout.md)——虚拟栈帧 / closure / var_desc（§2-§4）与函数对象 / 函数描述对象 / 参数描述对象（§5）。
+- **module 对象与编译产物入口**：[layout.md](layout.md) §6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏 `BIU_MODULE_INIT_SYMBOL` / `BIU_MODULE_INIT_FN` / `BIU_MODULE_MACRO_SYMBOL` / `BIU_MODULE_MACRO_FN` 定义于 `layout.h`）。
 - **GC 底层结构与可达性**：[gc.md](gc.md) §3.4（tuple/object 子引用遍历）、§4.2（终结器调用形态）。
 - **测试基准**：`test/call_test.cpp`（Catch2，18 用例，oracle 本节）覆盖：函数对象/描述对象/参数描述对象布局导航（布局定义见 [layout.md](layout.md) §5）、位置填充（含免分配复用）、越界错误、命名填充、未知名错误、覆盖已填项错误、默认值（工厂收到 `args == emptyTuple` 非 NULL）、缺少必需参数错误、类型检查跳过（typeDesc NULL）、类型检查接线（typeDesc 非空 → 占位恒 false → 报错）、类型特化拒绝（`desc->type != builtinFunc`）、调用期间 GC 可达性（临时 callee/self 挂载于帧 var 槽、args 经 `value[2]` 挂载 → 中途两轮 GCCollect 存活；卸载后两周期回收）、装配期帧挂载（默认值工厂内观测 `value[2]` 已持有 final；未 pin 工厂产物经受后续工厂 GC 存活）、被调用方帧挂链/复位（`value[0]`）、NULL 防御校验、类型检查占位直调。
