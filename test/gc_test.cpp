@@ -22,18 +22,27 @@
 
 namespace
 {
-    // finalizer 计数上下文：GCCollect 的 context 原样传入 finalizer
+    // finalizer 计数目标：终结器为三参 BIU_FN（call_ctx*, callee, args），其 ctx 即
+    // GCCollect 传入的 context（透传，见 call.md §2.2）——本文件所有 GCCollect 均传
+    // &finalizes，测试经静态目标指针计数并断言 ctx 透传（单线程、每用例独立 fixture，安全）。
     struct FinalizeCount
     {
         int value = 0;
     };
+    FinalizeCount *g_finalizeTarget = nullptr;
 
-    // 计数 finalizer：每次调用（= 每个被回收对象）将 value +1
-    static biu_ptr countFinalizer(biu_ptr args, void *context)
+    // 计数 finalizer：每次调用（= 每个被回收对象）将 value +1。
+    // 验证调用契约：ctx == GCCollect 传入的 context（即 &finalizes，非 NULL）；
+    // args 非 NULL（GC 以 (context, obj, emptyTuple) 调用终结器，emptyTuple 为
+    // GCState 持有的固定空 biu_tuple，见 call.md）——每个 GC 用例都验证该保证。
+    static biu_ptr countFinalizer(call_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
-        if (context != nullptr)
+        CHECK(ctx == (call_ctx *)g_finalizeTarget);
+        (void)callee;
+        CHECK(args != nullptr);
+        if (g_finalizeTarget != nullptr)
         {
-            static_cast<FinalizeCount *>(context)->value++;
+            g_finalizeTarget->value++;
         }
         return nullptr;
     }
@@ -44,10 +53,14 @@ namespace
         GCState *state;
         FinalizeCount finalizes;
 
-        GCTestFixture() : state(createGCState()) {}
+        GCTestFixture() : state(createGCState())
+        {
+            g_finalizeTarget = &finalizes;
+        }
 
         ~GCTestFixture()
         {
+            g_finalizeTarget = nullptr;
             releaseGCState(state);
         }
     };
@@ -286,22 +299,24 @@ TEST_CASE("GC.PinUnpinProtocol", "[gc]")
 }
 
 // ---------------------------------------------------------------------------
-// 堆记账：GC 堆 used 随对象创建增长、随垃圾回收归零（mm 封装与 releaseGCItem 对齐）
+// 堆记账：GC 堆 used 随对象创建增长、垃圾回收后回到基线（mm 封装与 releaseGCItem 对齐）
 // ---------------------------------------------------------------------------
 TEST_CASE("GC.HeapUsageAccounting", "[gc]")
 {
     GCTestFixture f;
 
-    CHECK(f.state->heap->used == 0); // 新建 GCState 的 GC 堆尚无分配
+    // 新建 GCState 的 GC 堆含固定空 biu_tuple（emptyTuple：终结器 args 参数，pin 固定，见 call.md）
+    size_t baseline = f.state->heap->used;
+    CHECK(baseline > 0);
 
     createGCObject(f.state, false, nullptr, countFinalizer, 3);
     createGCObject(f.state, false, nullptr, countFinalizer, 3);
     size_t afterCreate = f.state->heap->used;
-    CHECK(afterCreate > 0);
+    CHECK(afterCreate > baseline);
 
     GCCollect(f.state, &f.finalizes);
     GCCollect(f.state, &f.finalizes);
 
-    CHECK(f.finalizes.value == 2); // 两个垃圾对象均回收
-    CHECK(f.state->heap->used == 0);
+    CHECK(f.finalizes.value == 2);          // 两个垃圾对象均回收
+    CHECK(f.state->heap->used == baseline); // 仅剩固定 emptyTuple（pin 固定，永不回收）
 }

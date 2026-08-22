@@ -25,12 +25,30 @@
 
 > **GC 的对象底层结构、三色标记语义、pin/unpin 协议、线程模型、队列与 mm 封装详见 [gc.md](gc.md)**，本文档不展开类型结构。
 
+**类型布局（layout）组件已实现**（`src/biu_rt/layout.h` / `layout.c`）：
+
+- 特殊类型对象的布局约定：虚拟栈帧（固定大小 `biu_tuple`，槽位 `BIU_FRAME_NEXT/CLOSURE/ARGS/VAR_BASE`）、closure 对象、var_desc 对象（定义细节保留）；
+- 对外 API：`biu_frame_create` / `biu_frame_link` / `biu_frame_unlink`、`biu_closure_create`、`biu_var_create`；
+- 帧链从 pin 固定底部帧起整链可被 GC 追踪；断链后由 GC 回收；
+- 函数对象 / 函数描述对象 / 参数描述对象的 body[] / value[] 槽位布局约定（见 [layout.md](layout.md) §5）。
+
+> **布局约定详见 [layout.md](layout.md)**。
+
+**函数调用协议（call）组件已实现**（`src/biu_rt/call.h` / `call.c`）：
+
+- 标准函数接口 `BIU_FN`（三参：`call_ctx *ctx` / `biu_ptr callee` / `biu_ptr args`，定义于 `runtime.h`，同时作为 `biu_object.finalizer` 的类型；旧两参格式已移除）；
+- 调用基础上下文 `call_ctx`（caller 虚拟栈帧、builtin 常用对象 `biu_ptr`、错误标志）；
+- 参数装配辅助 `biu_call`（位置/命名填充、越界与覆盖报错、默认值工厂、类型检查占位、args 经帧 `value[2]` 全程 GC 可达）；
+- 函数对象 / 函数描述对象 / 参数描述对象的布局约定（见 [layout.md](layout.md) §5）。
+
+> **调用协议约定详见 [call.md](call.md)**。
+
 验证方式：
 
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC* 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 ```
 
@@ -39,7 +57,8 @@ ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 以下为面向 `.biu` 语言的运行时候选能力清单，**均未实现**，不构成承诺；实施时以源码为准并同步本文档：
 
 - 程序入口与启动初始化（运行时启动例程）；
-- 内建函数与内置库（语言级内建操作的运行时实现）；
+- 内建函数与内置库（语言级内建操作的运行时实现；**函数调用协议已落地**——函数对象 / 描述对象 / 参数描述对象布局（见 [layout.md](layout.md) §5）与 `biu_call` 装配（见 [call.md](call.md)）已实现，内建函数实现可基于此协议展开）；
+- 类型系统（类型描述对象与 `biu_obj_is_type` / `biu_type_is_type` 的实现——当前为占位，见 [call.md](call.md) §5；参数类型描述与返回值类型字段本阶段留空）；
 - 模块加载与 package 资源访问（与 [module.md](module.md) §6 的 `ModuleResolver` / `Package` 对接方向）；
 - `biu_runtime_create_module`（模块对象创建，仅声明导出符号，见 [gc.md](gc.md) §2.6）；
 - 与编译器代码生成阶段的链接约定（符号命名）——运行时导出 C ABI（纯 C 实现），编译产物 / 后端可直接链接 `libbiu_rt.so`。

@@ -2,7 +2,7 @@
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的 GC 组件）。以源码为准，本文档为规则说明书。
 > 实现位置：`src/biu_rt/gc/`（`gc.h` / `gc.c` / `mm.h` / `mm.c` / `queue.h` / `queue.c`），动态库目标 `biu_rt`。
-> 运行时整体定位见 [runtime.md](runtime.md)；语言前端文档见 [tokenizer.md](tokenizer.md)、[parser.md](parser.md)、[macro.md](macro.md)、[module.md](module.md)。
+> 运行时整体定位见 [runtime.md](runtime.md)；特殊类型对象布局（虚拟栈帧 / closure / var_desc / 函数对象 / 函数描述对象 / 参数描述对象）见 [layout.md](layout.md)；函数调用协议（BIU_FN / call_ctx / biu_call）见 [call.md](call.md)；语言前端文档见 [tokenizer.md](tokenizer.md)、[parser.md](parser.md)、[macro.md](macro.md)、[module.md](module.md)。
 
 ---
 
@@ -47,7 +47,7 @@ typedef gc_head *biu_ptr; // 一切 GC 对象指针的统一类型
 |---|---|---|
 | `GC_TYPE_NATIVE`（0） | `biu_native` | **非 GC 指针**：`uintptr_t value` 直接存原始值（如内建函数句柄、外部资源指针），GC 不遍历 |
 | `GC_TYPE_BYTES`（1） | `biu_bytes` | **GC 连续内存**：`size_t size` + 柔性数组成员 `uint8_t value[]`（字节块，如字符串/字面量存储），GC 不遍历 |
-| `GC_TYPE_TUPLE`（2） | `biu_tuple` | **定长 GC 指针数组**：`size_t size` + 柔性数组 `biu_ptr value[]`，每个元素都是被引用对象（§3.4） |
+| `GC_TYPE_TUPLE`（2） | `biu_tuple` | **定长 GC 指针数组**：`size_t size` + 柔性数组 `biu_ptr value[]`，每个元素都是被引用对象（哨兵除外，§3.4） |
 | `GC_TYPE_REF`（3） | `biu_ref` | **getter/setter 代理对**：`biu_ptr getter`、`biu_ptr setter`，两个成员均按子引用遍历（§3.4） |
 | `GC_TYPE_OBJECT`（4） | `biu_object` | **通用对象**：`extendType` / `size` / `type` / `finalizer` / 柔性数组 `biu_field body[]`（§2.2.1） |
 | `GC_TYPE_IFACE`（5） | `biu_iface` | **对象 cast 接口**：`biu_bytes *vTable`（方法表）+ `biu_object *data`（被包装对象），两者均按子引用遍历（§3.4） |
@@ -86,7 +86,7 @@ typedef struct
     uint16_t extendType;  // 0 = 普通对象；非 0 = 内部扩展对象（§3.4 遍历规则）
     uint32_t size;        // body 字段数
     biu_ptr type;         // 类型对象引用（extendType == 0 时遍历）
-    BIU_FN finalizer;     // 终结器，回收前调用（可为 NULL）
+    BIU_FN finalizer;     // 终结器（三参 BIU_FN，见 §2.5 与 call.md §2.2），回收前调用（可为 NULL）
     biu_field body[];     // 分配尺寸：sizeof(biu_object) + size * sizeof(biu_field)
 } biu_object;
 
@@ -147,10 +147,15 @@ typedef enum
 ### 2.5 函数指针类型 `BIU_FN`
 
 ```c
-typedef biu_ptr (*BIU_FN)(biu_ptr args, void *context);
+// runtime.h：前置声明 call_ctx（完整定义见 call.h），随后定义标准函数接口
+typedef struct call_ctx call_ctx;
+typedef biu_ptr (*BIU_FN)(call_ctx *ctx, biu_ptr callee, biu_ptr args);
 ```
 
-用于 `biu_object.finalizer`（以及规划中的内建函数表）：参数 `args` 为参数对象数组或 NULL，`context` 为 GC 上下文（`GCCollect` 的 `context` 原样透传）。
+- **旧两参格式（`args` + `context`）已弃用并移除**——当前唯一的标准函数接口即上述三参形式。
+- `BIU_FN` 同时用作 `biu_object.finalizer`（§2.2）与函数描述对象中的实际函数指针 / 默认值工厂（见 [call.md](call.md) §2；函数描述对象 / 参数描述对象布局见 [layout.md](layout.md) §5）。
+- 函数调用协议的完整定义（参数语义、调用方/被调用方职责、`call_ctx`、`biu_call`）见 **[call.md](call.md)**。
+- **终结器调用形态**（`releaseGCItem`，§4.2）：GC 回收对象时以 `obj->finalizer((call_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple)` 调用——`ctx` 为 `GCCollect` / `GCLoop` 传入的 `context` 参数**透传**（`call_ctx *`；调用方应提供非 NULL 的调用上下文，终结器可据此访问调用信息；`context` 为 NULL 则终结器收到 NULL，属调用方责任）、`callee` 为被终结的对象本身、`args` 为 `GCState` 持有的固定空 `biu_tuple`（协议要求 args 非 NULL，见 [call.md](call.md) §2.2）。
 
 ### 2.6 规划中的模块创建 API
 
@@ -244,11 +249,13 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 
 | 类型 | 子引用 |
 |---|---|
-| `GC_TYPE_TUPLE` | `value[0..size)` 全部元素 |
+| `GC_TYPE_TUPLE` | `value[0..size)` 全部元素（NULL 与「未填」哨兵除外，见下） |
 | `GC_TYPE_REF` | `getter`、`setter` |
 | `GC_TYPE_OBJECT` | `extendType == 0` 时：`type` + `body[0..size)` 各字段（经 `biu_field_get_ptr` 取指针）；`extendType != 0` **不遍历**（设计约定，§9） |
 | `GC_TYPE_IFACE` | `vTable`、`data` |
 | `GC_TYPE_NATIVE` / `GC_TYPE_BYTES` | 无（值语义，不持 GC 引用） |
+
+**「未填」哨兵跳过**：`gc_mark_step` 的 `GC_TYPE_TUPLE` 分支在遍历槽位前显式排除 `BIU_PTR_UNFILLED`（全 F，`(biu_ptr)UINTPTR_MAX`，不调用 `gc_gray`）。该值用于 `biu_call` 装配期标记 tuple 槽位「未填」（见 [call.md](call.md) §4.1 步骤 4），绝非合法 GC 指针——mm 堆分配按 8 字节对齐，`0xFF..FF` 不可能是堆内地址。装配中的 `final` 自步骤 4 起经 `callerFrame->value[BIU_FRAME_ARGS]` 挂载、每轮收集可达（见 [call.md](call.md) §4.1），但一经 `createGCTuple` 即入灰队列（`addGCItem`），装配期触发 GC 时 `gc_mark_step` 弹出并遍历 final 自身槽位，未填哨兵仍必被触及；`BIU_FAIL` 后遗弃的 `final`（挂载已复位）亦需约 2 个周期才被回收——两种情形下标记遍历都必须显式跳过哨兵。哨兵仅可能作为 tuple 槽位值被触及，排除逻辑因此置于其唯一出现位置的遍历处（`GC_TYPE_TUPLE` 分支），与各分支对 NULL 的调用点过滤（`isPtrNone`）同构；`gc_gray` 为纯赋灰原语（§3.2 定义即不含哨兵判断），不再感知装配期语义。
 
 ### 3.5 旧黑回收（跨周期语义推演）
 
@@ -259,7 +266,7 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 
 两模式（非 PERFECT_HEAP / PERFECT_HEAP）在修正后语义完全统一（§5）。
 
-> **测试基准**：`test/gc_test.cpp`（Catch2，8 用例 / 96 断言，oracle 本节）覆盖 cw 翻转生命周期、对象创建字段与初始灰、两周期回收（finalizer 计数）、首轮保护与多周期精确回收（c2/c3/c4）、可达性链与各类型标记传播、pin-unpin 协议、堆占用记账。
+> **测试基准**：`test/gc_test.cpp`（Catch2，8 用例，oracle 本节）覆盖 cw 翻转生命周期、对象创建字段与初始灰、两周期回收（finalizer 计数）、首轮保护与多周期精确回收（c2/c3/c4）、可达性链与各类型标记传播、pin-unpin 协议、堆占用记账（基线含固定 emptyTuple，见 §6.1）。终结器为三参 `BIU_FN`（[call.md](call.md) §2.2），每个 GC 用例的每次终结器调用都验证 `ctx` 即 `GCCollect` 传入的 `context`、`args` 非 NULL（GC 以 `(context, obj, emptyTuple)` 调用）。
 
 ---
 
@@ -302,7 +309,7 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 | BYTES | `sizeof(biu_bytes) + size` |
 | TUPLE | `sizeof(biu_tuple) + size * sizeof(biu_ptr)` |
 | REF | `sizeof(biu_ref)` |
-| OBJECT | 先调用 `finalizer(NULL, context)`（非 NULL 时），再 `sizeof(biu_object) + size * sizeof(biu_field)` |
+| OBJECT | 先调用 `finalizer(context, obj, emptyTuple)`（非 NULL 时；`ctx` 为 `GCCollect` / `GCLoop` 传入的 `context` 透传，三参 BIU_FN 调用形态见 §2.5 与 [call.md](call.md) §2.2），再 `sizeof(biu_object) + size * sizeof(biu_field)` |
 | IFACE | `sizeof(biu_iface)` |
 
 ---
@@ -344,6 +351,11 @@ typedef struct
     ATOMIC(size_t) gcSize;            // 当前堆用量（hook 写入）
 
     cnd_t loopCond;  mtx_t loopCondMtx; // GCLoop 停止协议（§6.3）
+
+    biu_tuple *emptyTuple;  // 固定的空 biu_tuple（createGCState 时创建并 pin 固定）：
+                            // 终结器（biu_object.finalizer）的 args 参数——调用协议要求
+                            // args 非 NULL（见 call.md §2.2；无引用方，必须 pin 固定，
+                            // 否则两个周期后即被回收）
 } GCState;
 ```
 
@@ -351,6 +363,7 @@ typedef struct
 
 - `GCState` 本身**从默认堆分配**（`mm_default_alloc`），不是 GC 对象；`heap->hook_ctx` 在**任何 GC 堆分配之前**挂好（否则首次分配触发 `mmGCHook` 时解引用 NULL 崩溃，也违反 PERFECT_HEAP「堆上只有 GC 对象」的约束）。
 - `createGCState()` 无参：每线程 / 每逻辑单元一个，对象不跨 GCState 共享。
+- **`emptyTuple`**：`createGCState` 末尾以 `createGCTuple(ret, true, 0)` 创建并 **pin 固定**（`size == 0`、槽位为空）；`releaseGCState` 无需显式释放（`mm_release_heap` 整体释放 GC 堆）。终结器若将其存入可达位置亦无害（固定单例）。它是 `createGCState` 在 GC 堆上的**第一笔分配**，堆占用记账的基线即包含它。
 
 ### 6.2 `mmGCHook` 与收集触发
 

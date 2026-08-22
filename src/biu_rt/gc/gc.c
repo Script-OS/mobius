@@ -94,6 +94,7 @@ biu_iface *createGCIface(GCState *state, bool pin, biu_bytes *vTable, biu_object
 
 void releaseGCItem(GCState *state, biu_ptr ptr, void *context)
 {
+    // context 为 GCCollect / GCLoop 传入的调用上下文（call_ctx*）：透传给终结器作为其 ctx（见 call.md §2.2）
     switch (ptr->type)
     {
     case GC_TYPE_NATIVE:
@@ -113,7 +114,9 @@ void releaseGCItem(GCState *state, biu_ptr ptr, void *context)
         biu_object *obj = (biu_object *)ptr;
         if (obj->finalizer != NULL)
         {
-            obj->finalizer(NULL, context);
+            // 三参 BIU_FN（见 call.md）：ctx=GCCollect / GCLoop 传入的 context（透传，调用方应提供
+            // 非 NULL 的调用上下文）、callee=被终结对象本身、args=固定空 biu_tuple（协议要求非 NULL）
+            obj->finalizer((call_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple);
         }
         mm_free(state->heap, ptr, sizeof(biu_object) + obj->size * sizeof(biu_field));
         break;
@@ -160,6 +163,9 @@ GCState *createGCState()
     mtx_init(&ret->gcCondMtx, mtx_plain);
     cnd_init(&ret->loopCond);
     mtx_init(&ret->loopCondMtx, mtx_plain);
+    // 固定空 biu_tuple：终结器 args 参数（调用协议要求 args 非 NULL，见 call.md）。
+    // 无引用方，必须 pin 固定，否则两个周期后即被回收。
+    ret->emptyTuple = createGCTuple(ret, true, 0);
     return ret;
 }
 
@@ -187,7 +193,11 @@ void releaseGCState(GCState *state)
 
 void gc_gray(GCState *state, biu_ptr ptr)
 {
-    if (ptr != NULL && (ptr->gcInfo.mark ^ state->currentWhite) != GC_MARK)
+    // 纯赋灰原语：非 NULL、非黑色对象一律赋灰入队。不感知「未填」哨兵语义——
+    // 哨兵仅可能出现在 tuple 槽位，由 gc_mark_step 的 GC_TYPE_TUPLE 分支在调用前
+    // 显式排除（与各分支对 NULL 的 isPtrNone 调用点过滤同构，见 gc.md §3.4）。
+    if (ptr != NULL &&
+        (ptr->gcInfo.mark ^ state->currentWhite) != GC_MARK)
     {
         // 非黑色对象一律显式赋灰并入队：白/灰/旧黑 → 灰（cw ^ GC_MARKING）。
         // 黑色（本周期已标记，mark == cw ^ GC_MARK）跳过，避免重复遍历。
@@ -219,7 +229,9 @@ void gc_mark_step(GCState *state)
                 biu_tuple *cased = (biu_tuple *)it;
                 for (int i = 0; i < cased->size; i++)
                 {
-                    if (!isPtrNone(cased->value[i]))
+                    // 排除 NULL 与「未填」全 F 哨兵（BIU_PTR_UNFILLED，biu_call 装配期写入
+                    // final 槽位，见 call.md §4.1 步骤 4）：两者均非合法 GC 指针，解引用即 UB。
+                    if (!isPtrNone(cased->value[i]) && cased->value[i] != BIU_PTR_UNFILLED)
                         gc_gray(state, cased->value[i]);
                 }
                 break;

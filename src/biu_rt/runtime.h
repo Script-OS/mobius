@@ -31,6 +31,12 @@ extern "C"
 
     typedef gc_head *biu_ptr;
 
+    // 「未填」哨兵指针（全 F）：biu_call 装配期写入 final tuple 槽位标记「未填」
+    // （docs/grammar/call.md §4.1 步骤 4）。与真实 GC 指针不可能冲突——mm 堆分配
+    // 按 8 字节对齐，0xFF..FF 不可能是合法堆指针；GC 标记遍历 tuple 槽位时须显式
+    // 跳过该值（gc_mark_step 的 GC_TYPE_TUPLE 分支，见 docs/grammar/gc.md §3.4）。
+#define BIU_PTR_UNFILLED ((biu_ptr)UINTPTR_MAX)
+
     typedef struct
     {
         gc_head head;
@@ -51,7 +57,18 @@ extern "C"
         biu_ptr value[];
     } biu_tuple;
 
-    typedef biu_ptr (*BIU_FN)(biu_ptr args, void *context);
+    // 函数调用基础上下文（前置声明）：完整定义见 call.h（函数调用协议，docs/grammar/call.md）
+    typedef struct call_ctx call_ctx;
+
+    // 标准函数接口（函数调用协议，docs/grammar/call.md）：
+    //   ctx    函数调用基础上下文，用于传递各类需全局传递的信息（调用时非 NULL）
+    //   callee 实际被调用的对象（调用时非 NULL）
+    //   args   按顺序填充的全部实际调用参数（biu_tuple，调用时非 NULL）
+    // 该类型同时作为 biu_object.finalizer 的类型：GC 回收对象时以
+    // (context, obj, emptyTuple) 调用（ctx 为 GCCollect / GCLoop 传入的 context
+    // 参数透传——调用方应传入非 NULL 的调用上下文；callee 为被终结的对象本身，
+    // args 为 GCState 持有的固定空 biu_tuple）。
+    typedef biu_ptr (*BIU_FN)(call_ctx *ctx, biu_ptr callee, biu_ptr args);
 
     typedef uintptr_t biu_field;
 #define BIU_FIELD_TAG_MASK ((uintptr_t)0b11)
@@ -79,7 +96,7 @@ extern "C"
         uint16_t extendType;
         uint32_t size;
         biu_ptr type;
-        BIU_FN finalizer;
+        BIU_FN finalizer; // 终结器（三参 BIU_FN，见 call.md）；回收前调用，可为 NULL
         biu_field body[];
     } biu_object;
 

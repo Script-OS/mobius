@@ -1,0 +1,137 @@
+# Mobius 类型布局参考（layout）
+
+> 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的布局约定层）。以源码为准，本文档为规则说明书。
+> 实现位置：`src/biu_rt/layout.h` / `layout.c`，动态库目标 `biu_rt`。本层为约定层：帧 / closure / var_desc 的创建原语在 layout.h / layout.c，函数相关对象的 body[] 槽位约定由 call.c / 测试按本节实现。
+> 运行时整体定位见 [runtime.md](runtime.md)；GC 底层对象结构（六类型、三色标记、pin/unpin）见 [gc.md](gc.md)；函数调用协议（基于本布局的特殊类型对象的使用方式）见 [call.md](call.md)。
+
+---
+
+## 1. 定位与设计约束
+
+**类型布局**（layout）是运行时**位于 GC 六类型之上的约定层**：不新增任何底层类型，而是规定**特殊类型对象**如何用 GC 的 `biu_tuple` / `biu_object` 等既有结构组织内部槽位。本层解决「对象内部怎么看、怎么建、怎么链接」，GC 的可达性语义（tuple 全元素标记、object body 字段标记，见 [gc.md](gc.md) §3.4）原样生效，**GC 组件无需任何改动**。
+
+本层覆盖的**特殊类型对象**：
+
+| 对象 | 底层结构 | 说明 |
+|---|---|---|
+| 虚拟栈帧（virtual stack frame） | `biu_tuple` | 函数运行时的临时对象存储，固定大小（编译期规划），见 §2 |
+| closure 对象 | `biu_tuple` | 闭包捕获环境，`value` 每个元素均为 var_desc 对象，见 §3 |
+| var_desc 对象 | `biu_tuple` | 变量描述（具体定义细节暂时保留），见 §4 |
+| 函数对象 | `biu_object` | 可调用对象：`type` 指向函数描述对象，`body[1]` 存 self（成员方法有效），见 §5.1 |
+| 函数描述对象 | `biu_object` | 函数元数据：`type` 指向 `builtin.Func`，`body[0]`=biu_native 函数指针、`body[1]`=返回值类型、`body[2]`=参数描述对象，见 §5.2 |
+| 参数描述对象 | `biu_tuple` | 参数签名：`value` 长度 3 的倍数（参数名 / 类型描述 / 默认值工厂），见 §5.3 |
+
+设计约束：
+
+- **固定大小**：虚拟栈帧在编译期预先规划合理大小，运行时不做动态调整（不扩容、不收缩）。
+- **零初始化**：帧 / closure / var_desc 均经 `createGCTuple` 创建，`value[]` 槽位创建时清零（全部为 NULL，见 [gc.md](gc.md) §2.2）。
+- **「释放」= 断链后不可达**：本层对象没有显式释放 API；帧链断链、closure/var_desc 失去引用后由 GC 按可达性回收（GC 语义下的释放，见 [gc.md](gc.md) §3）。
+- **头部常量**：槽位编号以 `layout.h` 的 `BIU_FRAME_*` 宏为准，任何代码不得直接写数字槽位。
+- **body 字段经 `object_set_field` 写入**：函数对象 / 函数描述对象等 `biu_object` 布局的 `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记（见 [gc.md](gc.md) §3.4）。
+
+## 2. 虚拟栈帧
+
+### 2.1 槽位表
+
+虚拟栈帧是一个 `biu_tuple`，`value` 长度即帧容量（`size >= BIU_FRAME_VAR_BASE` 才合法）。槽位约定：
+
+| 槽位 | 宏 | 内容 | 何时有效 |
+|---|---|---|---|
+| `value[0]` | `BIU_FRAME_NEXT` | **下一个栈帧**（更深的帧） | 函数调用期间有效：入口由被调用方挂链，函数结束复位为 NULL |
+| `value[1]` | `BIU_FRAME_CLOSURE` | closure 对象 | 函数持有闭包时有效，否则 NULL |
+| `value[2]` | `BIU_FRAME_ARGS` | 用于调用功能的 args 临时对象 | 自装配开始由 `biu_call` 挂载（见 [call.md](call.md) §4），不用时保持 NULL |
+| `value[3]` 起 | `BIU_FRAME_VAR_BASE` | 具体变量存储（var_desc 对象） | 函数运行期按需使用 |
+
+### 2.2 固定大小
+
+- 帧的容量在编译期预先规划（如变量数量 + 临时对象峰值 + 3 个固定头槽位），运行时**不做动态调整**。
+- 最小合法帧为 `size == BIU_FRAME_VAR_BASE`（3 槽，仅含三个头槽位）；`size < BIU_FRAME_VAR_BASE` 为非法，创建返回 NULL。
+
+### 2.3 链接语义（调用期间）
+
+帧链从**固定底部帧**起单向链接：`F0 → F1 → F2 → …`（`F0.value[0] == F1`、`F1.value[0] == F2`）。规则：
+
+- **入口挂链**：由**被调用方**（BIU_FN，见 [call.md](call.md) §2）执行——被调用方创建自己的帧后，经 `ctx->callerFrame` 找到调用方帧，将 `caller->value[0]` 指向自己的新帧。
+- **出口复位**：由被调用方在函数结束前将 `caller->value[0]` 复位为 NULL。
+- 链接方向「指向下一个栈帧」= 指向**更深**（更内层）的帧。
+
+### 2.4 GC 可达性
+
+- 帧是 `biu_tuple`，其 `value[0..size)` **全部元素**在 MARK 阶段按子引用遍历（[gc.md](gc.md) §3.4）——只要底部帧是 pinned（固定）根，整条帧链（含帧内挂载的 closure、args 与各 var_desc 变量）每轮收集都被标记存活。
+- **底部帧固定责任**：帧链的底部帧必须由持有者（运行时启动/解释器/代码生成产物）以 `pin=true` 创建并保持固定；链上其余帧可不 pin，靠引用关系存活。断链后的帧在后续周期被回收（两周期语义，见 [gc.md](gc.md) §3.5）。
+
+## 3. closure 对象
+
+- closure 对象是一个 `biu_tuple` 类型对象。
+- `value` 的**每个元素都是 var_desc 对象**（§4），构成闭包捕获的变量环境。
+- 创建时槽位清零；闭包环境的填充由语言实现按需写入。
+- closure 通常挂载于虚拟栈帧的 `value[1]`（`BIU_FRAME_CLOSURE`），随帧被 GC 追踪。
+
+## 4. var_desc 对象
+
+- var_desc 对象是一个 `biu_tuple` 类型对象。
+- **具体定义细节暂时保留**（变量名、类型、值、读写语义等留待类型系统/变量语义相关文档补全后另行实现）。
+- 本阶段仅提供创建原语（`biu_var_create`，槽位清零），并约定其作为虚拟栈帧 `value[3]` 起的变量存储单元与 closure 的元素类型。
+
+## 5. 函数相关对象布局
+
+### 5.1 函数对象
+
+函数对象是一个 `biu_object`：
+
+| 字段 | 内容 |
+|---|---|
+| `type` | 指向**函数描述对象**（§5.2） |
+| `body[1]` | 存储 `self`：如果函数对象是一个**成员方法**，此值有效；否则为 NULL |
+| `body[0]` | 本阶段留空 |
+
+### 5.2 函数描述对象
+
+函数描述对象是一个 `biu_object`：
+
+| 字段 | 内容 |
+|---|---|
+| `type` | 指向 `builtin.Func` |
+| `body[0]` | `biu_native`，储存**实际的函数指针** |
+| `body[1]` | **返回值类型**（本阶段留空为 NULL） |
+| `body[2]` | **参数描述对象**（§5.3） |
+
+### 5.3 参数描述对象
+
+参数描述对象是一个 `biu_tuple`：
+
+- `value` 的长度是 **3 的倍数**，每个参数占 3 槽：
+
+| 槽位 | 内容 |
+|---|---|
+| `value[n*3]` | `biu_bytes` 类型对象，描述**参数名** |
+| `value[n*3+1]` | 指向参数的**具体类型描述**（具体实现先留空，等类型系统相关文档补全后另行实现） |
+| `value[n*3+2]` | `biu_native` 类型对象，指向一个 `BIU_FN` 实现，用于**产生参数默认值**（可为 NULL = 无默认值） |
+
+- 函数对象 / 函数描述对象的 `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入（§1 设计约束），GC 自动标记。
+- 这些对象供调用协议装配使用：`biu_call` 按上述槽位约定读取函数指针、参数描述并完成参数装配（见 [call.md](call.md) §4）。
+
+## 6. 辅助函数（layout.h）
+
+```c
+#define BIU_FRAME_NEXT     0   // value[0]: 下一个栈帧（调用期间有效，由被调用方挂链/复位）
+#define BIU_FRAME_CLOSURE  1   // value[1]: closure 对象
+#define BIU_FRAME_ARGS     2   // value[2]: 调用 args 临时对象（不用时保持 NULL）
+#define BIU_FRAME_VAR_BASE 3   // value[3] 起: var_desc 变量存储
+
+biu_tuple *biu_frame_create(GCState *state, bool pin, size_t size); // 创建虚拟栈帧（size >= BIU_FRAME_VAR_BASE，否则 NULL）
+void biu_frame_link(biu_tuple *caller, biu_tuple *callee);          // 挂链：caller->value[0] = callee（调用期间由被调用方执行）
+void biu_frame_unlink(biu_tuple *caller);                           // 断链：caller->value[0] = NULL（函数结束后由被调用方执行）
+biu_tuple *biu_closure_create(GCState *state, bool pin, size_t size); // 创建 closure 对象（biu_tuple，元素均为 var_desc）
+biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);     // 创建 var_desc 对象（biu_tuple；定义细节保留）
+```
+
+- 全部经 `createGCTuple` 分配（不触碰 mm 层）；`pin` 参数语义与 GC 构造协议一致（[gc.md](gc.md) §4.3）。
+- `biu_frame_link` / `biu_frame_unlink` 只写 `caller->value[BIU_FRAME_NEXT]` 一个槽位，其余槽位不受影响。
+
+## 7. 交叉引用与测试基准
+
+- **函数调用协议**：[call.md](call.md)——帧的创建/挂链/复位由被调用方 BIU_FN 实现；`value[2]`（args）自装配开始由 `biu_call` 挂载；临时 callee/self 由调用方挂载于调用方帧的空闲 var 槽。
+- **函数相关对象布局的使用**：`biu_call` 的参数装配（[call.md](call.md) §4）按 §5 的槽位约定读取函数描述对象 / 参数描述对象；`test/call_test.cpp` 的布局导航用例以 §5 为 oracle。
+- **GC 可达性**：[gc.md](gc.md) §3.4（tuple 全元素标记）与 §3.5（两周期回收）是本层 GC 语义的依据。
+- **测试基准**：`test/layout_test.cpp`（Catch2，5 用例，oracle 本节）覆盖帧创建/槽位清零/非法尺寸、帧链接与断链、closure/var_desc 创建、帧链从 pin 底部帧两周期存活与断链后回收（`heap->used` 记账断言）。

@@ -69,6 +69,10 @@ extern "C"
         cnd_t loopCond;
         mtx_t loopCondMtx;
 
+        // 固定的空 biu_tuple（createGCState 时创建并 pin 固定）：
+        // 终结器（biu_object.finalizer）的 args 参数——调用协议要求 args 非 NULL（见 call.md）。
+        biu_tuple *emptyTuple;
+
         // HashedCollectionFn *hashedFn;
     } GCState;
 
