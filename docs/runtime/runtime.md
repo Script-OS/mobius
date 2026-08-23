@@ -39,14 +39,14 @@
 
 - 类型对象布局常量：函数描述对象 / 参数描述对象 / 成员索引表 / class / type_spec / type_var / enum / symbol / interface / type_exp 的槽位与 extendType（见 [type_sys.md](../type_sys.md) §2-§13）；
 - 辅助函数实现：`biu_type_is_type` / `biu_obj_is_type`（类型检查，自 call.h 迁入）、`biu_type_spec`（类型特化）、`biu_fill_type_var`（占位符消去）、`biu_new`（类实例化）、`biu_vtable_create`（vTable 生成）；
-- builtin 锚点 `biu_type_sys_builtins` **内嵌于 `call_ctx.builtins`**（零值 = 未注册 → 类型检查保守降级；种类识别经 extendType 分派；builtin-module 接入后迁移，见 [roadmap.md](../roadmap.md)）。
+- builtin 锚点经 `ctx->builtins`（biu_ptr = builtin module 对象，**init 入口填充**；NULL = 未注册 → 类型检查保守降级；按名解析见 [builtin.md](../builtin.md) §4；种类识别经 extendType 分派）。
 
 > **类型系统规格详见 [type_sys.md](../type_sys.md)**。
 
 **函数调用协议（call）组件已实现**（`src/biu_rt/call.h` / `call.c`）：
 
 - 标准函数接口 `BIU_FN`（三参：`call_ctx *ctx` / `biu_ptr callee` / `biu_ptr args`，定义于 `runtime.h`，同时作为 `biu_object.finalizer` 的类型；旧两参格式已移除）；
-- 调用基础上下文 `call_ctx`（caller 虚拟栈帧、builtin 锚点内嵌结构 `builtins`、错误标志）；
+- 调用基础上下文 `call_ctx`（caller 虚拟栈帧、builtin module 对象锚点 `builtins`（biu_ptr）、错误标志）；
 - 参数装配辅助 `biu_call`（位置/命名填充、越界与覆盖报错、默认值工厂、类型检查经 `biu_obj_is_type` 按类型系统规则执行、args 经帧 `value[2]` 全程 GC 可达）；
 - 函数对象布局（见 [layout.md](layout.md) §5.1）；函数描述对象 / 参数描述对象（类型系统对象）见 [type_sys.md](../type_sys.md) §2 / §4。
 
@@ -55,7 +55,7 @@
 **builtin 内置模块（builtin）组件已实现**（`src/biu_rt/builtin.c`）：
 
 - builtin 是 mobius 语言的内置模块（所有其他模块都会引入；实际实现是 runtime 的一部分，非 `.biu` 源码编译）；
-- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 枚举 + False/True 符号，None 为 C NULL，见 [builtin.md](../builtin.md) §3）、`body[1]` = closure 变量环境（**14 个 var_desc 模块变量**，按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；`ctx->builtins` 锚点仍为过渡机制（init 不填充，迁移见 [roadmap.md](../roadmap.md) §3）；
+- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 枚举 + False/True 符号，None 为 C NULL，见 [builtin.md](../builtin.md) §3）、`body[1]` = closure 变量环境（**14 个 var_desc 模块变量**，按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
 - 一般对象布局（`biu_object`：`type` 指向具体类型、`extendType == 0`、`body` 按顺序存储成员）与 builtin 中的对象细节见 [builtin.md](../builtin.md)；入口标准见 [layout.md](layout.md) §6.2/§6.3。
 
 验证方式：
@@ -74,7 +74,7 @@ ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 以下为面向 `.biu` 语言的运行时候选能力清单，**均未实现**，不构成承诺；实施时以源码为准并同步本文档：
 
 - 程序入口与启动初始化（运行时启动例程）；
-- 内建函数与内置库（语言级内建操作的运行时实现；**builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](../builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](../builtin.md) §3），`ctx->builtins` 锚点迁移待后续；**函数调用协议与类型系统已落地**——函数对象布局见 [layout.md](layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](../type_sys.md) §2/§4、`biu_call` 装配见 [call.md](call.md) 已实现，内建函数实现可基于此展开）；
+- 内建函数与内置库（语言级内建操作的运行时实现；**builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](../builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](../builtin.md) §3），`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；**函数调用协议与类型系统已落地**——函数对象布局见 [layout.md](layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](../type_sys.md) §2/§4、`biu_call` 装配见 [call.md](call.md) 已实现，内建函数实现可基于此展开）；
 - 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向；builtin 模块入口已提供，加载机制待后续）；
 - `biu_runtime_create_module`（模块对象创建，仅声明导出符号，见 [gc.md](gc.md) §2.6）；
 - 与编译器代码生成阶段的链接约定（符号命名）——module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`，见 [layout.md](layout.md) §6 与 layout.h 宏），其余符号约定待代码生成阶段展开；运行时导出 C ABI（纯 C 实现），编译产物 / 后端可直接链接 `libbiu_rt.so`。

@@ -10,7 +10,7 @@
 //   6. biu_type_is_type（§16.1）：恒等 / NULL / Any / 基类链 / metatype /
 //      枚举 / 符号量 / 函数描述逆变协变 / 接口 duck-type / type_exp 两侧规则
 //   7. biu_obj_is_type（§16.1）：实例 / 符号量 / duck-type / union·intersection
-//   8. ctx->builtins 零值（未注册）时的保守降级
+//   8. ctx->builtins 为 NULL（未注册）时的保守降级
 //   9. biu_resolve_param_constraint（§16.1 / call.md §4.2）：特化调用参数约束惰性消解
 //      （type_var 按名 / 复合递归 / 无占位原样 / None 约束 / env==NULL 原样）
 //
@@ -135,8 +135,9 @@ namespace
         return nullptr;
     }
 
-    // 夹具：独立 GCState + pin 固定底部帧 + call_ctx（builtin 锚点内嵌 ctx->builtins）
-    // （builtin.Class 自身也是 class：type → 自身；其余 metatype 对象均为 class 的实例——
+    // 夹具：独立 GCState + pin 固定底部帧 + call_ctx
+    // （builtin 锚点经 ctx->builtins = 合成 builtin module 对象按名解析，builtin.md §4；
+    //   builtin.Class 自身也是 class：type → 自身；其余 metatype 对象均为 class 的实例——
     //   元类型对象自身也是 class，extendType = BIU_CLASS_EXTEND_TYPE；类型种类识别
     //   依赖的是各类型对象自身的 extendType，而非其 metatype 锚点）
     struct TypeSysTestFixture
@@ -156,6 +157,15 @@ namespace
         biu_object *typeExpType;  // builtin.TypeExp
         biu_object *unionSym;     // type_exp union 标记（独立符号量）
         biu_object *interSym;     // type_exp intersection 标记（独立符号量）
+
+        // var_desc（layout.md §4）：[变量名 bytes, 值] 二元组——builtin 锚点按名解析载体
+        biu_tuple *mkVarDesc(const char *name, biu_ptr value)
+        {
+            biu_tuple *vd = createGCTuple(state, true, 2);
+            vd->value[0] = (biu_ptr)makeBytes(state, name);
+            vd->value[1] = value;
+            return vd;
+        }
 
         TypeSysTestFixture()
             : state(createGCState()),
@@ -187,17 +197,27 @@ namespace
             interfaceType = makeMeta();
             typeExpType = makeMeta();
 
-            // type_exp 的 union / intersection 标记：独立符号量（body[1] = NULL）
-            unionSym = makeSymbol(state, "union", nullptr);
-            interSym = makeSymbol(state, "intersection", nullptr);
+            // type_exp 的 union / intersection 标记：独立符号量（body[1] = NULL；
+            // 名称与锚点规范变量名一致，仅文档用途——kind 比较靠指针同一性）
+            unionSym = makeSymbol(state, "Union", nullptr);
+            interSym = makeSymbol(state, "Intersection", nullptr);
 
-            // builtin 锚点内嵌于 ctx（类型判定函数经 ctx 取锚点；零值 = 未注册 → 保守降级）
-            ctx.builtins.any = (biu_ptr)any;
-            ctx.builtins.typeSpec = (biu_ptr)typeSpecType;
-            ctx.builtins.typeExpType = (biu_ptr)typeExpType;
-            ctx.builtins.interfaceType = (biu_ptr)interfaceType;
-            ctx.builtins.unionSym = (biu_ptr)unionSym;
-            ctx.builtins.interSym = (biu_ptr)interSym;
+            // builtin 锚点经合成 module 对象（builtin.md §4）：ctx->builtins = module 对象，
+            // 判定函数经其 closure 变量环境按名解析锚点（Any / TypeSpec / TypeExp / Interface /
+            // Union / Intersection）；ctx->builtins 为 NULL = 未注册 → 保守降级。
+            // （ctx->builtins 是普通指针字段，GC 不追踪——module 对象 pin=true 保持存活）
+            biu_object *mod = createGCObject(state, true, nullptr, nullptr, 2);
+            mod->extendType = BIU_MODULE_EXTEND_TYPE;
+            object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(state, "builtin"), FIELD_TAG_COMMON);
+            biu_tuple *vars = createGCTuple(state, true, 6);
+            vars->value[0] = (biu_ptr)mkVarDesc("Any", (biu_ptr)any);
+            vars->value[1] = (biu_ptr)mkVarDesc("TypeSpec", (biu_ptr)typeSpecType);
+            vars->value[2] = (biu_ptr)mkVarDesc("TypeExp", (biu_ptr)typeExpType);
+            vars->value[3] = (biu_ptr)mkVarDesc("Interface", (biu_ptr)interfaceType);
+            vars->value[4] = (biu_ptr)mkVarDesc("Union", (biu_ptr)unionSym);
+            vars->value[5] = (biu_ptr)mkVarDesc("Intersection", (biu_ptr)interSym);
+            object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
+            ctx.builtins = (biu_ptr)mod;
 
             g_newRecord = &record;
         }
@@ -1100,7 +1120,7 @@ TEST_CASE("TypeSys.ObjIsTypeDuckTyping", "[type_sys]")
 }
 
 // ---------------------------------------------------------------------------
-// 8. ctx->builtins 零值（未注册）时的保守降级
+// 8. ctx->builtins 为 NULL（未注册）时的保守降级
 // ---------------------------------------------------------------------------
 TEST_CASE("TypeSys.ConservativeWithoutRegistry", "[type_sys]")
 {
@@ -1110,7 +1130,7 @@ TEST_CASE("TypeSys.ConservativeWithoutRegistry", "[type_sys]")
     biu_tuple *argC = createGCTuple(f.state, true, 1);
     argC->value[0] = (biu_ptr)classC;
 
-    f.ctx.builtins = {}; // 清零内置锚点（等价于未注册；种类识别仍经 extendType 分派）
+    f.ctx.builtins = nullptr; // 置 NULL（等价于未注册；种类识别仍经 extendType 分派）
 
     // 仅恒等 + NULL（builtin.None）规则生效；Any/typeSpec 等锚点未注册 → 相关分支跳过
     CHECK(biu_type_is_type(&f.ctx, (biu_ptr)classC, (biu_ptr)classC) == true);

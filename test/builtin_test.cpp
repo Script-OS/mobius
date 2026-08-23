@@ -15,8 +15,9 @@
 //      type → Class、成员索引表逐名一致（Class 7 / Func 6 / Enum 2 / Symbol 2 /
 //      Interface 2，其余 NULL）、Bool 枚举符号表 [False, True]、False/True 的
 //      enum backref → Bool
-//   5. 类型系统集成（builtin.md §4 迁移预览）：从 closure vars 接线 ctx->builtins
-//      锚点后，biu_type_is_type 对真实 builtin 对象的 Any 规则（步骤 4/5）、
+//   5. 类型系统集成（builtin.md §4 锚点迁移）：init 入口自动填充 ctx->builtins =
+//      builtin module 对象；biu_type_is_type 经其 closure 变量环境按名解析锚点，
+//      对真实 builtin 对象的 Any 规则（步骤 4/5）、
 //      5b 元类型规则、步骤 10 枚举符号判定正确；零锚点保守降级
 //   6. 宏入口无操作（返回 callee，不触碰任何状态）
 //
@@ -61,7 +62,8 @@ namespace
     };
 
     // 夹具：独立 GCState + pin 固定底部帧 + call_ctx
-    // （init 入口只用 ctx->state 分配对象，builtin 锚点不参与）
+    // （init 入口构造后填充 ctx->builtins = module 对象（锚点迁移，builtin.md §4），
+    // 其余字段由夹具预置）
     struct BuiltinTestFixture
     {
         GCState *state;
@@ -136,6 +138,9 @@ TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
     // 返回构造好的 module 对象（即 callee 本身，layout.md §6.2）
     CHECK(result == (biu_ptr)mod);
 
+    // builtin 锚点迁移（builtin.md §4）：init 入口填充 ctx->builtins = 本 module 对象
+    CHECK(f.ctx.builtins == (biu_ptr)mod);
+
     // gc 类型是 biu_object；extendType 保持 BIU_MODULE_EXTEND_TYPE（非 0）
     CHECK(mod->head.type == GC_TYPE_OBJECT);
     CHECK(mod->extendType == BIU_MODULE_EXTEND_TYPE);
@@ -166,6 +171,9 @@ TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
     for (const char *name : kVarNames)
         REQUIRE(f.findVar(mod, name) != nullptr);
     CHECK(mod->type == f.closureVar(mod, "Module"));
+    // 锚点迁移（builtin.md §4）：ctx->builtins 为普通指针字段（GC 不追踪），
+    // 两周期收集后仍指向同一 module 对象
+    CHECK(f.ctx.builtins == (biu_ptr)mod);
 }
 
 TEST_CASE("Builtin.ClosureVariables", "[builtin]")
@@ -299,13 +307,10 @@ TEST_CASE("Builtin.TypeSystemIntegration", "[builtin]")
     biu_object *mod = f.makeModuleShell();
     BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
-    // 从 closure vars 接线类型系统锚点（builtin.md §4 迁移预览：经 module 对象访问）；
-    // unionSym / interSym 不在 builtin 内容对象中 → 保持 NULL（type_exp 分支保守降级）
-    call_ctx wired = f.ctx;
-    wired.builtins.any = f.closureVar(mod, "Any");
-    wired.builtins.typeSpec = f.closureVar(mod, "TypeSpec");
-    wired.builtins.typeExpType = f.closureVar(mod, "TypeExp");
-    wired.builtins.interfaceType = f.closureVar(mod, "Interface");
+    // 锚点迁移（builtin.md §4）：init 入口自动填充 ctx->builtins = builtin module 对象；
+    // 类型系统经其 closure 变量环境按名解析锚点（Any/TypeSpec/TypeExp/Interface）；
+    // unionSym / interSym 不在 builtin 内容对象中 → 解析 NULL（type_exp 分支保守降级）
+    REQUIRE(f.ctx.builtins == (biu_ptr)mod);
 
     biu_object *anyObj = (biu_object *)f.closureVar(mod, "Any");
     biu_object *classObj = (biu_object *)f.closureVar(mod, "Class");
@@ -316,20 +321,21 @@ TEST_CASE("Builtin.TypeSystemIntegration", "[builtin]")
 
     // Any 顶类型（type_sys.md §16.1 步骤 4/5）：所有类型都是 Any 的扩展、
     // 只有 Any 是 Any 的扩展
-    CHECK(biu_type_is_type(&wired, (biu_ptr)classObj, (biu_ptr)anyObj));
-    CHECK(biu_type_is_type(&wired, (biu_ptr)boolObj, (biu_ptr)anyObj));
-    CHECK(!biu_type_is_type(&wired, (biu_ptr)anyObj, (biu_ptr)classObj));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)classObj, (biu_ptr)anyObj));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)boolObj, (biu_ptr)anyObj));
+    CHECK(!biu_type_is_type(&f.ctx, (biu_ptr)anyObj, (biu_ptr)classObj));
 
     // 5b 元类型规则：类型对象是其 metatype 的实例（经 tobj->type 与 base 比对）
-    CHECK(biu_type_is_type(&wired, (biu_ptr)classObj, (biu_ptr)classObj)); // Class 自指（恒等）
-    CHECK(biu_type_is_type(&wired, (biu_ptr)boolObj, (biu_ptr)enumType)); // Bool 是 Enum 的实例
-    CHECK(biu_type_is_type(&wired, (biu_ptr)falseSym, (biu_ptr)symbolType)); // False 是 Symbol 的实例
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)classObj, (biu_ptr)classObj)); // Class 自指（恒等）
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)boolObj, (biu_ptr)enumType)); // Bool 是 Enum 的实例
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)falseSym, (biu_ptr)symbolType)); // False 是 Symbol 的实例
 
     // 步骤 10：base 为枚举 → type 是其符号量（body[1] == base）
-    CHECK(biu_type_is_type(&wired, (biu_ptr)falseSym, (biu_ptr)boolObj));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)falseSym, (biu_ptr)boolObj));
 
     // 零锚点（未注册）→ 保守降级：Any 规则不生效；5b 元类型规则不依赖锚点仍成立
-    call_ctx zero = f.ctx; // builtins 全零
+    call_ctx zero = f.ctx;
+    zero.builtins = nullptr; // 清零内置锚点（等价于未注册）
     CHECK(!biu_type_is_type(&zero, (biu_ptr)classObj, (biu_ptr)anyObj));
     CHECK(biu_type_is_type(&zero, (biu_ptr)boolObj, (biu_ptr)enumType));
 }

@@ -1,5 +1,5 @@
 // 类型系统实现（docs/type_sys.md）。
-// 内容：builtin 锚点（经 call_ctx.builtins 传递，无全局注册表）、
+// 内容：builtin 锚点（经 call_ctx.builtins = builtin module 对象按名解析，无全局注册表）、
 // biu_type_is_type / biu_obj_is_type（判定顺序见 type_sys.md §16.1；
 // NULL = builtin.None 底类型，无约束用 builtin.Any 表达）、
 // biu_resolve_param_constraint（§16.2 特化调用参数约束惰性消解）、
@@ -41,6 +41,35 @@ static bool biu_bytes_eq_cstr(biu_ptr p, const char *s)
     biu_bytes *b = (biu_bytes *)p;
     size_t len = strlen(s);
     return b->size == len && memcmp(b->value, s, len) == 0;
+}
+
+// builtin 锚点解析（docs/builtin.md §4）：经 ctx->builtins（指向 builtin module 对象）
+// 的 closure 变量环境按名解析模块变量（layout.md §4 var_desc 约定 [name, value]）。
+// ctx == NULL / builtins == NULL / 非 module 对象 / 变量不存在 → NULL（锚点未注册 →
+// 对应分支保守降级）。规范变量名：Any / TypeSpec / TypeExp / Interface / Union / Intersection。
+static biu_ptr biu_builtin_var(call_ctx *ctx, const char *name)
+{
+    if (ctx == NULL || ctx->builtins == NULL)
+        return NULL;
+    biu_ptr modPtr = ctx->builtins;
+    if (((biu_object *)modPtr)->head.type != GC_TYPE_OBJECT ||
+        ((biu_object *)modPtr)->extendType != BIU_MODULE_EXTEND_TYPE)
+        return NULL;
+    biu_object *mod = (biu_object *)modPtr;
+    biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    if (varsPtr == NULL || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
+        return NULL;
+    biu_tuple *vars = (biu_tuple *)varsPtr;
+    for (size_t i = 0; i < vars->size; i++)
+    {
+        biu_ptr vdPtr = vars->value[i];
+        if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
+            continue;
+        biu_tuple *vd = (biu_tuple *)vdPtr;
+        if (vd->size >= 2 && biu_bytes_eq_cstr(vd->value[0], name))
+            return vd->value[1];
+    }
+    return NULL;
 }
 
 // 识别辅助（种类经 biu_object.extendType 分派，各 BIU_*_EXTEND_TYPE 互异；与注册表无关）：
@@ -258,12 +287,13 @@ static biu_ptr biu_fill_composite(call_ctx *ctx, biu_object *env, biu_ptr value,
     if (biu_is_type_exp(value))
     {
         // 类型表达式：成员逐个消去（type_var 成员按名解析——简化，见 §16.3）
-        if (ctx->builtins.typeExpType == NULL)
+        biu_ptr typeExpType = biu_builtin_var(ctx, "TypeExp");
+        if (typeExpType == NULL)
         {
             biu_type_sys_error(ctx); // 锚点未注册 → 无法构造
             return NULL;
         }
-        biu_object *result = createGCObject(ctx->state, false, ctx->builtins.typeExpType, NULL, o->size);
+        biu_object *result = createGCObject(ctx->state, false, typeExpType, NULL, o->size);
         result->extendType = BIU_TYPE_EXP_EXTEND_TYPE;
         object_set_field(result, BIU_TYPE_EXP_KIND_FIELD, biu_slot_ptr(o->body[BIU_TYPE_EXP_KIND_FIELD]), FIELD_TAG_COMMON);
         for (uint32_t m = 0; m + BIU_TYPE_EXP_MEMBERS_BASE < o->size; m++)
@@ -279,12 +309,13 @@ static biu_ptr biu_fill_composite(call_ctx *ctx, biu_object *env, biu_ptr value,
     if (biu_is_interface(value))
     {
         // 接口：描述表约束逐个消去（保留 tag 可读写性）
-        if (ctx->builtins.interfaceType == NULL)
+        biu_ptr interfaceType = biu_builtin_var(ctx, "Interface");
+        if (interfaceType == NULL)
         {
             biu_type_sys_error(ctx); // 锚点未注册 → 无法构造
             return NULL;
         }
-        biu_object *result = createGCObject(ctx->state, false, ctx->builtins.interfaceType, NULL, o->size);
+        biu_object *result = createGCObject(ctx->state, false, interfaceType, NULL, o->size);
         result->extendType = BIU_INTERFACE_EXTEND_TYPE;
         object_set_field(result, BIU_INTERFACE_NAME_FIELD, biu_slot_ptr(o->body[BIU_INTERFACE_NAME_FIELD]), FIELD_TAG_COMMON);
         biu_ptr descPtr = biu_slot_ptr(o->body[BIU_INTERFACE_DESC_FIELD]);
@@ -471,6 +502,11 @@ static bool biu_class_chain_reach(call_ctx *ctx, biu_ptr type, biu_ptr base, uns
 
 bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
 {
+    // builtin 锚点（docs/builtin.md §4）：经 ctx->builtins（builtin module 对象）按名
+    // 解析；NULL = 未注册 → 相关分支保守降级（biu_builtin_var 对 ctx == NULL 安全）
+    biu_ptr any = biu_builtin_var(ctx, "Any");
+    biu_ptr unionSym = biu_builtin_var(ctx, "Union");
+    biu_ptr interSym = biu_builtin_var(ctx, "Intersection");
     // 1. 恒等
     if (type == base)
         return true;
@@ -481,10 +517,10 @@ bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
     if (base == NULL)
         return false;
     // 4. base == Any → 真（所有类型都是 Any 的扩展）
-    if (ctx != NULL && ctx->builtins.any != NULL && base == ctx->builtins.any)
+    if (any != NULL && base == any)
         return true;
     // 5. type == Any → 假（只有 Any 是 Any 的扩展）
-    if (ctx != NULL && ctx->builtins.any != NULL && type == ctx->builtins.any)
+    if (any != NULL && type == any)
         return false;
     if (((biu_object *)type)->head.type != GC_TYPE_OBJECT)
         return false; // 非对象不是类型 → 保守
@@ -508,7 +544,7 @@ bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
     {
         biu_ptr kind = biu_slot_ptr(tobj->body[BIU_TYPE_EXP_KIND_FIELD]);
         uint32_t n = tobj->size > BIU_TYPE_EXP_MEMBERS_BASE ? tobj->size - BIU_TYPE_EXP_MEMBERS_BASE : 0;
-        if (ctx != NULL && ctx->builtins.unionSym != NULL && kind == ctx->builtins.unionSym)
+        if (unionSym != NULL && kind == unionSym)
         {
             for (uint32_t m = 0; m < n; m++)
             {
@@ -517,7 +553,7 @@ bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
             }
             return true;
         }
-        if (ctx != NULL && ctx->builtins.interSym != NULL && kind == ctx->builtins.interSym)
+        if (interSym != NULL && kind == interSym)
         {
             for (uint32_t m = 0; m < n; m++)
             {
@@ -534,7 +570,7 @@ bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
         biu_object *exp = (biu_object *)base;
         biu_ptr kind = biu_slot_ptr(exp->body[BIU_TYPE_EXP_KIND_FIELD]);
         uint32_t n = exp->size > BIU_TYPE_EXP_MEMBERS_BASE ? exp->size - BIU_TYPE_EXP_MEMBERS_BASE : 0;
-        if (ctx != NULL && ctx->builtins.unionSym != NULL && kind == ctx->builtins.unionSym)
+        if (unionSym != NULL && kind == unionSym)
         {
             for (uint32_t m = 0; m < n; m++)
             {
@@ -543,7 +579,7 @@ bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
             }
             return false;
         }
-        if (ctx != NULL && ctx->builtins.interSym != NULL && kind == ctx->builtins.interSym)
+        if (interSym != NULL && kind == interSym)
         {
             for (uint32_t m = 0; m < n; m++)
             {
@@ -632,6 +668,11 @@ static bool biu_obj_interface_check(call_ctx *ctx, biu_ptr obj, biu_object *ifac
 
 bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type)
 {
+    // builtin 锚点（docs/builtin.md §4）：经 ctx->builtins（builtin module 对象）按名
+    // 解析；NULL = 未注册 → 相关分支保守降级（biu_builtin_var 对 ctx == NULL 安全）
+    biu_ptr any = biu_builtin_var(ctx, "Any");
+    biu_ptr unionSym = biu_builtin_var(ctx, "Union");
+    biu_ptr interSym = biu_builtin_var(ctx, "Intersection");
     // 1. NULL（builtin.None）是所有类型的扩展（§14）
     if (obj == NULL)
         return true;
@@ -639,7 +680,7 @@ bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type)
     if (type == NULL)
         return false;
     // 3. type == Any → 真
-    if (ctx != NULL && ctx->builtins.any != NULL && type == ctx->builtins.any)
+    if (any != NULL && type == any)
         return true;
     // 4. type 为 type_exp → union：任一成员（或）；intersection：全部（与）
     if (biu_is_type_exp(type))
@@ -647,7 +688,7 @@ bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type)
         biu_object *exp = (biu_object *)type;
         biu_ptr kind = biu_slot_ptr(exp->body[BIU_TYPE_EXP_KIND_FIELD]);
         uint32_t n = exp->size > BIU_TYPE_EXP_MEMBERS_BASE ? exp->size - BIU_TYPE_EXP_MEMBERS_BASE : 0;
-        if (ctx != NULL && ctx->builtins.unionSym != NULL && kind == ctx->builtins.unionSym)
+        if (unionSym != NULL && kind == unionSym)
         {
             for (uint32_t m = 0; m < n; m++)
             {
@@ -656,7 +697,7 @@ bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type)
             }
             return false;
         }
-        if (ctx != NULL && ctx->builtins.interSym != NULL && kind == ctx->builtins.interSym)
+        if (interSym != NULL && kind == interSym)
         {
             for (uint32_t m = 0; m < n; m++)
             {
@@ -689,7 +730,8 @@ biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     if (ctx == NULL || ctx->state == NULL)
         return NULL;
-    if (ctx->builtins.typeSpec == NULL)
+    biu_ptr typeSpec = biu_builtin_var(ctx, "TypeSpec");
+    if (typeSpec == NULL)
     {
         biu_type_sys_error(ctx); // 锚点未注册 → 无法构造可识别的 type_spec
         return NULL;
@@ -776,7 +818,7 @@ biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args)
         layers->value[i] = existingLayers->value[i];
     layers->value[nOld] = (biu_ptr)newLayer;
     // 构造 type_spec
-    biu_object *spec = createGCObject(ctx->state, false, ctx->builtins.typeSpec, NULL, 2);
+    biu_object *spec = createGCObject(ctx->state, false, typeSpec, NULL, 2);
     spec->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
     object_set_field(spec, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)layers, FIELD_TAG_COMMON);
     object_set_field(spec, BIU_TYPE_SPEC_RAW_FIELD, raw, FIELD_TAG_COMMON);
@@ -872,8 +914,8 @@ biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr envPtr, biu_ptr targetPtr)
         }
         newLayers->value[src] = (biu_ptr)newLayer;
     }
-    // 结果 = 新建 type_spec（原始类型引用共享）
-    biu_object *result = createGCObject(ctx->state, false, ctx->builtins.typeSpec, NULL, 2);
+    // 结果 = 新建 type_spec（原始类型引用共享；typeSpec 锚点经 ctx->builtins 按名解析）
+    biu_object *result = createGCObject(ctx->state, false, biu_builtin_var(ctx, "TypeSpec"), NULL, 2);
     result->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
     object_set_field(result, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)newLayers, FIELD_TAG_COMMON);
     object_set_field(result, BIU_TYPE_SPEC_RAW_FIELD, targetRawPtr, FIELD_TAG_COMMON);

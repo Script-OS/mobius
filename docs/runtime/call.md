@@ -56,12 +56,12 @@ struct call_ctx
 {
     GCState *state;         // GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
     biu_tuple *callerFrame; // 调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
-    biu_type_sys_builtins builtins; // builtin 锚点内嵌（any / typeSpec / typeExpType / interfaceType / unionSym / interSym；结构体定义见 type_sys.h）；零值 = 未注册 → 类型判定保守降级
+    biu_ptr builtins; // builtin module 对象锚点（biu_ptr；NULL = 未注册 → 类型判定保守降级；由 builtin 模块 init 入口填充，见 builtin.md §5.1）
     biu_ptr error;          // 错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
 };
 ```
 
-- 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`builtins` 结构体内嵌；当 builtin-module 接入后经 module 对象访问，见 [roadmap.md](../roadmap.md)）。
+- 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`ctx->builtins` = builtin module 对象，init 入口填充；锚点按名解析见 [type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）。
 - `error` 现阶段仅作「是否出错」标志（非 NULL 即出错，见 §4.3），未来替换为真实异常对象。
 
 ## 4. 参数装配辅助函数 `biu_call`
@@ -111,7 +111,7 @@ bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type);   // obj 是否�
 bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base); // type 是否是 base 的扩展
 ```
 
-- 声明已自 call.h **迁入** `src/biu_rt/type_sys.h`（call.h 包含 type_sys.h 保持可见），实现位于 `src/biu_rt/type_sys.c`——完整判定规则（`ctx->builtins` 锚点 + extendType 分派、基类链、接口 duck-type、type_exp、函数描述对象逆变协变等）见 [type_sys.md](../type_sys.md) §16.1。`ctx` 提供 `ctx->builtins` 锚点；**NULL = `builtin.None`（严格），无约束用 Any**（不再用 NULL 描述无约束）。
+- 声明已自 call.h **迁入** `src/biu_rt/type_sys.h`（call.h 包含 type_sys.h 保持可见），实现位于 `src/biu_rt/type_sys.c`——完整判定规则（`ctx->builtins` 锚点 + extendType 分派、基类链、接口 duck-type、type_exp、函数描述对象逆变协变等）见 [type_sys.md](../type_sys.md) §16.1。`ctx->builtins` = builtin module 对象（NULL = 未注册 → 保守降级）；**NULL = `builtin.None`（严格），无约束用 Any**（不再用 NULL 描述无约束）。
 - `biu_call` 的参数类型检查即经 `biu_obj_is_type(ctx, ...)` 完成（§4.2）；类型槽 NULL = `builtin.None`（严格），无约束显式用 Any。
 
 ## 6. 已知限制与待办
@@ -123,7 +123,7 @@ bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base); // type 是否
 3. **泛型函数描述对象未特化直接调用 → 报错**：spec_desc（`body[BIU_FUNC_SPEC_DESC_FIELD]`）非空且未先经 `biu_type_spec` → 报错「泛型函数描述对象未特化，须先经 biu_type_spec」；**类型特化的函数描述对象（`extendType == BIU_TYPE_SPEC_EXTEND_TYPE`）已支持**——`biu_call` 经 extendType 分派识别并惰性消解参数约束（函数描述对象布局见 [type_sys.md](../type_sys.md) §2；特化对象见 §7）。
 4. **类型检查已实现**：`biu_obj_is_type` / `biu_type_is_type` 已按类型系统规则实现（[type_sys.md](../type_sys.md) §16.1）；参数类型描述与返回值类型字段现按规则参与判定（参数约束逆变 / 返回类型协变见 [type_sys.md](../type_sys.md) §3）；**类型槽 NULL = `builtin.None`（严格），无约束显式用 Any**。
 5. **特化调用参数约束惰性消解**：特化函数调用逐参数经 `biu_resolve_param_constraint` 惰性消解约束（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存。
-6. **`builtins` 内嵌于 `call_ctx`**：builtin 锚点以 `biu_type_sys_builtins` 结构体内嵌于 `call_ctx.builtins`（[type_sys.md](../type_sys.md) §16.2）；零值 = 未注册 → 保守降级；builtin-module 接入后统一迁移。
+6. **`ctx->builtins` = builtin module 对象**：`call_ctx.builtins` 为 biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；锚点按名解析（[type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）；NULL = 未注册 → 保守降级。
 7. **`error` 为哨兵**：现阶段仅作非 NULL 标志，未来替换为真实异常对象。
 
 ## 7. 交叉引用与测试基准

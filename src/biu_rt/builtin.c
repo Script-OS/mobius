@@ -117,6 +117,8 @@ static biu_tuple *mkVarDesc(GCState *state, const char *name, biu_ptr value)
 //     Symbol, Interface, TypeExp, Module, Bool, False, True）；
 //     type = builtin.Module（layout.md §6.1 旧约定「构造 builtin module 时 type
 //     可能尚未填充」随 builtin.Module 实体构造完成而解除）。
+//   - ctx->builtins = (biu_ptr)mod（builtin 锚点迁移，docs/builtin.md §4：call_ctx 中
+//     builtins 字段默认 NULL，由本入口填充为 builtin module 对象）。
 biu_ptr BIU_MODULE_INIT_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     (void)args; // 标准约定：init 入口 args 恒为空的 biu_tuple，无实参可读
@@ -202,6 +204,12 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
     // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为
     // 普通 biu_ptr 字段，GC 统一遍历，见 gc.md §3.4）
     mod->type = (biu_ptr)moduleType;
+
+    // builtin 锚点迁移（docs/builtin.md §4）：ctx->builtins = 本 module 对象（biu_ptr）。
+    // 类型检查经 ctx->builtins 的 closure 变量环境按名解析锚点（Any / TypeSpec / TypeExp /
+    // Interface / Union / Intersection）；本模块当前未定义 Union / Intersection 变量 →
+    // 对应 type_exp 分支保守降级。call_ctx 构造时清零（默认 NULL），由本入口填充。
+    ctx->builtins = (biu_ptr)mod;
 
     return callee;
 }

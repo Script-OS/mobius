@@ -12,14 +12,16 @@ extern "C"
     // 函数调用基础上下文（runtime.h 前置声明，此处完成定义；docs/runtime/call.md）：
     //   state        GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
     //   callerFrame  调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
-    //   builtins     builtin 类型对象锚点（内嵌，随 ctx 传递；零值 = 未注册 →
-    //                类型检查保守降级；builtin-module 接入后统一迁移，见 roadmap.md）
+    //   builtins     builtin 锚点：biu_ptr 指向 builtin module 对象（默认 NULL = 未注册 →
+    //                类型检查保守降级）；由 builtin 模块的 init 入口填充
+    //                （biu_module$init$builtin 写 ctx->builtins = mod，见 docs/builtin.md
+    //                §4/§5.1）；类型检查经其 closure 变量环境按名解析锚点
     //   error        错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
     struct call_ctx
     {
         GCState *state;
         biu_tuple *callerFrame;
-        biu_type_sys_builtins builtins;
+        biu_ptr builtins;
         biu_ptr error;
     };
 
@@ -46,8 +48,9 @@ extern "C"
     // 类型检查辅助（docs/type_sys.md §16.1）：实现与声明位于 type_sys.h / type_sys.c。
     //   biu_obj_is_type(ctx, obj, type)：obj（实例或类型对象）是否为 type 的实现。
     //   biu_type_is_type(ctx, type, base)：type 是否为 base 的扩展。
-    // 两函数均接收 ctx：builtin 锚点经 ctx->builtins 传递（零值 = 未注册 → 保守降级，
-    // 仅恒等 + NULL 规则）；NULL = builtin.None（底类型）；无约束不用 NULL 表达，
+    // 两函数均接收 ctx：builtin 锚点经 ctx->builtins（biu_ptr = builtin module 对象，
+    // NULL = 未注册 → 保守降级，仅恒等 + NULL 规则）传递，锚点按名解析见
+    // docs/builtin.md §4；NULL = builtin.None（底类型）；无约束不用 NULL 表达，
     // 显式写 builtin.Any。
 
 #ifdef __cplusplus

@@ -174,7 +174,8 @@ namespace
         return fn;
     }
 
-    // RAII 夹具：独立 GCState + pin 固定底部帧 + call_ctx（builtin 锚点内嵌 ctx->builtins；
+    // RAII 夹具：独立 GCState + pin 固定底部帧 + call_ctx
+    // （builtin 锚点经 ctx->builtins = 合成 builtin module 对象按名解析，builtin.md §4；
     // 无约束参数类型槽统一用 Any）
     struct CallTestFixture
     {
@@ -205,8 +206,23 @@ namespace
             };
             any = makeMeta();
             typeSpecType = makeMeta();
-            ctx.builtins.any = (biu_ptr)any;
-            ctx.builtins.typeSpec = (biu_ptr)typeSpecType;
+
+            // builtin 锚点经合成 module 对象（builtin.md §4）：ctx->builtins = module 对象，
+            // 判定函数经其 closure 变量环境按名解析锚点（Any / TypeSpec）。
+            // （ctx->builtins 是普通指针字段，GC 不追踪——module 对象 pin=true 保持存活）
+            biu_object *mod = createGCObject(state, true, nullptr, nullptr, 2);
+            mod->extendType = BIU_MODULE_EXTEND_TYPE;
+            object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(state, "builtin"), FIELD_TAG_COMMON);
+            biu_tuple *vars = createGCTuple(state, true, 2);
+            for (size_t i = 0; i < 2; ++i)
+            {
+                biu_tuple *vd = createGCTuple(state, true, 2);
+                vd->value[0] = (biu_ptr)makeBytes(state, i == 0 ? "Any" : "TypeSpec");
+                vd->value[1] = i == 0 ? (biu_ptr)any : (biu_ptr)typeSpecType;
+                vars->value[i] = (biu_ptr)vd;
+            }
+            object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
+            ctx.builtins = (biu_ptr)mod;
             g_record = &record;
         }
 

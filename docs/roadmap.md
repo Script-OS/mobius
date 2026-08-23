@@ -36,14 +36,14 @@
 | 外层 scope 参数名表 | 不携带 | [type_sys.md](type_sys.md) §8.2 / §16.3 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（文档注明为后续工作） |
 | 接口描述表可读写性 tag 语义 | 未定义 | [type_sys.md](type_sys.md) §16.3、[gc.md](runtime/gc.md) §2.4 | tag 字段定义见 gc.md；读写性语义（读/写/读写）由语言层后续定义 |
 | 成员预填充函数内容 | 留空 | [type_sys.md](type_sys.md) §16.3 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
-| `builtin.None` / `builtin.Any` 实体对象 | 部分完成 | [type_sys.md](type_sys.md) §14 / §16.3、[builtin.md](builtin.md) §3 | 除 None 外全部 builtin 内容对象已由 `biu_module$init$builtin` 构造并填充 module closure 变量环境（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3/§5）；None 仍为 C NULL 占位；Any 经 `ctx->builtins.any` 锚点识别的过渡机制保留 |
-| `ctx->builtins` 锚点迁移 | 过渡机制 | [type_sys.md](type_sys.md) §1 / §16.3、[call.md](runtime/call.md) §3、[builtin.md](builtin.md) §4 | builtin 锚点内嵌于 `call_ctx.builtins`（零值 = 未注册 → 保守降级）；builtin-module 接入后统一改为经 module 对象访问 |
+| `builtin.None` / `builtin.Any` 实体对象 | 部分完成 | [type_sys.md](type_sys.md) §14 / §16.3、[builtin.md](builtin.md) §3 | 除 None 外全部 builtin 内容对象已由 `biu_module$init$builtin` 构造并填充 module closure 变量环境（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3/§5）；None 仍为 C NULL 占位；Any 经 `ctx->builtins`（builtin module 对象，init 填充）按名解析 |
+| `ctx->builtins` 锚点迁移 | **已完成** | [type_sys.md](type_sys.md) §1 / §16.1、[call.md](runtime/call.md) §3、[builtin.md](builtin.md) §4 | `call_ctx.builtins` = biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；类型检查按规范变量名（Any / TypeSpec / TypeExp / Interface / Union / Intersection）经 module closure 变量环境解析（[builtin.md](builtin.md) §4）；Union / Intersection 锚点变量待 builtin 定义后自动生效 |
 
 ## 4. 运行时-布局（layout）
 
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
-| var_desc 对象定义细节 | 部分定义 | [layout.md](runtime/layout.md) §3 / §4 | 变量名、类型、值、读写语义等一般定义留待类型系统/变量语义相关文档补全后另行实现；**模块变量环境专用部分定义已落地**——var_desc = `biu_tuple` size 2（`value[0]` = biu_bytes 变量名、`value[1]` = 变量值），builtin module 的 14 个模块变量即按此填充（[builtin.md](builtin.md) §3 变量表）；本阶段仅提供创建原语（`biu_var_create`，槽位清零） |
+| var_desc 对象定义细节 | 部分定义 | [layout.md](runtime/layout.md) §3 / §4 | 变量名、类型、值、读写语义等一般定义留待类型系统/变量语义相关文档补全后另行实现；**模块变量环境专用部分定义已落地**——var_desc = `biu_tuple` size 2（`value[0]` = biu_bytes 变量名、`value[1]` = 变量值），builtin module 的 14 个模块变量即按此填充（[builtin.md](builtin.md) §3 变量表），**builtin 锚点按名解析即经此约定**（Any / TypeSpec / TypeExp / Interface / Union / Intersection，见 [builtin.md](builtin.md) §4）；本阶段仅提供创建原语（`biu_var_create`，槽位清零） |
 | module 对象构造期填充 | builtin 已完成 | [layout.md](runtime/layout.md) §6.1、[builtin.md](builtin.md) §5 | **builtin module 的 init 入口已完整填充**：`body[0]` = 「builtin」名称、`body[1]` = closure（14 个 var_desc 模块变量）、`type` = builtin.Module（旧约定「构造 builtin module 时 type 可能尚未填充」已解除）；一般模块的 init 填充属代码生成阶段工作（init 契约：callee 传入不完全对象、返回构造好的对象） |
 
 ## 5. 运行时-GC
@@ -70,7 +70,7 @@
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
 | 程序入口与启动初始化 | 未实现 | [runtime.md](runtime/runtime.md) §3 | 运行时启动例程 |
-| 内建函数与内置库 | 部分实现 | [runtime.md](runtime/runtime.md) §3、[builtin.md](builtin.md) §5 | **builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3）；`ctx->builtins` 锚点迁移待后续；函数调用协议与类型系统已落地，内建函数实现可基于此展开（函数对象布局见 [layout.md](runtime/layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](type_sys.md) §2/§4、`biu_call` 装配见 [call.md](runtime/call.md)） |
+| 内建函数与内置库 | 部分实现 | [runtime.md](runtime/runtime.md) §3、[builtin.md](builtin.md) §5 | **builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3）；`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；函数调用协议与类型系统已落地，内建函数实现可基于此展开（函数对象布局见 [layout.md](runtime/layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](type_sys.md) §2/§4、`biu_call` 装配见 [call.md](runtime/call.md)） |
 | 模块加载与 package 资源访问 | 未实现 | [runtime.md](runtime/runtime.md) §3 | 与 [module.md](module.md) §6 的 `ModuleResolver` / `Package` 对接方向 |
 | 代码生成符号约定 | 待展开 | [runtime.md](runtime/runtime.md) §3、[layout.md](runtime/layout.md) §6.2 | module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`），其余符号约定待代码生成阶段展开 |
 

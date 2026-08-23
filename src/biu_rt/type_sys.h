@@ -122,21 +122,14 @@ extern "C"
         return ((biu_object *)p)->extendType != 0;
     }
 
-    // builtin 类型对象锚点（docs/type_sys.md §16.1）：类型检查分派中除 Any / TypeSpec /
+    // builtin 类型对象锚点（docs/builtin.md §4）：类型检查分派中除 Any / TypeSpec /
     // TypeExp / Interface 外的种类识别已改经 biu_object.extendType（各 BIU_*_EXTEND_TYPE
     // 互异）完成，不再依赖锚点；余下锚点（unionSym / interSym 为 type_exp 的 kind 标记
-    // 符号量，any / typeSpec / typeExpType / interfaceType 为种类锚点）随 call_ctx.builtins
-    // 传递（类型判定函数带 ctx 参数）。call_ctx.builtins 为零值（未注册）时对应锚点缺失
-    // → 类型检查对相应分支保守降级。builtin-module 接入后锚点改经 module 对象访问。
-    typedef struct
-    {
-        biu_ptr any;           // builtin.Any（顶类型）
-        biu_ptr typeSpec;      // builtin.TypeSpec
-        biu_ptr typeExpType;   // builtin.TypeExp
-        biu_ptr interfaceType; // builtin.Interface
-        biu_ptr unionSym;      // type_exp union 标记（符号量对象）
-        biu_ptr interSym;      // type_exp intersection 标记（符号量对象）
-    } biu_type_sys_builtins;
+    // 符号量，any / typeSpec / typeExpType / interfaceType 为种类锚点）经 call_ctx.builtins
+    // 传递——builtins 为 biu_ptr 指向 builtin module 对象（由 builtin 模块的 init 入口
+    // 填充），消费点按其 closure 变量环境中的规范变量名解析（Any / TypeSpec / TypeExp /
+    // Interface / Union / Intersection）。builtins 为 NULL（未注册）或变量不存在 →
+    // 对应锚点缺失 → 类型检查对相应分支保守降级。
 
     // 类实例化（docs/type_sys.md §5.6）：签名同 biu_call（call.md §4）；
     // callee = 类或类型特化的类；args / kwargs 透传给 __init__。
@@ -162,7 +155,9 @@ extern "C"
 
     // 类型检查（docs/type_sys.md §16.1）：obj 是否为 type 的实现；type 是否为 base 的扩展。
     // 自 call.h 迁入（call.h include type_sys.h 保持可见）。
-    // ctx 提供 builtin 锚点（ctx->builtins）；ctx == NULL 或锚点未注册 → 保守降级。
+    // ctx 提供 builtin 锚点（ctx->builtins = builtin module 对象，按名解析，见
+    // docs/builtin.md §4）；ctx == NULL 或锚点未注册（builtins 为 NULL / 变量不存在）
+    // → 保守降级。
     // NULL = builtin.None（底类型）：obj == NULL 恒为任意 type 的实现；
     // type == NULL 为任意 type 的扩展；无约束不用 NULL 表达，显式写 builtin.Any。
     bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type);

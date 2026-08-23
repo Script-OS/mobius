@@ -1,7 +1,7 @@
 # Mobius 内置模块参考（builtin）
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的 builtin 内置模块）。以源码为准，本文档为规则说明书。
-> 实现位置：`src/biu_rt/builtin.c`（builtin 模块的两个标准入口）、`src/biu_rt/type_sys.h`（builtin 锚点结构 `biu_type_sys_builtins`）、`src/biu_rt/layout.h`（module 对象布局与入口宏 `BIU_MODULE_*`）。
+> 实现位置：`src/biu_rt/builtin.c`（builtin 模块的两个标准入口）、`src/biu_rt/call.h`（`call_ctx.builtins` = biu_ptr 指向 builtin module 对象）、`src/biu_rt/layout.h`（module 对象布局与入口宏 `BIU_MODULE_*`）。
 > 一般对象布局见本文档 §2；类型系统对象（函数描述对象 / class / type_spec / type_var / enum / symbol / interface / type_exp 的布局与判定）见 [type_sys.md](type_sys.md)；module 对象布局与编译产物入口约定见 [runtime/layout.md](runtime/layout.md) §6；GC 底层对象结构（六类型、三色标记）见 [runtime/gc.md](runtime/gc.md)；函数调用协议见 [runtime/call.md](runtime/call.md)。
 
 ---
@@ -37,7 +37,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 | 对象 | 定位 | 细节 |
 |---|---|---|
 | `builtin.None` | 底类型 | **实际实现为 C NULL**：判定函数参数中的 NULL 即语言层 `builtin.None`——NULL 是所有类型的扩展（[type_sys.md](type_sys.md) §16.1 步骤 1/2）；本阶段无独立实体对象（[roadmap.md](roadmap.md) §3） |
-| `builtin.Any` | 顶类型 | 表示**任意类型都满足的约束**：所有类型都是 Any 的扩展，只有 Any 是 Any 的扩展；经 `ctx->builtins.any` 锚点识别（§4）；无约束不用 NULL 表达，显式写 `builtin.Any` |
+| `builtin.Any` | 顶类型 | 表示**任意类型都满足的约束**：所有类型都是 Any 的扩展，只有 Any 是 Any 的扩展；经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析的 Any 锚点识别（§4）；无约束不用 NULL 表达，显式写 `builtin.Any` |
 | `builtin.Class` | class 的元类型 | 是一个 class 对象，且**自指**：`type` 指向它自身；成员索引表需要描述一般 class body 0-6 的名称：`'__name', '__closure', '__spec_desc', '__member_index', '__mixins', '__ast', '__class_member_index'`（对应 [type_sys.md](type_sys.md) §5.2 的 class 布局） |
 | `builtin.Func` | 函数描述对象的元类型 | 是一个 class 对象，所有函数描述对象的 `type` 指向它；成员名：`'__name', '__closure', '__spec_desc', '__ptr', '__ret', '__arg_desc'`（对应函数描述对象 body 0-5，见 [type_sys.md](type_sys.md) §2） |
 | `builtin.TypeSpec` | type_spec 的元类型 | 类型特化对象的 `type` 指向它（[type_sys.md](type_sys.md) §7.2） |
@@ -75,8 +75,9 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 ## 4. 识别与访问机制
 
 - **类型种类的识别全面改用 extendType 分派**：8 个 `BIU_*_EXTEND_TYPE` 常量互异（FUNC=1 / CLASS=2 / TYPE_SPEC=3 / TYPE_VAR=4 / ENUM=5 / SYMBOL=6 / INTERFACE=7 / TYPE_EXP=8，定义于 `src/biu_rt/type_sys.h`），不依赖注册表。
-- **builtin 锚点**：余下需要按对象识别的锚点（`any` / `typeSpec` / `typeExpType` / `interfaceType` 为种类锚点，`unionSym` / `interSym` 为 type_exp 的 kind 标记符号量）经 `biu_type_sys_builtins` 结构体**内嵌于 `call_ctx.builtins`** 传递（零值 = 未注册 → 对应分支保守降级，见 [type_sys.md](type_sys.md) §16.1/§16.2 与 [runtime/call.md](runtime/call.md) §3）。
-- **迁移规划**：builtin 内容对象现已构造并经 module 对象 closure 变量环境访问（§3 变量表；集成测试 `Builtin.TypeSystemIntegration` 即此路径——从 closure vars 接线类型系统锚点）；`ctx->builtins` 锚点仍为**过渡机制**（init 入口不填充，零值 = 未注册 → 保守降级），统一迁移仍列 [roadmap.md](roadmap.md) §3。
+- **builtin 锚点**：余下需要按对象识别的锚点——`Any` / `TypeSpec` / `TypeExp` / `Interface` 为种类锚点，`Union` / `Intersection` 为 type_exp 的 kind 标记符号量——经 **`call_ctx.builtins`**（biu_ptr = builtin module 对象，**由 init 入口填充**，§5.1）在消费点按**规范变量名**经 module 对象 closure 变量环境解析（§3 变量表；var_desc 约定见 [runtime/layout.md](runtime/layout.md) §4）。`ctx->builtins == NULL` = 未注册 → 对应分支保守降级（[type_sys.md](type_sys.md) §16.1/§16.2、[runtime/call.md](runtime/call.md) §3）。
+- **Union / Intersection 为扩展点**：本模块当前**未定义** `Union` / `Intersection` 变量（§3 变量表无此对象）→ 解析为 NULL → type_exp 的 union / intersection 分支保守降级；未来定义后自动生效（测试经合成 module closure 同名变量覆盖该分支）。
+- **`biu_type_sys_builtins` 结构体已删除**：锚点迁移完成（[roadmap.md](roadmap.md) §3 同步）；解析辅助为 `type_sys.c` 静态函数 `biu_builtin_var`（§5.3）。
 
 ## 5. 作为标准模块的两个接口
 
@@ -95,7 +96,8 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 - `body[0]`（`BIU_MODULE_NAME_FIELD`）= `biu_bytes`，完整 module 名「builtin」；
 - **builtin 内容对象**（§3 实体构造状态）：Class 自指（`type` → 自身）后，Any / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 共 9 个 class 对象（`type` → builtin.Class，成员索引表逐名填充或 NULL）；Bool 枚举（`type` → builtin.Enum，符号表 `[False, True]`）与 False / True 符号（`type` → builtin.Symbol，`body[1]` = Bool）；None 无实体对象（C NULL）；
 - `body[1]`（`BIU_MODULE_VARS_FIELD`）= closure 对象（模块实际变量环境）：**14 个 var_desc 模块变量**（§3 变量表表序 None … True；var_desc 最小约定 `[name, value]` 见 [runtime/layout.md](runtime/layout.md) §4）；
-- `type` = **builtin.Module** 类型对象（§3 变量表中的 Module；[runtime/layout.md](runtime/layout.md) §6.1 旧约定「构造 builtin module 时 `type` 可能尚未填充」已随 builtin.Module 实体构造完成而解除）。
+- `type` = **builtin.Module** 类型对象（§3 变量表中的 Module；[runtime/layout.md](runtime/layout.md) §6.1 旧约定「构造 builtin module 时 `type` 可能尚未填充」已随 builtin.Module 实体构造完成而解除）；
+- `ctx->builtins` = 本 module 对象（`(biu_ptr)mod`；builtin 锚点迁移，§4——call_ctx 构造时清零（默认 NULL），由本入口填充）。
 
 ### 5.2 宏入口 `biu_module$macro$builtin`
 
@@ -108,11 +110,11 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 | `src/biu_rt/builtin.c` | 两个入口的实现（头部注释含 builtin 定位与一般对象布局说明） |
 | `src/biu_rt/layout.h` | module 对象布局与入口宏（`BIU_MODULE_*`）；builtin 入口引用注释 |
 | `CMakeLists.txt` | `biu_rt` 目标源列表含 `src/biu_rt/builtin.c` |
-| `test/builtin_test.cpp` | 6 用例：入口符号链接、init 构造（含 GC 两周期存活）、closure 14 变量、元类型对象细节、类型系统集成（锚点经 closure vars 接线）、宏入口无操作 |
-| `src/biu_rt/type_sys.h` | `biu_type_sys_builtins` 锚点结构（§4） |
+| `test/builtin_test.cpp` | 6 用例：入口符号链接、init 构造（含 GC 两周期存活）、closure 14 变量、元类型对象细节、类型系统集成（init 自动填充 `ctx->builtins` 锚点）、宏入口无操作 |
+| `src/biu_rt/type_sys.c` | 锚点解析辅助（静态 `biu_builtin_var`，§4：经 `ctx->builtins` 的 closure 变量环境按名解析） |
 
 ## 6. 状态与交叉引用
 
 - **已实现**：builtin 模块的两个标准入口（`biu_module$init$builtin` 构造 module 对象与全部 builtin 内容对象并填充 closure、`biu_module$macro$builtin` 无操作）；builtin 内容对象经 module 对象 closure 变量环境访问（§3）。
-- **留空（后续工作，见 [roadmap.md](roadmap.md) §3/§4）**：None 实体对象（保持 C NULL）；`ctx->builtins` 锚点迁移为 module 对象访问（init 不填充锚点）；unionSym / interSym 标记符号量；builtin.Module 成员名定义。
+- **留空（后续工作，见 [roadmap.md](roadmap.md) §3/§4）**：None 实体对象（保持 C NULL）；`Union` / `Intersection` 标记符号量（锚点变量未定义 → type_exp 分支保守）；builtin.Module 成员名定义。
 - **交叉引用**：类型系统对象布局与判定见 [type_sys.md](type_sys.md)；module 对象布局与编译产物入口标准见 [runtime/layout.md](runtime/layout.md) §6；一般对象布局的 GC 标记视角见 [runtime/gc.md](runtime/gc.md) §2.2.1 / §3.4；`call_ctx.builtins` 见 [runtime/call.md](runtime/call.md) §3；前端 module 解析（与运行时打通）见 [module.md](module.md)。
