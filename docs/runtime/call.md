@@ -2,13 +2,13 @@
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的调用协议层）。以源码为准，本文档为规则说明书。
 > 实现位置：`src/biu_rt/call.h` / `call.c`；`BIU_FN` 类型定义于 `src/biu_rt/runtime.h`（同时作为 `biu_object.finalizer` 的类型），动态库目标 `biu_rt`。
-> 运行时整体定位见 [runtime.md](runtime.md)；GC 底层对象结构见 [gc.md](gc.md)；虚拟栈帧 / closure / var_desc 的布局见 [layout.md](layout.md)。
+> 运行时整体定位见 [runtime.md](runtime.md)；GC 底层对象结构见 [gc.md](gc.md)；虚拟栈帧 / closure / var_desc 的布局见 [layout.md](layout.md)；函数描述对象 / 参数描述对象等类型系统对象见 [type_sys.md](../type_sys.md)。
 
 ---
 
 ## 1. 定位
 
-函数调用协议规定**任意一个函数的标准接口格式**（`BIU_FN`）、**调用方/被调用方职责划分**、**调用基础上下文 `call_ctx`**、**参数装配辅助函数 `biu_call`**。协议层叠在布局层（[layout.md](layout.md)）之上——函数对象 / 函数描述对象 / 参数描述对象的布局见 [layout.md](layout.md) §5，虚拟栈帧 / closure / var_desc 见 [layout.md](layout.md) §2-§4。
+函数调用协议规定**任意一个函数的标准接口格式**（`BIU_FN`）、**调用方/被调用方职责划分**、**调用基础上下文 `call_ctx`**、**参数装配辅助函数 `biu_call`**。协议层叠在布局层与类型系统之上——函数对象布局见 [layout.md](layout.md) §5.1，函数描述对象 / 参数描述对象（类型系统对象）见 [type_sys.md](../type_sys.md) §2 / §4，虚拟栈帧 / closure / var_desc 见 [layout.md](layout.md) §2-§4。
 
 ## 2. 标准函数接口 `BIU_FN`
 
@@ -56,12 +56,12 @@ struct call_ctx
 {
     GCState *state;         // GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
     biu_tuple *callerFrame; // 调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
-    biu_ptr builtinFunc;    // builtin.Func 等常用内建对象的 biu_ptr（暂独立存储；module 对象结构见 [layout.md](layout.md) §6，builtin-module 接入留待后续）
+    biu_type_sys_builtins builtins; // builtin 锚点内嵌（any / typeSpec / typeExpType / interfaceType / unionSym / interSym；结构体定义见 type_sys.h）；零值 = 未注册 → 类型判定保守降级
     biu_ptr error;          // 错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
 };
 ```
 
-- 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 常用对象的 `biu_ptr`（先独立存储；当定义 module 对象结构后替换为 builtin-module 的 `biu_ptr`）。
+- 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`builtins` 结构体内嵌；当 builtin-module 接入后经 module 对象访问，见 [roadmap.md](../roadmap.md)）。
 - `error` 现阶段仅作「是否出错」标志（非 NULL 即出错，见 §4.3），未来替换为真实异常对象。
 
 ## 4. 参数装配辅助函数 `biu_call`
@@ -78,8 +78,11 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 ### 4.1 算法步骤
 
 1. **校验**：`ctx` / `callee` / `args` 非 NULL、`ctx->state` / `ctx->callerFrame` 非 NULL、`args` 为 `biu_tuple`、帧容量 ≥ `BIU_FRAME_VAR_BASE`、`kwargs`（非 NULL 时）为 `biu_tuple` 且元素数为偶数；违规 → 报错返回 NULL（防御性检查；协议「应当保证」由调用方遵守）。
-2. **取函数描述对象**：`desc = callee->type`（callee 须为 `biu_object` 且 `desc` 亦为 `biu_object`，否则报错「callee 不是函数对象」；函数对象 / 函数描述对象布局见 [layout.md](layout.md) §5.1-§5.2）。若 `ctx->builtinFunc != NULL` 且 `desc->type != ctx->builtinFunc` → 报错「类型特化函数对象暂不支持」（`builtinFunc` 未设置则跳过该校验）。
-3. **取实际函数指针与参数描述**：`paramDesc = desc->body[2]`（NULL 视为零参数——任何实际参数都越界；参数描述对象布局见 [layout.md](layout.md) §5.3）；`fn = ((biu_native *)desc->body[0])->value`；native / 指针缺失 → 报错。
+2. **取函数描述对象并按 extendType 分派**：`desc = callee->type`（callee 须为 `biu_object` 且 `desc` 亦为 `biu_object`，否则报错「callee 不是函数对象」；函数对象布局见 [layout.md](layout.md) §5.1，函数描述对象布局见 [type_sys.md](../type_sys.md) §2）：
+   - `desc->extendType == BIU_FUNC_EXTEND_TYPE` → `rawDesc = desc; env = NULL;`；若 `body[BIU_FUNC_SPEC_DESC_FIELD]`（类型特化参数描述，经 `biu_slot_ptr` 读取）非空 → 报错「**泛型函数描述对象未特化，须先经 biu_type_spec**」；
+   - `desc->extendType == BIU_TYPE_SPEC_EXTEND_TYPE` → **类型特化的函数描述对象（已支持）**：`rawDesc = body[BIU_TYPE_SPEC_RAW_FIELD]`（须为 `biu_object`、`extendType == BIU_FUNC_EXTEND_TYPE` 且其 spec_desc 非空，否则报错「callee 不是标准函数对象」），`env = desc`（特化实参环境，步骤 5/6 惰性消解参数约束）；
+   - 其余 extendType → 报错「callee 不是标准函数对象」（可调用性经 **extendType 分派**识别，不再比对 `builtin.Func` 锚点；见 [type_sys.md](../type_sys.md) §2 / §7）。
+3. **取实际函数指针与参数描述**：`paramDesc = (biu_tuple *)object_get_field(rawDesc, BIU_FUNC_ARG_DESC_FIELD)`（NULL 视为零参数——任何实际参数都越界；须为 `biu_tuple` 且 `size` 为 `BIU_PARAM_STRIDE` 的倍数；参数描述对象布局见 [type_sys.md](../type_sys.md) §4）；`nativePtr = object_get_field(rawDesc, BIU_FUNC_PTR_FIELD)` 须为 `biu_native`，`fn = ((biu_native *)nativePtr)->value`；native / 指针缺失 → 报错。
 4. **构造最终参数对象** `final`（容量 `N = paramDesc->size / 3`）：若 `kwargs == NULL` 且 `posArgs->size == N` → 直接复用 `posArgs`（免分配；全部槽位将在步骤 5 填满，无需初始化）；否则新建 `createGCTuple(state, false, N)` 并**以全 F 哨兵指针 `BIU_PTR_UNFILLED`（`(biu_ptr)UINTPTR_MAX`）填满全部槽位**标记「未填」。哨兵与真实 GC 指针不可能冲突（mm 堆分配按 8 字节对齐，`0xFF..FF` 不可能是合法堆指针）；GC 遍历子引用时显式跳过该值（见 [gc.md](gc.md) §3.4）。「显式传 NULL」与「未填」由此区分（默认值阶段需要）：显式 NULL 是真实空指针（≠ 哨兵），未填槽位保持哨兵。**`final` 一经确定（无论复用 `posArgs` 还是新建）立即挂载**：`ctx->callerFrame->value[BIU_FRAME_ARGS] = final`——装配期（默认值工厂执行、可能触发 GC）final 始终经帧可达，不依赖新对象首周期灰队列保护；装配失败时复位挂载后报错（步骤 5-7 统一走单点复位）。
 5. **位置填充**：按序 `for i in [0, posArgs->size)`——`i >= N` → 报错「越界」（**可变参数→列表对象暂不支持**，功能留空）；否则 `final->value[i] = posArgs->value[i]`（写入即已填——值 ≠ 哨兵）、做类型检查（§4.2）。
 6. **命名填充**：遍历 kwargs 成对 `(名字, 值)`——名字须为 `biu_bytes`；按名（内容匹配）在参数描述中查找，未知名 → 报错（**命名可变参数→字典对象暂不支持**，功能留空）；目标位已被占（`final->value[j] != BIU_PTR_UNFILLED`，位置参数已填或先前命名已填）→ 报错「不允许覆盖已填充的项」；否则填入（写入即已填）并做类型检查。
@@ -90,9 +93,10 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 
 每个参数按其参数描述中的类型信息做类型检查：
 
-- 参数的类型信息来自参数描述 `value[n*3+1]`；**留空（NULL）时跳过检查**。
-- 类型检查使用 `biu_obj_is_type(obj, type)` 实现（§5）。
-- 当前类型检查辅助为**占位实现**（恒 false），因此类型描述非空即报错——等类型系统相关文档补全后另行实现。
+- 参数的类型信息来自参数描述 `value[n*BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]`，经 `biu_slot_ptr` 读取（防全 F 哨兵）——**槽位 NULL = `builtin.None`（严格：仅 NULL 值通过）**；**无约束显式写 Any**，不再「NULL 跳过」。
+- **特化调用的约束惰性消解**：`env`（类型特化的函数描述对象）非 NULL 时，先经 `biu_resolve_param_constraint(ctx, env, rawDesc, typeDesc)` 将约束中的类型占位符按 env 最内层实参消解（复合递归；见 [type_sys.md](../type_sys.md) §16.1）；消解出错返回 NULL 且 `ctx->error` 置位 → 装配失败；返回 NULL 无错 = None 约束（继续判定）。
+- 类型检查使用 `biu_obj_is_type(ctx, obj, type)` 实现（§5），判定规则见 [type_sys.md](../type_sys.md) §16.1——已按类型系统规则实现（实例 → 其类 / 基类链 / 接口 duck-type / type_exp / 符号量所属枚举等）。
+- 检查不通过 → 装配失败（`BIU_CALL_ASSEMBLY_FAIL`：复位挂载、置错误、返回 NULL）。
 
 ### 4.3 错误语义
 
@@ -100,28 +104,31 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 - 成功：`ctx->error` 保持 NULL。
 - 现阶段 error 仅作「是否出错」标志，未来替换为真实异常对象。
 
-## 5. 类型检查辅助函数（占位）
+## 5. 类型检查辅助函数
 
 ```c
-bool biu_obj_is_type(biu_ptr obj, biu_ptr type);   // obj 是否是 type 的实现
-bool biu_type_is_type(biu_ptr type, biu_ptr base); // type 是否是 base 的扩展
+bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type);   // obj 是否是 type 的实现
+bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base); // type 是否是 base 的扩展
 ```
 
-- **具体实现先留空**（恒返回 false），等类型系统相关文档补全后另行实现。
-- `biu_call` 的参数类型检查即经 `biu_obj_is_type` 完成（§4.2）；占位实现下，类型描述非空的参数在装配阶段即报错。
+- 声明已自 call.h **迁入** `src/biu_rt/type_sys.h`（call.h 包含 type_sys.h 保持可见），实现位于 `src/biu_rt/type_sys.c`——完整判定规则（`ctx->builtins` 锚点 + extendType 分派、基类链、接口 duck-type、type_exp、函数描述对象逆变协变等）见 [type_sys.md](../type_sys.md) §16.1。`ctx` 提供 `ctx->builtins` 锚点；**NULL = `builtin.None`（严格），无约束用 Any**（不再用 NULL 描述无约束）。
+- `biu_call` 的参数类型检查即经 `biu_obj_is_type(ctx, ...)` 完成（§4.2）；类型槽 NULL = `builtin.None`（严格），无约束显式用 Any。
 
 ## 6. 已知限制与待办
 
+> 本节的留空 / 待办事项已统一收录于 [roadmap.md](../roadmap.md)（总表），随实现进度同步更新。
+
 1. **可变参数暂不支持**：位置参数超出参数描述范围时，正确的行为是构造列表类型可变参数对象——**功能留空，暂不支持**（当前报「越界」错误）。
 2. **命名可变参数暂不支持**：未知名参数的正确行为是构造字典类型可变参数对象——**功能留空，暂不支持**（当前报错）。
-3. **类型特化函数对象暂不支持**：`desc->type != ctx->builtinFunc` 时当前报错；特化分派逻辑留空（函数描述对象布局见 [layout.md](layout.md) §5.2）。
-4. **类型检查未实现**：`biu_obj_is_type` / `biu_type_is_type` 为占位（恒 false）；参数类型描述（`value[n*3+1]`）与返回值类型（描述对象 `body[1]`）留空（参数描述对象 / 函数描述对象布局见 [layout.md](layout.md) §5.3 / §5.2）。
-5. **`builtinFunc` 独立存储**：`call_ctx.builtinFunc` 暂以独立 `biu_ptr` 存储；module 对象结构见 [layout.md](layout.md) §6，builtin-module 接入留待后续。
-6. **`error` 为哨兵**：现阶段仅作非 NULL 标志，未来替换为真实异常对象。
+3. **泛型函数描述对象未特化直接调用 → 报错**：spec_desc（`body[BIU_FUNC_SPEC_DESC_FIELD]`）非空且未先经 `biu_type_spec` → 报错「泛型函数描述对象未特化，须先经 biu_type_spec」；**类型特化的函数描述对象（`extendType == BIU_TYPE_SPEC_EXTEND_TYPE`）已支持**——`biu_call` 经 extendType 分派识别并惰性消解参数约束（函数描述对象布局见 [type_sys.md](../type_sys.md) §2；特化对象见 §7）。
+4. **类型检查已实现**：`biu_obj_is_type` / `biu_type_is_type` 已按类型系统规则实现（[type_sys.md](../type_sys.md) §16.1）；参数类型描述与返回值类型字段现按规则参与判定（参数约束逆变 / 返回类型协变见 [type_sys.md](../type_sys.md) §3）；**类型槽 NULL = `builtin.None`（严格），无约束显式用 Any**。
+5. **特化调用参数约束惰性消解**：特化函数调用逐参数经 `biu_resolve_param_constraint` 惰性消解约束（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存。
+6. **`builtins` 内嵌于 `call_ctx`**：builtin 锚点以 `biu_type_sys_builtins` 结构体内嵌于 `call_ctx.builtins`（[type_sys.md](../type_sys.md) §16.2）；零值 = 未注册 → 保守降级；builtin-module 接入后统一迁移。
+7. **`error` 为哨兵**：现阶段仅作非 NULL 标志，未来替换为真实异常对象。
 
 ## 7. 交叉引用与测试基准
 
-- **特殊类型对象布局**：[layout.md](layout.md)——虚拟栈帧 / closure / var_desc（§2-§4）与函数对象 / 函数描述对象 / 参数描述对象（§5）。
+- **特殊类型对象布局**：[layout.md](layout.md) §2-§4（虚拟栈帧 / closure / var_desc）与 §5.1（函数对象）；函数描述对象 / 参数描述对象及类型系统判定规则见 [type_sys.md](../type_sys.md)（§2 / §4 / §16.1）。
 - **module 对象与编译产物入口**：[layout.md](layout.md) §6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏 `BIU_MODULE_INIT_SYMBOL` / `BIU_MODULE_INIT_FN` / `BIU_MODULE_MACRO_SYMBOL` / `BIU_MODULE_MACRO_FN` 定义于 `layout.h`）。
 - **GC 底层结构与可达性**：[gc.md](gc.md) §3.4（tuple/object 子引用遍历）、§4.2（终结器调用形态）。
-- **测试基准**：`test/call_test.cpp`（Catch2，18 用例，oracle 本节）覆盖：函数对象/描述对象/参数描述对象布局导航（布局定义见 [layout.md](layout.md) §5）、位置填充（含免分配复用）、越界错误、命名填充、未知名错误、覆盖已填项错误、默认值（工厂收到 `args == emptyTuple` 非 NULL）、缺少必需参数错误、类型检查跳过（typeDesc NULL）、类型检查接线（typeDesc 非空 → 占位恒 false → 报错）、类型特化拒绝（`desc->type != builtinFunc`）、调用期间 GC 可达性（临时 callee/self 挂载于帧 var 槽、args 经 `value[2]` 挂载 → 中途两轮 GCCollect 存活；卸载后两周期回收）、装配期帧挂载（默认值工厂内观测 `value[2]` 已持有 final；未 pin 工厂产物经受后续工厂 GC 存活）、被调用方帧挂链/复位（`value[0]`）、NULL 防御校验、类型检查占位直调。
+- **测试基准**：`test/call_test.cpp`（Catch2，18 用例，oracle 本节 + [type_sys.md](../type_sys.md) §2/§4）覆盖：函数对象布局导航（`type` → 6 槽函数描述对象 → native / 参数描述，布局定义见 type_sys.md §2/§4）、位置填充（含免分配复用）、越界错误、命名填充、未知名错误、覆盖已填项错误、默认值（工厂收到 `args == emptyTuple` 非 NULL）、缺少必需参数错误、类型检查无约束（类型槽 = Any → 任意值通过）、类型检查接线（类型槽 = 类约束 → 经 `biu_obj_is_type` 真实判定：匹配通过 / 不匹配装配失败）、**类型特化调用支持**（泛型函数描述对象 `G{T}` → `biu_type_spec` 特化 → `biu_call` 经 extendType 分派识别特化描述对象、参数约束经 `biu_resolve_param_constraint` 惰性消解后判定：T=classX 实例通过 / classY 实例装配失败；泛型未特化直接调用报错；非 FUNC/TYPE_SPEC 描述对象 → 「callee 不是标准函数对象」）、调用期间 GC 可达性（临时 callee/self 挂载于帧 var 槽、args 经 `value[2]` 挂载 → 中途两轮 GCCollect 存活；卸载后两周期回收）、装配期帧挂载（默认值工厂内观测 `value[2]` 已持有 final；未 pin 工厂产物经受后续工厂 GC 存活）、被调用方帧挂链/复位（`value[0]`）、NULL 防御校验。

@@ -229,10 +229,23 @@ void gc_mark_step(GCState *state)
                 biu_tuple *cased = (biu_tuple *)it;
                 for (int i = 0; i < cased->size; i++)
                 {
-                    // 排除 NULL 与「未填」全 F 哨兵（BIU_PTR_UNFILLED，biu_call 装配期写入
-                    // final 槽位，见 call.md §4.1 步骤 4）：两者均非合法 GC 指针，解引用即 UB。
-                    if (!isPtrNone(cased->value[i]) && cased->value[i] != BIU_PTR_UNFILLED)
-                        gc_gray(state, cased->value[i]);
+                    // 槽位可为 biu_field（低 2 位 tag，见 docs/type_sys.md §12 接口描述表），
+                    // 每个槽位按固定顺序处理（gc.md §3.4）：
+                    //   ① 哨兵判断基于【原始未掩码值】：全 F 哨兵（BIU_PTR_UNFILLED，
+                    //      biu_call 装配期写入 final 槽位，见 call.md §4.1 步骤 4）掩码后
+                    //      变形为 0xFF..FFFC——既非 NULL 也非哨兵，先掩码会误入 gc_gray，
+                    //      对垃圾指针解引用即 UB。故须先用原始值排除。
+                    //   ② 掩码低 2 位得到实际指针（清除 tag）。
+                    //   ③ NULL 判断基于【掩码后值】：tag 非 0 的 NULL 指针
+                    //      （如 tag=1 ptr=0 → 原始值 0b01）≠ 0，裸值判断会漏判；
+                    //      掩码后为 0 才能正确识别。
+                    //   ④ 通过后 gc_gray。
+                    if (cased->value[i] == BIU_PTR_UNFILLED)
+                        continue;
+                    biu_ptr p = (biu_ptr)biu_field_get_ptr(cased->value[i]);
+                    if (isPtrNone(p))
+                        continue;
+                    gc_gray(state, p);
                 }
                 break;
             }

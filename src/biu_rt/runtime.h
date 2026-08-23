@@ -103,8 +103,10 @@ extern "C"
     typedef struct
     {
         gc_head head;
-        biu_bytes *vTable;
-        biu_object *data;
+        biu_bytes *vTable; // 类型替代的字段映射表（docs/type_sys.md §9）：biu_bytes 数据，
+                           // 结构 {uintptr_t fromType, toType; uint32_t field_index[]; uint32_t refcount}；
+                           // 头部两个类型为「身份值」（相等性比较用，非 GC 引用，GC 不遍历本字段）
+        biu_object *data;  // 实际实例对象（被替代的原类型实例）
     } biu_iface;
 
     biu_ptr biu_runtime_create_module(uint32_t size, void *context) asm("biu_runtime$create_module");

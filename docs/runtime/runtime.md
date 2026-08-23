@@ -30,17 +30,25 @@
 - 特殊类型对象的布局约定：虚拟栈帧（固定大小 `biu_tuple`，槽位 `BIU_FRAME_NEXT/CLOSURE/ARGS/VAR_BASE`）、closure 对象、var_desc 对象（定义细节保留）；
 - 对外 API：`biu_frame_create` / `biu_frame_link` / `biu_frame_unlink`、`biu_closure_create`、`biu_var_create`；
 - 帧链从 pin 固定底部帧起整链可被 GC 追踪；断链后由 GC 回收；
-- 函数对象 / 函数描述对象 / 参数描述对象的 body[] / value[] 槽位布局约定（见 [layout.md](layout.md) §5）；
+- 函数对象 body[] 槽位布局约定（见 [layout.md](layout.md) §5.1）；函数描述对象 / 参数描述对象等类型系统对象布局见 [type_sys.md](../type_sys.md) §2 / §4；
 - module 对象布局与编译入口宏（`BIU_MODULE_*`，定义于 `layout.h`；布局与编译产物约定见 [layout.md](layout.md) §6）。
 
 > **布局约定详见 [layout.md](layout.md)**。
 
+**类型系统（type_sys）组件已实现**（`src/biu_rt/type_sys.h` / `type_sys.c`）：
+
+- 类型对象布局常量：函数描述对象 / 参数描述对象 / 成员索引表 / class / type_spec / type_var / enum / symbol / interface / type_exp 的槽位与 extendType（见 [type_sys.md](../type_sys.md) §2-§13）；
+- 辅助函数实现：`biu_type_is_type` / `biu_obj_is_type`（类型检查，自 call.h 迁入）、`biu_type_spec`（类型特化）、`biu_fill_type_var`（占位符消去）、`biu_new`（类实例化）、`biu_vtable_create`（vTable 生成）；
+- builtin 锚点 `biu_type_sys_builtins` **内嵌于 `call_ctx.builtins`**（零值 = 未注册 → 类型检查保守降级；种类识别经 extendType 分派；builtin-module 接入后迁移，见 [roadmap.md](../roadmap.md)）。
+
+> **类型系统规格详见 [type_sys.md](../type_sys.md)**。
+
 **函数调用协议（call）组件已实现**（`src/biu_rt/call.h` / `call.c`）：
 
 - 标准函数接口 `BIU_FN`（三参：`call_ctx *ctx` / `biu_ptr callee` / `biu_ptr args`，定义于 `runtime.h`，同时作为 `biu_object.finalizer` 的类型；旧两参格式已移除）；
-- 调用基础上下文 `call_ctx`（caller 虚拟栈帧、builtin 常用对象 `biu_ptr`、错误标志）；
-- 参数装配辅助 `biu_call`（位置/命名填充、越界与覆盖报错、默认值工厂、类型检查占位、args 经帧 `value[2]` 全程 GC 可达）；
-- 函数对象 / 函数描述对象 / 参数描述对象的布局约定（见 [layout.md](layout.md) §5）。
+- 调用基础上下文 `call_ctx`（caller 虚拟栈帧、builtin 锚点内嵌结构 `builtins`、错误标志）；
+- 参数装配辅助 `biu_call`（位置/命名填充、越界与覆盖报错、默认值工厂、类型检查经 `biu_obj_is_type` 按类型系统规则执行、args 经帧 `value[2]` 全程 GC 可达）；
+- 函数对象布局（见 [layout.md](layout.md) §5.1）；函数描述对象 / 参数描述对象（类型系统对象）见 [type_sys.md](../type_sys.md) §2 / §4。
 
 > **调用协议约定详见 [call.md](call.md)**。
 
@@ -49,17 +57,18 @@
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_vtable_create、biu_obj_is_type 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 ```
 
 ## 3. 规划功能范围（未实现，仅作规划记录）
 
+> 以下规划清单已统一收录于 [roadmap.md](../roadmap.md)（§7）；实施时以源码为准并同步本文档与对应规格文档。
+
 以下为面向 `.biu` 语言的运行时候选能力清单，**均未实现**，不构成承诺；实施时以源码为准并同步本文档：
 
 - 程序入口与启动初始化（运行时启动例程）；
-- 内建函数与内置库（语言级内建操作的运行时实现；**函数调用协议已落地**——函数对象 / 描述对象 / 参数描述对象布局（见 [layout.md](layout.md) §5）与 `biu_call` 装配（见 [call.md](call.md)）已实现，内建函数实现可基于此协议展开）；
-- 类型系统（类型描述对象与 `biu_obj_is_type` / `biu_type_is_type` 的实现——当前为占位，见 [call.md](call.md) §5；参数类型描述与返回值类型字段本阶段留空）；
+- 内建函数与内置库（语言级内建操作的运行时实现；**函数调用协议与类型系统已落地**——函数对象布局见 [layout.md](layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](../type_sys.md) §2/§4、`biu_call` 装配见 [call.md](call.md) 已实现，内建函数实现可基于此展开）；
 - 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向）；
 - `biu_runtime_create_module`（模块对象创建，仅声明导出符号，见 [gc.md](gc.md) §2.6）；
 - 与编译器代码生成阶段的链接约定（符号命名）——module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`，见 [layout.md](layout.md) §6 与 layout.h 宏），其余符号约定待代码生成阶段展开；运行时导出 C ABI（纯 C 实现），编译产物 / 后端可直接链接 `libbiu_rt.so`。

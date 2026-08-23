@@ -24,8 +24,9 @@ target_link_libraries(compiler PRIVATE biuc_core ${llvm_libs})
 set_target_properties(compiler PROPERTIES OUTPUT_NAME "biuc")
 
 # --- runtime ---
-# 语言运行时动态库（纯 C 实现，导出 C ABI；GC 组件见 docs/runtime/gc.md，布局层见 docs/runtime/layout.md，调用协议见 docs/runtime/call.md）
-add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c)
+# 语言运行时动态库（纯 C 实现，导出 C ABI；GC 组件见 docs/runtime/gc.md，布局层见 docs/runtime/layout.md，
+# 调用协议见 docs/runtime/call.md，类型系统见 docs/type_sys.md）
+add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c)
 target_include_directories(biu_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
 target_link_libraries(biu_rt PRIVATE mimalloc atomic)
 set_target_properties(biu_rt PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})

@@ -177,6 +177,37 @@ TEST_CASE("GC.ExtendTypeUniformTraversal", "[gc]")
 }
 
 // ---------------------------------------------------------------------------
+// tuple 槽位 biu_field 标记回归（gc.md §3.4 四步顺序：哨兵[原始值] → 掩码 →
+// NULL[掩码后] → gc_gray）：
+//   ① 带 tag 的真实指针（FIELD_TAG_CONST）→ 掩码后标记存活；
+//   ② 带 tag 的 NULL 指针（tag=1 ptr=0 → 原始值 0b01）→ 掩码后 NULL 判断生效，
+//      不标记、不崩溃（「先处理掩码再判断是否是 NULL」）；
+//   ③ 全 F 哨兵（BIU_PTR_UNFILLED）→ 掩码前排除（哨兵判断基于原始未掩码值），
+//      不产生 0xFF..FFFC 误标、不崩溃。
+// ---------------------------------------------------------------------------
+TEST_CASE("GC.TupleSlotBiFieldMarking", "[gc]")
+{
+    GCTestFixture f;
+
+    biu_object *x = createGCObject(f.state, false, nullptr, countFinalizer, 0); // 仅经槽位①可达
+    biu_tuple *root = createGCTuple(f.state, true, 3); // pin 固定根
+    root->value[0] = (biu_ptr)biu_field_create((biu_ptr)x, FIELD_TAG_CONST); // ① tag=1 + 真实指针
+    root->value[1] = (biu_ptr)biu_field_create(nullptr, FIELD_TAG_CONST);    // ② tag=1 + NULL → 0b01
+    root->value[2] = BIU_PTR_UNFILLED;                              // ③ 全 F 哨兵
+
+    GCCollect(f.state, &f.finalizes);
+    GCCollect(f.state, &f.finalizes);
+
+    // x 经掩码后的指针被标记 → 存活；无对象被回收（最终器未触发）
+    CHECK(f.finalizes.value == 0);
+    CHECK((biu_ptr)biu_field_get_ptr(root->value[0]) == (biu_ptr)x);
+    CHECK(x->head.gcInfo.mark == GC_MARKED_0);
+    // ② ③ 原值保持（未被误标 / 未被改写）
+    CHECK(root->value[1] == (biu_ptr)biu_field_create(nullptr, FIELD_TAG_CONST));
+    CHECK(root->value[2] == BIU_PTR_UNFILLED);
+}
+
+// ---------------------------------------------------------------------------
 // 回收语义：pin 固定根存活；不可达垃圾在第二个周期被回收（finalizer 恰好一次）
 // ---------------------------------------------------------------------------
 TEST_CASE("GC.CollectReclaimsGarbage", "[gc]")

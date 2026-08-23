@@ -1,0 +1,1180 @@
+// 类型系统实现（docs/type_sys.md）。
+// 内容：builtin 锚点（经 call_ctx.builtins 传递，无全局注册表）、
+// biu_type_is_type / biu_obj_is_type（判定顺序见 type_sys.md §16.1；
+// NULL = builtin.None 底类型，无约束用 builtin.Any 表达）、
+// biu_resolve_param_constraint（§16.2 特化调用参数约束惰性消解）、
+// biu_type_spec（§7.3）、biu_fill_type_var（§8.2）、biu_new（§5.4-§5.6）、
+// biu_vtable_create（§9.3）。
+// 类型种类识别经 biu_object.extendType（各 BIU_*_EXTEND_TYPE 互异）分派，与注册表无关。
+//
+// 说明：biu_ptr 即 gc_head*（runtime.h）；访问 biu_object 成员须显式转型
+// ((biu_object *)p)，本文件统一采用该内联转型写法。
+
+#include "call.h" // 包含 type_sys.h；提供完整 call_ctx 定义与 biu_call 声明
+#include <string.h>
+
+// 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
+static gc_head biu_type_sys_error_sentinel = {0};
+
+static void biu_type_sys_error(call_ctx *ctx)
+{
+    ctx->error = (biu_ptr)&biu_type_sys_error_sentinel;
+}
+
+// ---- 通用辅助 ----
+
+static bool biu_bytes_equal(biu_ptr a, biu_ptr b)
+{
+    if (a == NULL || b == NULL)
+        return a == b;
+    if (((biu_object *)a)->head.type != GC_TYPE_BYTES || ((biu_object *)b)->head.type != GC_TYPE_BYTES)
+        return false;
+    biu_bytes *ba = (biu_bytes *)a;
+    biu_bytes *bb = (biu_bytes *)b;
+    return ba->size == bb->size && memcmp(ba->value, bb->value, ba->size) == 0;
+}
+
+static bool biu_bytes_eq_cstr(biu_ptr p, const char *s)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_BYTES)
+        return false;
+    biu_bytes *b = (biu_bytes *)p;
+    size_t len = strlen(s);
+    return b->size == len && memcmp(b->value, s, len) == 0;
+}
+
+// 识别辅助（种类经 biu_object.extendType 分派，各 BIU_*_EXTEND_TYPE 互异；与注册表无关）：
+static bool biu_is_class(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_CLASS_EXTEND_TYPE;
+}
+
+static bool biu_is_func_desc(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_FUNC_EXTEND_TYPE;
+}
+
+static bool biu_is_type_spec(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_TYPE_SPEC_EXTEND_TYPE;
+}
+
+static bool biu_is_type_var(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_TYPE_VAR_EXTEND_TYPE;
+}
+
+static bool biu_is_enum(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_ENUM_EXTEND_TYPE;
+}
+
+static bool biu_is_symbol(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_SYMBOL_EXTEND_TYPE;
+}
+
+static bool biu_is_interface(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_INTERFACE_EXTEND_TYPE;
+}
+
+static bool biu_is_type_exp(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_TYPE_EXP_EXTEND_TYPE;
+}
+
+// type_spec 分层实参：body[0] = biu_tuple of biu_tuple（最外层 → 最内层）
+static biu_tuple *biu_spec_layers(biu_object *spec)
+{
+    biu_ptr layers = biu_slot_ptr(spec->body[BIU_TYPE_SPEC_ARGS_FIELD]);
+    if (layers == NULL || ((biu_object *)layers)->head.type != GC_TYPE_TUPLE)
+        return NULL;
+    return (biu_tuple *)layers;
+}
+
+static biu_ptr biu_spec_raw(biu_object *spec)
+{
+    return biu_slot_ptr(spec->body[BIU_TYPE_SPEC_RAW_FIELD]);
+}
+
+// 最内层（最后一层）实参
+static biu_tuple *biu_spec_innermost_layer(biu_object *spec)
+{
+    biu_tuple *layers = biu_spec_layers(spec);
+    if (layers == NULL || layers->size == 0)
+        return NULL;
+    biu_ptr layer = layers->value[layers->size - 1];
+    if (layer == NULL || ((biu_object *)layer)->head.type != GC_TYPE_TUPLE)
+        return NULL;
+    return (biu_tuple *)layer;
+}
+
+// class / 类型特化的 class → 原始 class 对象
+static biu_object *biu_class_of(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    if (biu_is_class(p))
+        return (biu_object *)p;
+    if (biu_is_type_spec(p))
+    {
+        biu_ptr raw = biu_spec_raw((biu_object *)p);
+        if (raw != NULL && biu_is_class(raw))
+            return (biu_object *)raw;
+    }
+    return NULL;
+}
+
+// 在参数描述对象（§4 格式）中按名查找参数位置；未找到返回 SIZE_MAX
+static size_t biu_param_lookup(biu_tuple *specDesc, biu_ptr name)
+{
+    if (specDesc == NULL || name == NULL)
+        return (size_t)-1;
+    for (size_t i = 0; i + BIU_PARAM_STRIDE - 1 < specDesc->size; i += BIU_PARAM_STRIDE)
+    {
+        if (biu_bytes_equal(specDesc->value[i + BIU_PARAM_NAME_OFF], name))
+            return i / BIU_PARAM_STRIDE;
+    }
+    return (size_t)-1;
+}
+
+// ---- 占位符消去辅助（§8.2 规则 5 复合实参递归） ----
+
+// 值（或其内部）是否含占位符 type_var
+static bool biu_contains_placeholder(biu_ptr value)
+{
+    if (value == NULL || ((biu_object *)value)->head.type != GC_TYPE_OBJECT)
+        return false;
+    biu_object *o = (biu_object *)value;
+    if (biu_is_type_var(value))
+        return true;
+    if (biu_is_type_spec(value))
+    {
+        biu_tuple *layers = biu_spec_layers(o);
+        if (layers == NULL)
+            return false;
+        for (size_t i = 0; i < layers->size; i++)
+        {
+            biu_ptr layerPtr = layers->value[i];
+            if (layerPtr == NULL || ((biu_object *)layerPtr)->head.type != GC_TYPE_TUPLE)
+                continue;
+            biu_tuple *layer = (biu_tuple *)layerPtr;
+            for (size_t j = 0; j < layer->size; j++)
+            {
+                if (biu_contains_placeholder(layer->value[j]))
+                    return true;
+            }
+        }
+        return false;
+    }
+    if (biu_is_type_exp(value))
+    {
+        for (uint32_t m = 0; m + BIU_TYPE_EXP_MEMBERS_BASE < o->size; m++)
+        {
+            if (biu_contains_placeholder(biu_slot_ptr(o->body[BIU_TYPE_EXP_MEMBERS_BASE + m])))
+                return true;
+        }
+        return false;
+    }
+    if (biu_is_interface(value))
+    {
+        biu_ptr d = biu_slot_ptr(o->body[BIU_INTERFACE_DESC_FIELD]);
+        if (d == NULL || ((biu_object *)d)->head.type != GC_TYPE_TUPLE)
+            return false;
+        biu_tuple *desc = (biu_tuple *)d;
+        for (size_t k = 1; k < desc->size; k += 2)
+        {
+            if (biu_contains_placeholder(biu_slot_ptr(desc->value[k])))
+                return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+// 占位符按名解析：名字 → nameTable 位置 → env 最内层实参（§8.2 名字校验 / biu_new 消占位）
+static biu_ptr biu_fill_named_var(call_ctx *ctx, biu_object *env, biu_ptr typeVar, biu_tuple *nameTable)
+{
+    if (nameTable == NULL)
+    {
+        biu_type_sys_error(ctx); // 无参数名表 → 无法按名解析
+        return NULL;
+    }
+    biu_ptr name = biu_slot_ptr(((biu_object *)typeVar)->body[BIU_TYPE_VAR_NAME_FIELD]);
+    size_t p = biu_param_lookup(nameTable, name);
+    if (p == (size_t)-1)
+    {
+        biu_type_sys_error(ctx); // 名字不在参数名表
+        return NULL;
+    }
+    biu_tuple *envInner = biu_spec_innermost_layer(env);
+    if (envInner == NULL || p >= envInner->size)
+    {
+        biu_type_sys_error(ctx); // env 最内层缺对应实参
+        return NULL;
+    }
+    biu_ptr arg = envInner->value[p];
+    if (biu_is_type_var(arg))
+    {
+        biu_type_sys_error(ctx); // env 对应实参仍为占位符 → 无法完全消去
+        return NULL;
+    }
+    return arg;
+}
+
+// 复合实参递归消去（§8.2 规则 5）：type_spec / type_exp / interface 含占位符时重建；
+// 无占位符 → 原样返回。type_var → 按名解析。其余 → 原样。
+static biu_ptr biu_fill_composite(call_ctx *ctx, biu_object *env, biu_ptr value, biu_tuple *nameTable)
+{
+    if (value == NULL || ((biu_object *)value)->head.type != GC_TYPE_OBJECT)
+        return value;
+    if (biu_is_type_var(value))
+        return biu_fill_named_var(ctx, env, value, nameTable);
+    if (!biu_contains_placeholder(value))
+        return value; // 无占位符 → 原样（含具体类型特化对象，避免无谓重建与层数误检）
+    biu_object *o = (biu_object *)value;
+    if (biu_is_type_spec(value))
+    {
+        // 嵌套类型特化对象：递归消去（层数须与 env 一致，否则报错）
+        return biu_fill_type_var(ctx, (biu_ptr)env, value);
+    }
+    if (biu_is_type_exp(value))
+    {
+        // 类型表达式：成员逐个消去（type_var 成员按名解析——简化，见 §16.3）
+        if (ctx->builtins.typeExpType == NULL)
+        {
+            biu_type_sys_error(ctx); // 锚点未注册 → 无法构造
+            return NULL;
+        }
+        biu_object *result = createGCObject(ctx->state, false, ctx->builtins.typeExpType, NULL, o->size);
+        result->extendType = BIU_TYPE_EXP_EXTEND_TYPE;
+        object_set_field(result, BIU_TYPE_EXP_KIND_FIELD, biu_slot_ptr(o->body[BIU_TYPE_EXP_KIND_FIELD]), FIELD_TAG_COMMON);
+        for (uint32_t m = 0; m + BIU_TYPE_EXP_MEMBERS_BASE < o->size; m++)
+        {
+            biu_ptr member = biu_slot_ptr(o->body[BIU_TYPE_EXP_MEMBERS_BASE + m]);
+            biu_ptr filled = biu_fill_composite(ctx, env, member, nameTable);
+            if (filled == NULL && ctx->error != NULL)
+                return NULL;
+            object_set_field(result, BIU_TYPE_EXP_MEMBERS_BASE + m, filled, FIELD_TAG_COMMON);
+        }
+        return (biu_ptr)result;
+    }
+    if (biu_is_interface(value))
+    {
+        // 接口：描述表约束逐个消去（保留 tag 可读写性）
+        if (ctx->builtins.interfaceType == NULL)
+        {
+            biu_type_sys_error(ctx); // 锚点未注册 → 无法构造
+            return NULL;
+        }
+        biu_object *result = createGCObject(ctx->state, false, ctx->builtins.interfaceType, NULL, o->size);
+        result->extendType = BIU_INTERFACE_EXTEND_TYPE;
+        object_set_field(result, BIU_INTERFACE_NAME_FIELD, biu_slot_ptr(o->body[BIU_INTERFACE_NAME_FIELD]), FIELD_TAG_COMMON);
+        biu_ptr descPtr = biu_slot_ptr(o->body[BIU_INTERFACE_DESC_FIELD]);
+        biu_tuple *desc = (descPtr != NULL && ((biu_object *)descPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)descPtr : NULL;
+        if (desc != NULL)
+        {
+            biu_tuple *newDesc = createGCTuple(ctx->state, false, desc->size);
+            for (size_t k = 0; k < desc->size; k += 2)
+            {
+                newDesc->value[k] = desc->value[k]; // 成员名原样
+                uintptr_t rawConstraint = (uintptr_t)desc->value[k + 1];
+                biu_ptr constraint = biu_slot_ptr((biu_ptr)rawConstraint);
+                biu_ptr filled = constraint;
+                if (constraint != NULL)
+                {
+                    filled = biu_fill_composite(ctx, env, constraint, nameTable);
+                    if (filled == NULL && ctx->error != NULL)
+                        return NULL;
+                }
+                newDesc->value[k + 1] = (biu_ptr)biu_field_create(filled, biu_field_get_tag(rawConstraint));
+            }
+            object_set_field(result, BIU_INTERFACE_DESC_FIELD, (biu_ptr)newDesc, FIELD_TAG_COMMON);
+        }
+        return (biu_ptr)result;
+    }
+    return value;
+}
+
+// ---- 特化调用参数约束惰性消解（§16.2 / call.md §4.2） ----
+
+// 将参数描述对象的类型约束中的占位符按 env（type_spec 分层实参）消解为具体类型；
+// nameTable = rawDesc（原始函数描述对象）的特化参数名表（body[BIU_FUNC_SPEC_DESC_FIELD]）。
+//   constraint == NULL → 返回 NULL（= builtin.None 约束，不置错）；
+//   env == NULL → 约束即最终形态，原样返回；
+//   type_var → biu_fill_named_var（按名 → env 最内层实参）；
+//   复合含占位符 → biu_fill_composite 递归消去；其余 → 原样。
+// 出错返回 NULL 且置 ctx->error（与 biu_fill_type_var 的消去失败约定一致）。
+biu_ptr biu_resolve_param_constraint(call_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint)
+{
+    if (ctx == NULL)
+        return constraint; // 无 ctx → 无法消解，原样返回（保守）
+    if (constraint == NULL)
+        return NULL; // builtin.None 约束：严格，仅 NULL 实参通过
+    if (env == NULL)
+        return constraint; // 非特化调用 → 约束即最终形态
+    biu_tuple *nameTable = NULL;
+    if (rawDesc != NULL && ((biu_object *)rawDesc)->head.type == GC_TYPE_OBJECT)
+    {
+        biu_ptr specDescPtr = biu_slot_ptr(rawDesc->body[BIU_FUNC_SPEC_DESC_FIELD]);
+        if (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE)
+            nameTable = (biu_tuple *)specDescPtr;
+    }
+    if (biu_is_type_var(constraint))
+        return biu_fill_named_var(ctx, env, constraint, nameTable);
+    if (biu_contains_placeholder(constraint))
+        return biu_fill_composite(ctx, env, constraint, nameTable);
+    return constraint;
+}
+
+// ---- biu_type_is_type（§16.1 判定顺序） ----
+
+// 函数描述对象扩展判定（§3）：f1 是 f2 的扩展
+static bool biu_func_desc_is_type(call_ctx *ctx, biu_object *f1, biu_object *f2)
+{
+    biu_ptr d1Ptr = biu_slot_ptr(f1->body[BIU_FUNC_ARG_DESC_FIELD]);
+    biu_ptr d2Ptr = biu_slot_ptr(f2->body[BIU_FUNC_ARG_DESC_FIELD]);
+    biu_tuple *pd1 = (d1Ptr != NULL && ((biu_object *)d1Ptr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)d1Ptr : NULL;
+    biu_tuple *pd2 = (d2Ptr != NULL && ((biu_object *)d2Ptr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)d2Ptr : NULL;
+    if (pd1 == NULL || pd2 == NULL)
+        return pd1 == pd2; // 均无参数描述 → 相等；一侧有 → 非扩展
+    if (pd1->size % BIU_PARAM_STRIDE != 0 || pd2->size % BIU_PARAM_STRIDE != 0)
+        return false;
+    size_t n1 = pd1->size / BIU_PARAM_STRIDE;
+    size_t n2 = pd2->size / BIU_PARAM_STRIDE;
+    // (d) 第一形态：数量一致且命名按序一致（可变参数表示未定义 → 第二形态保守不取）
+    if (n1 != n2)
+        return false;
+    for (size_t i = 0; i < n1; i++)
+    {
+        // (a) 双方每参数均无默认值
+        if (biu_slot_ptr(pd1->value[i * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF]) != NULL)
+            return false;
+        if (biu_slot_ptr(pd2->value[i * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF]) != NULL)
+            return false;
+        // (d) 命名按序一致
+        if (!biu_bytes_equal(pd1->value[i * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF],
+                             pd2->value[i * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF]))
+            return false;
+        // (e) 逆变：f2 约束是 f1 约束的扩展（biu_type_is_type(ctx, f2.c, f1.c)）
+        biu_ptr c1 = biu_slot_ptr(pd1->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+        biu_ptr c2 = biu_slot_ptr(pd2->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+        if (!biu_type_is_type(ctx, c2, c1))
+            return false;
+    }
+    // (f) 协变：f1 返回值是 f2 返回值的扩展
+    biu_ptr r1 = biu_slot_ptr(f1->body[BIU_FUNC_RET_FIELD]);
+    biu_ptr r2 = biu_slot_ptr(f2->body[BIU_FUNC_RET_FIELD]);
+    return biu_type_is_type(ctx, r1, r2);
+}
+
+// 类实现接口 / 接口扩展（§16.1 步骤 8）：type 的成员来源为 class 成员索引表（原始类）
+// 或接口自身描述表；逐成员约束 biu_type_is_type(ctx, 约束_C, 约束_I)
+static bool biu_type_interface_check(call_ctx *ctx, biu_ptr type, biu_object *iface)
+{
+    biu_tuple *source = NULL;
+    if (biu_is_interface(type))
+    {
+        biu_ptr d = biu_slot_ptr(((biu_object *)type)->body[BIU_INTERFACE_DESC_FIELD]);
+        source = (d != NULL && ((biu_object *)d)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)d : NULL;
+    }
+    else
+    {
+        biu_object *cls = biu_class_of(type);
+        if (cls == NULL)
+            return false;
+        biu_ptr mi = biu_slot_ptr(cls->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
+        source = (mi != NULL && ((biu_object *)mi)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)mi : NULL;
+    }
+    // 接口描述表
+    biu_ptr descPtr = biu_slot_ptr(iface->body[BIU_INTERFACE_DESC_FIELD]);
+    biu_tuple *desc = (descPtr != NULL && ((biu_object *)descPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)descPtr : NULL;
+    if (desc == NULL)
+        return true; // 空接口 → 恒真
+    if (desc->size % 2 != 0 || source == NULL)
+        return false;
+    for (size_t k = 0; k < desc->size; k += 2)
+    {
+        // 约束槽 NULL = builtin.None（严格）：仅当类侧约束同为 NULL（恒等）时满足
+        biu_ptr constraintI = biu_slot_ptr(desc->value[k + 1]);
+        biu_ptr name = desc->value[k];
+        if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES)
+            return false;
+        size_t pos = (size_t)-1;
+        for (size_t j = 0; j + 1 < source->size; j += 2)
+        {
+            if (biu_bytes_equal(source->value[j], name))
+            {
+                pos = j / 2;
+                break;
+            }
+        }
+        if (pos == (size_t)-1)
+            return false; // 成员缺失
+        biu_ptr constraintC = biu_slot_ptr(source->value[pos * 2 + 1]);
+        // 类侧约束为全 F 无意义值 → NULL（= builtin.None）→ 仅 NULL 满足（底类型语义）
+        if (!biu_type_is_type(ctx, constraintC, constraintI))
+            return false;
+    }
+    return true;
+}
+
+// 基类链遍历（§16.1 步骤 9）：type 沿其基类列表是否可达 base；
+// 链上类型特化条目按原始类型参与（depth 上限防循环）
+static bool biu_class_chain_reach(call_ctx *ctx, biu_ptr type, biu_ptr base, unsigned depth)
+{
+    if (depth > 1024)
+        return false;
+    if (type == NULL || ((biu_object *)type)->head.type != GC_TYPE_OBJECT)
+        return false;
+    if (biu_is_type_spec(type))
+    {
+        biu_ptr raw = biu_spec_raw((biu_object *)type);
+        if (raw == NULL)
+            return false;
+        if (raw == base)
+            return true;
+        return biu_class_chain_reach(ctx, raw, base, depth + 1);
+    }
+    if (!biu_is_class(type))
+        return false;
+    if (type == base)
+        return true;
+    biu_ptr mixins = biu_slot_ptr(((biu_object *)type)->body[BIU_CLASS_MIXINS_FIELD]);
+    if (mixins == NULL || ((biu_object *)mixins)->head.type != GC_TYPE_TUPLE)
+        return false;
+    biu_tuple *m = (biu_tuple *)mixins;
+    for (size_t i = 0; i < m->size; i++)
+    {
+        if (biu_class_chain_reach(ctx, m->value[i], base, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
+{
+    // 1. 恒等
+    if (type == base)
+        return true;
+    // 2. NULL（builtin.None）是所有类型的扩展（§14）
+    if (type == NULL)
+        return true;
+    // 3. base == NULL → 仅 NULL（恒等已覆盖）
+    if (base == NULL)
+        return false;
+    // 4. base == Any → 真（所有类型都是 Any 的扩展）
+    if (ctx != NULL && ctx->builtins.any != NULL && base == ctx->builtins.any)
+        return true;
+    // 5. type == Any → 假（只有 Any 是 Any 的扩展）
+    if (ctx != NULL && ctx->builtins.any != NULL && type == ctx->builtins.any)
+        return false;
+    if (((biu_object *)type)->head.type != GC_TYPE_OBJECT)
+        return false; // 非对象不是类型 → 保守
+    biu_object *tobj = (biu_object *)type;
+    // 5b. metatype 规则：类型对象是其 metatype 的实例（§11 符号量 → builtin.Symbol 等）
+    if (tobj->extendType != 0 && tobj->type == base)
+        return true;
+    // 6. 类型侧 type_spec → 按原始类型递归（基类侧为类型特化对象时除恒等外为假）
+    if (biu_is_type_spec(type))
+    {
+        if (biu_is_type_spec(base))
+            return false;
+        biu_ptr raw = biu_spec_raw(tobj);
+        if (raw == NULL)
+            return false;
+        return biu_type_is_type(ctx, raw, base);
+    }
+    // 6b. 类型侧 type_exp：union → 全部成员均为 base 的扩展（与）；intersection → 任一（或）
+    //     （充分条件，§13 注）
+    if (biu_is_type_exp(type))
+    {
+        biu_ptr kind = biu_slot_ptr(tobj->body[BIU_TYPE_EXP_KIND_FIELD]);
+        uint32_t n = tobj->size > BIU_TYPE_EXP_MEMBERS_BASE ? tobj->size - BIU_TYPE_EXP_MEMBERS_BASE : 0;
+        if (ctx != NULL && ctx->builtins.unionSym != NULL && kind == ctx->builtins.unionSym)
+        {
+            for (uint32_t m = 0; m < n; m++)
+            {
+                if (!biu_type_is_type(ctx, biu_slot_ptr(tobj->body[BIU_TYPE_EXP_MEMBERS_BASE + m]), base))
+                    return false;
+            }
+            return true;
+        }
+        if (ctx != NULL && ctx->builtins.interSym != NULL && kind == ctx->builtins.interSym)
+        {
+            for (uint32_t m = 0; m < n; m++)
+            {
+                if (biu_type_is_type(ctx, biu_slot_ptr(tobj->body[BIU_TYPE_EXP_MEMBERS_BASE + m]), base))
+                    return true;
+            }
+            return false;
+        }
+        // 未知 kind / 锚点未注册 → 落入后续步骤（保守）
+    }
+    // 7. 基类侧 type_exp：union → 任一成员被扩展（或）；intersection → 全部（与）
+    if (biu_is_type_exp(base))
+    {
+        biu_object *exp = (biu_object *)base;
+        biu_ptr kind = biu_slot_ptr(exp->body[BIU_TYPE_EXP_KIND_FIELD]);
+        uint32_t n = exp->size > BIU_TYPE_EXP_MEMBERS_BASE ? exp->size - BIU_TYPE_EXP_MEMBERS_BASE : 0;
+        if (ctx != NULL && ctx->builtins.unionSym != NULL && kind == ctx->builtins.unionSym)
+        {
+            for (uint32_t m = 0; m < n; m++)
+            {
+                if (biu_type_is_type(ctx, type, biu_slot_ptr(exp->body[BIU_TYPE_EXP_MEMBERS_BASE + m])))
+                    return true;
+            }
+            return false;
+        }
+        if (ctx != NULL && ctx->builtins.interSym != NULL && kind == ctx->builtins.interSym)
+        {
+            for (uint32_t m = 0; m < n; m++)
+            {
+                if (!biu_type_is_type(ctx, type, biu_slot_ptr(exp->body[BIU_TYPE_EXP_MEMBERS_BASE + m])))
+                    return false;
+            }
+            return true;
+        }
+    }
+    // 8. base 为接口 → 接口扩展 / 类实现接口（duck-type）
+    if (biu_is_interface(base))
+        return biu_type_interface_check(ctx, type, (biu_object *)base);
+    // 9. base 为 class → 基类链遍历（类是其任意基类的扩展）
+    if (biu_is_class(base))
+        return biu_class_chain_reach(ctx, type, base, 0);
+    // 10. base 为枚举 → 仅当 type 是其符号量（body[1] == base）
+    if (biu_is_enum(base))
+    {
+        if (!biu_is_symbol(type))
+            return false;
+        return biu_slot_ptr(((biu_object *)type)->body[BIU_SYMBOL_ENUM_FIELD]) == base;
+    }
+    // 11. base 为函数描述对象 → §3 规则（双方须均为函数描述对象）
+    if (biu_is_func_desc(base))
+    {
+        if (!biu_is_func_desc(type))
+            return false;
+        return biu_func_desc_is_type(ctx, tobj, (biu_object *)base);
+    }
+    // 12. type_var / 未知 → 保守：仅恒等（步骤 1）
+    return false;
+}
+
+// ---- biu_obj_is_type（§16.1 判定顺序） ----
+
+// 实例 duck-type 检查（§16.1 步骤 5）：经实例所属 class 的成员索引表定位成员名
+static bool biu_obj_interface_check(call_ctx *ctx, biu_ptr obj, biu_object *iface)
+{
+    if (obj == NULL || ((biu_object *)obj)->head.type != GC_TYPE_OBJECT)
+        return false;
+    biu_object *o = (biu_object *)obj;
+    // 接口描述表
+    biu_ptr descPtr = biu_slot_ptr(iface->body[BIU_INTERFACE_DESC_FIELD]);
+    biu_tuple *desc = (descPtr != NULL && ((biu_object *)descPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)descPtr : NULL;
+    if (desc == NULL)
+        return true; // 空接口 → 恒真
+    if (desc->size % 2 != 0)
+        return false;
+    // 无类型对象：NULL 是所有类型的扩展（与 biu_type_is_type(NULL, X) 一致）
+    if (o->type == NULL)
+        return true;
+    biu_object *cls = biu_class_of(o->type);
+    if (cls == NULL)
+        return false;
+    biu_ptr mi = biu_slot_ptr(cls->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
+    biu_tuple *memberIndex = (mi != NULL && ((biu_object *)mi)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)mi : NULL;
+    if (memberIndex == NULL || memberIndex->size % 2 != 0)
+        return false;
+    for (size_t k = 0; k < desc->size; k += 2)
+    {
+        // 约束槽 NULL = builtin.None（严格）：仅当实例成员值同为 NULL（obj == NULL 已覆盖）
+        // 时满足（biu_obj_is_type(NULL, NULL) 恒等）
+        biu_ptr constraint = biu_slot_ptr(desc->value[k + 1]);
+        biu_ptr name = desc->value[k];
+        if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES)
+            return false;
+        size_t slot = (size_t)-1;
+        for (size_t j = 0; j + 1 < memberIndex->size; j += 2)
+        {
+            if (biu_bytes_equal(memberIndex->value[j], name))
+            {
+                slot = j / 2;
+                break;
+            }
+        }
+        if (slot == (size_t)-1)
+            return false; // 成员缺失
+        if (slot >= o->size)
+            return false; // 索引越界 → 成员缺失
+        biu_ptr value = biu_slot_ptr(o->body[slot]);
+        if (!biu_obj_is_type(ctx, value, constraint))
+            return false;
+    }
+    return true;
+}
+
+bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type)
+{
+    // 1. NULL（builtin.None）是所有类型的扩展（§14）
+    if (obj == NULL)
+        return true;
+    // 2. type == NULL → 仅 obj == NULL
+    if (type == NULL)
+        return false;
+    // 3. type == Any → 真
+    if (ctx != NULL && ctx->builtins.any != NULL && type == ctx->builtins.any)
+        return true;
+    // 4. type 为 type_exp → union：任一成员（或）；intersection：全部（与）
+    if (biu_is_type_exp(type))
+    {
+        biu_object *exp = (biu_object *)type;
+        biu_ptr kind = biu_slot_ptr(exp->body[BIU_TYPE_EXP_KIND_FIELD]);
+        uint32_t n = exp->size > BIU_TYPE_EXP_MEMBERS_BASE ? exp->size - BIU_TYPE_EXP_MEMBERS_BASE : 0;
+        if (ctx != NULL && ctx->builtins.unionSym != NULL && kind == ctx->builtins.unionSym)
+        {
+            for (uint32_t m = 0; m < n; m++)
+            {
+                if (biu_obj_is_type(ctx, obj, biu_slot_ptr(exp->body[BIU_TYPE_EXP_MEMBERS_BASE + m])))
+                    return true;
+            }
+            return false;
+        }
+        if (ctx != NULL && ctx->builtins.interSym != NULL && kind == ctx->builtins.interSym)
+        {
+            for (uint32_t m = 0; m < n; m++)
+            {
+                if (!biu_obj_is_type(ctx, obj, biu_slot_ptr(exp->body[BIU_TYPE_EXP_MEMBERS_BASE + m])))
+                    return false;
+            }
+            return true;
+        }
+        return false; // 未知 kind / 锚点未注册 → 保守
+    }
+    if (((biu_object *)obj)->head.type != GC_TYPE_OBJECT)
+        return false; // 非对象（native/bytes/tuple/...）
+    biu_object *o = (biu_object *)obj;
+    // 5. type 为接口 → duck-type 实例检查
+    if (biu_is_interface(type))
+        return biu_obj_interface_check(ctx, obj, (biu_object *)type);
+    // 6. type 为枚举 → obj 是其符号量（委托 biu_type_is_type）
+    if (biu_is_enum(type))
+        return biu_type_is_type(ctx, obj, type);
+    // 7. obj 本身是类型对象 → 类型对象间的实现关系
+    if (o->extendType != 0)
+        return biu_type_is_type(ctx, obj, type);
+    // 8. 普通实例 → 其类型（class）与 type 的扩展关系
+    return biu_type_is_type(ctx, o->type, type);
+}
+
+// ---- biu_type_spec（§7.3） ----
+
+biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL;
+    if (ctx->builtins.typeSpec == NULL)
+    {
+        biu_type_sys_error(ctx); // 锚点未注册 → 无法构造可识别的 type_spec
+        return NULL;
+    }
+    if (args == NULL || ((biu_object *)args)->head.type != GC_TYPE_TUPLE)
+    {
+        biu_type_sys_error(ctx); // args 须为 biu_tuple
+        return NULL;
+    }
+    biu_tuple *argTuple = (biu_tuple *)args;
+    if (callee == NULL || ((biu_object *)callee)->head.type != GC_TYPE_OBJECT)
+    {
+        biu_type_sys_error(ctx); // callee 不是可特化类型
+        return NULL;
+    }
+    biu_object *calleeObj = (biu_object *)callee;
+    biu_ptr raw = NULL;
+    biu_tuple *existingLayers = NULL;
+    if (biu_is_type_spec(callee))
+    {
+        // 缺最后一层：现有层 + 追加本层
+        raw = biu_spec_raw(calleeObj);
+        existingLayers = biu_spec_layers(calleeObj);
+        if (raw == NULL || existingLayers == NULL)
+        {
+            biu_type_sys_error(ctx);
+            return NULL;
+        }
+    }
+    else if (biu_is_class(callee) || biu_is_func_desc(callee))
+    {
+        raw = callee; // 普通类 / 函数描述对象 → 首层
+    }
+    else
+    {
+        biu_type_sys_error(ctx); // callee 不是可特化类型（非 class / func desc / spec'd）
+        return NULL;
+    }
+    // 原始类型的特化参数描述（class 与函数描述对象均为 body[2]）
+    biu_object *rawObj = (biu_object *)raw;
+    biu_ptr specDescPtr = biu_slot_ptr(rawObj->body[BIU_FUNC_SPEC_DESC_FIELD]);
+    biu_tuple *specDesc = (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)specDescPtr : NULL;
+    if (specDesc == NULL)
+    {
+        if (argTuple->size != 0)
+        {
+            biu_type_sys_error(ctx); // 无特化参数 → 实参必须为空
+            return NULL;
+        }
+    }
+    else
+    {
+        if (specDesc->size % BIU_PARAM_STRIDE != 0 || argTuple->size != specDesc->size / BIU_PARAM_STRIDE)
+        {
+            biu_type_sys_error(ctx); // 实参数量与特化参数数不符
+            return NULL;
+        }
+        for (size_t i = 0; i < argTuple->size; i++)
+        {
+            biu_ptr arg = argTuple->value[i];
+            if (!biu_is_type_object(arg))
+            {
+                biu_type_sys_error(ctx); // 实参不是类型
+                return NULL;
+            }
+            // 实参须为约束的扩展（约束槽 NULL = builtin.None（严格）→ 仅 NULL 类型满足；
+            // 无约束显式用 Any）
+            biu_ptr constraint = biu_slot_ptr(specDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+            if (!biu_type_is_type(ctx, arg, constraint))
+            {
+                biu_type_sys_error(ctx); // 实参不满足约束
+                return NULL;
+            }
+        }
+    }
+    // 构造本层实参 tuple
+    biu_tuple *newLayer = createGCTuple(ctx->state, false, argTuple->size);
+    for (size_t i = 0; i < argTuple->size; i++)
+        newLayer->value[i] = argTuple->value[i];
+    // 层列表：现有层 + 本层
+    size_t nOld = existingLayers != NULL ? existingLayers->size : 0;
+    biu_tuple *layers = createGCTuple(ctx->state, false, nOld + 1);
+    for (size_t i = 0; i < nOld; i++)
+        layers->value[i] = existingLayers->value[i];
+    layers->value[nOld] = (biu_ptr)newLayer;
+    // 构造 type_spec
+    biu_object *spec = createGCObject(ctx->state, false, ctx->builtins.typeSpec, NULL, 2);
+    spec->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
+    object_set_field(spec, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)layers, FIELD_TAG_COMMON);
+    object_set_field(spec, BIU_TYPE_SPEC_RAW_FIELD, raw, FIELD_TAG_COMMON);
+    return (biu_ptr)spec;
+}
+
+// ---- biu_fill_type_var（§8.2） ----
+
+biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr envPtr, biu_ptr targetPtr)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL;
+    if (!biu_is_type_spec(envPtr) || !biu_is_type_spec(targetPtr))
+    {
+        biu_type_sys_error(ctx); // env / target 均须为类型特化对象
+        return NULL;
+    }
+    biu_object *env = (biu_object *)envPtr;
+    biu_object *target = (biu_object *)targetPtr;
+    biu_tuple *envLayers = biu_spec_layers(env);
+    biu_tuple *targetLayers = biu_spec_layers(target);
+    if (envLayers == NULL || targetLayers == NULL || envLayers->size != targetLayers->size)
+    {
+        biu_type_sys_error(ctx); // 层数必须一致
+        return NULL;
+    }
+    // 最内层 scope 参数名表 = target 原始类型的 spec_desc（§8.2 规则 4）
+    biu_ptr targetRawPtr = biu_spec_raw(target);
+    if (targetRawPtr == NULL || ((biu_object *)targetRawPtr)->head.type != GC_TYPE_OBJECT)
+    {
+        biu_type_sys_error(ctx);
+        return NULL;
+    }
+    biu_object *targetRaw = (biu_object *)targetRawPtr;
+    biu_ptr specDescPtr = biu_slot_ptr(targetRaw->body[BIU_FUNC_SPEC_DESC_FIELD]);
+    biu_tuple *nameTable = (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)specDescPtr : NULL;
+
+    size_t nLayers = envLayers->size;
+    biu_tuple *newLayers = createGCTuple(ctx->state, false, nLayers);
+    for (size_t li = 0; li < nLayers; li++)
+    {
+        size_t src = nLayers - 1 - li; // 内层 → 外层
+        bool isInnermost = (src == nLayers - 1);
+        biu_ptr envLayerPtr = envLayers->value[src];
+        biu_ptr targetLayerPtr = targetLayers->value[src];
+        if (envLayerPtr == NULL || ((biu_object *)envLayerPtr)->head.type != GC_TYPE_TUPLE ||
+            targetLayerPtr == NULL || ((biu_object *)targetLayerPtr)->head.type != GC_TYPE_TUPLE)
+        {
+            biu_type_sys_error(ctx);
+            return NULL;
+        }
+        biu_tuple *envLayer = (biu_tuple *)envLayerPtr;
+        biu_tuple *targetLayer = (biu_tuple *)targetLayerPtr;
+        if (envLayer->size != targetLayer->size)
+        {
+            biu_type_sys_error(ctx); // 同层实参数不一致
+            return NULL;
+        }
+        biu_tuple *newLayer = createGCTuple(ctx->state, false, targetLayer->size);
+        for (size_t ji = 0; ji < targetLayer->size; ji++)
+        {
+            biu_ptr targetArg = targetLayer->value[ji];
+            if (biu_is_type_var(targetArg))
+            {
+                // 占位符 → 取 env 同层同位置实参替换
+                biu_ptr envArg = envLayer->value[ji];
+                if (biu_is_type_var(envArg))
+                {
+                    biu_type_sys_error(ctx); // env 对应实参仍为占位符 → 无法完全消去
+                    return NULL;
+                }
+                if (isInnermost)
+                {
+                    // 名字校验：占位符名 == 该层 scope 参数名表（按位置）
+                    biu_ptr pname = biu_slot_ptr(((biu_object *)targetArg)->body[BIU_TYPE_VAR_NAME_FIELD]);
+                    if (nameTable == NULL ||
+                        ji * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF >= nameTable->size ||
+                        !biu_bytes_equal(pname, nameTable->value[ji * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF]))
+                    {
+                        biu_type_sys_error(ctx); // 占位符名字与 scope 参数名表不符
+                        return NULL;
+                    }
+                }
+                newLayer->value[ji] = envArg;
+            }
+            else
+            {
+                // 非占位符：复合实参递归消去，否则原样
+                newLayer->value[ji] = biu_fill_composite(ctx, env, targetArg, nameTable);
+                if (newLayer->value[ji] == NULL && ctx->error != NULL)
+                    return NULL;
+            }
+        }
+        newLayers->value[src] = (biu_ptr)newLayer;
+    }
+    // 结果 = 新建 type_spec（原始类型引用共享）
+    biu_object *result = createGCObject(ctx->state, false, ctx->builtins.typeSpec, NULL, 2);
+    result->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
+    object_set_field(result, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)newLayers, FIELD_TAG_COMMON);
+    object_set_field(result, BIU_TYPE_SPEC_RAW_FIELD, targetRawPtr, FIELD_TAG_COMMON);
+    return (biu_ptr)result;
+}
+
+// ---- biu_new（§5.4-§5.6） ----
+
+// 取函数对象的实际 BIU_FN（经其函数描述对象 body[BIU_FUNC_PTR_FIELD]；
+// 描述对象可为类型特化的函数描述对象 → 取原始描述对象）
+static BIU_FN biu_func_obj_native(biu_ptr fnObj)
+{
+    if (fnObj == NULL || ((biu_object *)fnObj)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    biu_ptr descPtr = ((biu_object *)fnObj)->type;
+    if (descPtr == NULL || ((biu_object *)descPtr)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    biu_object *desc = (biu_object *)descPtr;
+    if (biu_is_type_spec(descPtr))
+        desc = (biu_object *)biu_spec_raw(desc);
+    if (desc == NULL || !biu_is_func_desc((biu_ptr)desc))
+        return NULL;
+    // 预填充函数恒非泛型：spec_desc 非空 → 拒绝（健全性检查，与可调用性无关；
+    // 泛型函数描述对象须先经 biu_type_spec 特化方可调用，见 call.md §4.1）
+    if (biu_slot_ptr(desc->body[BIU_FUNC_SPEC_DESC_FIELD]) != NULL)
+        return NULL;
+    biu_ptr nativePtr = biu_slot_ptr(desc->body[BIU_FUNC_PTR_FIELD]);
+    if (nativePtr == NULL || ((biu_object *)nativePtr)->head.type != GC_TYPE_NATIVE)
+        return NULL;
+    BIU_FN fn = (BIU_FN)((biu_native *)nativePtr)->value;
+    return fn;
+}
+
+// 执行一个成员预填充函数（§5.5）：args = (实例, 填充后索引表)，直调 BIU_FN；
+// 无预填充函数（body[5] 为 NULL）→ 跳过返回 true
+static bool biu_run_prefill(call_ctx *ctx, biu_ptr clsObj, biu_object *inst, biu_tuple *fillIndex)
+{
+    if (clsObj == NULL || ((biu_object *)clsObj)->head.type != GC_TYPE_OBJECT)
+    {
+        biu_type_sys_error(ctx);
+        return false;
+    }
+    biu_object *cls = (biu_object *)clsObj;
+    biu_ptr astPtr = biu_slot_ptr(cls->body[BIU_CLASS_AST_FIELD]);
+    if (astPtr == NULL)
+        return true; // 无预填充函数
+    BIU_FN prefill = biu_func_obj_native(astPtr);
+    if (prefill == NULL)
+    {
+        biu_type_sys_error(ctx); // 预填充函数不可用
+        return false;
+    }
+    biu_tuple *pArgs = createGCTuple(ctx->state, false, 2);
+    pArgs->value[0] = (biu_ptr)inst;
+    pArgs->value[1] = (biu_ptr)fillIndex;
+    ctx->callerFrame->value[BIU_FRAME_ARGS] = (biu_ptr)pArgs; // 挂载（GC 保护）
+    prefill(ctx, astPtr, (biu_ptr)pArgs);
+    ctx->callerFrame->value[BIU_FRAME_ARGS] = NULL;
+    return true;
+}
+
+// 成员索引表消占位（§8.2 规则经 biu_new 复用）：名字槽原样复制；
+// 约束槽为占位符 → 按名在原始 class 的 spec_desc 中定位 → env 最内层实参
+static biu_tuple *biu_fill_member_index(call_ctx *ctx, biu_object *env, biu_object *cls, biu_tuple *memberIndex)
+{
+    biu_ptr specDescPtr = biu_slot_ptr(cls->body[BIU_CLASS_SPEC_DESC_FIELD]);
+    biu_tuple *nameTable = (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)specDescPtr : NULL;
+    biu_tuple *result = createGCTuple(ctx->state, false, memberIndex->size);
+    for (size_t j = 0; j + 1 < memberIndex->size; j += BIU_MEMBER_INDEX_STRIDE)
+    {
+        result->value[j] = memberIndex->value[j]; // 名字原样
+        biu_ptr constraint = biu_slot_ptr(memberIndex->value[j + 1]);
+        if (constraint != NULL && biu_is_type_var(constraint))
+        {
+            biu_ptr filled = biu_fill_named_var(ctx, env, constraint, nameTable);
+            if (filled == NULL)
+                return NULL; // ctx->error 已置
+            result->value[j + 1] = filled;
+        }
+        else if (constraint != NULL)
+        {
+            biu_ptr filled = biu_fill_composite(ctx, env, constraint, nameTable);
+            if (filled == NULL && ctx->error != NULL)
+                return NULL;
+            result->value[j + 1] = filled;
+        }
+        else
+        {
+            result->value[j + 1] = memberIndex->value[j + 1]; // NULL / 全 F 原样
+        }
+    }
+    return result;
+}
+
+biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+{
+    // ---- 1. 校验 ----
+    if (ctx == NULL || ctx->state == NULL || ctx->callerFrame == NULL)
+        return NULL;
+    if (callee == NULL || ((biu_object *)callee)->head.type != GC_TYPE_OBJECT)
+    {
+        biu_type_sys_error(ctx); // callee 不是类
+        return NULL;
+    }
+    if (args != NULL && ((biu_object *)args)->head.type != GC_TYPE_TUPLE)
+    {
+        biu_type_sys_error(ctx);
+        return NULL;
+    }
+    if (kwargs != NULL && (((biu_object *)kwargs)->head.type != GC_TYPE_TUPLE || ((biu_tuple *)kwargs)->size % 2 != 0))
+    {
+        biu_type_sys_error(ctx); // 命名参数须成对
+        return NULL;
+    }
+    biu_object *calleeObj = (biu_object *)callee;
+    biu_object *cls = NULL; // 原始 class
+    bool isSpec = false;
+    if (biu_is_class(callee))
+    {
+        cls = calleeObj;
+    }
+    else if (biu_is_type_spec(callee))
+    {
+        isSpec = true;
+        biu_ptr raw = biu_spec_raw(calleeObj);
+        if (raw == NULL || !biu_is_class(raw))
+        {
+            biu_type_sys_error(ctx); // 类型特化对象的原始类型不是 class
+            return NULL;
+        }
+        cls = (biu_object *)raw;
+    }
+    else
+    {
+        biu_type_sys_error(ctx); // callee 不是类
+        return NULL;
+    }
+    // ---- 2. 成员索引表（原始 class body[3]）→ 实例 body 容量 ----
+    biu_ptr miPtr = biu_slot_ptr(cls->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
+    if (miPtr == NULL || ((biu_object *)miPtr)->head.type != GC_TYPE_TUPLE || ((biu_tuple *)miPtr)->size % BIU_MEMBER_INDEX_STRIDE != 0)
+    {
+        biu_type_sys_error(ctx); // 缺成员索引表
+        return NULL;
+    }
+    biu_tuple *memberIndex = (biu_tuple *)miPtr;
+    uint32_t N = (uint32_t)(memberIndex->size / BIU_MEMBER_INDEX_STRIDE);
+    // ---- 3. 建空实例（pin 固定，结束时 unpin；type=callee） ----
+    biu_object *inst = createGCObject(ctx->state, true, callee, NULL, N);
+    // ---- 4. 实例化用成员索引表（spec'd 时消占位） ----
+    biu_tuple *fillIndex = memberIndex;
+    if (isSpec)
+    {
+        biu_tuple *filledIndex = biu_fill_member_index(ctx, calleeObj, cls, memberIndex);
+        if (filledIndex == NULL)
+        {
+            unpinGCItem(inst);
+            return NULL; // ctx->error 已置
+        }
+        fillIndex = filledIndex;
+    }
+    // ---- 5. 基类预填充（基类为类型特化类时先解算消占位；填充函数用派生类索引表） ----
+    biu_ptr nameTablePtr = biu_slot_ptr(cls->body[BIU_CLASS_SPEC_DESC_FIELD]);
+    biu_tuple *nameTable = (nameTablePtr != NULL && ((biu_object *)nameTablePtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)nameTablePtr : NULL;
+    biu_ptr mixinsPtr = biu_slot_ptr(cls->body[BIU_CLASS_MIXINS_FIELD]);
+    if (mixinsPtr != NULL)
+    {
+        if (((biu_object *)mixinsPtr)->head.type != GC_TYPE_TUPLE)
+        {
+            if (fillIndex != memberIndex)
+                unpinGCItem(fillIndex);
+            unpinGCItem(inst);
+            biu_type_sys_error(ctx); // 基类列表非 tuple
+            return NULL;
+        }
+        biu_tuple *mixins = (biu_tuple *)mixinsPtr;
+        for (size_t i = 0; i < mixins->size; i++)
+        {
+            biu_ptr baseEntry = mixins->value[i];
+            biu_ptr resolved = baseEntry;
+            if (isSpec && baseEntry != NULL)
+            {
+                resolved = biu_fill_composite(ctx, calleeObj, baseEntry, nameTable);
+                if (resolved == NULL && ctx->error != NULL)
+                {
+                    if (fillIndex != memberIndex)
+                        unpinGCItem(fillIndex);
+                    unpinGCItem(inst);
+                    return NULL;
+                }
+            }
+            if (!biu_run_prefill(ctx, resolved, inst, fillIndex))
+            {
+                if (fillIndex != memberIndex)
+                    unpinGCItem(fillIndex);
+                unpinGCItem(inst);
+                return NULL;
+            }
+        }
+    }
+    // ---- 6. 当前类预填充 ----
+    if (!biu_run_prefill(ctx, (biu_ptr)cls, inst, fillIndex))
+    {
+        if (fillIndex != memberIndex)
+            unpinGCItem(fillIndex);
+        unpinGCItem(inst);
+        return NULL;
+    }
+    // ---- 7. __init__：按名在成员索引表定位并调用 ----
+    size_t initSlot = (size_t)-1;
+    for (size_t j = 0; j + 1 < memberIndex->size; j += BIU_MEMBER_INDEX_STRIDE)
+    {
+        if (biu_bytes_eq_cstr(memberIndex->value[j], "__init__"))
+        {
+            initSlot = j / BIU_MEMBER_INDEX_STRIDE;
+            break;
+        }
+    }
+    if (initSlot != (size_t)-1)
+    {
+        biu_ptr initFnPtr = biu_slot_ptr(inst->body[initSlot]);
+        if (initFnPtr != NULL)
+        {
+            if (((biu_object *)initFnPtr)->head.type != GC_TYPE_OBJECT)
+            {
+                if (fillIndex != memberIndex)
+                    unpinGCItem(fillIndex);
+                unpinGCItem(inst);
+                biu_type_sys_error(ctx); // __init__ 不是函数对象
+                return NULL;
+            }
+            biu_object *initFn = (biu_object *)initFnPtr;
+            object_set_field(initFn, BIU_FRAME_CLOSURE, (biu_ptr)inst, FIELD_TAG_COMMON); // 先挂实例
+            biu_ptr initArgs = (biu_ptr)args;
+            if (initArgs == NULL)
+                initArgs = (biu_ptr)ctx->state->emptyTuple;
+            biu_call(ctx, (biu_ptr)initFn, initArgs, kwargs);
+            if (ctx->error != NULL)
+            {
+                if (fillIndex != memberIndex)
+                    unpinGCItem(fillIndex);
+                unpinGCItem(inst);
+                return NULL; // __init__ 调用出错
+            }
+        }
+    }
+    // ---- 8. 结束：unpin 并返回实例 ----
+    if (fillIndex != memberIndex)
+        unpinGCItem(fillIndex);
+    unpinGCItem(inst);
+    return (biu_ptr)inst;
+}
+
+// ---- biu_vtable_create（§9.3） ----
+
+biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *toType)
+{
+    if (state == NULL || fromType == NULL || toType == NULL)
+        return NULL;
+    biu_object *fromCls = biu_class_of((biu_ptr)fromType);
+    biu_object *toCls = biu_class_of((biu_ptr)toType);
+    if (fromCls == NULL || toCls == NULL)
+        return NULL;
+    biu_ptr fromPtr = biu_slot_ptr(fromCls->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
+    biu_ptr toPtr = biu_slot_ptr(toCls->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
+    biu_tuple *fromIndex = (fromPtr != NULL && ((biu_object *)fromPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)fromPtr : NULL;
+    biu_tuple *toIndex = (toPtr != NULL && ((biu_object *)toPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)toPtr : NULL;
+    if (fromIndex == NULL || toIndex == NULL ||
+        fromIndex->size % 2 != 0 || toIndex->size % 2 != 0)
+        return NULL;
+    size_t nTo = toIndex->size / 2;
+    // 数据 = 头部（fromType/toType）+ field_index[nTo] + 尾部引用计数槽
+    size_t dataSize = 2 * sizeof(uintptr_t) + nTo * sizeof(uint32_t) + sizeof(uint32_t);
+    biu_bytes *vt = createGCBytes(state, false, dataSize);
+    uint8_t *p = vt->value;
+    uintptr_t fromV = (uintptr_t)fromType;
+    uintptr_t toV = (uintptr_t)toType;
+    memcpy(p, &fromV, sizeof(uintptr_t));
+    p += sizeof(uintptr_t);
+    memcpy(p, &toV, sizeof(uintptr_t));
+    p += sizeof(uintptr_t);
+    for (size_t t = 0; t < nTo; t++)
+    {
+        biu_ptr name = toIndex->value[t * 2];
+        if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES)
+            return NULL; // toType 成员名缺失 → 无效（已分配字节交 GC 回收）
+        size_t f = (size_t)-1;
+        for (size_t k = 0; k + 1 < fromIndex->size; k += 2)
+        {
+            if (biu_bytes_equal(fromIndex->value[k], name))
+            {
+                f = k / 2;
+                break;
+            }
+        }
+        if (f == (size_t)-1)
+            return NULL; // fromType 缺该成员
+        uint32_t idx = (uint32_t)f;
+        memcpy(p, &idx, sizeof(uint32_t));
+        p += sizeof(uint32_t);
+    }
+    uint32_t refcount = 0;
+    memcpy(p, &refcount, sizeof(uint32_t));
+    return vt;
+}

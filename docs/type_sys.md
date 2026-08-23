@@ -1,0 +1,456 @@
+# Mobius 类型系统参考（type_sys）
+
+> 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的类型系统约定层）。以源码为准，本文档为规则说明书。
+> 实现位置：`src/biu_rt/type_sys.h` / `type_sys.c`，动态库目标 `biu_rt`。类型检查辅助（`biu_obj_is_type` / `biu_type_is_type`）实现于 `type_sys.c`；`biu_call` 的参数类型检查调用 `biu_obj_is_type`（见 [call.md](runtime/call.md) §4.2）。
+> 运行时整体定位见 [runtime.md](runtime/runtime.md)；GC 底层对象结构（六类型、三色标记、pin/unpin）见 [gc.md](runtime/gc.md)；虚拟栈帧 / closure / var_desc / 函数对象的布局见 [layout.md](runtime/layout.md)；函数调用协议见 [call.md](runtime/call.md)。
+
+---
+
+## 1. 定位与总览
+
+**类型系统**是 `biu_rt` 中规定「类型」如何表示与判定的约定层：它定义各**类型对象**（class / 函数描述对象 / 类型特化对象 / 类型占位符 / 枚举 / 符号量 / 接口 / 类型表达式 / 特殊类型）的布局、扩展（is-a）关系语义、类型特化（type_spec）与占位符消去（fill_type_var）流程、类型替代（vTable）机制，以及若干构造/判定辅助函数。
+
+本文档的「**类型**」指满足下述布局约定的对象：
+
+- 类型由 `biu_object`（或其扩展形态）描述，**`extendType` 不为 0**（特殊类型 NULL / Any 的处理见 §14）；
+- 类型的 `type` 字段指向其「类型的类型」（metatype），如 class 对象的 `type` 指向 `builtin.Class`。
+
+**对象归属（重要）**：
+
+- **函数描述对象**、**参数描述对象**是类型系统的一部分（§2、§4），自 [layout.md](runtime/layout.md) §5 迁入本文档；[layout.md](runtime/layout.md) 仅保留函数对象布局（§5.1）与交叉引用。
+- **函数对象**（可调用对象：`type` 指向函数描述对象）**不是类型系统的组成部分**——它只是类型为「函数描述对象」的普通 `biu_object` 实例，布局见 [layout.md](runtime/layout.md) §5.1。
+
+**模型变更（无「类型特化函数对象」）**：
+
+- 不存在「类型特化函数对象」这一独立对象形态。**类型特化时，函数对象的 `type` 变为一个类型特化的函数描述对象**——即一个 `type` 指向 `builtin.TypeSpec`、`body[0]` 携带特化实参、`body[1]` 指向原始函数描述对象的类型对象（§7）。
+- 因此函数对象的 `type` 有两种合法取值：普通函数描述对象（`type` → `builtin.Func`）或类型特化的函数描述对象（`type` → `builtin.TypeSpec`，raw 为函数描述对象）。类型特化相关能力见 §7。
+
+**builtin 类型对象**（`builtin.Class` / `builtin.Func` / `builtin.TypeSpec` / `builtin.TypeVar` / `builtin.Enum` / `builtin.Symbol` / `builtin.Interface` / `builtin.TypeExp` / `builtin.Any` 等）经 **`call_ctx.builtins`**（`biu_type_sys_builtins` 结构体**内嵌于 `call_ctx`**，零值 = 未注册 → 保守降级，见 §16）识别；**类型种类的识别全面改用 extendType 分派**（8 个互异常量，见 §16.1），不依赖注册表；builtin-module 接入后经 module 对象访问（见 [roadmap.md](roadmap.md)）。
+
+## 2. 函数描述对象
+
+函数描述对象是**类型**，描述一个函数（或其特化形态）的签名与实现：
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_FUNC_EXTEND_TYPE`（非 0） |
+| `type` | 指向 `builtin.Func`（§6） |
+| `body[0]`（`BIU_FUNC_NAME_FIELD`） | `biu_bytes`，存储**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_FUNC_CLOSURE_FIELD`） | **函数定义时的 closure**（闭包捕获环境，见 [layout.md](runtime/layout.md) §3；无捕获可为 NULL） |
+| `body[2]`（`BIU_FUNC_SPEC_DESC_FIELD`） | **类型特化参数描述**：`biu_tuple`，格式与**参数描述对象**一致（§4）；当函数没有任何特化参数时为 NULL |
+| `body[3]`（`BIU_FUNC_PTR_FIELD`） | `biu_native`，储存**实际的函数指针**（`BIU_FN`） |
+| `body[4]`（`BIU_FUNC_RET_FIELD`） | **返回值类型**（NULL = `builtin.None` 严格约束：仅 NULL 通过；无约束显式用 Any） |
+| `body[5]`（`BIU_FUNC_ARG_DESC_FIELD`） | **参数描述对象**（§4；NULL = 零参数） |
+
+> **笔误修正说明**：用户原始规格中「body[4]」出现两次。按 `builtin.Func` 的成员名表 `'__name','__closure','__spec_desc','__ptr','__ret','__arg_desc'`（§6）修正为：`body[3]`=函数指针、`body[4]`=返回值类型、`body[5]`=参数描述对象。各槽位对应成员名：`body[0]`=`__name`、`body[1]`=`__closure`、`body[2]`=`__spec_desc`、`body[3]`=`__ptr`、`body[4]`=`__ret`、`body[5]`=`__arg_desc`。
+
+- 槽位常量定义于 `type_sys.h`（`BIU_FUNC_*`）；`body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记。
+- 供调用协议装配使用：`biu_call` 按 `BIU_FUNC_ARG_DESC_FIELD` / `BIU_FUNC_PTR_FIELD` 读取参数描述与函数指针（[call.md](runtime/call.md) §4）。
+
+## 3. 函数描述对象扩展判定
+
+对任意两个函数描述对象 `f1`、`f2`，若满足**如下全部条件**，则认为 **`f1` 是 `f2` 的扩展**（`biu_type_is_type(f1, f2)` 为真）：
+
+1. **无默认值**：`f1`、`f2` 的每个参数都没有默认值（参数描述 `value[n*3+2]` 均为 NULL）。
+2. **无命名可变参数**：`f1`、`f2` 都没有定义命名可变参数。
+3. **可变参数**：如果 `f2` 定义了可变参数，则 `f1` 也定义了可变参数，并且 `f2` 可变参数的类型是 `f1` 可变参数类型的扩展。
+4. **参数形态**，满足如下一条即可：
+   - 两个函数参数数量一致，命名按顺序一致；
+   - `f1` 定义了可变参数 / 命名可变参数，且 `f1` 的参数个数 ≤ `f2` 的参数个数，且 `f1` 中每个参数的名字都在 `f2` 中从 0 开始按序对应。
+5. **参数约束（逆变）**：`f1` 和 `f2` 中名字对应的参数，`f2` 参数的类型约束是 `f1` 参数的类型约束的扩展（`biu_type_is_type(f2.c, f1.c)`）。
+6. **返回值（协变）**：`f1` 返回值类型是 `f2` 返回值类型的扩展（`biu_type_is_type(f1.ret, f2.ret)`）。
+
+> **约束槽位语义**（参数类型约束 / 返回值类型）：**C NULL = `builtin.None`（严格约束——仅 NULL 类型/值是它的扩展）**；**无约束不再用 NULL 表达，显式写 `builtin.Any`**（判定经 `ctx->builtins.any` 锚点；见 §14 与 [roadmap.md](roadmap.md)）。
+
+> **可变参数表示本阶段未定义**：可变参数在参数描述对象中的表示留空（见 §16）。涉及可变参数的判定分支（条件 3、条件 4 第二形态）保守按「无可变参数」处理——即条件 3 恒真（`f2` 无可变参数时无要求）、条件 4 仅取第一形态。
+
+## 4. 参数描述对象
+
+参数描述对象是**类型**（函数签名的一部分），是一个 `biu_tuple`：
+
+- `value` 的长度是 **3 的倍数**，每个参数占 3 槽（`BIU_PARAM_STRIDE`）：
+
+| 槽位 | 内容 |
+|---|---|
+| `value[n*3]`（`BIU_PARAM_NAME_OFF`） | `biu_bytes` 类型对象，描述**参数名** |
+| `value[n*3+1]`（`BIU_PARAM_TYPE_OFF`） | 指向参数的**类型约束**（NULL = `builtin.None` 严格约束：仅 NULL 值通过；无约束显式用 Any） |
+| `value[n*3+2]`（`BIU_PARAM_DEFAULT_OFF`） | `biu_native` 类型对象，指向一个 `BIU_FN` 实现，用于**产生参数默认值**（可为 NULL = 无默认值） |
+
+- 函数描述对象 `body[5]`（参数描述对象）与 class `body[2]`（类型特化参数描述）均采用本格式。
+- 供 `biu_call` 参数装配使用（[call.md](runtime/call.md) §4）。
+
+## 5. Class
+
+### 5.1 定位
+
+- **class 对象是类型**；class 是最为基础的类型，用于描述一个**带有具体实现的类型**——通常情况下，任何一个 `biu_object` 都会是一个实际 class 的实例。
+- 一个具体的 class 通过一个 `biu_object` 对象描述；`type` 字段指向 `builtin.Class`（即 class 类型对象的类型）。注意到 **`builtin.Class` 本身也是一个 class 对象**（自指：`builtin.Class` 的 `type` 指向它自身）。
+
+### 5.2 布局
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_CLASS_EXTEND_TYPE`（非 0） |
+| `type` | 指向 `builtin.Class` |
+| `body[0]`（`BIU_CLASS_NAME_FIELD`） | `biu_bytes`，**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_CLASS_CLOSURE_FIELD`） | 指向**定义时上下文的 closure** |
+| `body[2]`（`BIU_CLASS_SPEC_DESC_FIELD`） | **类型特化参数描述**：`biu_tuple`，格式与参数描述对象一致（§4）；当这个类没有任何特化参数时为 NULL |
+| `body[3]`（`BIU_CLASS_MEMBER_INDEX_FIELD`） | **成员索引表**（§5.3），对应成员名 `__member_index` |
+| `body[4]`（`BIU_CLASS_MIXINS_FIELD`） | **基类列表**：`biu_tuple`，每个元素按定义顺序指向特定 class——每个元素是类或类型特化的类，对应成员名 `__mixins` |
+| `body[5]`（`BIU_CLASS_AST_FIELD`） | **特殊函数对象：成员预填充函数**（§5.5），对应成员名 `__ast` |
+| `body[6]`（`BIU_CLASS_CLASS_MEMBER_INDEX_FIELD`） | **类成员索引表**：格式同成员索引表（§5.3），用于定义当前类成员的索引信息，对应成员名 `__class_member_index` |
+| `body[7+]`（`BIU_CLASS_MEMBERS_BASE` 起） | **代码实际定义的类成员**；注意类中定义的各种内部类型都应该作为类成员 |
+
+- `builtin.Class` 的成员索引表需要描述一般 class body 0-6 的名称，具体如下：`'__name', '__closure', '__spec_desc', '__member_index', '__mixins', '__ast', '__class_member_index'`。
+
+### 5.3 成员索引表格式
+
+成员索引表是一个 `biu_tuple`，存储类实例**实际全部成员按顺序的索引信息**：
+
+- 个数是 **2 的倍数**（`BIU_MEMBER_INDEX_STRIDE`）；
+- `value[n*2]`（`BIU_MEMBER_INDEX_NAME_OFF`）是 `biu_bytes` 格式，描述成员名称；
+- `value[n*2+1]`（`BIU_MEMBER_INDEX_TYPE_OFF`）指向一个类型，是成员的**类型约束**。对于一些 `extendType` 不为 0 的对象对应的类型，部分成员的约束可能是**全 F 值（无意义值）**；如果成员是一个函数，存储的应该是一个**函数描述对象**。
+- 成员索引表的**第 0 项必须是 `__init__` 函数**。
+
+### 5.4 类实例化流程（如何从类创建一个实例）
+
+1. 创建一个空 `biu_object`，**按照成员索引表长度预留 body 长度**，指定 `type` 为当前类。
+2. 遍历**基类列表**，依次执行成员预填充函数；如果基类是类型特化的类，需要额外解算类型特化过程、消除占位符号。
+3. 执行**当前类**的成员预填充函数。
+4. 调用这个新对象的 `__init__`。
+
+### 5.5 成员预填充函数
+
+- 符合 `BIU_FN` 格式（三参，见 [call.md](runtime/call.md) §2）。
+- `args` 实际参数：`[0]` 需要填充的实例、`[1]` **实际在实例化的类的成员索引表**（即使是在调用基类的填充函数，也应该使用派生类的索引表）。
+- 行为：根据索引表找到成员的正确位置，执行类内初始化语句（**从实际代码中编译得到**）。
+- 无返回值。
+
+### 5.6 `biu_new`
+
+运行时提供一个工具函数 `biu_new`：
+
+```c
+biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+```
+
+- 签名与 `biu_call` 一致（[call.md](runtime/call.md) §4）；其中 `args` / `kwargs` 是实际调用 `__init__` 的参数，`callee` 是需要实例化的类（可以是类，也可以是类型特化的类）。
+- 流程即 §5.4；实现于 `type_sys.c`（成员索引表消占位规则见 §8）。
+
+### 5.7 扩展关系
+
+从定义上来说，**类是其任意一个基类的扩展**（`biu_type_is_type(子类, 任一基类)` 为真；基类链遍历见 §16）。
+
+## 6. `builtin.Func`
+
+- `builtin.Func` 是一个 **class 对象**，是所有**函数描述对象**的类型的类型——所有函数描述对象的 `type` 指向 `builtin.Func`（§2）。
+- 成员名：`'__name', '__closure', '__spec_desc', '__ptr', '__ret', '__arg_desc'`（与函数描述对象 body 0-5 对应，见 §2 笔误修正说明）。
+
+## 7. 类型特化（type_spec）
+
+### 7.1 定位
+
+- **类型特化对象是类型**。
+- 类型特化的行为类似于其他语言的泛型、模板等功能；不同的是，**mobius 语言的类型特化不会在编译期展开**，而是在语言内通过一个类型特化对象**同时携带特化参数和原始类型**，实现类似于 curry 化惰性求值的能力，让类的行为表现得像一个高阶函数。
+- 函数、类都可以增加类型特化功能，体现为**类型特化的函数描述对象**、**类型特化的类**。注意：不存在「类型特化函数对象」——函数被特化时，是**函数对象的 `type` 变为一个类型特化的函数描述对象**（§1 模型变更）。
+
+### 7.2 布局
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_TYPE_SPEC_EXTEND_TYPE`（非 0） |
+| `type` | 指向 `builtin.TypeSpec` |
+| `body[0]`（`BIU_TYPE_SPEC_ARGS_FIELD`） | 一个 `biu_tuple`，其每个元素也是 `biu_tuple`，描述**每一层带有类型特化作用域的特化实参** |
+| `body[1]`（`BIU_TYPE_SPEC_RAW_FIELD`） | **原始类型**（class 或函数描述对象） |
+
+分层语义：
+
+- 仅**嵌套的类**需要多层；在函数内定义时，由于函数上下文已被特化，函数内直接定义的可特化类在特化时仍然只有一层。
+- 每层特化实参，按照对应的参数表顺序存储实际类型；嵌套类如果中间有类不需要特化，也需要一层。例如 `A{} -> B -> C{}`，在特化 C 时实际是 2 层，分别存储 A、C 的特化参数。
+
+### 7.3 `biu_type_spec`
+
+增加辅助函数 `biu_type_spec`（标准 `BIU_FN` 格式）：
+
+```c
+biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args);
+```
+
+- `callee` 是：类、函数描述对象、类型特化的类（缺少最后一层）、类型特化的函数描述对象（缺少最后一层）；
+- 输出结果是：类型特化的类（具有全部层）、类型特化的函数描述对象（具有全部层）；
+- `args` 为 `biu_tuple`，按序提供本层的特化实参。
+
+实参约束：
+
+- 首先要求实参**必须是一个类型**（`biu_is_type_object`：NULL 或 `biu_object` 且 `extendType` 不为 0）；
+- 类型约束要求实参是约束类型的扩展（经 `biu_type_is_type` 检查；约束来自原始类型的特化参数描述 `spec_desc`，无 `spec_desc` 时要求实参为空）。
+
+### 7.4 扩展关系
+
+类型特化的类是**其原始类的扩展**（`biu_type_is_type(类型特化的类, 原始类)` 为真）；对基类链上的类型特化条目，按原始类型参与判定（§16 判定顺序）。
+
+## 8. 类型占位符（type_var）与占位符消去
+
+### 8.1 定位与布局
+
+- **类型占位符是类型**。
+- 用于在未完整定义类型的场景使用，比如：class 的基类表、class 成员索引表中的类型。
+- 是一个 `biu_object`：
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_TYPE_VAR_EXTEND_TYPE`（非 0） |
+| `type` | 指向 `builtin.TypeVar` |
+| `body[0]`（`BIU_TYPE_VAR_NAME_FIELD`） | 一个 `biu_bytes`，存储对应的**参数名** |
+
+> **笔误修正说明**：用户原始规格中「bultin[0]」应为 `body[0]`。
+
+### 8.2 `biu_fill_type_var` 占位符消去
+
+定义一个辅助函数 `biu_fill_type_var` 执行**占位符消去流程**：
+
+```c
+biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr env, biu_ptr target);
+```
+
+- 输入两个类型特化对象：`env`（环境类型特化对象，**已完成特化**）、`target`（需要被消去占位符的类型特化对象）；
+- 返回结果是**消去结果**（消去结果应该是新创建的）；如果不能完全消去应该报错（返回 NULL 并置 `ctx->error`）。
+
+消去规则（本阶段的精确化定义）：
+
+1. `env` 与 `target` **层数必须一致**，否则报错。
+2. **从内层向外层查找参数名**：先消最内层，再逐层向外。
+3. **同层按位置对应为主**：`target` 第 i 层第 j 个实参为占位符 → 取 `env` 第 i 层第 j 个实参替换；`env` 对应实参仍为占位符 → 报错「无法完全消去」。
+4. **名字校验仅最内层可得**：占位符的名字与该层 scope 的参数名表比对——最内层 scope 的参数名表 = target 原始类型的 `spec_desc`（§4 格式）；**外层 scope 的参数名表不随类型特化对象携带，本阶段仅按位置对应**（文档注明为后续工作）。
+5. 复合实参（类型特化对象 / 类型表达式 / 接口）**递归消去**。
+6. 结果为**新建**类型特化对象（原始类型引用共享）；有占位符无法消去 → 报错。
+
+> **签名说明（与计划的偏差）**：计划草案中为两参 `biu_fill_type_var(env, target)`；消去结果需要新分配（`createGCObject`），必须持有 `GCState`——故实际签名为 `biu_fill_type_var(call_ctx *ctx, biu_ptr env, biu_ptr target)`，`ctx` 提供 `state` 与错误标志。`biu_new` 对成员索引表的逐项消占位复用同一规则（type_sys.c 内部辅助函数）。
+
+## 9. 类型替代
+
+### 9.1 定位
+
+**一个类型的扩展类型的实例可以当作原类型的实例使用**（is-a 替换）。使用时应该构造一个 **`biu_iface`** 对象用于承载（结构见 [gc.md](runtime/gc.md) §2.2）：
+
+- `data` 字段用于存储**实际的实例对象**；
+- `vTable` 用于存储**字段映射表**，行为类似于虚表，用于描述成员的实际位置。
+
+### 9.2 vTable 数据格式
+
+`vTable` 是一个 `biu_bytes`，`biu_bytes` 里的数据实际结构如下：
+
+```c
+struct {
+    uintptr_t fromType, toType; // 指示是在哪两个类型间转换
+    uint32_t field_index[];     // 成员实际索引
+}
+```
+
+- 头部 `fromType` / `toType` 存储两个类型的指针值（**身份标识，不是 GC 引用**——GC 不遍历 vTable 字节内容）；
+- `field_index[]` 按 `toType` 成员索引表的成员顺序，存储每个成员在 `fromType` 实例中的实际索引。
+
+### 9.3 成员索引示例
+
+- 类型 B 是类型 A 的扩展；B 类型实例成员顺序是 `a\c\b`，A 类型实例成员顺序是 `a\b`。
+- 那么将 B 类型实例当作 A 类型实例使用时：`fromType` 是 B，`toType` 是 A，数组内应该是 `[0, 2]`。
+
+### 9.4 全局缓存与引用计数
+
+- **全局上下文中应该缓存 vTable**：在两个类型间的 vTable 应该只生成一次、不重复转换。
+- 全局缓存 vTable 使用 hash 表存储；**hash 表的具体实现暂时留空**（§16）。
+- 全局缓存 vTable 应该使用**引用计数**；不再被使用的 vTable 需要移除。因此，**在 release biu_iface 时，需要调整引用计数值**（vTable 数据尾部预留引用计数字段；缓存落地后由 `releaseGCItem` 的 IFACE 分支接线，本阶段恒 0，见 §16）。
+- 应该定义辅助函数用于在指定的两个类型间计算生成 vTable：
+
+```c
+biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *toType);
+```
+
+按 `toType` 成员索引表逐名在 `fromType` 成员索引表中定位，生成 `field_index[]`；成员缺失 → 返回 NULL。
+
+## 10. 枚举（enum）
+
+- **枚举对象是类型**。
+- 枚举对象是 `biu_object`：
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_ENUM_EXTEND_TYPE`（非 0） |
+| `type` | 指向 `builtin.Enum` |
+| `body[0]`（`BIU_ENUM_NAME_FIELD`） | `biu_bytes`，**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_ENUM_SYMBOLS_FIELD`） | `biu_tuple`，按顺序存储具体枚举值，每个元素是一个**符号量对象**（§11） |
+
+- **枚举对象之间互相不是扩展**（除恒等外 `biu_type_is_type(枚举a, 枚举b)` 恒假）。
+- `builtin.Enum` 是一个 class 对象，成员名：`'__name', '__symbols'`。
+
+## 11. 符号量对象（symbol）
+
+- **符号量对象是类型**。
+- 符号量对象是 `biu_object`：
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_SYMBOL_EXTEND_TYPE`（非 0） |
+| `type` | 指向 `builtin.Symbol` |
+| `body[0]`（`BIU_SYMBOL_NAME_FIELD`） | `biu_bytes`，**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_SYMBOL_ENUM_FIELD`） | 指向**包含符号量的枚举对象**（可为 NULL = 独立符号量，见下） |
+
+判定规则：
+
+- `biu_type_is_type(符号量对象, 包含符号量的枚举对象)` 结果为真。
+- 一个符号量只会属于一个枚举对象。
+- `biu_obj_is_type(符号量对象, builtin.Symbol)` 结果为真。
+- `builtin.Symbol` 是一个 class 对象，成员名：`'__name', '__enum'`。
+
+**独立符号量**：符号量对象允许独立定义、不从属于任何枚举对象，此时 `body[1]` 是 NULL。
+
+**同一性**：符号量创建时需要指定名字；但是即便名字相同，两个符号量也不认为是同一个符号（身份 = 指针同一性）；行为逻辑可以参考 JavaScript 的 `Symbol` 类型。
+
+## 12. 接口（interface）
+
+- **接口对象是类型**。
+- 接口对象是 `biu_object`：
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_INTERFACE_EXTEND_TYPE`（非 0） |
+| `type` | 指向 `builtin.Interface` |
+| `body[0]`（`BIU_INTERFACE_NAME_FIELD`） | `biu_bytes`，**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_INTERFACE_DESC_FIELD`） | **接口描述表**（见下） |
+
+**接口描述表**：
+
+- 类型是 `biu_tuple`，数量是 **2 的整数倍**；
+- `value[n*2]` 是 `biu_bytes` 类型，存储**成员名**；
+- `value[n*2+1]` 是一个 **`biu_field`** 格式的指针（见 [gc.md](runtime/gc.md) §2.4）：**tag 部分描述这个成员的可读写性，指针部分指向成员的类型约束**。支持这部分功能需要修改 `biu_tuple` 的 GC 遍历逻辑（见 [gc.md](runtime/gc.md) §3.4——tuple 槽位按「哨兵[原始值] → 掩码 → NULL[掩码后] → gc_gray」四步顺序处理，低 2 位 tag 被掩码掉）。
+
+- `builtin.Interface` 是一个 class 对象，成员名：`'__name', '__desc'`。
+
+**判定语义（duck-type）**：
+
+- 接口的实际判断遵从 **duck-type** 原则：如果一个实例包含接口要求的**全部成员**，且实例的成员均满足类型约束，就认为这个实例**满足这个接口的约束**。
+- 可以通过 `biu_iface` 将一个对象替代为接口类型（需要这个对象满足接口的约束；§9 类型替代机制）。
+- 可以通过 `biu_type_is_type` 来判断一个类型是否实现了一个接口，或者一个接口是否是另一个接口的扩展（§16 判定顺序）。
+
+## 13. 类型表达式（type_exp）
+
+- **允许定义类型表达式；类型表达式是类型**。
+- 类型表达式是 `biu_object`：
+
+| 字段 | 内容 |
+|---|---|
+| `extendType` | `BIU_TYPE_EXP_EXTEND_TYPE`（非 0） |
+| `type` | 指向 `builtin.TypeExp` |
+| `body[0]`（`BIU_TYPE_EXP_KIND_FIELD`） | 指向一个**枚举值**，可能是 union / intersection，表示联合类型 / 交叉类型，以下简记为 `|` 和 `&` |
+| `body[1+]`（`BIU_TYPE_EXP_MEMBERS_BASE` 起） | 类型表达式的**组成**；类型表达式支持多个类型取联合 / 交叉 |
+
+**约束与扩展**：
+
+- 对于 `A|B`（union）：要求类型满足 **A 的约束或 B 的约束**；只要是 **A 的扩展或者是 B 的扩展，就是 `A|B` 的扩展**。
+- 对于 `A&B`（intersection）：要求类型**同时**满足 A 的约束和 B 的约束；**同时是 A 的扩展和是 B 的扩展时，才是 `A&B` 的扩展**。
+
+两侧（类型侧 / 基类侧）的精确化规则见 §16 判定顺序（类型侧 union 按与、intersection 按或——充分条件，文档注明）。
+
+## 14. 特殊类型
+
+- **NULL 的类型是 NULL**（`None` 或 `builtin.None`）。
+- **Any** 表示**任意类型都满足的约束**（`Any` 或 `builtin.Any`）。
+- **所有类型都是 Any 的扩展；只有 Any 是 Any 的扩展**。
+- **NULL 是所有类型的扩展**。
+- bool 类型在 mobius 代码中表达为**枚举**，表述是 `Bool` 或 `builtin.Bool`；`false` / `true` 是 bool 枚举的符号，记作 `False` / `True` 或 `builtin.Bool.False` / `builtin.Bool.True`。
+
+> **`builtin.None` 的实际实现为 C NULL**：判定函数参数中的 NULL 即语言层 `builtin.None`（底类型）——NULL 是所有类型的扩展（§16.1 步骤 1/2）；本阶段无独立实体对象（见 [roadmap.md](roadmap.md)）。
+> **无约束用 Any 表达**：类型判定函数中不再用 NULL 描述无约束；无约束显式写 `builtin.Any`（经 `ctx->builtins.any` 锚点识别）。
+
+## 15. 完整类型名规则
+
+完整类型名（`biu_bytes`）由包名、模块名、作用域名、类型名构成，连接规则如下：
+
+| 场景 | 示例 |
+|---|---|
+| `foo` 包，`bar` module，`fn` 函数名 | `foo.bar.fn` |
+| `foo` 包，`bar` module，`fOuter` 函数内部定义的 `fInner` 函数 | `foo.bar.fOuter$fInner` |
+| `foo` 包，`bar` module，`Outer` 类的内部类 `Inner` | `foo.bar.Outer.Inner` |
+| `foo` 包，`bar` module，在函数 `fn` 中定义的类 `X` | `foo.bar.fn$X` |
+| 临时匿名类型 | `<anonymous>` |
+
+- 简单理解：作为包、module、class、enum、interface 的成员时，用 `.` 连接；作为**函数内定义对象**时，用 `$` 连接。
+- 临时匿名类型直接记作 `<anonymous>`。
+
+## 16. 实现状态与交叉引用
+
+### 16.1 已实现（`src/biu_rt/type_sys.h` / `type_sys.c`）
+
+| 能力 | 位置 | 说明 |
+|---|---|---|
+| 布局常量 | `type_sys.h` | 函数描述对象 / 参数描述对象 / 成员索引表 / class / type_spec / type_var / enum / symbol / interface / type_exp 的槽位与 extendType 常量 |
+| `biu_is_type_object` | `type_sys.h`（内联声明） | 实参是否类型：NULL 或 `biu_object` 且 `extendType != 0` |
+| `biu_type_sys_builtins` | `call.h`（内嵌于 `call_ctx`） | builtin 类型对象锚点（any / typeSpec / typeExpType / interfaceType / unionSym / interSym），**结构体内嵌于 `call_ctx.builtins`**；零值 = 未注册 → 保守降级；其余元类型锚点由 extendType 分派取代 |
+| extendType 分派识别 | `type_sys.h` | 8 个 `BIU_*_EXTEND_TYPE` 常量**互异**（FUNC=1 / CLASS=2 / TYPE_SPEC=3 / TYPE_VAR=4 / ENUM=5 / SYMBOL=6 / INTERFACE=7 / TYPE_EXP=8）；类型种类识别经 extendType 分派（`biu_is_class` 等 8 个辅助函数），与注册表无关 |
+| `biu_type_is_type(ctx, type, base)` | `type_sys.c` | type 是否为 base 的扩展（判定顺序见下）；`ctx` 提供 `ctx->builtins` 锚点（NULL = builtin.None；无约束用 Any） |
+| `biu_obj_is_type(ctx, obj, type)` | `type_sys.c` | obj 是否为 type 的实现（判定顺序见下）；`ctx` 提供 `ctx->builtins` 锚点 |
+| `biu_resolve_param_constraint(ctx, env, rawDesc, constraint)` | `type_sys.c` | 特化调用参数约束的**逐参数惰性消解**：type_var → 按名取 env 最内层实参（`biu_fill_named_var`）；复合 → 递归消去（`biu_fill_composite`）；其余 / 无占位 → 原样（见 [call.md](runtime/call.md) §4.2 与 [roadmap.md](roadmap.md)） |
+| `biu_type_spec(ctx, callee, args)` | `type_sys.c` | 类型特化（§7.3） |
+| `biu_fill_type_var(ctx, env, target)` | `type_sys.c` | 占位符消去（§8.2；三参签名说明见 §8.2） |
+| `biu_new(ctx, callee, args, kwargs)` | `type_sys.c` | 类实例化（§5.4-§5.6） |
+| `biu_vtable_create(state, fromType, toType)` | `type_sys.c` | vTable 生成（§9.2-§9.3） |
+
+**`biu_type_is_type` 判定顺序**（type 是 base 的扩展）：
+
+1. 恒等（`type == base`）→ 真；
+2. `type == NULL` → 真（NULL = `builtin.None`，是所有类型的扩展，§14）；
+3. `base == NULL` → 假（仅 NULL 是 NULL 的扩展——由步骤 2 覆盖恒等情形）；
+4. `base == Any`（经 `ctx->builtins.any`）→ 真（所有类型都是 Any 的扩展）；
+5. `type == Any` → 假（只有 Any 是 Any 的扩展）；
+5b. **元类型规则**：`type` 非 `biu_object`（`head.type != GC_TYPE_OBJECT`）→ 假（保守）；`type` 为 `biu_object` 且 `extendType != 0`、且其 `type` 字段 == `base` → 真——**类型对象是其元类型（metatype）的实例**：类对象 `type` 指向 `builtin.Class`，故 `biu_type_is_type(类对象, builtin.Class)` 为真；符号量对象 `type` 指向 `builtin.Symbol` 同理（§11）；函数描述对象 / type_spec / type_var / 枚举 / 接口 / type_exp 各自的 metatype 判定同理（经 `tobj->type` 与 `base` 直接比对，先于 6-12 各分派步骤）；
+6. 类型侧为 type_spec（extendType 分派识别）→ 仅当 `base` 不是类型特化对象时按原始类型 `type_spec->body[1]` 递归判定（**基类侧为类型特化对象时除恒等外为假**——基类链上的特化条目按原始类型参与，见下）；
+7. `base` 为 type_exp（extendType 分派识别）→ union：成员逐个 `biu_type_is_type(type, member)` 任一为真（或）；intersection：全部为真（与）；
+8. `base` 为接口（extendType 分派识别）→ 接口扩展 / 类实现接口（§12 duck-type：成员名齐全 + 逐成员约束 `biu_type_is_type(成员约束_C, 成员约束_I)`——约束槽 NULL = `builtin.None` 严格：仅类侧约束同为 NULL（恒等）时满足）；
+9. `base` 为 class（extendType 分派识别）→ 基类链遍历：`type` 沿其基类列表（含原始类型，特化条目按原始类型递归）是否可达 `base`（类是其任意基类的扩展，§5.7）；枚举互不扩展由本条排除（枚举无基类）；
+10. `base` 为枚举（extendType 分派识别）→ 仅当 `type` 是符号量且 `type->body[1] == base`（§11）；
+11. `base` 为函数描述对象（extendType 分派识别）→ 按 §3 规则（参数逆变 / 返回协变；双方须均为函数描述对象，否则假）；
+12. type_var / 未知类型 → 保守：仅恒等（步骤 1）。
+
+**`biu_obj_is_type` 判定顺序**（obj 是 type 的实现）：
+
+1. `obj == NULL` → 真（NULL = `builtin.None`，是所有类型的扩展，§14）；
+2. `type == NULL` → 仅 `obj == NULL`（严格）；
+3. `type == Any`（经 `ctx->builtins.any`）→ 真；
+4. `type` 为 type_exp（extendType 分派识别）→ union：任一成员 `biu_obj_is_type(obj, member)` 为真；intersection：全部为真；
+5. `type` 为接口（extendType 分派识别）→ duck-type 实例检查：经 class 成员索引表定位成员名 → 逐成员 `biu_obj_is_type(成员值, 约束)`（约束为 NULL = `builtin.None` 严格：仅成员值为 NULL 时满足；类侧成员约束为全 F → NULL → 底语义）→ 全部满足为真；
+6. `type` 为枚举（extendType 分派识别）→ `obj` 是其符号量（委托 `biu_type_is_type`）；
+7. `obj` 本身是类型对象（`extendType != 0`）→ 委托 `biu_type_is_type(obj, type)`（类型对象间的实现关系）；
+8. `obj` 为普通实例（`biu_object`）→ `biu_type_is_type(obj->type, type)`；
+9. 其余 → 假。
+
+### 16.2 依赖与接线
+
+- **`biu_call` 参数类型检查**：经 `biu_obj_is_type` 完成（[call.md](runtime/call.md) §4.2）；类型槽经 `biu_slot_ptr` 读取，**不再「NULL 跳过」**——槽位 NULL = `builtin.None`（严格：仅 NULL 值通过），无约束显式用 Any；特化调用先经 `biu_resolve_param_constraint` 惰性消解约束。
+- **GC 对类型对象的标记**：类型对象均为 `biu_object`（`extendType != 0`），GC 统一遍历 `type` + `body[0..size)`，与 extendType 无关（[gc.md](runtime/gc.md) §3.4）；接口描述表在 tuple 槽位存放 `biu_field`，tuple 标记按「哨兵[原始值] → 掩码 → NULL[掩码后] → gc_gray」四步顺序处理（[gc.md](runtime/gc.md) §3.4）。
+- **`biu_iface`**：结构见 [gc.md](runtime/gc.md) §2.2；vTable 数据格式见 §9.2。
+- **`call_ctx.builtins` 内嵌锚点**：builtin 锚点结构体内嵌于 `call_ctx`（[call.md](runtime/call.md) §3），零值 = 未注册 → 保守降级；builtin-module 接入后统一迁移（§16.3 与 [roadmap.md](roadmap.md)）。
+
+### 16.3 留空项（后续工作）
+
+> 以下留空项已统一收录于 [roadmap.md](roadmap.md)（总表）；此处保留原文便于就近查阅，随实现进度同步更新。
+
+| 留空项 | 说明 |
+|---|---|
+| vTable 全局缓存 hash 表 | 实现留空（用户原文「hash表的具体实现暂时留空」）；两个类型间 vTable 暂每次重新生成 |
+| vTable 引用计数接线 | vTable 数据尾部预留引用计数字段（本阶段恒 0）；`releaseGCItem` 的 IFACE 分支暂不变，缓存落地后接线 |
+| 可变参数表示 | 可变参数在参数描述对象中的表示未定义；§3 涉可变参数分支保守处理；[call.md](runtime/call.md) §6 可变参数功能仍留空 |
+| 外层参数名表 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（§8.2 规则 4） |
+| 注册表迁移 | builtin 锚点内嵌于 `call_ctx.builtins`（过渡机制）；builtin-module 接入后改为经 module 对象访问 |
+| 泛型函数描述对象未特化直接调用 | 报错「泛型函数描述对象未特化」（[call.md](runtime/call.md) §4.1 步骤 2）；**类型特化的函数描述对象已支持**（extendType 分派） |
+| 特化调用参数约束惰性消解 | `biu_resolve_param_constraint` 逐参数惰性消解（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存 |
+| 接口描述表可读写性 tag 语义 | tag 字段定义见 [gc.md](runtime/gc.md) §2.4；读写性语义（读/写/读写）由语言层后续定义 |
+| 成员预填充函数内容 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
+| `builtin.None` / `builtin.Any` 对象 | 语言层 NULL 类型 / Any 约束对象的实体构造待 builtin-module 接入（本阶段 None = C NULL 占位、Any 经 `ctx->builtins.any` 锚点） |
+
+### 16.4 交叉引用
+
+- **函数对象布局**：[layout.md](runtime/layout.md) §5.1（函数对象不属于类型系统，保留在布局层）。
+- **函数调用协议**：[call.md](runtime/call.md)——`biu_call` 按 `BIU_FUNC_ARG_DESC_FIELD` / `BIU_FUNC_PTR_FIELD` 读取参数描述与函数指针；类型检查经 `biu_obj_is_type`。
+- **GC 底层结构与可达性**：[gc.md](runtime/gc.md) §3.4（tuple 槽位 biu_field 掩码四步顺序）、§2.2（六类型结构，`biu_iface`）。
+- **运行时总览**：[runtime.md](runtime/runtime.md)（§2 当前功能清单、§3 规划范围）。
+- **测试基准**：`test/type_sys_test.cpp`（Catch2，oracle 本文档）覆盖布局常量、`biu_type_spec`、`biu_fill_type_var`、`biu_vtable_create`、`biu_new`、`biu_type_is_type` / `biu_obj_is_type` 各分支与注册表未设置时的保守行为；`test/gc_test.cpp` 新增 tuple 槽位 biu_field 标记顺序回归（哨兵 / tagged-NULL / tagged 指针）。

@@ -1,5 +1,6 @@
-// 函数调用协议（call）：BIU_FN 标准接口的调用方侧实现（biu_call）与类型检查占位。
+// 函数调用协议（call）：BIU_FN 标准接口的调用方侧实现（biu_call）。
 // 协议约定见 docs/runtime/call.md；BIU_FN 类型定义见 runtime.h（三参，同时作为 finalizer 类型）。
+// 类型检查（biu_obj_is_type / biu_type_is_type）已迁至 type_sys.c（docs/type_sys.md §16.1）。
 
 #include "call.h"
 #include <string.h>
@@ -25,29 +26,14 @@ static void biu_call_error(call_ctx *ctx)
         return NULL;                                      \
     } while (0)
 
-// 参数描述对象（biu_tuple）：value 长度 3 的倍数
-//   value[n*3]   参数名（biu_bytes）
-//   value[n*3+1] 参数类型描述（本阶段留空为 NULL）
-//   value[n*3+2] biu_native → BIU_FN，产生参数默认值（可为 NULL）
+// 参数描述对象（biu_tuple）：value 长度 BIU_PARAM_STRIDE 的倍数
+//   value[n*BIU_PARAM_STRIDE+BIU_PARAM_NAME_OFF]    参数名（biu_bytes）
+//   value[n*BIU_PARAM_STRIDE+BIU_PARAM_TYPE_OFF]    类型约束（NULL = builtin.None 严格，
+//                                                   仅 NULL 实参通过；无约束用 Any）
+//   value[n*BIU_PARAM_STRIDE+BIU_PARAM_DEFAULT_OFF] biu_native → BIU_FN，产生参数默认值（可为 NULL）
 static size_t biu_param_count(biu_tuple *paramDesc)
 {
-    return paramDesc->size / 3;
-}
-
-bool biu_obj_is_type(biu_ptr obj, biu_ptr type)
-{
-    (void)obj;
-    (void)type;
-    // 占位：等类型系统相关文档补全后另行实现
-    return false;
-}
-
-bool biu_type_is_type(biu_ptr type, biu_ptr base)
-{
-    (void)type;
-    (void)base;
-    // 占位：等类型系统相关文档补全后另行实现
-    return false;
+    return paramDesc->size / BIU_PARAM_STRIDE;
 }
 
 biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
@@ -98,27 +84,70 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
         biu_call_error(ctx); // callee 不是函数对象（type 未指向函数描述对象）
         return NULL;
     }
-    // 类型特化函数对象（同样是 biu_object，通过 type 字段区分）暂不支持；
-    // builtinFunc 未设置（NULL）时跳过该校验。
-    if (ctx->builtinFunc != NULL && desc->type != ctx->builtinFunc)
+    // 类型种类经 extendType 识别（与 builtin 锚点无关，见 docs/type_sys.md §16.1）：
+    //   BIU_FUNC_EXTEND_TYPE      普通函数描述对象；spec_desc 非空 = 泛型未特化 → 报错
+    //   BIU_TYPE_SPEC_EXTEND_TYPE 类型特化的函数描述对象 → 取原始函数描述对象（rawDesc）
+    //                             + 携带特化实参（env，约束惰性消解用）
+    //   其余 → callee 不是标准函数对象
+    biu_object *rawDesc = NULL; // 参数描述 / 函数指针的读取源（普通描述对象 = 自身）
+    biu_object *env = NULL;     // 类型特化的函数描述对象；非特化调用为 NULL
+    if (desc->extendType == BIU_FUNC_EXTEND_TYPE)
     {
-        biu_call_error(ctx);
+        if (desc->size > BIU_FUNC_SPEC_DESC_FIELD &&
+            biu_slot_ptr(desc->body[BIU_FUNC_SPEC_DESC_FIELD]) != NULL)
+        {
+            biu_call_error(ctx); // 泛型函数描述对象未特化，须先经 biu_type_spec
+            return NULL;
+        }
+        rawDesc = desc;
+    }
+    else if (desc->extendType == BIU_TYPE_SPEC_EXTEND_TYPE)
+    {
+        if (desc->size <= BIU_TYPE_SPEC_RAW_FIELD)
+        {
+            biu_call_error(ctx); // 类型特化的函数描述对象缺原始描述槽
+            return NULL;
+        }
+        biu_ptr rawPtr = biu_slot_ptr(desc->body[BIU_TYPE_SPEC_RAW_FIELD]);
+        if (rawPtr == NULL || ((biu_object *)rawPtr)->head.type != GC_TYPE_OBJECT ||
+            ((biu_object *)rawPtr)->extendType != BIU_FUNC_EXTEND_TYPE)
+        {
+            biu_call_error(ctx); // 类型特化的函数描述对象的原始类型不是函数描述对象
+            return NULL;
+        }
+        biu_object *raw = (biu_object *)rawPtr;
+        // 原始函数描述对象须为泛型（spec_desc 非空）：特化调用的参数约束经 env 消解
+        if (raw->size > BIU_FUNC_SPEC_DESC_FIELD &&
+            biu_slot_ptr(raw->body[BIU_FUNC_SPEC_DESC_FIELD]) != NULL)
+        {
+            rawDesc = raw;
+            env = desc;
+        }
+        else
+        {
+            biu_call_error(ctx); // 原始函数描述对象无特化参数 → 非法特化
+            return NULL;
+        }
+    }
+    else
+    {
+        biu_call_error(ctx); // callee 不是标准函数对象
         return NULL;
     }
 
-    // ---- 3. 取参数描述与函数指针 ----
-    biu_tuple *paramDesc = (biu_tuple *)biu_field_get_ptr(desc->body[2]);
+    // ---- 3. 取参数描述与函数指针（读取源 = rawDesc，见步骤 2 分派） ----
+    biu_tuple *paramDesc = (biu_tuple *)object_get_field(rawDesc, BIU_FUNC_ARG_DESC_FIELD);
     size_t N = 0;
     if (paramDesc != NULL)
     {
-        if (paramDesc->head.type != GC_TYPE_TUPLE || (paramDesc->size % 3) != 0)
+        if (paramDesc->head.type != GC_TYPE_TUPLE || (paramDesc->size % BIU_PARAM_STRIDE) != 0)
         {
             biu_call_error(ctx);
             return NULL;
         }
         N = biu_param_count(paramDesc);
     }
-    biu_ptr nativePtr = (biu_ptr)biu_field_get_ptr(desc->body[0]);
+    biu_ptr nativePtr = (biu_ptr)object_get_field(rawDesc, BIU_FUNC_PTR_FIELD);
     if (nativePtr == NULL || nativePtr->type != GC_TYPE_NATIVE)
     {
         biu_call_error(ctx); // 函数指针缺失
@@ -161,8 +190,15 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
         final->value[i] = posArgs->value[i]; // 写入即已填（值 ≠ 哨兵）
         if (paramDesc != NULL)
         {
-            biu_ptr typeDesc = paramDesc->value[i * 3 + 1];
-            if (typeDesc != NULL && !biu_obj_is_type(final->value[i], typeDesc))
+            // 约束槽经 biu_slot_ptr 读取（防全 F）；NULL = builtin.None（严格，仅 NULL
+            // 实参通过）；无约束显式写 Any。特化调用（env 非空）先经
+            // biu_resolve_param_constraint 逐参数惰性消解约束中的占位符。
+            biu_ptr typeDesc = biu_slot_ptr(paramDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+            if (env != NULL)
+                typeDesc = biu_resolve_param_constraint(ctx, env, rawDesc, typeDesc);
+            if (typeDesc == NULL && ctx->error != NULL)
+                BIU_CALL_ASSEMBLY_FAIL(ctx); // 约束消解失败
+            if (!biu_obj_is_type(ctx, final->value[i], typeDesc))
                 BIU_CALL_ASSEMBLY_FAIL(ctx); // 类型不匹配
         }
     }
@@ -178,7 +214,7 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
             size_t j = (size_t)-1;
             for (size_t idx = 0; idx < N; idx++)
             {
-                biu_ptr pnamePtr = paramDesc->value[idx * 3];
+                biu_ptr pnamePtr = paramDesc->value[idx * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF];
                 biu_bytes *pname = (biu_bytes *)pnamePtr;
                 if (pname != NULL && pname->head.type == GC_TYPE_BYTES &&
                     pname->size == nameBytes->size &&
@@ -193,9 +229,16 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
             if (final->value[j] != BIU_PTR_UNFILLED)
                 BIU_CALL_ASSEMBLY_FAIL(ctx); // 不允许覆盖已填充的项（已写入非哨兵值）
             final->value[j] = kw->value[k + 1]; // 写入即已填
-            biu_ptr typeDesc = paramDesc->value[j * 3 + 1];
-            if (typeDesc != NULL && !biu_obj_is_type(final->value[j], typeDesc))
-                BIU_CALL_ASSEMBLY_FAIL(ctx);
+            if (paramDesc != NULL)
+            {
+                biu_ptr typeDesc = biu_slot_ptr(paramDesc->value[j * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+                if (env != NULL)
+                    typeDesc = biu_resolve_param_constraint(ctx, env, rawDesc, typeDesc);
+                if (typeDesc == NULL && ctx->error != NULL)
+                    BIU_CALL_ASSEMBLY_FAIL(ctx); // 约束消解失败
+                if (!biu_obj_is_type(ctx, final->value[j], typeDesc))
+                    BIU_CALL_ASSEMBLY_FAIL(ctx); // 类型不匹配
+            }
         }
     }
 
@@ -204,7 +247,7 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
     {
         if (final->value[j] != BIU_PTR_UNFILLED)
             continue; // 已填（含显式 NULL：NULL ≠ 哨兵）
-        biu_ptr factoryPtr = paramDesc->value[j * 3 + 2];
+        biu_ptr factoryPtr = paramDesc->value[j * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF];
         if (factoryPtr == NULL || factoryPtr->type != GC_TYPE_NATIVE)
             BIU_CALL_ASSEMBLY_FAIL(ctx); // 缺少必需参数
         BIU_FN factory = (BIU_FN)((biu_native *)factoryPtr)->value;

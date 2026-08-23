@@ -1,7 +1,7 @@
 # Mobius 类型布局参考（layout）
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的布局约定层）。以源码为准，本文档为规则说明书。
-> 实现位置：`src/biu_rt/layout.h` / `layout.c`，动态库目标 `biu_rt`。本层为约定层：帧 / closure / var_desc 的创建原语在 layout.h / layout.c，函数相关对象的 body[] 槽位约定由 call.c / 测试按本节实现。
+> 实现位置：`src/biu_rt/layout.h` / `layout.c`，动态库目标 `biu_rt`。本层为约定层：帧 / closure / var_desc 的创建原语在 layout.h / layout.c；函数对象的 body[] 槽位约定由 call.c / 测试按本节实现；函数描述对象 / 参数描述对象的布局已迁入类型系统（见 [type_sys.md](../type_sys.md) §2/§4）。
 > 运行时整体定位见 [runtime.md](runtime.md)；GC 底层对象结构（六类型、三色标记、pin/unpin）见 [gc.md](gc.md)；函数调用协议（基于本布局的特殊类型对象的使用方式）见 [call.md](call.md)。
 
 ---
@@ -18,8 +18,8 @@
 | closure 对象 | `biu_tuple` | 闭包捕获环境，`value` 每个元素均为 var_desc 对象，见 §3 |
 | var_desc 对象 | `biu_tuple` | 变量描述（具体定义细节暂时保留），见 §4 |
 | 函数对象 | `biu_object` | 可调用对象：`type` 指向函数描述对象，`body[1]` 存 self（成员方法有效），见 §5.1 |
-| 函数描述对象 | `biu_object` | 函数元数据：`type` 指向 `builtin.Func`，`body[0]`=biu_native 函数指针、`body[1]`=返回值类型、`body[2]`=参数描述对象，见 §5.2 |
-| 参数描述对象 | `biu_tuple` | 参数签名：`value` 长度 3 的倍数（参数名 / 类型描述 / 默认值工厂），见 §5.3 |
+
+> 函数描述对象与参数描述对象属**类型系统**（`extendType != 0` 的类型对象），布局见 [type_sys.md](../type_sys.md) §2 / §4，不在本层定义。
 | module 对象 | `biu_object` | 模块运行时表示：`extendType = BIU_MODULE_EXTEND_TYPE`（非 0）、`type` 指向 `builtin.Module`、`body[0]`=biu_bytes 完整 module 名、`body[1]`=closure 变量环境，见 §6 |
 
 设计约束：
@@ -28,7 +28,7 @@
 - **零初始化**：帧 / closure / var_desc 均经 `createGCTuple` 创建，`value[]` 槽位创建时清零（全部为 NULL，见 [gc.md](gc.md) §2.2）。
 - **「释放」= 断链后不可达**：本层对象没有显式释放 API；帧链断链、closure/var_desc 失去引用后由 GC 按可达性回收（GC 语义下的释放，见 [gc.md](gc.md) §3）。
 - **头部常量**：槽位编号以 `layout.h` 的 `BIU_FRAME_*` 宏为准，任何代码不得直接写数字槽位。
-- **body 字段经 `object_set_field` 写入**：函数对象 / 函数描述对象等 `biu_object` 布局的 `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记（见 [gc.md](gc.md) §3.4）。
+- **body 字段经 `object_set_field` 写入**：函数对象等 `biu_object` 布局的 `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记（见 [gc.md](gc.md) §3.4）。类型系统对象（函数描述对象等）的 `body[]` 槽位同样按此写入（[type_sys.md](../type_sys.md) §2）。
 
 ## 2. 虚拟栈帧
 
@@ -71,46 +71,32 @@
 ## 4. var_desc 对象
 
 - var_desc 对象是一个 `biu_tuple` 类型对象。
-- **具体定义细节暂时保留**（变量名、类型、值、读写语义等留待类型系统/变量语义相关文档补全后另行实现）。
+- **具体定义细节暂时保留**（变量名、类型、值、读写语义等留待类型系统/变量语义相关文档补全后另行实现；见 [roadmap.md](../roadmap.md) §4）。
 - 本阶段仅提供创建原语（`biu_var_create`，槽位清零），并约定其作为虚拟栈帧 `value[3]` 起的变量存储单元与 closure 的元素类型。
 
-## 5. 函数相关对象布局
+## 5. 函数对象布局
 
 ### 5.1 函数对象
 
-函数对象是一个 `biu_object`：
+函数对象是一个 `biu_object`（**不属于类型系统**——它是可调用对象而非类型对象；其 `type` 指向的函数描述对象属类型系统）：
 
 | 字段 | 内容 |
 |---|---|
-| `type` | 指向**函数描述对象**（§5.2） |
+| `type` | 指向**函数描述对象**（[type_sys.md](../type_sys.md) §2） |
 | `body[1]` | 存储 `self`：如果函数对象是一个**成员方法**，此值有效；否则为 NULL |
 | `body[0]` | 本阶段留空 |
 
-### 5.2 函数描述对象
+- `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入（§1 设计约束），GC 自动标记。
+- 函数对象供调用协议装配使用：`biu_call` 经其 `type` 读取函数描述对象、完成参数装配（见 [call.md](call.md) §4）。
 
-函数描述对象是一个 `biu_object`：
+### 5.2 函数描述对象 / 参数描述对象（已迁入类型系统）
 
-| 字段 | 内容 |
-|---|---|
-| `type` | 指向 `builtin.Func` |
-| `body[0]` | `biu_native`，储存**实际的函数指针** |
-| `body[1]` | **返回值类型**（本阶段留空为 NULL） |
-| `body[2]` | **参数描述对象**（§5.3） |
+函数描述对象与参数描述对象的布局定义已自本层**迁入类型系统**，本层不再定义：
 
-### 5.3 参数描述对象
+- **函数描述对象**（`biu_object`，`extendType != 0`，`type` → `builtin.Func`）：body[0..5] = 完整类型名 / 定义时 closure / 类型特化参数描述 / 函数指针（biu_native）/ 返回值类型 / 参数描述对象，见 [type_sys.md](../type_sys.md) §2；槽位常量 `BIU_FUNC_*` 定义于 `src/biu_rt/type_sys.h`；
+- **参数描述对象**（`biu_tuple`，`value` 长度 3 的倍数：参数名 / 类型约束 / 默认值工厂）：见 [type_sys.md](../type_sys.md) §4；常量 `BIU_PARAM_*` 定义于 `type_sys.h`。
 
-参数描述对象是一个 `biu_tuple`：
-
-- `value` 的长度是 **3 的倍数**，每个参数占 3 槽：
-
-| 槽位 | 内容 |
-|---|---|
-| `value[n*3]` | `biu_bytes` 类型对象，描述**参数名** |
-| `value[n*3+1]` | 指向参数的**具体类型描述**（具体实现先留空，等类型系统相关文档补全后另行实现） |
-| `value[n*3+2]` | `biu_native` 类型对象，指向一个 `BIU_FN` 实现，用于**产生参数默认值**（可为 NULL = 无默认值） |
-
-- 函数对象 / 函数描述对象的 `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入（§1 设计约束），GC 自动标记。
-- 这些对象供调用协议装配使用：`biu_call` 按上述槽位约定读取函数指针、参数描述并完成参数装配（见 [call.md](call.md) §4）。
+函数对象 `type` 指向函数描述对象（§5.1）；函数描述对象的 `type` 指向 `builtin.Func`（[type_sys.md](../type_sys.md) §6）。
 
 ## 6. module 对象与编译产物
 
@@ -126,7 +112,7 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 | `body[1]`（`BIU_MODULE_VARS_FIELD`） | closure 对象（§3），存储模块的**实际变量** |
 
 - `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记（见 [gc.md](gc.md) §3.4）。
-- **构造期不完全**：init 入口构造 module 对象时 `body[1]` 尚未填充；构造 `builtin` module 时 `type` 也可能尚未填充（此时 `extendType != 0` 是区分 module 对象与普通对象的可靠标记）。
+- **构造期不完全**：init 入口构造 module 对象时 `body[1]` 尚未填充；构造 `builtin` module 时 `type` 也可能尚未填充（此时 `extendType != 0` 是区分 module 对象与普通对象的可靠标记；见 [roadmap.md](../roadmap.md) §4）。
 
 ### 6.2 编译产物入口函数
 
@@ -198,7 +184,7 @@ biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);     // 创建 
 ## 8. 交叉引用与测试基准
 
 - **函数调用协议**：[call.md](call.md)——帧的创建/挂链/复位由被调用方 BIU_FN 实现；`value[2]`（args）自装配开始由 `biu_call` 挂载；临时 callee/self 由调用方挂载于调用方帧的空闲 var 槽。
-- **函数相关对象布局的使用**：`biu_call` 的参数装配（[call.md](call.md) §4）按 §5 的槽位约定读取函数描述对象 / 参数描述对象；`test/call_test.cpp` 的布局导航用例以 §5 为 oracle。
+- **函数对象布局的使用**：`biu_call` 的参数装配（[call.md](call.md) §4）经函数对象 `type` 读取函数描述对象 / 参数描述对象（布局见 [type_sys.md](../type_sys.md) §2 / §4，函数对象见本节 §5.1）；`test/call_test.cpp` 的布局导航用例以本节与 type_sys.md §2/§4 为 oracle。
 - **module 对象与编译产物入口**：§6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏定义于 `layout.h`）。
 - **GC 可达性**：[gc.md](gc.md) §3.4（tuple 全元素标记；`GC_TYPE_OBJECT` 统一遍历 `type` + `body[0..size)`，与 extendType 无关）与 §3.5（两周期回收）是本层 GC 语义的依据。
 - **测试基准**：`test/layout_test.cpp`（Catch2，6 用例，oracle 本节）覆盖帧创建/槽位清零/非法尺寸、帧链接与断链、closure/var_desc 创建、帧链从 pin 底部帧两周期存活与断链后回收（`heap->used` 记账断言）、module 布局宏与入口符号宏（字段索引 / extendType 常量 / `biu_module$init$*`、`biu_module$macro$*` 符号编译链接）。

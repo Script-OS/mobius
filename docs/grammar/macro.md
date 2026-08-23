@@ -237,6 +237,8 @@ builtin/commonBlock<0> at demo.biu:1:1 [
 
 ### 3.2 已知问题与限制
 
+> 以下限制与未实现事项已统一收录于 [roadmap.md](../roadmap.md)（总表），随实现进度同步更新。
+
 1. **自举不是目标**：三条宏规则由 `initMacrosStmt()` C++ 硬编码注册（§2 各节的 macro 格式自描述仅是文档约定，不构成实现目标）；`macro_block` / `macro_stmt` 的名字解析、`+` 的继承/扩展语义、`None` / `qualified_name` 的类别绑定均属未来语义层工作，当前仅做语法匹配。
 2. **表达式不跨行**：宏表达式在行内消费，行尾 `EOL` 终止；不支持跨行宏表达式。
 3. **宏语句均无子块**：`StmtRule.subBlock` 机制框架已实现（见 [parser.md](parser.md) §5），但宏语法层面暂无对应形式——带子块的语句（如旧版 `macro stmt ... : <block>`）当前无法用宏语句表达，属未来扩展。

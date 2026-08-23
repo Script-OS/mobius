@@ -218,7 +218,7 @@ public:
 - 不检测嵌套 package（§3 的"不支持嵌套"为约定，解析时只扫描依赖库根的**直接**子目录）；
 - `LIBS` 下重名 package 属定义错误，取按文件名排序后的首个；
 - 同名文件/目录并存时目录格式整体非法，按严格解释执行（§2 file-wins）；
-- 解析无缓存（每次 `resolveModule` 重新读 `package.yaml` 与目录）；`ROOT` / `LIBS` 解析语义与语言前端（`RuleKey{module, rule}` 的 module 概念）尚未打通，属未来工作。
+- 解析无缓存（每次 `resolveModule` 重新读 `package.yaml` 与目录）；`ROOT` / `LIBS` 解析语义与语言前端（`RuleKey{module, rule}` 的 module 概念）尚未打通，属未来工作（见 [roadmap.md](roadmap.md)）。
 
 ---
 
