@@ -8,7 +8,7 @@
 //     见 docs/type_sys.md §16.1）；特化调用（env 非空）约束先经
 //     biu_resolve_param_constraint 惰性消解；
 //     最终参数对象自装配开始挂载于 callerFrame->value[BIU_FRAME_ARGS]，装配与调用期间全程可被 GC 标记；
-//   - 函数对象 = biu_object（type→函数描述对象；body[1]=self）；函数对象不属于类型系统
+//   - 函数对象 = biu_object（type→函数描述对象；body[0]=self）；函数对象不属于类型系统
 //     （docs/runtime/layout.md §5.1）；函数描述对象 / 参数描述对象布局见
 //     docs/type_sys.md §2 / §4（函数描述对象 body[0]=biu_bytes 完整类型名、body[1]=closure、
 //     body[2]=类型特化参数描述（NULL=无）、body[3]=biu_native 函数指针、body[4]=返回值类型、
@@ -163,13 +163,13 @@ namespace
         return desc;
     }
 
-    // 工具：构造函数对象（biu_object；type→函数描述对象；body[1]=self，可为 NULL）
+    // 工具：构造函数对象（biu_object；type→函数描述对象；body[0]=self，可为 NULL）
     biu_object *makeFunction(GCState *state, biu_object *desc, biu_ptr self, bool pin = true)
     {
-        biu_object *fn = createGCObject(state, pin, (biu_ptr)desc, nullptr, 2);
+        biu_object *fn = createGCObject(state, pin, (biu_ptr)desc, nullptr, 1);
         if (self != nullptr)
         {
-            object_set_field(fn, 1, self, FIELD_TAG_COMMON);
+            object_set_field(fn, BIU_FUNC_OBJ_SELF_FIELD, self, FIELD_TAG_COMMON);
         }
         return fn;
     }
@@ -230,10 +230,10 @@ TEST_CASE("Call.FunctionObjectLayout", "[call]")
     biu_object *self = createGCObject(f.state, true, nullptr, nullptr, 0);
     biu_object *callee = makeFunction(f.state, desc, (biu_ptr)self);
 
-    // 函数对象：biu_object，type → 函数描述对象；body[1] = self
+    // 函数对象：biu_object，type → 函数描述对象；body[0] = self
     CHECK(callee->head.type == GC_TYPE_OBJECT);
     CHECK(callee->type == (biu_ptr)desc);
-    CHECK(biu_field_get_ptr(callee->body[1]) == reinterpret_cast<uintptr_t>(self));
+    CHECK(biu_field_get_ptr(callee->body[BIU_FUNC_OBJ_SELF_FIELD]) == reinterpret_cast<uintptr_t>(self));
 
     // 函数描述对象：type → builtin.Func；6 槽布局（docs/type_sys.md §2）
     CHECK(desc->head.type == GC_TYPE_OBJECT);
@@ -712,7 +712,7 @@ TEST_CASE("Call.ArgsRootedDuringCall", "[call]")
     CHECK(argVal->value == 99);
     CHECK(callee->head.type == GC_TYPE_OBJECT);
     CHECK(callee->type == (biu_ptr)desc);
-    CHECK(biu_field_get_ptr(callee->body[1]) == reinterpret_cast<uintptr_t>(self));
+    CHECK(biu_field_get_ptr(callee->body[BIU_FUNC_OBJ_SELF_FIELD]) == reinterpret_cast<uintptr_t>(self));
     CHECK(self->head.type == GC_TYPE_OBJECT);
     // 两轮收集期间无对象被回收（全部可达）：堆用量不变
     CHECK(f.state->heap->used == allAlive);

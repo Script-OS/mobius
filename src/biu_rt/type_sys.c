@@ -1105,7 +1105,7 @@ biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
                 return NULL;
             }
             biu_object *initFn = (biu_object *)initFnPtr;
-            object_set_field(initFn, BIU_FRAME_CLOSURE, (biu_ptr)inst, FIELD_TAG_COMMON); // 先挂实例
+            object_set_field(initFn, BIU_FUNC_OBJ_SELF_FIELD, (biu_ptr)inst, FIELD_TAG_COMMON); // 先挂实例（self 槽）
             biu_ptr initArgs = (biu_ptr)args;
             if (initArgs == NULL)
                 initArgs = (biu_ptr)ctx->state->emptyTuple;

@@ -44,7 +44,6 @@
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
 | var_desc 对象定义细节 | 暂时保留 | [layout.md](runtime/layout.md) §3 | 变量名、类型、值、读写语义等留待类型系统/变量语义相关文档补全后另行实现；本阶段仅提供创建原语（`biu_var_create`，槽位清零） |
-| 函数对象 `body[0]` | 本阶段留空 | [layout.md](runtime/layout.md) §5.1 | 函数对象 `body[0]` 槽位留空（`body[1]` 存 `self`，成员方法时有效） |
 | module 对象构造期填充 | 不完全 | [layout.md](runtime/layout.md) §6.1 | init 入口构造 module 对象时 `body[1]`（vars closure）尚未填充；构造 builtin module 时 `type` 也可能尚未填充（此时 `extendType != 0` 是可靠标记） |
 
 ## 5. 运行时-GC

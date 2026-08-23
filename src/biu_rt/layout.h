@@ -18,6 +18,11 @@ extern "C"
 #define BIU_FRAME_ARGS     2
 #define BIU_FRAME_VAR_BASE 3
 
+    // 函数对象布局（docs/runtime/layout.md §5.1）：函数对象 = biu_object，
+    //   type 指向函数描述对象；body[0] = self（成员方法时有效，否则 NULL）；
+    //   对象容量 1。self 槽由调用方 / 代码生成按本节约定写入（GC 自动标记）。
+#define BIU_FUNC_OBJ_SELF_FIELD 0
+
     // 创建虚拟栈帧（固定大小，size >= BIU_FRAME_VAR_BASE；小于则返回 NULL）
     biu_tuple *biu_frame_create(GCState *state, bool pin, size_t size);
     // 挂链：caller->value[0] = callee（调用期间由被调用方执行）

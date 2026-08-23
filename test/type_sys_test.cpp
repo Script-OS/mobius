@@ -225,12 +225,12 @@ namespace
             return desc;
         }
 
-        // 函数对象（layout.md §5.1）：body[1] = self
+        // 函数对象（layout.md §5.1）：body[0] = self
         biu_object *makeFunction(GCState *s, biu_object *desc, biu_ptr self)
         {
-            biu_object *fn = createGCObject(s, true, (biu_ptr)desc, nullptr, 2);
+            biu_object *fn = createGCObject(s, true, (biu_ptr)desc, nullptr, 1);
             if (self != nullptr)
-                object_set_field(fn, BIU_FRAME_CLOSURE, self, FIELD_TAG_COMMON);
+                object_set_field(fn, BIU_FUNC_OBJ_SELF_FIELD, self, FIELD_TAG_COMMON);
             return fn;
         }
 
@@ -766,7 +766,7 @@ TEST_CASE("TypeSys.NewInstance", "[type_sys]")
     CHECK(f.record.initCalls == 1);
     CHECK(f.record.initCallee == (biu_ptr)g_initFn);
     CHECK(f.record.initArgs == (biu_ptr)args);
-    CHECK((biu_ptr)biu_field_get_ptr(g_initFn->body[BIU_FRAME_CLOSURE]) == instPtr); // 先挂实例
+    CHECK((biu_ptr)biu_field_get_ptr(g_initFn->body[BIU_FUNC_OBJ_SELF_FIELD]) == instPtr); // 先挂实例（self 槽）
 
     // 实例体：__init__ 槽位（0）已被预填充写入
     CHECK((biu_ptr)biu_field_get_ptr(inst->body[0]) == (biu_ptr)g_initFn);

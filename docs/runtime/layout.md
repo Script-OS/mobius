@@ -17,7 +17,7 @@
 | 虚拟栈帧（virtual stack frame） | `biu_tuple` | 函数运行时的临时对象存储，固定大小（编译期规划），见 §2 |
 | closure 对象 | `biu_tuple` | 闭包捕获环境，`value` 每个元素均为 var_desc 对象，见 §3 |
 | var_desc 对象 | `biu_tuple` | 变量描述（具体定义细节暂时保留），见 §4 |
-| 函数对象 | `biu_object` | 可调用对象：`type` 指向函数描述对象，`body[1]` 存 self（成员方法有效），见 §5.1 |
+| 函数对象 | `biu_object` | 可调用对象：`type` 指向函数描述对象，`body[0]` 存 self（成员方法有效），见 §5.1 |
 
 > 函数描述对象与参数描述对象属**类型系统**（`extendType != 0` 的类型对象），布局见 [type_sys.md](../type_sys.md) §2 / §4，不在本层定义。
 | module 对象 | `biu_object` | 模块运行时表示：`extendType = BIU_MODULE_EXTEND_TYPE`（非 0）、`type` 指向 `builtin.Module`、`body[0]`=biu_bytes 完整 module 名、`body[1]`=closure 变量环境，见 §6 |
@@ -83,9 +83,9 @@
 | 字段 | 内容 |
 |---|---|
 | `type` | 指向**函数描述对象**（[type_sys.md](../type_sys.md) §2） |
-| `body[1]` | 存储 `self`：如果函数对象是一个**成员方法**，此值有效；否则为 NULL |
-| `body[0]` | 本阶段留空 |
+| `body[0]`（`BIU_FUNC_OBJ_SELF_FIELD`） | 存储 `self`：如果函数对象是一个**成员方法**，此值有效；否则为 NULL |
 
+- 函数对象 body 容量为 1（仅 self 槽）；槽位常量 `BIU_FUNC_OBJ_SELF_FIELD` 定义于 `layout.h`（§7）。
 - `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入（§1 设计约束），GC 自动标记。
 - 函数对象供调用协议装配使用：`biu_call` 经其 `type` 读取函数描述对象、完成参数装配（见 [call.md](call.md) §4）。
 
@@ -170,6 +170,7 @@ biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
 #define BIU_FRAME_CLOSURE  1   // value[1]: closure 对象
 #define BIU_FRAME_ARGS     2   // value[2]: 调用 args 临时对象（不用时保持 NULL）
 #define BIU_FRAME_VAR_BASE 3   // value[3] 起: var_desc 变量存储
+#define BIU_FUNC_OBJ_SELF_FIELD 0 // 函数对象 body[0]: self（成员方法时有效，否则 NULL，见 §5.1）
 
 biu_tuple *biu_frame_create(GCState *state, bool pin, size_t size); // 创建虚拟栈帧（size >= BIU_FRAME_VAR_BASE，否则 NULL）
 void biu_frame_link(biu_tuple *caller, biu_tuple *callee);          // 挂链：caller->value[0] = callee（调用期间由被调用方执行）
