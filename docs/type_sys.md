@@ -35,12 +35,12 @@
 |---|---|
 | `extendType` | `BIU_FUNC_EXTEND_TYPE`（非 0） |
 | `type` | 指向 `builtin.Func`（§6） |
-| `body[0]`（`BIU_FUNC_NAME_FIELD`） | `biu_bytes`，存储**完整类型名**（§15 规则） |
-| `body[1]`（`BIU_FUNC_CLOSURE_FIELD`） | **函数定义时的 closure**（闭包捕获环境，见 [layout.md](runtime/layout.md) §3；无捕获可为 NULL） |
-| `body[2]`（`BIU_FUNC_SPEC_DESC_FIELD`） | **类型特化参数描述**：`biu_tuple`，格式与**参数描述对象**一致（§4）；当函数没有任何特化参数时为 NULL |
-| `body[3]`（`BIU_FUNC_PTR_FIELD`） | `biu_native`，储存**实际的函数指针**（`BIU_FN`） |
-| `body[4]`（`BIU_FUNC_RET_FIELD`） | **返回值类型**（NULL = `builtin.None` 严格约束：仅 NULL 通过；无约束显式用 Any） |
-| `body[5]`（`BIU_FUNC_ARG_DESC_FIELD`） | **参数描述对象**（§4；NULL = 零参数） |
+| `body[0]`（`BIU_FUNC_NAME_FIELD`，对应成员名 `__name`） | `biu_bytes`，存储**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_FUNC_CLOSURE_FIELD`，对应成员名 `__closure`） | **函数定义时的 closure**（闭包捕获环境，见 [layout.md](runtime/layout.md) §3；无捕获可为 NULL） |
+| `body[2]`（`BIU_FUNC_SPEC_DESC_FIELD`，对应成员名 `__spec_desc`） | **类型特化参数描述**：`biu_tuple`，格式与**参数描述对象**一致（§4）；当函数没有任何特化参数时为 NULL |
+| `body[3]`（`BIU_FUNC_PTR_FIELD`，对应成员名 `__ptr`） | `biu_native`，储存**实际的函数指针**（`BIU_FN`） |
+| `body[4]`（`BIU_FUNC_RET_FIELD`，对应成员名 `__ret`） | **返回值类型**（NULL = `builtin.None` 严格约束：仅 NULL 通过；无约束显式用 Any） |
+| `body[5]`（`BIU_FUNC_ARG_DESC_FIELD`，对应成员名 `__arg_desc`） | **参数描述对象**（§4；NULL = 零参数） |
 
 > **笔误修正说明**：用户原始规格中「body[4]」出现两次。按 `builtin.Func` 的成员名表（见 [builtin.md](builtin.md) §3）修正为：`body[3]`=函数指针、`body[4]`=返回值类型、`body[5]`=参数描述对象。
 
@@ -92,9 +92,9 @@
 |---|---|
 | `extendType` | `BIU_CLASS_EXTEND_TYPE`（非 0） |
 | `type` | 指向 `builtin.Class` |
-| `body[0]`（`BIU_CLASS_NAME_FIELD`） | `biu_bytes`，**完整类型名**（§15 规则） |
-| `body[1]`（`BIU_CLASS_CLOSURE_FIELD`） | 指向**定义时上下文的 closure** |
-| `body[2]`（`BIU_CLASS_SPEC_DESC_FIELD`） | **类型特化参数描述**：`biu_tuple`，格式与参数描述对象一致（§4）；当这个类没有任何特化参数时为 NULL |
+| `body[0]`（`BIU_CLASS_NAME_FIELD`，对应成员名 `__name`） | `biu_bytes`，**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_CLASS_CLOSURE_FIELD`，对应成员名 `__closure`） | 指向**定义时上下文的 closure** |
+| `body[2]`（`BIU_CLASS_SPEC_DESC_FIELD`，对应成员名 `__spec_desc`） | **类型特化参数描述**：`biu_tuple`，格式与参数描述对象一致（§4）；当这个类没有任何特化参数时为 NULL |
 | `body[3]`（`BIU_CLASS_MEMBER_INDEX_FIELD`） | **成员索引表**（§5.3），对应成员名 `__member_index` |
 | `body[4]`（`BIU_CLASS_MIXINS_FIELD`） | **基类列表**：`biu_tuple`，每个元素按定义顺序指向特定 class——每个元素是类或类型特化的类，对应成员名 `__mixins` |
 | `body[5]`（`BIU_CLASS_AST_FIELD`） | **特殊函数对象：成员预填充函数**（§5.5），对应成员名 `__ast` |
@@ -163,6 +163,8 @@ biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 | `body[0]`（`BIU_TYPE_SPEC_ARGS_FIELD`） | 一个 `biu_tuple`，其每个元素也是 `biu_tuple`，描述**每一层带有类型特化作用域的特化实参** |
 | `body[1]`（`BIU_TYPE_SPEC_RAW_FIELD`） | **原始类型**（class 或函数描述对象） |
 
+> **成员名**：`builtin.TypeSpec` 的成员索引表为 NULL → 成员名**未定义**（[builtin.md](builtin.md) §3）。
+
 分层语义：
 
 - 仅**嵌套的类**需要多层；在函数内定义时，由于函数上下文已被特化，函数内直接定义的可特化类在特化时仍然只有一层。
@@ -204,6 +206,8 @@ biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args);
 | `body[0]`（`BIU_TYPE_VAR_NAME_FIELD`） | 一个 `biu_bytes`，存储对应的**参数名** |
 
 > **笔误修正说明**：用户原始规格中「bultin[0]」应为 `body[0]`。
+
+> **成员名**：`builtin.TypeVar` 的成员索引表为 NULL → 成员名**未定义**（[builtin.md](builtin.md) §3）。
 
 ### 8.2 `biu_fill_type_var` 占位符消去
 
@@ -277,8 +281,8 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 |---|---|
 | `extendType` | `BIU_ENUM_EXTEND_TYPE`（非 0） |
 | `type` | 指向 `builtin.Enum` |
-| `body[0]`（`BIU_ENUM_NAME_FIELD`） | `biu_bytes`，**完整类型名**（§15 规则） |
-| `body[1]`（`BIU_ENUM_SYMBOLS_FIELD`） | `biu_tuple`，按顺序存储具体枚举值，每个元素是一个**符号量对象**（§11） |
+| `body[0]`（`BIU_ENUM_NAME_FIELD`，对应成员名 `__name`） | `biu_bytes`，**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_ENUM_SYMBOLS_FIELD`，对应成员名 `__symbols`） | `biu_tuple`，按顺序存储具体枚举值，每个元素是一个**符号量对象**（§11） |
 
 - **枚举对象之间互相不是扩展**（除恒等外 `biu_type_is_type(枚举a, 枚举b)` 恒假）。
 - `builtin.Enum` 是一个 class 对象，对象细节（成员名表等）见 [builtin.md](builtin.md) §3。
@@ -292,8 +296,8 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 |---|---|
 | `extendType` | `BIU_SYMBOL_EXTEND_TYPE`（非 0） |
 | `type` | 指向 `builtin.Symbol` |
-| `body[0]`（`BIU_SYMBOL_NAME_FIELD`） | `biu_bytes`，**完整类型名**（§15 规则） |
-| `body[1]`（`BIU_SYMBOL_ENUM_FIELD`） | 指向**包含符号量的枚举对象**（可为 NULL = 独立符号量，见下） |
+| `body[0]`（`BIU_SYMBOL_NAME_FIELD`，对应成员名 `__name`） | `biu_bytes`，**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_SYMBOL_ENUM_FIELD`，对应成员名 `__enum`） | 指向**包含符号量的枚举对象**（可为 NULL = 独立符号量，见下） |
 
 判定规则：
 
@@ -315,8 +319,8 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 |---|---|
 | `extendType` | `BIU_INTERFACE_EXTEND_TYPE`（非 0） |
 | `type` | 指向 `builtin.Interface` |
-| `body[0]`（`BIU_INTERFACE_NAME_FIELD`） | `biu_bytes`，**完整类型名**（§15 规则） |
-| `body[1]`（`BIU_INTERFACE_DESC_FIELD`） | **接口描述表**（见下） |
+| `body[0]`（`BIU_INTERFACE_NAME_FIELD`，对应成员名 `__name`） | `biu_bytes`，**完整类型名**（§15 规则） |
+| `body[1]`（`BIU_INTERFACE_DESC_FIELD`，对应成员名 `__desc`） | **接口描述表**（见下） |
 
 **接口描述表**：
 
@@ -343,6 +347,8 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 | `type` | 指向 `builtin.TypeExp` |
 | `body[0]`（`BIU_TYPE_EXP_KIND_FIELD`） | 指向一个**枚举值**，可能是 union / intersection，表示联合类型 / 交叉类型，以下简记为 `|` 和 `&` |
 | `body[1+]`（`BIU_TYPE_EXP_MEMBERS_BASE` 起） | 类型表达式的**组成**；类型表达式支持多个类型取联合 / 交叉 |
+
+> **成员名**：`builtin.TypeExp` 的成员索引表为 NULL → 成员名**未定义**（[builtin.md](builtin.md) §3）。
 
 **约束与扩展**：
 
