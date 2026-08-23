@@ -2,7 +2,7 @@
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的类型系统约定层）。以源码为准，本文档为规则说明书。
 > 实现位置：`src/biu_rt/type_sys.h` / `type_sys.c`，动态库目标 `biu_rt`。类型检查辅助（`biu_obj_is_type` / `biu_type_is_type`）实现于 `type_sys.c`；`biu_call` 的参数类型检查调用 `biu_obj_is_type`（见 [call.md](runtime/call.md) §4.2）。
-> 运行时整体定位见 [runtime.md](runtime/runtime.md)；GC 底层对象结构（六类型、三色标记、pin/unpin）见 [gc.md](runtime/gc.md)；虚拟栈帧 / closure / var_desc / 函数对象的布局见 [layout.md](runtime/layout.md)；函数调用协议见 [call.md](runtime/call.md)。
+> 运行时整体定位见 [runtime.md](runtime/runtime.md)；builtin 内置模块（一般对象布局、builtin 中的对象细节、两个标准接口）见 [builtin.md](builtin.md)；GC 底层对象结构（六类型、三色标记、pin/unpin）见 [gc.md](runtime/gc.md)；虚拟栈帧 / closure / var_desc / 函数对象的布局见 [layout.md](runtime/layout.md)；函数调用协议见 [call.md](runtime/call.md)。
 
 ---
 
@@ -25,7 +25,7 @@
 - 不存在「类型特化函数对象」这一独立对象形态。**类型特化时，函数对象的 `type` 变为一个类型特化的函数描述对象**——即一个 `type` 指向 `builtin.TypeSpec`、`body[0]` 携带特化实参、`body[1]` 指向原始函数描述对象的类型对象（§7）。
 - 因此函数对象的 `type` 有两种合法取值：普通函数描述对象（`type` → `builtin.Func`）或类型特化的函数描述对象（`type` → `builtin.TypeSpec`，raw 为函数描述对象）。类型特化相关能力见 §7。
 
-**builtin 类型对象**（`builtin.Class` / `builtin.Func` / `builtin.TypeSpec` / `builtin.TypeVar` / `builtin.Enum` / `builtin.Symbol` / `builtin.Interface` / `builtin.TypeExp` / `builtin.Any` 等）经 **`call_ctx.builtins`**（`biu_type_sys_builtins` 结构体**内嵌于 `call_ctx`**，零值 = 未注册 → 保守降级，见 §16）识别；**类型种类的识别全面改用 extendType 分派**（8 个互异常量，见 §16.1），不依赖注册表；builtin-module 接入后经 module 对象访问（见 [roadmap.md](roadmap.md)）。
+**builtin 元类型对象**（`builtin.Class` / `builtin.Func` / `builtin.TypeSpec` / `builtin.TypeVar` / `builtin.Enum` / `builtin.Symbol` / `builtin.Interface` / `builtin.TypeExp` / `builtin.Any` 等）的对象细节（成员名表、自指、None/Any 语义）见 [builtin.md](builtin.md) §3；本阶段经 **`call_ctx.builtins`**（`biu_type_sys_builtins` 结构体**内嵌于 `call_ctx`**，零值 = 未注册 → 保守降级，见 §16.2）识别，**类型种类的识别全面改用 extendType 分派**（8 个互异常量，见 §16.1），不依赖注册表；builtin-module 接入后经 module 对象访问（见 [roadmap.md](roadmap.md)）。
 
 ## 2. 函数描述对象
 
@@ -42,7 +42,7 @@
 | `body[4]`（`BIU_FUNC_RET_FIELD`） | **返回值类型**（NULL = `builtin.None` 严格约束：仅 NULL 通过；无约束显式用 Any） |
 | `body[5]`（`BIU_FUNC_ARG_DESC_FIELD`） | **参数描述对象**（§4；NULL = 零参数） |
 
-> **笔误修正说明**：用户原始规格中「body[4]」出现两次。按 `builtin.Func` 的成员名表 `'__name','__closure','__spec_desc','__ptr','__ret','__arg_desc'`（§6）修正为：`body[3]`=函数指针、`body[4]`=返回值类型、`body[5]`=参数描述对象。各槽位对应成员名：`body[0]`=`__name`、`body[1]`=`__closure`、`body[2]`=`__spec_desc`、`body[3]`=`__ptr`、`body[4]`=`__ret`、`body[5]`=`__arg_desc`。
+> **笔误修正说明**：用户原始规格中「body[4]」出现两次。按 `builtin.Func` 的成员名表（见 [builtin.md](builtin.md) §3）修正为：`body[3]`=函数指针、`body[4]`=返回值类型、`body[5]`=参数描述对象。
 
 - 槽位常量定义于 `type_sys.h`（`BIU_FUNC_*`）；`body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记。
 - 供调用协议装配使用：`biu_call` 按 `BIU_FUNC_ARG_DESC_FIELD` / `BIU_FUNC_PTR_FIELD` 读取参数描述与函数指针（[call.md](runtime/call.md) §4）。
@@ -84,7 +84,7 @@
 ### 5.1 定位
 
 - **class 对象是类型**；class 是最为基础的类型，用于描述一个**带有具体实现的类型**——通常情况下，任何一个 `biu_object` 都会是一个实际 class 的实例。
-- 一个具体的 class 通过一个 `biu_object` 对象描述；`type` 字段指向 `builtin.Class`（即 class 类型对象的类型）。注意到 **`builtin.Class` 本身也是一个 class 对象**（自指：`builtin.Class` 的 `type` 指向它自身）。
+- 一个具体的 class 通过一个 `biu_object` 对象描述；`type` 字段指向 `builtin.Class`（即 class 类型对象的类型）。**`builtin.Class` 本身也是一个 class 对象**（自指：`type` 指向它自身；细节见 [builtin.md](builtin.md) §3）。
 
 ### 5.2 布局
 
@@ -101,7 +101,7 @@
 | `body[6]`（`BIU_CLASS_CLASS_MEMBER_INDEX_FIELD`） | **类成员索引表**：格式同成员索引表（§5.3），用于定义当前类成员的索引信息，对应成员名 `__class_member_index` |
 | `body[7+]`（`BIU_CLASS_MEMBERS_BASE` 起） | **代码实际定义的类成员**；注意类中定义的各种内部类型都应该作为类成员 |
 
-- `builtin.Class` 的成员索引表需要描述一般 class body 0-6 的名称，具体如下：`'__name', '__closure', '__spec_desc', '__member_index', '__mixins', '__ast', '__class_member_index'`。
+- `builtin.Class` 的成员索引表需要描述一般 class body 0-6 的名称（成员名表见 [builtin.md](builtin.md) §3）。
 
 ### 5.3 成员索引表格式
 
@@ -144,7 +144,7 @@ biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 ## 6. `builtin.Func`
 
 - `builtin.Func` 是一个 **class 对象**，是所有**函数描述对象**的类型的类型——所有函数描述对象的 `type` 指向 `builtin.Func`（§2）。
-- 成员名：`'__name', '__closure', '__spec_desc', '__ptr', '__ret', '__arg_desc'`（与函数描述对象 body 0-5 对应，见 §2 笔误修正说明）。
+- `builtin.Func` 的对象细节（成员名表等）见 [builtin.md](builtin.md) §3。
 
 ## 7. 类型特化（type_spec）
 
@@ -281,7 +281,7 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 | `body[1]`（`BIU_ENUM_SYMBOLS_FIELD`） | `biu_tuple`，按顺序存储具体枚举值，每个元素是一个**符号量对象**（§11） |
 
 - **枚举对象之间互相不是扩展**（除恒等外 `biu_type_is_type(枚举a, 枚举b)` 恒假）。
-- `builtin.Enum` 是一个 class 对象，成员名：`'__name', '__symbols'`。
+- `builtin.Enum` 是一个 class 对象，对象细节（成员名表等）见 [builtin.md](builtin.md) §3。
 
 ## 11. 符号量对象（symbol）
 
@@ -300,7 +300,7 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 - `biu_type_is_type(符号量对象, 包含符号量的枚举对象)` 结果为真。
 - 一个符号量只会属于一个枚举对象。
 - `biu_obj_is_type(符号量对象, builtin.Symbol)` 结果为真。
-- `builtin.Symbol` 是一个 class 对象，成员名：`'__name', '__enum'`。
+- `builtin.Symbol` 是一个 class 对象，对象细节（成员名表等）见 [builtin.md](builtin.md) §3。
 
 **独立符号量**：符号量对象允许独立定义、不从属于任何枚举对象，此时 `body[1]` 是 NULL。
 
@@ -324,7 +324,7 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 - `value[n*2]` 是 `biu_bytes` 类型，存储**成员名**；
 - `value[n*2+1]` 是一个 **`biu_field`** 格式的指针（见 [gc.md](runtime/gc.md) §2.4）：**tag 部分描述这个成员的可读写性，指针部分指向成员的类型约束**。支持这部分功能需要修改 `biu_tuple` 的 GC 遍历逻辑（见 [gc.md](runtime/gc.md) §3.4——tuple 槽位按「哨兵[原始值] → 掩码 → NULL[掩码后] → gc_gray」四步顺序处理，低 2 位 tag 被掩码掉）。
 
-- `builtin.Interface` 是一个 class 对象，成员名：`'__name', '__desc'`。
+- `builtin.Interface` 是一个 class 对象，对象细节（成员名表等）见 [builtin.md](builtin.md) §3。
 
 **判定语义（duck-type）**：
 
@@ -353,13 +353,10 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 
 ## 14. 特殊类型
 
-- **NULL 的类型是 NULL**（`None` 或 `builtin.None`）。
-- **Any** 表示**任意类型都满足的约束**（`Any` 或 `builtin.Any`）。
-- **所有类型都是 Any 的扩展；只有 Any 是 Any 的扩展**。
-- **NULL 是所有类型的扩展**。
-- bool 类型在 mobius 代码中表达为**枚举**，表述是 `Bool` 或 `builtin.Bool`；`false` / `true` 是 bool 枚举的符号，记作 `False` / `True` 或 `builtin.Bool.False` / `builtin.Bool.True`。
+- **NULL 的类型是 NULL**（`builtin.None`）：**NULL 是所有类型的扩展**（类型判定语义：§16.1 步骤 1/2/3）；`builtin.None` 的对象细节（实际实现为 C NULL 等）见 [builtin.md](builtin.md) §3。
+- **Any（顶类型）**：表示**任意类型都满足的约束**——**所有类型都是 Any 的扩展；只有 Any 是 Any 的扩展**（类型判定语义：§16.1 步骤 4/5）；`builtin.Any` 的对象细节见 [builtin.md](builtin.md) §3。
+- **bool 是枚举**：bool 类型在 mobius 代码中表达为**枚举**，符号 `False` / `True`（`builtin.Bool.False` / `builtin.Bool.True`，对象细节见 [builtin.md](builtin.md) §3）。
 
-> **`builtin.None` 的实际实现为 C NULL**：判定函数参数中的 NULL 即语言层 `builtin.None`（底类型）——NULL 是所有类型的扩展（§16.1 步骤 1/2）；本阶段无独立实体对象（见 [roadmap.md](roadmap.md)）。
 > **无约束用 Any 表达**：类型判定函数中不再用 NULL 描述无约束；无约束显式写 `builtin.Any`（经 `ctx->builtins.any` 锚点识别）。
 
 ## 15. 完整类型名规则
@@ -428,7 +425,7 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 - **`biu_call` 参数类型检查**：经 `biu_obj_is_type` 完成（[call.md](runtime/call.md) §4.2）；类型槽经 `biu_slot_ptr` 读取，**不再「NULL 跳过」**——槽位 NULL = `builtin.None`（严格：仅 NULL 值通过），无约束显式用 Any；特化调用先经 `biu_resolve_param_constraint` 惰性消解约束。
 - **GC 对类型对象的标记**：类型对象均为 `biu_object`（`extendType != 0`），GC 统一遍历 `type` + `body[0..size)`，与 extendType 无关（[gc.md](runtime/gc.md) §3.4）；接口描述表在 tuple 槽位存放 `biu_field`，tuple 标记按「哨兵[原始值] → 掩码 → NULL[掩码后] → gc_gray」四步顺序处理（[gc.md](runtime/gc.md) §3.4）。
 - **`biu_iface`**：结构见 [gc.md](runtime/gc.md) §2.2；vTable 数据格式见 §9.2。
-- **`call_ctx.builtins` 内嵌锚点**：builtin 锚点结构体内嵌于 `call_ctx`（[call.md](runtime/call.md) §3），零值 = 未注册 → 保守降级；builtin-module 接入后统一迁移（§16.3 与 [roadmap.md](roadmap.md)）。
+- **`call_ctx.builtins` 内嵌锚点**：builtin 锚点结构体内嵌于 `call_ctx`（[call.md](runtime/call.md) §3），零值 = 未注册 → 保守降级；builtin-module 接入后统一迁移（§16.3、[builtin.md](builtin.md) §4 与 [roadmap.md](roadmap.md)）。
 
 ### 16.3 留空项（后续工作）
 
@@ -440,12 +437,12 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 | vTable 引用计数接线 | vTable 数据尾部预留引用计数字段（本阶段恒 0）；`releaseGCItem` 的 IFACE 分支暂不变，缓存落地后接线 |
 | 可变参数表示 | 可变参数在参数描述对象中的表示未定义；§3 涉可变参数分支保守处理；[call.md](runtime/call.md) §6 可变参数功能仍留空 |
 | 外层参数名表 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（§8.2 规则 4） |
-| 注册表迁移 | builtin 锚点内嵌于 `call_ctx.builtins`（过渡机制）；builtin-module 接入后改为经 module 对象访问 |
+| 注册表迁移 | builtin 锚点内嵌于 `call_ctx.builtins`（过渡机制）；builtin-module 接入后改为经 module 对象访问（[builtin.md](builtin.md) §4） |
 | 泛型函数描述对象未特化直接调用 | 报错「泛型函数描述对象未特化」（[call.md](runtime/call.md) §4.1 步骤 2）；**类型特化的函数描述对象已支持**（extendType 分派） |
 | 特化调用参数约束惰性消解 | `biu_resolve_param_constraint` 逐参数惰性消解（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存 |
 | 接口描述表可读写性 tag 语义 | tag 字段定义见 [gc.md](runtime/gc.md) §2.4；读写性语义（读/写/读写）由语言层后续定义 |
 | 成员预填充函数内容 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
-| `builtin.None` / `builtin.Any` 对象 | 语言层 NULL 类型 / Any 约束对象的实体构造待 builtin-module 接入（本阶段 None = C NULL 占位、Any 经 `ctx->builtins.any` 锚点） |
+| `builtin.None` / `builtin.Any` 对象 | 除 None（保持 C NULL 占位）外，builtin 内容对象（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号）已由 `biu_module$init$builtin` 构造并经 module 对象 closure 变量环境访问（[builtin.md](builtin.md) §3/§5）；Any 经 `ctx->builtins.any` 锚点识别的过渡机制仍保留（init 不填充锚点） |
 
 ### 16.4 交叉引用
 
@@ -453,4 +450,5 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 - **函数调用协议**：[call.md](runtime/call.md)——`biu_call` 按 `BIU_FUNC_ARG_DESC_FIELD` / `BIU_FUNC_PTR_FIELD` 读取参数描述与函数指针；类型检查经 `biu_obj_is_type`。
 - **GC 底层结构与可达性**：[gc.md](runtime/gc.md) §3.4（tuple 槽位 biu_field 掩码四步顺序）、§2.2（六类型结构，`biu_iface`）。
 - **运行时总览**：[runtime.md](runtime/runtime.md)（§2 当前功能清单、§3 规划范围）。
+- **builtin 内置模块**：[builtin.md](builtin.md)（一般对象布局 §2、builtin 中的对象 §3——含已构造的元类型实体与 Bool 枚举、识别与访问机制 §4、两个标准接口 §5）。
 - **测试基准**：`test/type_sys_test.cpp`（Catch2，oracle 本文档）覆盖布局常量、`biu_type_spec`、`biu_fill_type_var`、`biu_vtable_create`、`biu_new`、`biu_type_is_type` / `biu_obj_is_type` 各分支与注册表未设置时的保守行为；`test/gc_test.cpp` 新增 tuple 槽位 biu_field 标记顺序回归（哨兵 / tagged-NULL / tagged 指针）。

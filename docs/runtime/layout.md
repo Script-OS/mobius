@@ -2,7 +2,7 @@
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的布局约定层）。以源码为准，本文档为规则说明书。
 > 实现位置：`src/biu_rt/layout.h` / `layout.c`，动态库目标 `biu_rt`。本层为约定层：帧 / closure / var_desc 的创建原语在 layout.h / layout.c；函数对象的 body[] 槽位约定由 call.c / 测试按本节实现；函数描述对象 / 参数描述对象的布局已迁入类型系统（见 [type_sys.md](../type_sys.md) §2/§4）。
-> 运行时整体定位见 [runtime.md](runtime.md)；GC 底层对象结构（六类型、三色标记、pin/unpin）见 [gc.md](gc.md)；函数调用协议（基于本布局的特殊类型对象的使用方式）见 [call.md](call.md)。
+> 运行时整体定位见 [runtime.md](runtime.md)；GC 底层对象结构（六类型、三色标记、pin/unpin）见 [gc.md](gc.md)；函数调用协议（基于本布局的特殊类型对象的使用方式）见 [call.md](call.md)；builtin 内置模块（一般对象布局、builtin 中的对象、两个标准接口）见 [builtin.md](../builtin.md)。
 
 ---
 
@@ -67,11 +67,13 @@
 - `value` 的**每个元素都是 var_desc 对象**（§4），构成闭包捕获的变量环境。
 - 创建时槽位清零；闭包环境的填充由语言实现按需写入。
 - closure 通常挂载于虚拟栈帧的 `value[1]`（`BIU_FRAME_CLOSURE`），随帧被 GC 追踪。
+- **模块变量环境**：module 对象 `body[1]`（`BIU_MODULE_VARS_FIELD`）的 closure 即模块的变量环境，元素同样为 var_desc（§4）——builtin module 的 init 入口已按此填充 14 个模块变量（`None` … `True`，见 [builtin.md](../builtin.md) §3 变量表）。
 
 ## 4. var_desc 对象
 
 - var_desc 对象是一个 `biu_tuple` 类型对象。
 - **具体定义细节暂时保留**（变量名、类型、值、读写语义等留待类型系统/变量语义相关文档补全后另行实现；见 [roadmap.md](../roadmap.md) §4）。
+- **部分定义（模块变量环境专用）**：作 module 对象 `body[1]` closure 的模块变量时，var_desc 采用最小约定——size 2，`value[0]` = `biu_bytes` 变量名、`value[1]` = 变量值（可为 NULL = `builtin.None`）。builtin module 的 init 入口已按此填充 14 个模块变量（[builtin.md](../builtin.md) §3 变量表）。
 - 本阶段仅提供创建原语（`biu_var_create`，槽位清零），并约定其作为虚拟栈帧 `value[3]` 起的变量存储单元与 closure 的元素类型。
 
 ## 5. 函数对象布局
@@ -112,7 +114,7 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 | `body[1]`（`BIU_MODULE_VARS_FIELD`） | closure 对象（§3），存储模块的**实际变量** |
 
 - `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记（见 [gc.md](gc.md) §3.4）。
-- **构造期不完全**：init 入口构造 module 对象时 `body[1]` 尚未填充；构造 `builtin` module 时 `type` 也可能尚未填充（此时 `extendType != 0` 是区分 module 对象与普通对象的可靠标记；见 [roadmap.md](../roadmap.md) §4）。
+- **构造期不完全**：一般 module 的 init 入口构造 module 对象时 `body[1]` 尚未填充（init 契约见 §6.2，callee 传入不完全对象、返回构造好的对象）；**builtin module 例外**——其 init 入口（`biu_module$init$builtin`，见 [builtin.md](../builtin.md) §5）在构造期同时填充 `body[1]`（14 个模块变量 var_desc）与 `type`（= `builtin.Module`，随 builtin.Module 实体构造完成，「构造 builtin module 时 type 可能尚未填充」的旧约定已解除；`extendType != 0` 仍始终是区分 module 对象与普通对象的可靠标记）。
 
 ### 6.2 编译产物入口函数
 
@@ -135,6 +137,7 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 | 返回值 | 由宏实现决定（本规格不限定） |
 
 - **编译器上下文的结构不在运行时环境中定义**：宏入口是编译期宏机制与运行时之间的桥，`biu_native` 只承载编译器传入的不透明指针；其内容与运行时无关。
+- **builtin 模块的两个入口已由 runtime 提供**（`src/biu_rt/builtin.c`），作为标准模块接口的参考实现：init 构造 module 对象、宏入口无操作（见 [builtin.md](../builtin.md) §5）。
 
 ### 6.3 宏（layout.h）
 
@@ -186,6 +189,7 @@ biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);     // 创建 
 
 - **函数调用协议**：[call.md](call.md)——帧的创建/挂链/复位由被调用方 BIU_FN 实现；`value[2]`（args）自装配开始由 `biu_call` 挂载；临时 callee/self 由调用方挂载于调用方帧的空闲 var 槽。
 - **函数对象布局的使用**：`biu_call` 的参数装配（[call.md](call.md) §4）经函数对象 `type` 读取函数描述对象 / 参数描述对象（布局见 [type_sys.md](../type_sys.md) §2 / §4，函数对象见本节 §5.1）；`test/call_test.cpp` 的布局导航用例以本节与 type_sys.md §2/§4 为 oracle。
-- **module 对象与编译产物入口**：§6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏定义于 `layout.h`）。
+- **module 对象与编译产物入口**：§6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏定义于 `layout.h`）；builtin 模块的两个入口已由 runtime 实现（[builtin.md](../builtin.md) §5）。
+- **builtin 内置模块**：[builtin.md](../builtin.md)（一般对象布局 §2、builtin 中的对象 §3、两个标准接口 §5）。
 - **GC 可达性**：[gc.md](gc.md) §3.4（tuple 全元素标记；`GC_TYPE_OBJECT` 统一遍历 `type` + `body[0..size)`，与 extendType 无关）与 §3.5（两周期回收）是本层 GC 语义的依据。
-- **测试基准**：`test/layout_test.cpp`（Catch2，6 用例，oracle 本节）覆盖帧创建/槽位清零/非法尺寸、帧链接与断链、closure/var_desc 创建、帧链从 pin 底部帧两周期存活与断链后回收（`heap->used` 记账断言）、module 布局宏与入口符号宏（字段索引 / extendType 常量 / `biu_module$init$*`、`biu_module$macro$*` 符号编译链接）。
+- **测试基准**：`test/layout_test.cpp`（Catch2，6 用例，oracle 本节）覆盖帧创建/槽位清零/非法尺寸、帧链接与断链、closure/var_desc 创建、帧链从 pin 底部帧两周期存活与断链后回收（`heap->used` 记账断言）、module 布局宏与入口符号宏（字段索引 / extendType 常量 / `biu_module$init$*`、`biu_module$macro$*` 符号编译链接）；`test/builtin_test.cpp`（6 用例，oracle [builtin.md](../builtin.md)）覆盖 builtin module 的 init 构造（含 14 个模块变量 closure 与 `type` = builtin.Module）、closure 变量、元类型对象细节、类型系统集成与宏入口。

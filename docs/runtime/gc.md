@@ -2,7 +2,7 @@
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的 GC 组件）。以源码为准，本文档为规则说明书。
 > 实现位置：`src/biu_rt/gc/`（`gc.h` / `gc.c` / `mm.h` / `mm.c` / `queue.h` / `queue.c`），动态库目标 `biu_rt`。
-> 运行时整体定位见 [runtime.md](runtime.md)；特殊类型对象布局（虚拟栈帧 / closure / var_desc / 函数对象）见 [layout.md](layout.md)；函数描述对象 / 参数描述对象等类型系统对象见 [type_sys.md](../type_sys.md)；函数调用协议（BIU_FN / call_ctx / biu_call）见 [call.md](call.md)；语言前端文档见 [tokenizer.md](../grammar/tokenizer.md)、[parser.md](../grammar/parser.md)、[macro.md](../grammar/macro.md)、[module.md](../module.md)。
+> 运行时整体定位见 [runtime.md](runtime.md)；特殊类型对象布局（虚拟栈帧 / closure / var_desc / 函数对象）见 [layout.md](layout.md)；函数描述对象 / 参数描述对象等类型系统对象见 [type_sys.md](../type_sys.md)；函数调用协议（BIU_FN / call_ctx / biu_call）见 [call.md](call.md)；builtin 内置模块（一般对象布局、builtin 中的对象、两个标准接口）见 [builtin.md](../builtin.md)；语言前端文档见 [tokenizer.md](../grammar/tokenizer.md)、[parser.md](../grammar/parser.md)、[macro.md](../grammar/macro.md)、[module.md](../module.md)。
 
 ---
 

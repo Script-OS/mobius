@@ -1,0 +1,216 @@
+// builtin 内置模块（docs/builtin.md）：mobius 语言的内置模块实现。
+//
+// 定位：builtin 是所有其他模块都会引入的内置模块（语言层隐式引入）；
+// 其实际实现是运行时（runtime）的一部分——不是由 .biu 源码编译而来，
+// 而是本文件的 C 实现（动态库目标 biu_rt）。
+//
+// 作为标准模块，按 docs/runtime/layout.md §6.2 的约定提供两个标准 BIU_FN
+// 入口（符号经 layout.h 宏 + asm 标签绑定，见 layout.h §6）：
+//   biu_module$init$builtin  —— 初始化入口：构造 builtin module 对象
+//                                （body[0] = biu_bytes 完整 module 名「builtin」、
+//                                 body[1] = closure 变量环境（14 个模块变量，
+//                                 builtin 内容对象见 docs/builtin.md §3）、
+//                                 type = builtin.Module 类型对象）
+//   biu_module$macro$builtin —— 宏入口：无操作（builtin 由 runtime 实现，
+//                                无编译期宏机制需要；返回 callee 即可）
+//
+// 一般对象布局（builtin 中对象的基础，docs/builtin.md §2）：
+//   gc 类型是 biu_object；type 指向对象的具体类型；extendType 是 0；
+//   body 按顺序存储成员（与类成员索引表对应，见 type_sys.md §5.3）。
+// module 对象是该布局的扩展形态（extendType != 0，见 layout.md §6.1）；
+// builtin 中的元类型对象自身也是 class 对象（extendType != 0）——extendType
+// 用于种类识别（type_sys.h），与 GC 标记无关（GC 对全部 biu_object 统一遍历
+// type + body[0..size)，见 gc.md §3.4）。
+
+#include "call.h" // call_ctx / BIU_FN（含 type_sys.h / layout.h / gc.h 依赖）
+#include "layout.h"
+#include "runtime.h"
+#include <string.h>
+
+// 前置声明携带 asm 标签绑定导出符号（GNU 扩展）；定义不可携带 asm
+// （GCC 禁止 asm 规格出现在函数定义上），符号绑定经前置声明完成
+// （layout.md §6.3；本文件为 C 翻译单元，无 C++ 名称修饰）。
+biu_ptr BIU_MODULE_INIT_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    asm(BIU_MODULE_INIT_SYMBOL(builtin));
+biu_ptr BIU_MODULE_MACRO_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    asm(BIU_MODULE_MACRO_SYMBOL(builtin));
+
+// ---------------------------------------------------------------------------
+// 构造辅助（全部 pin=false：新对象仅经 pin 的 module 对象 body 槽可达，
+// GC 自动标记存活，见 gc.md §3.4 / docs/builtin.md §2）
+// ---------------------------------------------------------------------------
+
+// biu_bytes 字符串（对象 body 槽 / tuple 槽中的 biu_bytes 内容）
+static biu_bytes *mkBytes(GCState *state, const char *text)
+{
+    size_t len = strlen(text);
+    biu_bytes *b = createGCBytes(state, false, len);
+    memcpy(b->value, text, len);
+    return b;
+}
+
+// 成员索引表（type_sys.md §5.3）：biu_tuple，value 长度 2 的倍数；
+// value[n*2] = biu_bytes 成员名、value[n*2+1] = 成员类型约束（NULL = 无约束，
+// 与 type_sys_test 惯例一致；tuple 槽 NULL 由 GC 跳过，见 gc.md §3.4）。
+static biu_tuple *mkMemberIndex(GCState *state, const char *const *names, size_t n)
+{
+    biu_tuple *mi = createGCTuple(state, false, n * BIU_MEMBER_INDEX_STRIDE);
+    for (size_t i = 0; i < n; ++i)
+    {
+        mi->value[i * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_NAME_OFF] =
+            (biu_ptr)mkBytes(state, names[i]);
+        mi->value[i * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_TYPE_OFF] = NULL;
+    }
+    return mi;
+}
+
+// class 对象（type_sys.md §5.2）：body 容量 = BIU_CLASS_MEMBERS_BASE（builtin
+// 元类型无代码定义成员，body[7+] 为 0）；type 由调用方赋值（builtin.Class 自指、
+// 其余 → builtin.Class）；members == NULL → 成员索引表不填（成员名未定义）。
+static biu_object *mkClass(GCState *state, const char *name,
+                           const char *const *members, size_t nMembers)
+{
+    biu_object *cls = createGCObject(state, false, NULL, NULL, BIU_CLASS_MEMBERS_BASE);
+    cls->extendType = BIU_CLASS_EXTEND_TYPE;
+    object_set_field(cls, BIU_CLASS_NAME_FIELD, (biu_ptr)mkBytes(state, name), FIELD_TAG_COMMON);
+    if (members != NULL)
+        object_set_field(cls, BIU_CLASS_MEMBER_INDEX_FIELD,
+                         (biu_ptr)mkMemberIndex(state, members, nMembers), FIELD_TAG_COMMON);
+    return cls;
+}
+
+// 符号量对象（type_sys.md §11）：body[0] = biu_bytes 完整类型名、body[1] = 所属枚举
+// （可 NULL = 独立符号量）；type（→ builtin.Symbol）由调用方赋值。
+static biu_object *mkSymbol(GCState *state, const char *name, biu_ptr enumObj)
+{
+    biu_object *sym = createGCObject(state, false, NULL, NULL, 2);
+    sym->extendType = BIU_SYMBOL_EXTEND_TYPE;
+    object_set_field(sym, BIU_SYMBOL_NAME_FIELD, (biu_ptr)mkBytes(state, name), FIELD_TAG_COMMON);
+    object_set_field(sym, BIU_SYMBOL_ENUM_FIELD, enumObj, FIELD_TAG_COMMON);
+    return sym;
+}
+
+// var_desc（layout.md §4 模块变量环境部分定义）：biu_tuple size 2；
+// value[0] = biu_bytes 变量名、value[1] = 变量值（可为 NULL = builtin.None）。
+static biu_tuple *mkVarDesc(GCState *state, const char *name, biu_ptr value)
+{
+    biu_tuple *vd = biu_var_create(state, false, 2);
+    vd->value[0] = (biu_ptr)mkBytes(state, name);
+    vd->value[1] = value;
+    return vd;
+}
+
+// 初始化入口（layout.md §6.2）：
+//   callee = 不完全的 module 对象（extendType = BIU_MODULE_EXTEND_TYPE、body 2 槽，
+//     body[1] 与 type 尚未填充）；args = 空的 biu_tuple；返回构造好的 module 对象
+//     （即 callee 本身）。
+// 构造内容（docs/builtin.md §3/§5）：
+//   - builtin 内容对象：Class（自指：type → 自身）/ Any / Func / TypeSpec /
+//     TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象
+//     （type → Class，成员索引表按 builtin.md §3——Class 7 名 / Func 6 名 /
+//     Enum 2 名 / Symbol 2 名 / Interface 2 名，其余成员名未定义 → 不填）；
+//     Bool 为枚举（type → Enum），符号 False / True（type → Symbol，属于 Bool，
+//     完整类型名 builtin.Bool.False / builtin.Bool.True，type_sys.md §15）；
+//     None 无实体对象（C NULL，closure 中变量值为 NULL）。
+//   - body[0] = biu_bytes「builtin」；body[1] = closure（14 个 var_desc 模块变量，
+//     按 builtin.md §3 表序：None, Any, Class, Func, TypeSpec, TypeVar, Enum,
+//     Symbol, Interface, TypeExp, Module, Bool, False, True）；
+//     type = builtin.Module（layout.md §6.1 旧约定「构造 builtin module 时 type
+//     可能尚未填充」随 builtin.Module 实体构造完成而解除）。
+biu_ptr BIU_MODULE_INIT_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    (void)args; // 标准约定：init 入口 args 恒为空的 biu_tuple，无实参可读
+
+    biu_object *mod = (biu_object *)callee;
+    GCState *state = ctx->state;
+
+    // body[0] = biu_bytes，存储完整 module 名「builtin」（layout.md §6.1）
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin"), FIELD_TAG_COMMON);
+
+    // --- 构造 builtin 内容对象（docs/builtin.md §3）---
+    // 成员索引表名称（与 builtin.md §3 一致；约束槽全部 NULL）
+    static const char *const classMembers[] = {
+        "__name", "__closure", "__spec_desc", "__member_index",
+        "__mixins", "__ast", "__class_member_index",
+    };
+    static const char *const funcMembers[] = {
+        "__name", "__closure", "__spec_desc", "__ptr", "__ret", "__arg_desc",
+    };
+    static const char *const enumMembers[] = { "__name", "__symbols" };
+    static const char *const symbolMembers[] = { "__name", "__enum" };
+    static const char *const ifaceMembers[] = { "__name", "__desc" };
+
+    // builtin.Class：自指 class（type → 自身）
+    biu_object *classObj = mkClass(state, "builtin.Class", classMembers, 7);
+    classObj->type = (biu_ptr)classObj;
+
+    // 其余 metatype class 对象（type → builtin.Class）：Any（顶类型，成员名未定义
+    // → 成员索引不填）；Func / TypeSpec / TypeVar / Enum / Symbol / Interface /
+    // TypeExp / Module（TypeSpec / TypeVar / TypeExp / Module 成员名未定义 → 不填）
+    biu_object *anyObj = mkClass(state, "builtin.Any", NULL, 0);
+    biu_object *funcType = mkClass(state, "builtin.Func", funcMembers, 6);
+    biu_object *typeSpecType = mkClass(state, "builtin.TypeSpec", NULL, 0);
+    biu_object *typeVarType = mkClass(state, "builtin.TypeVar", NULL, 0);
+    biu_object *enumType = mkClass(state, "builtin.Enum", enumMembers, 2);
+    biu_object *symbolType = mkClass(state, "builtin.Symbol", symbolMembers, 2);
+    biu_object *interfaceType = mkClass(state, "builtin.Interface", ifaceMembers, 2);
+    biu_object *typeExpType = mkClass(state, "builtin.TypeExp", NULL, 0);
+    biu_object *moduleType = mkClass(state, "builtin.Module", NULL, 0);
+    anyObj->type = (biu_ptr)classObj;
+    funcType->type = (biu_ptr)classObj;
+    typeSpecType->type = (biu_ptr)classObj;
+    typeVarType->type = (biu_ptr)classObj;
+    enumType->type = (biu_ptr)classObj;
+    symbolType->type = (biu_ptr)classObj;
+    interfaceType->type = (biu_ptr)classObj;
+    typeExpType->type = (biu_ptr)classObj;
+    moduleType->type = (biu_ptr)classObj;
+
+    // builtin.Bool：枚举（type → builtin.Enum，extendType = BIU_ENUM_EXTEND_TYPE）；
+    // 符号 False / True（type → builtin.Symbol，body[1] = Bool）；符号表按序 [False, True]
+    biu_object *boolObj = createGCObject(state, false, (biu_ptr)enumType, NULL, 2);
+    boolObj->extendType = BIU_ENUM_EXTEND_TYPE;
+    object_set_field(boolObj, BIU_ENUM_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin.Bool"), FIELD_TAG_COMMON);
+    biu_object *falseSym = mkSymbol(state, "builtin.Bool.False", (biu_ptr)boolObj);
+    biu_object *trueSym = mkSymbol(state, "builtin.Bool.True", (biu_ptr)boolObj);
+    falseSym->type = (biu_ptr)symbolType;
+    trueSym->type = (biu_ptr)symbolType;
+    biu_tuple *boolSyms = createGCTuple(state, false, 2);
+    boolSyms->value[0] = (biu_ptr)falseSym;
+    boolSyms->value[1] = (biu_ptr)trueSym;
+    object_set_field(boolObj, BIU_ENUM_SYMBOLS_FIELD, (biu_ptr)boolSyms, FIELD_TAG_COMMON);
+
+    // --- closure 变量环境（layout.md §3/§4）：14 个 var_desc 模块变量 ---
+    // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
+    biu_tuple *vars = biu_closure_create(state, false, 14);
+    vars->value[0] = (biu_ptr)mkVarDesc(state, "None", NULL);
+    vars->value[1] = (biu_ptr)mkVarDesc(state, "Any", (biu_ptr)anyObj);
+    vars->value[2] = (biu_ptr)mkVarDesc(state, "Class", (biu_ptr)classObj);
+    vars->value[3] = (biu_ptr)mkVarDesc(state, "Func", (biu_ptr)funcType);
+    vars->value[4] = (biu_ptr)mkVarDesc(state, "TypeSpec", (biu_ptr)typeSpecType);
+    vars->value[5] = (biu_ptr)mkVarDesc(state, "TypeVar", (biu_ptr)typeVarType);
+    vars->value[6] = (biu_ptr)mkVarDesc(state, "Enum", (biu_ptr)enumType);
+    vars->value[7] = (biu_ptr)mkVarDesc(state, "Symbol", (biu_ptr)symbolType);
+    vars->value[8] = (biu_ptr)mkVarDesc(state, "Interface", (biu_ptr)interfaceType);
+    vars->value[9] = (biu_ptr)mkVarDesc(state, "TypeExp", (biu_ptr)typeExpType);
+    vars->value[10] = (biu_ptr)mkVarDesc(state, "Module", (biu_ptr)moduleType);
+    vars->value[11] = (biu_ptr)mkVarDesc(state, "Bool", (biu_ptr)boolObj);
+    vars->value[12] = (biu_ptr)mkVarDesc(state, "False", (biu_ptr)falseSym);
+    vars->value[13] = (biu_ptr)mkVarDesc(state, "True", (biu_ptr)trueSym);
+    object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
+
+    // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为
+    // 普通 biu_ptr 字段，GC 统一遍历，见 gc.md §3.4）
+    mod->type = (biu_ptr)moduleType;
+
+    return callee;
+}
+
+// 宏入口（layout.md §6.2）：无操作——builtin 由 runtime 实现，不存在需经
+// 编译期宏机制处理的源码；按标准返回 callee（已初始化 module 对象）。
+biu_ptr BIU_MODULE_MACRO_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    (void)ctx;
+    (void)args;
+    return callee;
+}

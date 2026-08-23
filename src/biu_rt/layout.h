@@ -53,6 +53,10 @@ extern "C"
     // 定义不可携带（GCC 禁止 asm 规格出现在函数定义上），经前置声明完成符号绑定。
     // $ 仅出现在 asm 符号串中（与 biu_runtime$create_module 同机制，见 gc.md §6.4），
     // 不再依赖 GNU 标识符扩展；C++ 翻译单元须 extern "C"。
+    // builtin 内置模块的两个入口（biu_module$init$builtin / biu_module$macro$builtin）
+    // 已由运行时实现于 src/biu_rt/builtin.c（标准模块接口参考实现，见 docs/builtin.md §5）；
+    // init 入口同时构造 builtin 内容对象（元类型实体 / Bool 枚举，见 docs/builtin.md §3）
+    // 并填充模块变量环境（body[1] closure：14 个 var_desc，见 docs/runtime/layout.md §3/§4）。
 #define BIU_MODULE_INIT_SYMBOL(name)  "biu_module$init$" #name
 #define BIU_MODULE_INIT_FN(name)      biu_module_init_fn_##name
 #define BIU_MODULE_MACRO_SYMBOL(name) "biu_module$macro$" #name

@@ -1,0 +1,352 @@
+// 单元测试：builtin 内置模块（docs/builtin.md + src/biu_rt/builtin.c）
+//
+// 覆盖：
+//   1. 标准模块入口符号（biu_module$init$builtin / biu_module$macro$builtin）
+//      经 layout.h 宏 + asm 标签绑定，导出符号可由测试链接（取址验证，
+//      同 layout_test.cpp Layout.ModuleMacros 模式）
+//   2. init 入口构造 builtin module 对象（layout.md §6.2）：body[0] = 「builtin」、
+//      body[1] = closure 变量环境（14 个 var_desc 模块变量）、type = builtin.Module；
+//      返回 callee 本身；整图（module → closure → var_desc → 对象 → 成员索引/名）
+//      经 GC 标记在两周期收集后仍存活（gc.md §3.4/§3.5）
+//   3. closure 变量环境（builtin.md §3）：14 个变量（None/Any/Class/Func/TypeSpec/
+//      TypeVar/Enum/Symbol/Interface/TypeExp/Module/Bool/False/True）逐一存在；
+//      None 值为 NULL（C NULL 实现）；其余为对应种类（class/enum/symbol）对象
+//   4. 元类型对象细节（builtin.md §3）：Class 自指（type → 自身）、各 metatype
+//      type → Class、成员索引表逐名一致（Class 7 / Func 6 / Enum 2 / Symbol 2 /
+//      Interface 2，其余 NULL）、Bool 枚举符号表 [False, True]、False/True 的
+//      enum backref → Bool
+//   5. 类型系统集成（builtin.md §4 迁移预览）：从 closure vars 接线 ctx->builtins
+//      锚点后，biu_type_is_type 对真实 builtin 对象的 Any 规则（步骤 4/5）、
+//      5b 元类型规则、步骤 10 枚举符号判定正确；零锚点保守降级
+//   6. 宏入口无操作（返回 callee，不触碰任何状态）
+//
+// 测试框架：Catch2 v3（Catch2::Catch2WithMain）；链接 biu_rt（共享库，C ABI）。
+
+#include <catch2/catch_all.hpp>
+
+#include <cstring>
+#include <string>
+
+#include "../src/biu_rt/call.h" // 完整 call_ctx 定义（经 layout.h / gc.h 引入）
+
+// 标准模块入口声明（layout.md §6.3）：前置声明携带 asm 标签绑定导出符号
+// （定义不可携带 asm，GCC 禁止 asm 规格出现在函数定义上），C++ 翻译单元须
+// extern "C"——与 layout_test.cpp foo_bar 同机制；本处引用 .so 导出的
+// biu_module$init$builtin / biu_module$macro$builtin（实现于 src/biu_rt/builtin.c）。
+extern "C" biu_ptr BIU_MODULE_INIT_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    asm(BIU_MODULE_INIT_SYMBOL(builtin));
+extern "C" biu_ptr BIU_MODULE_MACRO_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    asm(BIU_MODULE_MACRO_SYMBOL(builtin));
+
+// 符号串宏经 #name 字符串化，编译期验证展开结果（layout.md §6.3）
+static_assert(sizeof(BIU_MODULE_INIT_SYMBOL(builtin)) == sizeof("biu_module$init$builtin"));
+static_assert(sizeof(BIU_MODULE_MACRO_SYMBOL(builtin)) == sizeof("biu_module$macro$builtin"));
+
+namespace
+{
+    // biu_bytes 与 C 字符串比较
+    static bool bytesEqCStr(biu_ptr p, const char *s)
+    {
+        if (p == nullptr || ((biu_bytes *)p)->head.type != GC_TYPE_BYTES)
+            return false;
+        biu_bytes *b = (biu_bytes *)p;
+        size_t len = strlen(s);
+        return b->size == len && memcmp(b->value, s, len) == 0;
+    }
+
+    // closure 变量环境的 14 个变量名（builtin.md §3 表序）
+    static const char *const kVarNames[] = {
+        "None", "Any", "Class", "Func", "TypeSpec", "TypeVar", "Enum",
+        "Symbol", "Interface", "TypeExp", "Module", "Bool", "False", "True",
+    };
+
+    // 夹具：独立 GCState + pin 固定底部帧 + call_ctx
+    // （init 入口只用 ctx->state 分配对象，builtin 锚点不参与）
+    struct BuiltinTestFixture
+    {
+        GCState *state;
+        biu_tuple *frame;
+        call_ctx ctx;
+
+        BuiltinTestFixture()
+            : state(createGCState()),
+              frame(biu_frame_create(state, true, BIU_FRAME_VAR_BASE)),
+              ctx()
+        {
+            ctx.state = state;
+            ctx.callerFrame = frame;
+            ctx.error = nullptr;
+        }
+
+        ~BuiltinTestFixture()
+        {
+            releaseGCState(state);
+        }
+
+        // 不完全的 module 对象外壳（layout.md §6.2 init 入口的 callee 约定）：
+        // biu_object、extendType = BIU_MODULE_EXTEND_TYPE、body 2 槽，
+        // type / body[1] 尚未填充（未来由 biu_runtime_create_module 创建）
+        biu_object *makeModuleShell()
+        {
+            biu_object *mod = createGCObject(state, true, nullptr, nullptr, 2);
+            mod->extendType = BIU_MODULE_EXTEND_TYPE;
+            return mod;
+        }
+
+        // 在 closure 变量环境中按名查找 var_desc（找不到返回 nullptr）
+        biu_tuple *findVar(biu_object *mod, const char *name)
+        {
+            biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+            if (varsPtr == nullptr || varsPtr->type != GC_TYPE_TUPLE)
+                return nullptr;
+            biu_tuple *vars = (biu_tuple *)varsPtr;
+            for (size_t i = 0; i < vars->size; ++i)
+            {
+                biu_tuple *vd = (biu_tuple *)vars->value[i];
+                if (vd->head.type == GC_TYPE_TUPLE && vd->size == 2 && bytesEqCStr(vd->value[0], name))
+                    return vd;
+            }
+            return nullptr;
+        }
+
+        // 按名取 closure 变量的值（变量须存在；None 的值为 NULL）
+        biu_ptr closureVar(biu_object *mod, const char *name)
+        {
+            biu_tuple *vd = findVar(mod, name);
+            REQUIRE(vd != nullptr);
+            return vd->value[1];
+        }
+    };
+}
+
+TEST_CASE("Builtin.ModuleEntries", "[builtin]")
+{
+    // 两个标准入口的导出符号已编译链接（src/biu_rt/builtin.c；oracle: builtin.md §5）
+    CHECK(BIU_MODULE_INIT_FN(builtin) != nullptr);
+    CHECK(BIU_MODULE_MACRO_FN(builtin) != nullptr);
+}
+
+TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
+{
+    BuiltinTestFixture f;
+
+    biu_object *mod = f.makeModuleShell();
+    biu_ptr result = BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+
+    // 返回构造好的 module 对象（即 callee 本身，layout.md §6.2）
+    CHECK(result == (biu_ptr)mod);
+
+    // gc 类型是 biu_object；extendType 保持 BIU_MODULE_EXTEND_TYPE（非 0）
+    CHECK(mod->head.type == GC_TYPE_OBJECT);
+    CHECK(mod->extendType == BIU_MODULE_EXTEND_TYPE);
+
+    // body[0] = biu_bytes 完整 module 名「builtin」
+    CHECK(bytesEqCStr(biu_slot_ptr(mod->body[BIU_MODULE_NAME_FIELD]), "builtin"));
+
+    // body[1] = closure 变量环境：14 个 var_desc 模块变量（builtin.md §3 / layout.md §3）
+    biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    REQUIRE(varsPtr != nullptr);
+    REQUIRE(varsPtr->type == GC_TYPE_TUPLE);
+    CHECK(((biu_tuple *)varsPtr)->size == 14);
+
+    // type = builtin.Module（layout.md §6.1）：与 closure 中 Module 变量是同一对象
+    biu_ptr moduleType = f.closureVar(mod, "Module");
+    REQUIRE(moduleType != nullptr);
+    CHECK(mod->type == moduleType);
+
+    // 整图经 GC 标记：module 对象 pin 存活，两周期收集后 body 槽内引用仍有效
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(mod->extendType == BIU_MODULE_EXTEND_TYPE);
+    CHECK(bytesEqCStr(biu_slot_ptr(mod->body[BIU_MODULE_NAME_FIELD]), "builtin"));
+    biu_ptr varsAfter = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    CHECK(varsAfter == varsPtr);
+    CHECK(((biu_tuple *)varsAfter)->size == 14);
+    // 两周期后每个变量名仍可解析，type 与 Module 变量仍一致
+    for (const char *name : kVarNames)
+        REQUIRE(f.findVar(mod, name) != nullptr);
+    CHECK(mod->type == f.closureVar(mod, "Module"));
+}
+
+TEST_CASE("Builtin.ClosureVariables", "[builtin]")
+{
+    BuiltinTestFixture f;
+
+    biu_object *mod = f.makeModuleShell();
+    BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+
+    // 14 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 2：名 + 值）
+    for (const char *name : kVarNames)
+        REQUIRE(f.findVar(mod, name) != nullptr);
+    biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    for (size_t i = 0; i < vars->size; ++i)
+    {
+        REQUIRE(vars->value[i] != nullptr);
+        REQUIRE(vars->value[i]->type == GC_TYPE_TUPLE);
+        CHECK(((biu_tuple *)vars->value[i])->size == 2);
+    }
+
+    // None 无实体对象 → 变量值为 NULL（C NULL 实现 = 语言层 builtin.None，builtin.md §3）
+    CHECK(f.closureVar(mod, "None") == nullptr);
+
+    // class 对象：Any/Class/Func/TypeSpec/TypeVar/Enum/Symbol/Interface/TypeExp/Module
+    // （type → Class 的实例；extendType = BIU_CLASS_EXTEND_TYPE；body[0] = 完整类型名）
+    const char *classVars[] = {
+        "Any", "Class", "Func", "TypeSpec", "TypeVar",
+        "Enum", "Symbol", "Interface", "TypeExp", "Module",
+    };
+    for (const char *name : classVars)
+    {
+        biu_object *o = (biu_object *)f.closureVar(mod, name);
+        REQUIRE(o != nullptr);
+        CHECK(o->head.type == GC_TYPE_OBJECT);
+        CHECK(o->extendType == BIU_CLASS_EXTEND_TYPE);
+        CHECK(bytesEqCStr(biu_slot_ptr(o->body[BIU_CLASS_NAME_FIELD]), (std::string("builtin.") + name).c_str()));
+    }
+
+    // Bool：枚举对象（type → Enum 的实例；extendType = BIU_ENUM_EXTEND_TYPE）
+    biu_object *boolObj = (biu_object *)f.closureVar(mod, "Bool");
+    REQUIRE(boolObj != nullptr);
+    CHECK(boolObj->head.type == GC_TYPE_OBJECT);
+    CHECK(boolObj->extendType == BIU_ENUM_EXTEND_TYPE);
+    CHECK(bytesEqCStr(biu_slot_ptr(boolObj->body[BIU_ENUM_NAME_FIELD]), "builtin.Bool"));
+
+    // False / True：符号对象（type → Symbol 的实例；extendType = BIU_SYMBOL_EXTEND_TYPE；
+    // 完整类型名 builtin.Bool.False / builtin.Bool.True，type_sys.md §15）
+    biu_object *falseSym = (biu_object *)f.closureVar(mod, "False");
+    biu_object *trueSym = (biu_object *)f.closureVar(mod, "True");
+    REQUIRE(falseSym != nullptr);
+    REQUIRE(trueSym != nullptr);
+    CHECK(falseSym->extendType == BIU_SYMBOL_EXTEND_TYPE);
+    CHECK(trueSym->extendType == BIU_SYMBOL_EXTEND_TYPE);
+    CHECK(bytesEqCStr(biu_slot_ptr(falseSym->body[BIU_SYMBOL_NAME_FIELD]), "builtin.Bool.False"));
+    CHECK(bytesEqCStr(biu_slot_ptr(trueSym->body[BIU_SYMBOL_NAME_FIELD]), "builtin.Bool.True"));
+}
+
+TEST_CASE("Builtin.MetatypeDetails", "[builtin]")
+{
+    BuiltinTestFixture f;
+
+    biu_object *mod = f.makeModuleShell();
+    BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+
+    biu_object *classObj = (biu_object *)f.closureVar(mod, "Class");
+    REQUIRE(classObj != nullptr);
+
+    // Class 自指：type → 自身（builtin.md §3）
+    CHECK(classObj->type == (biu_ptr)classObj);
+
+    // 其余 9 个 metatype class 对象的 type → Class
+    const char *classVars[] = {
+        "Any", "Func", "TypeSpec", "TypeVar", "Enum",
+        "Symbol", "Interface", "TypeExp", "Module",
+    };
+    for (const char *name : classVars)
+        CHECK(((biu_object *)f.closureVar(mod, name))->type == (biu_ptr)classObj);
+
+    // Bool 枚举的 type → Enum；False/True 符号的 type → Symbol
+    CHECK(((biu_object *)f.closureVar(mod, "Bool"))->type == f.closureVar(mod, "Enum"));
+    CHECK(((biu_object *)f.closureVar(mod, "False"))->type == f.closureVar(mod, "Symbol"));
+    CHECK(((biu_object *)f.closureVar(mod, "True"))->type == f.closureVar(mod, "Symbol"));
+
+    // 成员索引表（type_sys.md §5.3）：(名, 约束) 2 倍数；约束槽均为 NULL
+    auto checkIndex = [&](biu_object *cls, std::initializer_list<const char *> expected) {
+        biu_ptr miPtr = biu_slot_ptr(cls->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
+        REQUIRE(miPtr != nullptr);
+        REQUIRE(miPtr->type == GC_TYPE_TUPLE);
+        biu_tuple *mi = (biu_tuple *)miPtr;
+        CHECK(mi->size == expected.size() * BIU_MEMBER_INDEX_STRIDE);
+        size_t i = 0;
+        for (const char *name : expected)
+        {
+            CHECK(bytesEqCStr(mi->value[i * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_NAME_OFF], name));
+            CHECK(biu_slot_ptr(mi->value[i * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_TYPE_OFF]) == nullptr);
+            ++i;
+        }
+    };
+    checkIndex(classObj, {"__name", "__closure", "__spec_desc", "__member_index",
+                          "__mixins", "__ast", "__class_member_index"});
+    checkIndex((biu_object *)f.closureVar(mod, "Func"),
+               {"__name", "__closure", "__spec_desc", "__ptr", "__ret", "__arg_desc"});
+    checkIndex((biu_object *)f.closureVar(mod, "Enum"), {"__name", "__symbols"});
+    checkIndex((biu_object *)f.closureVar(mod, "Symbol"), {"__name", "__enum"});
+    checkIndex((biu_object *)f.closureVar(mod, "Interface"), {"__name", "__desc"});
+
+    // 成员名未定义 → 成员索引表 NULL：Any/TypeSpec/TypeVar/TypeExp/Module（builtin.md §3）
+    const char *noIndexVars[] = {"Any", "TypeSpec", "TypeVar", "TypeExp", "Module"};
+    for (const char *name : noIndexVars)
+        CHECK(biu_slot_ptr(((biu_object *)f.closureVar(mod, name))->body[BIU_CLASS_MEMBER_INDEX_FIELD]) == nullptr);
+
+    // Bool 枚举：符号表按序 [False, True]（builtin.md §3）
+    biu_object *boolObj = (biu_object *)f.closureVar(mod, "Bool");
+    biu_ptr symsPtr = biu_slot_ptr(boolObj->body[BIU_ENUM_SYMBOLS_FIELD]);
+    REQUIRE(symsPtr != nullptr);
+    REQUIRE(symsPtr->type == GC_TYPE_TUPLE);
+    biu_tuple *syms = (biu_tuple *)symsPtr;
+    CHECK(syms->size == 2);
+    CHECK(syms->value[0] == f.closureVar(mod, "False"));
+    CHECK(syms->value[1] == f.closureVar(mod, "True"));
+
+    // False/True 符号的 enum backref → Bool（type_sys.md §11）
+    CHECK(biu_slot_ptr(((biu_object *)f.closureVar(mod, "False"))->body[BIU_SYMBOL_ENUM_FIELD]) == (biu_ptr)boolObj);
+    CHECK(biu_slot_ptr(((biu_object *)f.closureVar(mod, "True"))->body[BIU_SYMBOL_ENUM_FIELD]) == (biu_ptr)boolObj);
+}
+
+TEST_CASE("Builtin.TypeSystemIntegration", "[builtin]")
+{
+    BuiltinTestFixture f;
+
+    biu_object *mod = f.makeModuleShell();
+    BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+
+    // 从 closure vars 接线类型系统锚点（builtin.md §4 迁移预览：经 module 对象访问）；
+    // unionSym / interSym 不在 builtin 内容对象中 → 保持 NULL（type_exp 分支保守降级）
+    call_ctx wired = f.ctx;
+    wired.builtins.any = f.closureVar(mod, "Any");
+    wired.builtins.typeSpec = f.closureVar(mod, "TypeSpec");
+    wired.builtins.typeExpType = f.closureVar(mod, "TypeExp");
+    wired.builtins.interfaceType = f.closureVar(mod, "Interface");
+
+    biu_object *anyObj = (biu_object *)f.closureVar(mod, "Any");
+    biu_object *classObj = (biu_object *)f.closureVar(mod, "Class");
+    biu_object *enumType = (biu_object *)f.closureVar(mod, "Enum");
+    biu_object *symbolType = (biu_object *)f.closureVar(mod, "Symbol");
+    biu_object *boolObj = (biu_object *)f.closureVar(mod, "Bool");
+    biu_object *falseSym = (biu_object *)f.closureVar(mod, "False");
+
+    // Any 顶类型（type_sys.md §16.1 步骤 4/5）：所有类型都是 Any 的扩展、
+    // 只有 Any 是 Any 的扩展
+    CHECK(biu_type_is_type(&wired, (biu_ptr)classObj, (biu_ptr)anyObj));
+    CHECK(biu_type_is_type(&wired, (biu_ptr)boolObj, (biu_ptr)anyObj));
+    CHECK(!biu_type_is_type(&wired, (biu_ptr)anyObj, (biu_ptr)classObj));
+
+    // 5b 元类型规则：类型对象是其 metatype 的实例（经 tobj->type 与 base 比对）
+    CHECK(biu_type_is_type(&wired, (biu_ptr)classObj, (biu_ptr)classObj)); // Class 自指（恒等）
+    CHECK(biu_type_is_type(&wired, (biu_ptr)boolObj, (biu_ptr)enumType)); // Bool 是 Enum 的实例
+    CHECK(biu_type_is_type(&wired, (biu_ptr)falseSym, (biu_ptr)symbolType)); // False 是 Symbol 的实例
+
+    // 步骤 10：base 为枚举 → type 是其符号量（body[1] == base）
+    CHECK(biu_type_is_type(&wired, (biu_ptr)falseSym, (biu_ptr)boolObj));
+
+    // 零锚点（未注册）→ 保守降级：Any 规则不生效；5b 元类型规则不依赖锚点仍成立
+    call_ctx zero = f.ctx; // builtins 全零
+    CHECK(!biu_type_is_type(&zero, (biu_ptr)classObj, (biu_ptr)anyObj));
+    CHECK(biu_type_is_type(&zero, (biu_ptr)boolObj, (biu_ptr)enumType));
+}
+
+TEST_CASE("Builtin.MacroEntryNoop", "[builtin]")
+{
+    BuiltinTestFixture f;
+
+    // 任意对象作为 callee（宏入口约定：已初始化 module 对象；无操作不区分）
+    biu_object *obj = createGCObject(f.state, true, nullptr, nullptr, 1);
+    object_set_field(obj, 0, (biu_ptr)f.state->emptyTuple, FIELD_TAG_COMMON);
+
+    biu_ptr result = BIU_MODULE_MACRO_FN(builtin)(&f.ctx, (biu_ptr)obj, (biu_ptr)f.state->emptyTuple);
+
+    // 无操作：返回同一 callee，对象各字段不变
+    CHECK(result == (biu_ptr)obj);
+    CHECK(biu_slot_ptr(obj->body[0]) == (biu_ptr)f.state->emptyTuple);
+    CHECK(obj->type == nullptr);
+    CHECK(obj->extendType == 0);
+}
