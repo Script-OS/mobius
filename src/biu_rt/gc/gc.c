@@ -235,12 +235,18 @@ void gc_mark_step(GCState *state)
                     //      biu_call 装配期写入 final 槽位，见 call.md §4.1 步骤 4）掩码后
                     //      变形为 0xFF..FFFC——既非 NULL 也非哨兵，先掩码会误入 gc_gray，
                     //      对垃圾指针解引用即 UB。故须先用原始值排除。
-                    //   ② 掩码低 2 位得到实际指针（清除 tag）。
-                    //   ③ NULL 判断基于【掩码后值】：tag 非 0 的 NULL 指针
+                    //   ② 墓碑判断基于【原始未掩码值的 tag】：hash_map 的 keys tuple 用
+                    //      tag=2 标记墓碑（BIU_TUPLE_TAG_TOMBSTONE，高 32 位为跳过数量，
+                    //      见 docs/runtime/hash_map.md）。墓碑不是指针，掩码后其高 32 位
+                    //      会变形为垃圾指针误入 gc_gray，故须在掩码前按 tag 排除。
+                    //   ③ 掩码低 2 位得到实际指针（清除 tag）。
+                    //   ④ NULL 判断基于【掩码后值】：tag 非 0 的 NULL 指针
                     //      （如 tag=1 ptr=0 → 原始值 0b01）≠ 0，裸值判断会漏判；
                     //      掩码后为 0 才能正确识别。
-                    //   ④ 通过后 gc_gray。
+                    //   ⑤ 通过后 gc_gray。
                     if (cased->value[i] == BIU_PTR_UNFILLED)
+                        continue;
+                    if (biu_field_get_tag(cased->value[i]) == BIU_TUPLE_TAG_TOMBSTONE)
                         continue;
                     biu_ptr p = (biu_ptr)biu_field_get_ptr(cased->value[i]);
                     if (isPtrNone(p))

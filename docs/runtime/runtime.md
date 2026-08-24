@@ -58,12 +58,21 @@
 - 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 枚举 + False/True 符号，None 为 C NULL，见 [builtin.md](../builtin.md) §3）、`body[1]` = closure 变量环境（**14 个 var_desc 模块变量**，按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
 - 一般对象布局（`biu_object`：`type` 指向具体类型、`extendType == 0`、`body` 按顺序存储成员）与 builtin 中的对象细节见 [builtin.md](../builtin.md)；入口标准见 [layout.md](layout.md) §6.2/§6.3。
 
+**保序 hash 表（hash_map）工具组件已实现**（`src/biu_rt/hash_map.h` / `hash_map.c`）：
+
+- 句柄即 GC 对象：map 主对象为 `biu_object`（`extendType = 9`），body 6 槽（keys / values 为 `biu_tuple`、hashIndex / meta 为 `biu_bytes`、hashFn / eqFn 为 `biu_native` 函数对象）；**全部数据存于 GC 对象**，句柄与实现均不持有 GCState、不含任何自定义 C 结构体或 C 侧元数据变量；
+- 哈希/判等算法不内嵌：经 body 中 hashFn / eqFn 函数对象（标准 `BIU_FN` 签名）计算，bytes 场景用 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes` 助手（murmur，`src/biu_rt/murmur/`，开源代码原样编入，不改动）；key 为格式无关 `biu_ptr`，**NULL 是有效 key**；
+- **严格保序**：条目按插入顺序线性追加，删除只置墓碑（keys 槽位 tag=2，高 32 位为跳过数量，不用 NULL）不搬移，遍历按物理序跳越墓碑段；
+- 对外 API：`biu_hash_map_create` / `set` / `get` / `contains` / `remove` / `clear` / `size` / `first` / `next` / `key_at` / `value_at`。
+
+> **hash 表设计规格（含墓碑语义、GC 交互、文章出处）详见 [hash_map.md](hash_map.md)**；其配套 GC 标记修改（tuple 槽位 tag=2 墓碑排除）见 [gc.md](gc.md) §3.4。
+
 验证方式：
 
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_vtable_create、biu_obj_is_type、biu_module$init$builtin、biu_module$macro$builtin 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_vtable_create、biu_obj_is_type、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_* 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 ```
 

@@ -30,7 +30,7 @@
 
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
-| vTable 全局缓存 hash 表 | 留空 | [type_sys.md](type_sys.md) §16.3 | 两个类型间 vTable 暂每次重新生成；全局缓存 hash 表实现留空 |
+| vTable 全局缓存 hash 表 | 工具类已实现，接线留空 | [type_sys.md](type_sys.md) §16.3 | **hash 表工具类已实现**（[runtime/hash_map.md](runtime/hash_map.md)）；vTable 缓存接线（键格式 / 引用计数）仍留空，两个类型间 vTable 暂每次重新生成 |
 | vTable 引用计数接线 | 未接线 | [type_sys.md](type_sys.md) §16.3 | vTable 数据尾部预留引用计数字段（本阶段恒 0）；`releaseGCItem` 的 IFACE 分支暂不变，缓存落地后接线 |
 | 可变参数表示 | 未定义 | [type_sys.md](type_sys.md) §3 / §16.3 | 可变参数在参数描述对象中的表示未定义；涉可变参数判定分支保守按「无可变参数」处理 |
 | 外层 scope 参数名表 | 不携带 | [type_sys.md](type_sys.md) §8.2 / §16.3 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（文档注明为后续工作） |

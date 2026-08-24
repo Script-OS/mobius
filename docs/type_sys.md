@@ -262,7 +262,7 @@ struct {
 ### 9.4 全局缓存与引用计数
 
 - **全局上下文中应该缓存 vTable**：在两个类型间的 vTable 应该只生成一次、不重复转换。
-- 全局缓存 vTable 使用 hash 表存储；**hash 表的具体实现暂时留空**（§16）。
+- 全局缓存 vTable 使用 hash 表存储；**hash 表工具类已实现**（[runtime/hash_map.md](runtime/hash_map.md)），**vTable 缓存接线（键格式 / 引用计数）仍留空**（§16）。
 - 全局缓存 vTable 应该使用**引用计数**；不再被使用的 vTable 需要移除。因此，**在 release biu_iface 时，需要调整引用计数值**（vTable 数据尾部预留引用计数字段；缓存落地后由 `releaseGCItem` 的 IFACE 分支接线，本阶段恒 0，见 §16）。
 - 应该定义辅助函数用于在指定的两个类型间计算生成 vTable：
 
@@ -326,7 +326,7 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 
 - 类型是 `biu_tuple`，数量是 **2 的整数倍**；
 - `value[n*2]` 是 `biu_bytes` 类型，存储**成员名**；
-- `value[n*2+1]` 是一个 **`biu_field`** 格式的指针（见 [gc.md](runtime/gc.md) §2.4）：**tag 部分描述这个成员的可读写性，指针部分指向成员的类型约束**。支持这部分功能需要修改 `biu_tuple` 的 GC 遍历逻辑（见 [gc.md](runtime/gc.md) §3.4——tuple 槽位按「哨兵[原始值] → 掩码 → NULL[掩码后] → gc_gray」四步顺序处理，低 2 位 tag 被掩码掉）。
+- `value[n*2+1]` 是一个 **`biu_field`** 格式的指针（见 [gc.md](runtime/gc.md) §2.4）：**tag 部分描述这个成员的可读写性，指针部分指向成员的类型约束**。支持这部分功能需要修改 `biu_tuple` 的 GC 遍历逻辑（见 [gc.md](runtime/gc.md) §3.4——tuple 槽位按「哨兵[原始值] → 墓碑 tag[原始值] → 掩码 → NULL[掩码后] → gc_gray」五步顺序处理，低 2 位 tag 被掩码掉；tag=2 已保留给 hash_map 墓碑，tag=1（CONST）掩码后正常标记，见 [hash_map.md](runtime/hash_map.md) §4）。
 
 - `builtin.Interface` 是一个 class 对象，对象细节（成员名表等）见 [builtin.md](builtin.md) §3。
 
@@ -429,7 +429,7 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 ### 16.2 依赖与接线
 
 - **`biu_call` 参数类型检查**：经 `biu_obj_is_type` 完成（[call.md](runtime/call.md) §4.2）；类型槽经 `biu_slot_ptr` 读取，**不再「NULL 跳过」**——槽位 NULL = `builtin.None`（严格：仅 NULL 值通过），无约束显式用 Any；特化调用先经 `biu_resolve_param_constraint` 惰性消解约束。
-- **GC 对类型对象的标记**：类型对象均为 `biu_object`（`extendType != 0`），GC 统一遍历 `type` + `body[0..size)`，与 extendType 无关（[gc.md](runtime/gc.md) §3.4）；接口描述表在 tuple 槽位存放 `biu_field`，tuple 标记按「哨兵[原始值] → 掩码 → NULL[掩码后] → gc_gray」四步顺序处理（[gc.md](runtime/gc.md) §3.4）。
+- **GC 对类型对象的标记**：类型对象均为 `biu_object`（`extendType != 0`），GC 统一遍历 `type` + `body[0..size)`，与 extendType 无关（[gc.md](runtime/gc.md) §3.4）；接口描述表在 tuple 槽位存放 `biu_field`，tuple 标记按「哨兵[原始值] → 墓碑 tag[原始值] → 掩码 → NULL[掩码后] → gc_gray」五步顺序处理（[gc.md](runtime/gc.md) §3.4）。
 - **`biu_iface`**：结构见 [gc.md](runtime/gc.md) §2.2；vTable 数据格式见 §9.2。
 - **`call_ctx.builtins` 锚点**：`ctx->builtins` = builtin module 对象（biu_ptr，init 入口填充）；锚点按名解析（Any / TypeSpec / TypeExp / Interface / Union / Intersection，[builtin.md](builtin.md) §4）；`NULL` = 未注册 → 保守降级。
 
@@ -439,7 +439,7 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 
 | 留空项 | 说明 |
 |---|---|
-| vTable 全局缓存 hash 表 | 实现留空（用户原文「hash表的具体实现暂时留空」）；两个类型间 vTable 暂每次重新生成 |
+| vTable 全局缓存 hash 表 | **hash 表工具类已实现**（[runtime/hash_map.md](runtime/hash_map.md)）；**vTable 缓存接线（键格式 / 引用计数）仍留空**，两个类型间 vTable 暂每次重新生成 |
 | vTable 引用计数接线 | vTable 数据尾部预留引用计数字段（本阶段恒 0）；`releaseGCItem` 的 IFACE 分支暂不变，缓存落地后接线 |
 | 可变参数表示 | 可变参数在参数描述对象中的表示未定义；§3 涉可变参数分支保守处理；[call.md](runtime/call.md) §6 可变参数功能仍留空 |
 | 外层参数名表 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（§8.2 规则 4） |
@@ -454,7 +454,7 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 
 - **函数对象布局**：[layout.md](runtime/layout.md) §5.1（函数对象不属于类型系统，保留在布局层）。
 - **函数调用协议**：[call.md](runtime/call.md)——`biu_call` 按 `BIU_FUNC_ARG_DESC_FIELD` / `BIU_FUNC_PTR_FIELD` 读取参数描述与函数指针；类型检查经 `biu_obj_is_type`。
-- **GC 底层结构与可达性**：[gc.md](runtime/gc.md) §3.4（tuple 槽位 biu_field 掩码四步顺序）、§2.2（六类型结构，`biu_iface`）。
+- **GC 底层结构与可达性**：[gc.md](runtime/gc.md) §3.4（tuple 槽位 biu_field 掩码五步顺序，含 hash_map 墓碑 tag=2 排除）、§2.2（六类型结构，`biu_iface`）。
 - **运行时总览**：[runtime.md](runtime/runtime.md)（§2 当前功能清单、§3 规划范围）。
 - **builtin 内置模块**：[builtin.md](builtin.md)（一般对象布局 §2、builtin 中的对象 §3——含已构造的元类型实体与 Bool 枚举、识别与访问机制 §4、两个标准接口 §5）。
-- **测试基准**：`test/type_sys_test.cpp`（Catch2，oracle 本文档）覆盖布局常量、`biu_type_spec`、`biu_fill_type_var`、`biu_vtable_create`、`biu_new`、`biu_type_is_type` / `biu_obj_is_type` 各分支与注册表未设置时的保守行为；`test/gc_test.cpp` 新增 tuple 槽位 biu_field 标记顺序回归（哨兵 / tagged-NULL / tagged 指针）。
+- **测试基准**：`test/type_sys_test.cpp`（Catch2，oracle 本文档）覆盖布局常量、`biu_type_spec`、`biu_fill_type_var`、`biu_vtable_create`、`biu_new`、`biu_type_is_type` / `biu_obj_is_type` 各分支与注册表未设置时的保守行为；`test/gc_test.cpp` 新增 tuple 槽位 biu_field 标记顺序回归（哨兵 / hash_map 墓碑 / tagged 指针 / tagged-NULL，见 [hash_map.md](runtime/hash_map.md) §10）。

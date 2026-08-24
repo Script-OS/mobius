@@ -37,6 +37,13 @@ extern "C"
     // 跳过该值（gc_mark_step 的 GC_TYPE_TUPLE 分支，见 docs/runtime/gc.md §3.4）。
 #define BIU_PTR_UNFILLED ((biu_ptr)UINTPTR_MAX)
 
+    // tuple 槽位保留 tag=2 标记 hash_map 墓碑（与 body 槽位的 FIELD_TAG_* 是两套独立约定，
+    // 见 docs/runtime/hash_map.md）：tag=2 在 tuple 槽位当前零使用（既有取值 tag 0 裸指针 /
+    // tag 1 FIELD_TAG_CONST 带标记指针 / tag 3 全 F 哨兵），按该 tag 排除对既有代码零行为
+    // 影响；墓碑槽位不是指针，GC 标记遍历 tuple 槽位时须在掩码前按该 tag 排除
+    // （gc_mark_step 的 GC_TYPE_TUPLE 分支步骤②，见 docs/runtime/gc.md §3.4）。
+#define BIU_TUPLE_TAG_TOMBSTONE 2u
+
     typedef struct
     {
         gc_head head;
@@ -80,7 +87,7 @@ extern "C"
     {
         FIELD_TAG_COMMON,
         FIELD_TAG_CONST,
-        FIELD_TAG_REF,
+        FIELD_TAG_REF, // 2：ref 语义引用（body 槽位；数值同 BIU_TUPLE_TAG_TOMBSTONE，两套独立约定，见上）
     } biu_field_tag;
 
     typedef struct

@@ -252,18 +252,19 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 
 | 类型 | 子引用 |
 |---|---|
-| `GC_TYPE_TUPLE` | `value[0..size)` 全部元素（按「哨兵[原始值] → 掩码 → NULL[掩码后] → gc_gray」四步顺序处理，见下） |
+| `GC_TYPE_TUPLE` | `value[0..size)` 全部元素（按「哨兵[原始值] → 墓碑 tag[原始值] → 掩码 → NULL[掩码后] → gc_gray」五步顺序处理，见下） |
 | `GC_TYPE_REF` | `getter`、`setter` |
 | `GC_TYPE_OBJECT` | `type` + `body[0..size)` 各字段（经 `biu_field_get_ptr` 取指针）；与 `extendType` 无关——全部对象统一遍历（§2.2.1） |
 | `GC_TYPE_IFACE` | `vTable`、`data` |
 | `GC_TYPE_NATIVE` / `GC_TYPE_BYTES` | 无（值语义，不持 GC 引用） |
 
-**tuple 槽位处理顺序（哨兵 → 掩码 → NULL → gc_gray）**：`gc_mark_step` 的 `GC_TYPE_TUPLE` 分支对**每个槽位**按以下固定顺序处理（接口描述表在 tuple 槽位存放 `biu_field`——低 2 位为 tag，见 [type_sys.md](../type_sys.md) §12；该顺序同时满足 `biu_call` 装配期全 F 哨兵与 tagged-NULL 两种槽位值）：
+**tuple 槽位处理顺序（哨兵 → 墓碑 → 掩码 → NULL → gc_gray）**：`gc_mark_step` 的 `GC_TYPE_TUPLE` 分支对**每个槽位**按以下固定顺序处理（接口描述表在 tuple 槽位存放 `biu_field`——低 2 位为 tag，见 [type_sys.md](../type_sys.md) §12；该顺序同时满足 `biu_call` 装配期全 F 哨兵、hash_map 墓碑（[hash_map.md](hash_map.md)）与 tagged-NULL 三种槽位值）：
 
 1. **哨兵判断（基于原始未掩码值）**：`value[i] == BIU_PTR_UNFILLED`（全 F，`(biu_ptr)UINTPTR_MAX`）→ 跳过本槽位。该值用于 `biu_call` 装配期标记 tuple 槽位「未填」（见 [call.md](call.md) §4.1 步骤 4），绝非合法 GC 指针——mm 堆分配按 8 字节对齐，`0xFF..FF` 不可能是堆内地址。**必须先用原始值判断**：掩码会破坏全 F 哨兵模式（`0xFF..FF & ~0b11 = 0xFF..FFFC` 既非 NULL 也非哨兵），若先掩码再判哨兵会误入 `gc_gray`，对垃圾指针解引用即 UB。
-2. **掩码**：`biu_ptr p = (biu_ptr)biu_field_get_ptr(value[i])`，清除低 2 位 tag（可读写性标记）。
-3. **NULL 判断（基于掩码后值）**：`isPtrNone(p)` → 跳过本槽位。NULL 判断必须在掩码**之后**：tag 非 0 的 NULL 指针（如 tag=1 ptr=0 → 原始值 `0b01`）≠ 0，裸值判断会漏判——掩码后为 0 才能正确识别（「先处理掩码再判断是否是 NULL」）。
-4. **标记**：`gc_gray(state, p)`。
+2. **墓碑 tag 排除（基于原始未掩码值）**：`biu_field_get_tag(value[i]) == BIU_TUPLE_TAG_TOMBSTONE`（tag = 2）→ 跳过本槽位。墓碑槽位**不是指针**：低 2 位为 tag=2，高 32 位是 hash_map 的跳过数量（见 [hash_map.md](hash_map.md) §墓碑），掩码后会成为垃圾指针（高 32 位 + 低 2 位清零）——**必须先按 tag 排除再掩码**。该 tag 由 hash_map 删除操作写入（`BIU_HASH_MAP_TOMB_VALUE`），与 body 槽位的 `FIELD_TAG_CONST/REF`（tag 1/2）是**两套独立约定**（`BIU_TUPLE_TAG_TOMBSTONE` 定义于 runtime.h，见 §2.4）。tag=2（= `FIELD_TAG_REF`）在 tuple 槽位**零使用**（grep 佐证：src 仅 runtime.h 定义、测试仅写 body 槽位）→ 本步对既有 tuple 取值（tag 0 裸指针 / tag 1 `FIELD_TAG_CONST` 带标记指针 / tag 3 全 F 哨兵）**零行为影响**：tag=1 带标记指针（`test/gc_test.cpp` `GC.TupleSlotBiFieldMarking` 合成用例与 `type_sys.c` 接口描述表填充路径，经 `biu_field_get_tag` 保留约束 tag）掩码后正常标记、不受本步影响（选型说明见 [hash_map.md](hash_map.md) §4.2）。
+3. **掩码**：`biu_ptr p = (biu_ptr)biu_field_get_ptr(value[i])`，清除低 2 位 tag（可读写性标记）。
+4. **NULL 判断（基于掩码后值）**：`isPtrNone(p)` → 跳过本槽位。NULL 判断必须在掩码**之后**：tag 非 0 的 NULL 指针（如 tag=1 ptr=0 → 原始值 `0b01`，`FIELD_TAG_CONST` tagged-NULL，既有契约）≠ 0，裸值判断会漏判——掩码后为 0 才能正确识别（「先处理掩码再判断是否是 NULL」）。
+5. **标记**：`gc_gray(state, p)`。
 
 普通 tuple 槽位存真实 GC 指针（8 字节对齐，低 3 位为 0），掩码透明无副作用。装配中的 `final` 自步骤 4 起经 `callerFrame->value[BIU_FRAME_ARGS]` 挂载、每轮收集可达（见 [call.md](call.md) §4.1），但一经 `createGCTuple` 即入灰队列（`addGCItem`），装配期触发 GC 时 `gc_mark_step` 弹出并遍历 final 自身槽位，未填哨兵仍必被触及；`BIU_FAIL` 后遗弃的 `final`（挂载已复位）亦需约 2 个周期才被回收——两种情形下标记遍历都必须显式跳过哨兵。哨兵仅可能作为 tuple 槽位值被触及，排除逻辑因此置于其唯一出现位置的遍历处（`GC_TYPE_TUPLE` 分支），与 NULL 过滤同构；`gc_gray` 为纯赋灰原语（§3.2 定义即不含哨兵判断），不再感知装配期语义。
 
@@ -276,7 +277,7 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 
 两模式（非 PERFECT_HEAP / PERFECT_HEAP）在修正后语义完全统一（§5）。
 
-> **测试基准**：`test/gc_test.cpp`（Catch2，10 用例，oracle 本节）覆盖 cw 翻转生命周期、对象创建字段与初始灰、两周期回收（finalizer 计数）、首轮保护与多周期精确回收（c2/c3/c4）、可达性链与各类型标记传播、pin-unpin 协议、堆占用记账（基线含固定 emptyTuple，见 §6.1）、extendType 统一遍历（module 布局的 GC 语义，§2.2.1）、**tuple 槽位 biu_field 标记顺序回归**（① tagged 指针槽位掩码后标记存活；② tagged-NULL 槽位（tag 非 0、ptr=0）掩码后 NULL 判断生效不标记不崩溃；③ 全 F 哨兵槽位掩码前排除，不产生 `0xFF..FFFC` 误标）。终结器为三参 `BIU_FN`（[call.md](call.md) §2.2），每个 GC 用例的每次终结器调用都验证 `ctx` 即 `GCCollect` 传入的 `context`、`args` 非 NULL（GC 以 `(context, obj, emptyTuple)` 调用）。
+> **测试基准**：`test/gc_test.cpp`（Catch2，10 用例，oracle 本节）覆盖 cw 翻转生命周期、对象创建字段与初始灰、两周期回收（finalizer 计数）、首轮保护与多周期精确回收（c2/c3/c4）、可达性链与各类型标记传播、pin-unpin 协议、堆占用记账（基线含固定 emptyTuple，见 §6.1）、extendType 统一遍历（module 布局的 GC 语义，§2.2.1）、**tuple 槽位 biu_field 标记顺序回归**（① 全 F 哨兵槽位掩码前排除，不产生 `0xFF..FFFC` 误标；② hash_map 墓碑槽位（tag=2、高 32 位跳过数量）掩码前按 tag 排除，不产生垃圾指针标记；③ tagged 指针槽位（tag=1 `FIELD_TAG_CONST`）掩码后标记存活；④ tagged-NULL 槽位（tag=1 ptr=0 → 原始值 0b01）掩码后 NULL 判断生效不标记不崩溃，见 [hash_map.md](hash_map.md) GC 语义）。终结器为三参 `BIU_FN`（[call.md](call.md) §2.2），每个 GC 用例的每次终结器调用都验证 `ctx` 即 `GCCollect` 传入的 `context`、`args` 非 NULL（GC 以 `(context, obj, emptyTuple)` 调用）。
 
 ---
 

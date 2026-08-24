@@ -25,8 +25,12 @@ set_target_properties(compiler PROPERTIES OUTPUT_NAME "biuc")
 
 # --- runtime ---
 # 语言运行时动态库（纯 C 实现，导出 C ABI；GC 组件见 docs/runtime/gc.md，布局层见 docs/runtime/layout.md，
-# 调用协议见 docs/runtime/call.md，类型系统见 docs/type_sys.md，builtin 内置模块见 docs/builtin.md）
-add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c src/biu_rt/builtin.c)
+# 调用协议见 docs/runtime/call.md，类型系统见 docs/type_sys.md，builtin 内置模块见 docs/builtin.md，
+# 保序 hash 表工具类见 docs/runtime/hash_map.md；murmur 为开源代码，原样编入不改动——
+# 其 rotl32/rotl64 为 C99 语义的 inline（非 static），无优化编译下 GCC 不内联也不导出符号，
+# 故对该文件单独加 -O2（仅编译选项，源码零改动）
+add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c src/biu_rt/builtin.c src/biu_rt/hash_map.c src/biu_rt/murmur/MurmurHash3.c)
+set_source_files_properties(src/biu_rt/murmur/MurmurHash3.c PROPERTIES COMPILE_OPTIONS "-O2")
 target_include_directories(biu_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
 target_link_libraries(biu_rt PRIVATE mimalloc atomic)
 set_target_properties(biu_rt PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
