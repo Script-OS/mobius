@@ -4,13 +4,14 @@
 // NULL = builtin.None 底类型，无约束用 builtin.Any 表达）、
 // biu_resolve_param_constraint（§16.2 特化调用参数约束惰性消解）、
 // biu_type_spec（§7.3）、biu_fill_type_var（§8.2）、biu_new（§5.4-§5.6）、
-// biu_vtable_create（§9.3）。
+// biu_vtable_create / biu_vtable_get 与引用计数访问器（§9.3/§9.4）。
 // 类型种类识别经 biu_object.extendType（各 BIU_*_EXTEND_TYPE 互异）分派，与注册表无关。
 //
 // 说明：biu_ptr 即 gc_head*（runtime.h）；访问 biu_object 成员须显式转型
 // ((biu_object *)p)，本文件统一采用该内联转型写法。
 
 #include "call.h" // 包含 type_sys.h；提供完整 call_ctx 定义与 biu_call 声明
+#include "hash_map.h" // biu_hash_map_*（biu_vtable_get 的全局缓存，§9.4）
 #include <string.h>
 
 // 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
@@ -1168,11 +1169,71 @@ biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
     return (biu_ptr)inst;
 }
 
-// ---- biu_vtable_create（§9.3） ----
+// ---- biu_vtable_create / biu_vtable_get / 引用计数访问器（§9.3/§9.4） ----
 
-biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *toType)
+// vTable 引用计数槽 refcount（头部后固定偏移 2*sizeof(uintptr_t)、field_index 之前）
+// uint32_t 编码：bit 31 = cache-managed 标志（仅 biu_vtable_get 缓存前经
+// biu_vtable_mark_cached 置位），低 31 位 = 引用计数（引用该 vTable 的活 biu_iface 数）。
+#define BIU_VTABLE_RC_MANAGED 0x80000000u
+#define BIU_VTABLE_RC_MASK    0x7FFFFFFFu
+
+// 计数槽位置 = 头部后固定偏移（size 守护：至少含头部 + 计数槽）——固定偏移使
+// 读/写与数据长度（field_index 数量）解耦，无需每次计算 size - sizeof(uint32_t)。
+static uint32_t biu_vtable_rc_word(const biu_bytes *vt)
 {
-    if (state == NULL || fromType == NULL || toType == NULL)
+    if (vt == NULL || vt->size < 2 * sizeof(uintptr_t) + sizeof(uint32_t))
+        return 0;
+    uint32_t word = 0;
+    memcpy(&word, vt->value + 2 * sizeof(uintptr_t), sizeof(uint32_t));
+    return word;
+}
+
+uint32_t biu_vtable_refcount(const biu_bytes *vt)
+{
+    uint32_t word = biu_vtable_rc_word(vt);
+    return (word & BIU_VTABLE_RC_MANAGED) != 0 ? (word & BIU_VTABLE_RC_MASK) : 0;
+}
+
+void biu_vtable_retain(biu_bytes *vt)
+{
+    uint32_t word = biu_vtable_rc_word(vt); // NULL / 非 vTable 数据 → 0 → 下方直接返回
+    if ((word & BIU_VTABLE_RC_MANAGED) == 0)
+        return; // 非 cache-managed vTable（普通 bytes / 直接 create 结果）→ no-op
+    uint32_t rc = word & BIU_VTABLE_RC_MASK;
+    if (rc < BIU_VTABLE_RC_MASK)
+        rc++;
+    uint32_t next = BIU_VTABLE_RC_MANAGED | rc;
+    memcpy(vt->value + 2 * sizeof(uintptr_t), &next, sizeof(uint32_t));
+}
+
+void biu_vtable_release(biu_bytes *vt)
+{
+    uint32_t word = biu_vtable_rc_word(vt); // NULL / 非 vTable 数据 → 0 → 下方直接返回
+    if ((word & BIU_VTABLE_RC_MANAGED) == 0)
+        return; // 非 cache-managed vTable → no-op
+    uint32_t rc = word & BIU_VTABLE_RC_MASK;
+    if (rc > 0)
+        rc--;
+    uint32_t next = BIU_VTABLE_RC_MANAGED | rc;
+    memcpy(vt->value + 2 * sizeof(uintptr_t), &next, sizeof(uint32_t));
+}
+
+void biu_vtable_mark_cached(biu_bytes *vt)
+{
+    if (vt == NULL || vt->size < 2 * sizeof(uintptr_t) + sizeof(uint32_t))
+        return;
+    uint32_t word = 0;
+    memcpy(&word, vt->value + 2 * sizeof(uintptr_t), sizeof(uint32_t));
+    word |= BIU_VTABLE_RC_MANAGED; // 保留低位计数（create 写 0，防御性 OR）
+    memcpy(vt->value + 2 * sizeof(uintptr_t), &word, sizeof(uint32_t));
+}
+
+biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *toType)
+{
+    if (ctx == NULL || fromType == NULL || toType == NULL)
+        return NULL;
+    GCState *state = ctx->state;
+    if (state == NULL)
         return NULL;
     biu_object *fromCls = biu_class_of((biu_ptr)fromType);
     biu_object *toCls = biu_class_of((biu_ptr)toType);
@@ -1186,8 +1247,8 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
         fromIndex->size % 2 != 0 || toIndex->size % 2 != 0)
         return NULL;
     size_t nTo = toIndex->size / 2;
-    // 数据 = 头部（fromType/toType）+ field_index[nTo] + 尾部引用计数槽
-    size_t dataSize = 2 * sizeof(uintptr_t) + nTo * sizeof(uint32_t) + sizeof(uint32_t);
+    // 数据 = 头部（fromType/toType）+ 引用计数槽 + field_index[nTo]
+    size_t dataSize = 2 * sizeof(uintptr_t) + sizeof(uint32_t) + nTo * sizeof(uint32_t);
     biu_bytes *vt = createGCBytes(state, false, dataSize);
     uint8_t *p = vt->value;
     uintptr_t fromV = (uintptr_t)fromType;
@@ -1196,6 +1257,9 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
     p += sizeof(uintptr_t);
     memcpy(p, &toV, sizeof(uintptr_t));
     p += sizeof(uintptr_t);
+    uint32_t refcount = 0; // 计数槽（头部后固定偏移）：直接 create 未标记 cache-managed
+    memcpy(p, &refcount, sizeof(uint32_t));
+    p += sizeof(uint32_t);
     for (size_t t = 0; t < nTo; t++)
     {
         biu_ptr name = toIndex->value[t * 2];
@@ -1216,7 +1280,44 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
         memcpy(p, &idx, sizeof(uint32_t));
         p += sizeof(uint32_t);
     }
-    uint32_t refcount = 0;
-    memcpy(p, &refcount, sizeof(uint32_t));
+    return vt;
+}
+
+// ---- biu_vtable_get（§9.4 全局缓存） ----
+// key = (uintptr_t)fromType ++ (uintptr_t)toType 指针拼接的 biu_bytes（与 vTable 头部字节
+// 一致，但为独立对象）；哈希/判等经 biu_hash_map_hash_bytes / biu_hash_map_eq_bytes
+// （按内容 murmur + 内容判等，纯函数零分配）——相同指针对恒命中同一条目。
+//
+// GC 安全论证：key 在 get/set 期间经 hash/eq 挂载的 args 槽（callerFrame->value[
+// BIU_FRAME_ARGS]）被 GC 保护；hash/eq 为固定纯函数（不分配、不收集）；GC 全显式
+// （仅 GCCollect/GCLoop 收集），本函数窗口内不可能发生回收；缓存 pin=true 在非扫描的
+// call_ctx 字段中每轮 PREPARE 重新置灰而存活；set 失败时废弃的 key 无引用，下轮回收。
+// 命中条目不按 rc==0 判陈旧：rc==0 只可能是「尚无 iface 引用的新鲜条目」（iface 死亡 →
+// release → rc 归 0 的条目已在同一 sweep 的 releaseGCItem IFACE 分支同步移除，见
+// gc.c），不存在陈旧条目残留；对命中做 rc==0 判断会误删新鲜条目、破坏连续 get 恒等。
+biu_bytes *biu_vtable_get(call_ctx *ctx, biu_object *fromType, biu_object *toType)
+{
+    if (ctx == NULL || fromType == NULL || toType == NULL)
+        return NULL;
+    GCState *state = ctx->state;
+    if (state == NULL)
+        return NULL;
+    if (ctx->vtableCache == NULL)
+        return biu_vtable_create(ctx, fromType, toType); // 未初始化 / OOM → 不缓存降级
+    biu_bytes *key = createGCBytes(state, false, 2 * sizeof(uintptr_t));
+    if (key == NULL)
+        return NULL; // OOM
+    uintptr_t fromV = (uintptr_t)fromType;
+    uintptr_t toV = (uintptr_t)toType;
+    memcpy(key->value, &fromV, sizeof(uintptr_t));
+    memcpy(key->value + sizeof(uintptr_t), &toV, sizeof(uintptr_t));
+    biu_ptr hit = biu_hash_map_get(ctx, ctx->vtableCache, key);
+    if (hit != NULL)
+        return (biu_bytes *)hit; // 命中（值为 vTable，永不为 NULL）
+    biu_bytes *vt = biu_vtable_create(ctx, fromType, toType);
+    if (vt == NULL)
+        return NULL; // 无效类型对 → 不缓存失败（避免无效键无限膨胀）
+    biu_vtable_mark_cached(vt);
+    biu_hash_map_set(ctx, ctx->vtableCache, key, (biu_ptr)vt); // 失败仍返回 vt（缓存是优化）
     return vt;
 }

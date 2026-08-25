@@ -41,10 +41,8 @@ namespace
         HashMapTestFixture() : state(createGCState())
         {
             frame = biu_frame_create(state, true, 8);
-            ctx.state = state;
+            biu_call_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（本文件不消费，卫生性）
             ctx.callerFrame = frame;
-            ctx.builtins = nullptr;
-            ctx.error = nullptr;
         }
 
         ~HashMapTestFixture()

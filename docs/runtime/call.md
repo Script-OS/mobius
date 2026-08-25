@@ -58,11 +58,16 @@ struct call_ctx
     biu_tuple *callerFrame; // 调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
     biu_ptr builtins; // builtin module 对象锚点（biu_ptr；NULL = 未注册 → 类型判定保守降级；由 builtin 模块 init 入口填充，见 builtin.md §5.1）
     biu_ptr error;          // 错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
+    biu_object *vtableCache; // 全局 vTable 缓存：biu_hash_map（pin=true 保活，见 type_sys.md §9.4）；
+                             // biu_call_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
+                             // NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
+                             // key = fromType+toType 指针拼接的 biu_bytes，值 = 对应 vTable
 };
 ```
 
 - 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`ctx->builtins` = builtin module 对象，init 入口填充；锚点按名解析见 [type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）。
 - `error` 现阶段仅作「是否出错」标志（非 NULL 即出错，见 §4.3），未来替换为真实异常对象。
+- **`void biu_call_ctx_init(call_ctx *ctx, GCState *state)`**：调用上下文初始化——清零全部字段、设置 `state`；`state` 非 NULL 时**立即分配** `vtableCache`（pin=true 的 `biu_hash_map`，hash/eq 固定为 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`，无惰性创建）。分配失败 → `vtableCache` 保持 NULL（缓存为优化而非必需，`biu_vtable_get` 遇 NULL 降级不缓存）。`ctx == NULL` → no-op。
 
 ## 4. 参数装配辅助函数 `biu_call`
 

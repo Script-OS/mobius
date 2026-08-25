@@ -17,13 +17,24 @@ extern "C"
     //                （biu_module$init$builtin 写 ctx->builtins = mod，见 docs/builtin.md
     //                §4/§5.1）；类型检查经其 closure 变量环境按名解析锚点
     //   error        错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
+    //   vtableCache  全局 vTable 缓存：biu_hash_map（pin=true 保活，见 type_sys.md §9.4）；
+    //                biu_call_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
+    //                NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
+    //                key = fromType+toType 指针拼接的 biu_bytes，值 = 对应 vTable
     struct call_ctx
     {
         GCState *state;
         biu_tuple *callerFrame;
         biu_ptr builtins;
         biu_ptr error;
+        biu_object *vtableCache;
     };
+
+    // 调用上下文初始化（docs/runtime/call.md §3）：清零全部字段、设置 state；
+    // state 非 NULL 时立即分配 vtableCache（pin=true 的 biu_hash_map，hash/eq 固定为
+    // biu_hash_map_hash_bytes / biu_hash_map_eq_bytes）。分配失败 → vtableCache 保持 NULL，
+    // 缓存为优化而非必需（biu_vtable_get 遇 NULL 降级为不缓存直接创建）。
+    void biu_call_ctx_init(call_ctx *ctx, GCState *state);
 
     // 简化函数调用时的参数填充（docs/runtime/call.md）：
     //   1) 校验 ctx / callee / args 非 NULL（协议要求）；callee 须为函数对象（biu_object，

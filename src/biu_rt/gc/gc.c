@@ -1,4 +1,6 @@
 #include "gc.h"
+#include "call.h"      // 完整 call_ctx 定义（releaseGCItem IFACE 分支读 ctx->vtableCache）
+#include "hash_map.h"  // biu_hash_map_*（IFACE 分支的缓存条目匹配 / 移除）
 #include <stdatomic.h>
 #include <string.h>
 #include <time.h>
@@ -89,6 +91,8 @@ biu_iface *createGCIface(GCState *state, bool pin, biu_bytes *vTable, biu_object
     ret->vTable = vTable;
     ret->data = data;
     addGCItem(state, (biu_ptr)ret, pin);
+    if (vTable != NULL)
+        biu_vtable_retain(vTable); // 引用计数（仅 cache-managed vTable +1；普通 bytes no-op）
     return ret;
 }
 
@@ -122,8 +126,48 @@ void releaseGCItem(GCState *state, biu_ptr ptr, void *context)
         break;
     }
     case GC_TYPE_IFACE:
+    {
+        biu_iface *iface = (biu_iface *)ptr;
+        // vTable 引用计数释放（docs/type_sys.md §9.4）：仅当 vTable 指针与缓存中活条目值
+        // 指针等值时触碰该 vTable——sweep 按分配序处理对象队列，死亡的非缓存 vTable 可能
+        // 已被本 sweep 先释放（早于引用它的 iface），故绝不解引用 iface->vTable 内容，
+        // 只做指针等值比较；命中 = 缓存活条目（map pin=true → 必存活）→ 可安全 release。
+        // context 契约：可能有 iface 被回收时 GCCollect/GCLoop 的 context 应为 call_ctx*；
+        // 非 call_ctx / NULL → 跳过引用计数维护（缓存条目驻留为 memo，正确性不受损）。
+        if (iface->vTable != NULL)
+        {
+            call_ctx *ctx = (call_ctx *)context;
+            if (ctx != NULL && ctx->vtableCache != NULL)
+            {
+                for (size_t i = biu_hash_map_first(ctx->vtableCache); i != BIU_HASH_MAP_NPOS;
+                     i = biu_hash_map_next(ctx->vtableCache, i))
+                {
+                    if (biu_hash_map_value_at(ctx->vtableCache, i) == (biu_ptr)iface->vTable)
+                    {
+                        biu_vtable_release(iface->vTable);
+                        if (biu_vtable_refcount(iface->vTable) == 0)
+                        {
+                            // 引用归零 → 移除缓存条目：remove 内部经 hash/eq 挂载 args 到
+                            // callerFrame->value[BIU_FRAME_ARGS]（save/restore 保护在飞挂载），
+                            // 且可能触发重建（分配）——队列模式 sweep 容忍分配（终结器本就
+                            // 任意分配；PERFECT_HEAP 默认关，见 gc.h L18）。remove 失败无碍
+                            // （条目保留，仍返回正确 vTable）。
+                            biu_ptr saved = ctx->callerFrame != NULL
+                                                ? ctx->callerFrame->value[BIU_FRAME_ARGS]
+                                                : NULL;
+                            biu_hash_map_remove(ctx, ctx->vtableCache,
+                                                biu_hash_map_key_at(ctx->vtableCache, i));
+                            if (ctx->callerFrame != NULL)
+                                ctx->callerFrame->value[BIU_FRAME_ARGS] = saved;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         mm_free(state->heap, ptr, sizeof(biu_iface));
         break;
+    }
     }
 }
 

@@ -3,11 +3,30 @@
 // 类型检查（biu_obj_is_type / biu_type_is_type）已迁至 type_sys.c（docs/type_sys.md §16.1）。
 
 #include "call.h"
+#include "hash_map.h"
 #include <string.h>
 
 // 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
 // 现阶段 ctx->error 只表示「是否出错」，未来替换为真实异常对象。
 static gc_head biu_call_error_sentinel = {0};
+
+// 调用上下文初始化（docs/runtime/call.md §3）：清零全部字段并设置 state；
+// state 非 NULL 时立即分配全局 vTable 缓存（pin=true 的 biu_hash_map，key =
+// fromType+toType 指针拼接的 biu_bytes，值 = vTable，见 docs/type_sys.md §9.4）。
+// 缓存是优化而非必需：分配失败（OOM）→ vtableCache 保持 NULL，biu_vtable_get
+// 降级为不缓存直接创建（调用方行为不变）。
+void biu_call_ctx_init(call_ctx *ctx, GCState *state)
+{
+    if (ctx == NULL)
+        return;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->state = state;
+    if (state != NULL)
+    {
+        ctx->vtableCache = (biu_object *)biu_hash_map_create(
+            ctx, /*pin=*/true, 0, biu_hash_map_hash_bytes, biu_hash_map_eq_bytes);
+    }
+}
 
 static void biu_call_error(call_ctx *ctx)
 {

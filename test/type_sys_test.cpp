@@ -5,7 +5,8 @@
 //      enum / symbol / interface / type_exp 槽位与 extendType）
 //   2. biu_type_spec（§7.3）：分层、约束校验、错误路径
 //   3. biu_fill_type_var（§8.2）：位置替换、嵌套、复合递归、错误路径
-//   4. biu_vtable_create（§9.3）：字段映射 [0,2]、头部、缺失成员
+//   4. biu_vtable_create / biu_vtable_get / 引用计数（§9.3/§9.4）：字段映射 [0,2]、
+//      头部、缺失成员、全局缓存命中恒等、无效对不缓存、GC 存活、iface 引用计数回收
 //   5. biu_new（§5.4-§5.6）：基类/当前类预填充顺序、__init__ 透传、spec'd 消占位
 //   6. biu_type_is_type（§16.1）：恒等 / NULL / Any / 基类链 / metatype /
 //      枚举 / 符号量 / 函数描述逆变协变 / 接口 duck-type / type_exp 两侧规则
@@ -22,7 +23,8 @@
 #include <cstring>
 #include <vector>
 
-#include "../src/biu_rt/call.h" // 完整 call_ctx 定义（type_sys.h 经 call.h 引入）
+#include "../src/biu_rt/call.h"    // 完整 call_ctx 定义（type_sys.h 经 call.h 引入）
+#include "../src/biu_rt/hash_map.h" // biu_hash_map_*（vTable 缓存用例断言用）
 
 namespace
 {
@@ -172,9 +174,8 @@ namespace
               frame(biu_frame_create(state, true, 16)),
               ctx()
         {
-            ctx.state = state;
+            biu_call_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（§9.4 缓存测试用）
             ctx.callerFrame = frame;
-            ctx.error = nullptr;
 
             // builtin.Class：自身也是 class（type → 自身）
             classType = createGCObject(state, true, nullptr, nullptr, 0);
@@ -703,31 +704,176 @@ TEST_CASE("TypeSys.VTableCreate", "[type_sys]")
     biu_object *classA = f.makeClass(f.state, "A", makeMemberIndex(f.state, {{"a", nullptr}, {"b", nullptr}}), nullptr);
     biu_object *classB = f.makeClass(f.state, "B",
                                      makeMemberIndex(f.state, {{"a", nullptr}, {"c", nullptr}, {"b", nullptr}}), nullptr);
-    biu_bytes *vt = biu_vtable_create(f.state, classB, classA);
+    biu_bytes *vt = biu_vtable_create(&f.ctx, classB, classA);
     REQUIRE(vt != nullptr);
     CHECK(vt->head.type == GC_TYPE_BYTES);
     CHECK(vt->size == 2 * sizeof(uintptr_t) + 2 * sizeof(uint32_t) + sizeof(uint32_t));
 
     uintptr_t fromV = 0, toV = 0;
-    uint32_t idx0 = 0, idx1 = 0, refcount = 0;
+    uint32_t refcount = 0, idx0 = 0, idx1 = 0;
     memcpy(&fromV, vt->value, sizeof(uintptr_t));
     memcpy(&toV, vt->value + sizeof(uintptr_t), sizeof(uintptr_t));
-    memcpy(&idx0, vt->value + 2 * sizeof(uintptr_t), sizeof(uint32_t));
-    memcpy(&idx1, vt->value + 2 * sizeof(uintptr_t) + sizeof(uint32_t), sizeof(uint32_t));
-    memcpy(&refcount, vt->value + 2 * sizeof(uintptr_t) + 2 * sizeof(uint32_t), sizeof(uint32_t));
+    memcpy(&refcount, vt->value + 2 * sizeof(uintptr_t), sizeof(uint32_t));
+    memcpy(&idx0, vt->value + 2 * sizeof(uintptr_t) + sizeof(uint32_t), sizeof(uint32_t));
+    memcpy(&idx1, vt->value + 2 * sizeof(uintptr_t) + 2 * sizeof(uint32_t), sizeof(uint32_t));
     CHECK(fromV == reinterpret_cast<uintptr_t>(classB));
     CHECK(toV == reinterpret_cast<uintptr_t>(classA));
+    CHECK(refcount == 0); // 计数槽（头部后固定偏移、field_index 之前）：直接 create 未标记 cache-managed → 低 31 位计数恒 0
     CHECK(idx0 == 0); // a → a
     CHECK(idx1 == 2); // b → b（B 中位于槽 2）
-    CHECK(refcount == 0); // 尾部引用计数槽恒 0（hash 缓存留空）
 
     // 缺失成员 → NULL
     biu_object *classM = f.makeClass(f.state, "M", makeMemberIndex(f.state, {{"zzz", nullptr}}), nullptr);
-    CHECK(biu_vtable_create(f.state, classB, classM) == nullptr);
+    CHECK(biu_vtable_create(&f.ctx, classB, classM) == nullptr);
 
     // 非类对象 → NULL
     biu_native *nat = createGCNative(f.state, true, 1);
-    CHECK(biu_vtable_create(f.state, (biu_object *)nat, classA) == nullptr);
+    CHECK(biu_vtable_create(&f.ctx, (biu_object *)nat, classA) == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 4b. biu_vtable_get（§9.4 全局缓存）：命中恒等 / 不同键 / 内容一致 / 无效对不缓存 /
+//     降级不缓存 / GC 存活 / iface 引用计数与条目回收
+// ---------------------------------------------------------------------------
+TEST_CASE("TypeSys.VTableGetCaches", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classA = f.makeClass(f.state, "A", makeMemberIndex(f.state, {{"a", nullptr}, {"b", nullptr}}), nullptr);
+    biu_object *classB = f.makeClass(f.state, "B",
+                                     makeMemberIndex(f.state, {{"a", nullptr}, {"c", nullptr}, {"b", nullptr}}), nullptr);
+
+    // init 已分配缓存：pin=true 空 hash_map（extendType = BIU_HASH_MAP_EXTEND_TYPE）
+    REQUIRE(f.ctx.vtableCache != nullptr);
+    CHECK(((biu_object *)f.ctx.vtableCache)->extendType == BIU_HASH_MAP_EXTEND_TYPE);
+    CHECK(biu_hash_map_size(f.ctx.vtableCache) == 0);
+
+    // 相同 (from, to) 指针对 → 连续 get 指针恒等（缓存命中，不重复生成）
+    biu_bytes *vt1 = biu_vtable_get(&f.ctx, classB, classA);
+    REQUIRE(vt1 != nullptr);
+    CHECK(biu_hash_map_size(f.ctx.vtableCache) == 1);
+    biu_bytes *vt2 = biu_vtable_get(&f.ctx, classB, classA);
+    CHECK(vt2 == vt1); // 同一指针
+
+    // 不同指针对 → 新条目、新指针（B→C 与 B→A 键不同；C={a} 是 B 成员的子集，方向合法）
+    biu_object *classC = f.makeClass(f.state, "C", makeMemberIndex(f.state, {{"a", nullptr}}), nullptr);
+    biu_bytes *vt3 = biu_vtable_get(&f.ctx, classB, classC);
+    REQUIRE(vt3 != nullptr);
+    CHECK(vt3 != vt1);
+    CHECK(biu_hash_map_size(f.ctx.vtableCache) == 2);
+
+    // 缓存 vt 与直接 create 输出一致（size / 头部指针 / field_index；计数槽经
+    // biu_vtable_refcount 断言——缓存条目已置 cache-managed 位，原始计数槽字节 ≠ 0）
+    biu_bytes *raw = biu_vtable_create(&f.ctx, classB, classA);
+    REQUIRE(raw != nullptr);
+    CHECK(vt1->size == raw->size);
+    CHECK(memcmp(vt1->value, raw->value, 2 * sizeof(uintptr_t)) == 0); // 头部 from/to
+    CHECK(memcmp(vt1->value + 2 * sizeof(uintptr_t) + sizeof(uint32_t),
+                 raw->value + 2 * sizeof(uintptr_t) + sizeof(uint32_t),
+                 raw->size - 2 * sizeof(uintptr_t) - sizeof(uint32_t)) == 0); // field_index[]（跳过前置计数槽）
+    CHECK(biu_vtable_refcount(vt1) == 0); // 尚无 iface 引用
+}
+
+TEST_CASE("TypeSys.VTableGetFallback", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classA = f.makeClass(f.state, "A", makeMemberIndex(f.state, {{"a", nullptr}}), nullptr);
+    biu_object *classB = f.makeClass(f.state, "B", makeMemberIndex(f.state, {{"a", nullptr}}), nullptr);
+
+    // 未调用 init 的 ctx（vtableCache 为 NULL）→ 降级为不缓存直接创建
+    call_ctx rawCtx;
+    memset(&rawCtx, 0, sizeof(rawCtx));
+    rawCtx.state = f.state;
+    rawCtx.vtableCache = nullptr; // 模拟未初始化 / init OOM
+    biu_bytes *vt = biu_vtable_get(&rawCtx, classB, classA);
+    REQUIRE(vt != nullptr);
+    CHECK(rawCtx.vtableCache == nullptr); // 不创建缓存
+    CHECK(vt->size == 2 * sizeof(uintptr_t) + 1 * sizeof(uint32_t) + sizeof(uint32_t));
+    CHECK(biu_vtable_refcount(vt) == 0); // 未标记 cache-managed
+    uintptr_t fromV = 0, toV = 0;
+    memcpy(&fromV, vt->value, sizeof(uintptr_t));
+    memcpy(&toV, vt->value + sizeof(uintptr_t), sizeof(uintptr_t));
+    CHECK(fromV == reinterpret_cast<uintptr_t>(classB));
+    CHECK(toV == reinterpret_cast<uintptr_t>(classA));
+}
+
+TEST_CASE("TypeSys.VTableGetInvalid", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classB = f.makeClass(f.state, "B",
+                                     makeMemberIndex(f.state, {{"a", nullptr}, {"c", nullptr}, {"b", nullptr}}), nullptr);
+    biu_object *classM = f.makeClass(f.state, "M", makeMemberIndex(f.state, {{"zzz", nullptr}}), nullptr);
+
+    // NULL 入参 → NULL，且不触发创建（vtableCache 保持 init 后的空缓存）
+    CHECK(biu_vtable_get(nullptr, classB, classM) == nullptr);
+    CHECK(biu_vtable_get(&f.ctx, nullptr, classM) == nullptr);
+    CHECK(biu_vtable_get(&f.ctx, classB, nullptr) == nullptr);
+    REQUIRE(f.ctx.vtableCache != nullptr);
+    CHECK(biu_hash_map_size(f.ctx.vtableCache) == 0);
+
+    // 缺成员对 → NULL 且不缓存失败（避免无效键无限膨胀）
+    CHECK(biu_vtable_get(&f.ctx, classB, classM) == nullptr);
+    CHECK(biu_hash_map_size(f.ctx.vtableCache) == 0);
+}
+
+TEST_CASE("TypeSys.VTableRefcount", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classA = f.makeClass(f.state, "A", makeMemberIndex(f.state, {{"a", nullptr}}), nullptr);
+    biu_object *classB = f.makeClass(f.state, "B", makeMemberIndex(f.state, {{"a", nullptr}}), nullptr);
+    biu_bytes *vt = biu_vtable_get(&f.ctx, classB, classA);
+    REQUIRE(vt != nullptr);
+    CHECK(biu_vtable_refcount(vt) == 0); // 尚无 iface 引用
+
+    // iface 引用 → retain（rc 1）；第二个 iface → rc 2
+    biu_object *data1 = createGCObject(f.state, false, (biu_ptr)classA, nullptr, 0);
+    biu_iface *ifc1 = createGCIface(f.state, false, vt, data1);
+    CHECK(biu_vtable_refcount(vt) == 1);
+    biu_object *data2 = createGCObject(f.state, false, (biu_ptr)classA, nullptr, 0);
+    biu_iface *ifc2 = createGCIface(f.state, false, vt, data2);
+    CHECK(biu_vtable_refcount(vt) == 2);
+
+    // iface 全部不可达 → GCCollect×2（context = call_ctx*）→ 回收并 release → rc 归 0、
+    // 缓存条目同步移除。
+    // 一周期宽限：新创建未 pin 对象入灰队列时 mark = cw ^ GC_MARKING，第一轮 collect
+    // 只将其标记为黑（存活），第二轮才真正回收（见 gc.c PREPARE / sweep 注释）。
+    (void)ifc1;
+    (void)ifc2;
+    GCCollect(f.state, &f.ctx);
+    GCCollect(f.state, &f.ctx);
+    CHECK(biu_vtable_refcount(vt) == 0);
+    CHECK(biu_hash_map_size(f.ctx.vtableCache) == 0);
+
+    // 条目已移除 → 再 get 返回新指针（重生成）
+    biu_bytes *vt2 = biu_vtable_get(&f.ctx, classB, classA);
+    REQUIRE(vt2 != nullptr);
+    CHECK(vt2 != vt);
+    CHECK(biu_hash_map_size(f.ctx.vtableCache) == 1);
+
+    // 收尾：旧 vt 无引用，下一轮收集回收；新条目（rc==0 新鲜）跨周期存活
+    GCCollect(f.state, &f.ctx);
+    CHECK(biu_hash_map_size(f.ctx.vtableCache) == 1);
+    CHECK(biu_vtable_refcount(vt2) == 0);
+}
+
+TEST_CASE("TypeSys.VTableGetGCSurvive", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classA = f.makeClass(f.state, "A", makeMemberIndex(f.state, {{"a", nullptr}}), nullptr);
+    biu_object *classB = f.makeClass(f.state, "B", makeMemberIndex(f.state, {{"a", nullptr}}), nullptr);
+    biu_bytes *vt = biu_vtable_get(&f.ctx, classB, classA);
+    REQUIRE(vt != nullptr);
+
+    // 无 iface 引用（rc==0 的新鲜条目）；两轮收集后缓存与缓存值仍存活（pin=true）
+    GCCollect(f.state, &f.ctx);
+    GCCollect(f.state, &f.ctx);
+    CHECK(biu_vtable_refcount(vt) == 0);
+    biu_bytes *vt2 = biu_vtable_get(&f.ctx, classB, classA);
+    CHECK(vt2 == vt); // 同一指针，内容仍有效
+    uintptr_t fromV = 0, toV = 0;
+    memcpy(&fromV, vt->value, sizeof(uintptr_t));
+    memcpy(&toV, vt->value + sizeof(uintptr_t), sizeof(uintptr_t));
+    CHECK(fromV == reinterpret_cast<uintptr_t>(classB));
+    CHECK(toV == reinterpret_cast<uintptr_t>(classA));
 }
 
 // ---------------------------------------------------------------------------

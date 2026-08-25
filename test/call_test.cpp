@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../src/biu_rt/call.h"
+#include "../src/biu_rt/hash_map.h" // biu_hash_map_size（Call.CtxInit 用例断言）
 
 namespace
 {
@@ -191,9 +192,8 @@ namespace
               frame(biu_frame_create(state, true, 8)),
               ctx()
         {
-            ctx.state = state;
+            biu_call_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（本文件不消费，卫生性）
             ctx.callerFrame = frame;
-            ctx.error = nullptr;
 
             // builtin.Class：自身也是 class（type → 自身）；Any/TypeSpec 为其实例
             biu_object *classType = createGCObject(state, true, nullptr, nullptr, 0);
@@ -233,6 +233,34 @@ namespace
         }
     };
 } // namespace
+
+// ---------------------------------------------------------------------------
+// 调用上下文初始化（docs/runtime/call.md §3）
+// ---------------------------------------------------------------------------
+TEST_CASE("Call.CtxInit", "[call]")
+{
+    // 正常初始化：清零 + 设置 state + 立即分配 vTable 缓存（pin=true 空 hash_map）
+    GCState *state = createGCState();
+    call_ctx ctx;
+    biu_call_ctx_init(&ctx, state);
+    CHECK(ctx.state == state);
+    CHECK(ctx.callerFrame == nullptr);
+    CHECK(ctx.builtins == nullptr);
+    CHECK(ctx.error == nullptr);
+    REQUIRE(ctx.vtableCache != nullptr);
+    CHECK(((biu_object *)ctx.vtableCache)->extendType == BIU_HASH_MAP_EXTEND_TYPE);
+    CHECK(biu_hash_map_size(ctx.vtableCache) == 0);
+    releaseGCState(state);
+
+    // state 为 NULL → 无法分配，vtableCache 保持 NULL（vtable_get 降级不缓存）
+    call_ctx ctx2;
+    biu_call_ctx_init(&ctx2, nullptr);
+    CHECK(ctx2.state == nullptr);
+    CHECK(ctx2.callerFrame == nullptr);
+    CHECK(ctx2.builtins == nullptr);
+    CHECK(ctx2.error == nullptr);
+    CHECK(ctx2.vtableCache == nullptr);
+}
 
 // ---------------------------------------------------------------------------
 // 函数对象 / 函数描述对象 / 参数描述对象：布局导航

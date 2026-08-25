@@ -247,12 +247,15 @@ biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr env, biu_ptr target);
 ```c
 struct {
     uintptr_t fromType, toType; // 指示是在哪两个类型间转换
+    uint32_t refcount;          // 引用计数槽：头部后固定偏移 2*sizeof(uintptr_t)
+                                //   bit 31 = cache-managed 标志；低 31 位 = 引用计数（活 iface 数）
     uint32_t field_index[];     // 成员实际索引
 }
 ```
 
 - 头部 `fromType` / `toType` 存储两个类型的指针值（**身份标识，不是 GC 引用**——GC 不遍历 vTable 字节内容）；
-- `field_index[]` 按 `toType` 成员索引表的成员顺序，存储每个成员在 `fromType` 实例中的实际索引。
+- `field_index[]` 按 `toType` 成员索引表的成员顺序，存储每个成员在 `fromType` 实例中的实际索引；
+- **引用计数槽 `uint32_t refcount`**（头部之后、`field_index[]` 之前，固定偏移 `2*sizeof(uintptr_t)`）：bit 31 = cache-managed 标志，低 31 位 = 引用计数（活 iface 数）。直接 `biu_vtable_create` 产物恒 0（未标记）；仅 `biu_vtable_get` 缓存前经 `biu_vtable_mark_cached` 置位（§9.4）。
 
 ### 9.3 成员索引示例
 
@@ -261,16 +264,27 @@ struct {
 
 ### 9.4 全局缓存与引用计数
 
-- **全局上下文中应该缓存 vTable**：在两个类型间的 vTable 应该只生成一次、不重复转换。
-- 全局缓存 vTable 使用 hash 表存储；**hash 表工具类已实现**（[runtime/hash_map.md](runtime/hash_map.md)），**vTable 缓存接线（键格式 / 引用计数）仍留空**（§16）。
-- 全局缓存 vTable 应该使用**引用计数**；不再被使用的 vTable 需要移除。因此，**在 release biu_iface 时，需要调整引用计数值**（vTable 数据尾部预留引用计数字段；缓存落地后由 `releaseGCItem` 的 IFACE 分支接线，本阶段恒 0，见 §16）。
-- 应该定义辅助函数用于在指定的两个类型间计算生成 vTable：
+**全局缓存已接线**：`call_ctx` 新增 `biu_object *vtableCache` 字段，指向一个 `biu_hash_map`（**pin=true** 保活，与 `ctx->builtins` 同一模式——call_ctx 是普通 C 结构体，GC 不扫描）；由 `biu_call_ctx_init` 在初始化时**立即分配**（无惰性创建，[call.md](runtime/call.md) §3）。`vtableCache == NULL` 只可能是「未调用 init / init 时 state 为 NULL / create OOM」——此时 `biu_vtable_get` **降级为不缓存直接创建**（缓存是优化而非必需）。
+
+- **缓存键 = `biu_bytes`**，内容 = `(uintptr_t)fromType` + `(uintptr_t)toType` 的 memcpy 指针拼接（与 vTable 头部字节完全一致；key 是独立对象，先于 vTable 存在）。哈希/判等用 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`（按内容，纯函数零分配）：相同指针对 → 恒命中同一条目；不同指针对 → 不同条目。
+- **`biu_bytes *biu_vtable_get(call_ctx *ctx, biu_object *fromType, biu_object *toType)`**：命中 → 直接返回缓存 vt（**不做「rc==0 视为陈旧」的清理判断**——缓存条目 rc==0 只可能是「尚无 iface 引用的新鲜条目」；iface 死亡导致 rc 归 0 的条目已在**同一 sweep 的 IFACE 分支同步移除**，不存在陈旧 rc==0 条目残留）；未命中 → `biu_vtable_create` 生成并缓存，无效类型对 → NULL 且**不缓存失败**；set 失败仍返回 vt。
+- **引用计数**（§9.2 编码）：`createGCIface` 末尾对 vTable `biu_vtable_retain`；`releaseGCItem` 的 IFACE 分支**按指针等值**匹配缓存条目（只做指针比较、不解引用——sweep 按分配序处理，死亡的非缓存 vTable 可能已先被释放；命中 = 缓存活条目，pin=true 必存活）→ `biu_vtable_release` → rc 归 0 → `biu_hash_map_remove` 移除条目（save/restore `callerFrame->value[BIU_FRAME_ARGS]` 保护在飞挂载）。**context 契约**：GCCollect/GCLoop 的 context 在「可能有 iface 被回收」时须为 `call_ctx *`；为 NULL / 非 call_ctx 时仅跳过引用计数维护（条目不删、rc 不减），正确性不受损。
+- 4 个访问器（**size 守护** `size >= 2*sizeof(uintptr_t)+sizeof(uint32_t)` + **bit31 门控**，普通 bytes 恒安全 no-op）：
 
 ```c
-biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *toType);
+uint32_t biu_vtable_refcount(const biu_bytes *vt); // 非 vTable 数据 / 未标记 → 0
+void     biu_vtable_retain(biu_bytes *vt);         // 仅标记 vTable：+1（饱和 0x7FFFFFFF）
+void     biu_vtable_release(biu_bytes *vt);        // 仅标记 vTable：-1（下限 0）
+void     biu_vtable_mark_cached(biu_bytes *vt);    // 置 bit31
 ```
 
-按 `toType` 成员索引表逐名在 `fromType` 成员索引表中定位，生成 `field_index[]`；成员缺失 → 返回 NULL。
+- 基础生成函数首参统一为 `call_ctx *ctx`（§16.1）：
+
+```c
+biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *toType);
+```
+
+按 `toType` 成员索引表逐名在 `fromType` 成员索引表中定位，生成 `field_index[]`；成员缺失 → 返回 NULL（计数槽写 0，未标记 cache-managed）。
 
 ## 10. 枚举（enum）
 
@@ -396,7 +410,10 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 | `biu_type_spec(ctx, callee, args)` | `type_sys.c` | 类型特化（§7.3） |
 | `biu_fill_type_var(ctx, env, target)` | `type_sys.c` | 占位符消去（§8.2；三参签名说明见 §8.2） |
 | `biu_new(ctx, callee, args, kwargs)` | `type_sys.c` | 类实例化（§5.4-§5.6） |
-| `biu_vtable_create(state, fromType, toType)` | `type_sys.c` | vTable 生成（§9.2-§9.3） |
+| `call_ctx.vtableCache`（biu_object *） | `call.h` | 全局 vTable 缓存锚点（`biu_hash_map`，pin=true；`biu_call_ctx_init` 初始化时立即分配，无惰性创建；NULL = 未初始化/OOM → `biu_vtable_get` 降级不缓存，[call.md](runtime/call.md) §3） |
+| `biu_vtable_create(ctx, fromType, toType)` | `type_sys.c` | vTable 生成（§9.2-§9.3；首参统一为 `call_ctx *`，计数槽写 0 未标记） |
+| `biu_vtable_get(ctx, fromType, toType)` | `type_sys.c` | 全局缓存查询/生成（§9.4；键 = fromType+toType 指针拼接 `biu_bytes`；命中恒等 / 未命中缓存 / 无效对 NULL 不缓存 / 缓存 NULL 降级） |
+| `biu_vtable_refcount / retain / release / mark_cached` | `type_sys.c` | 引用计数访问器（§9.4；size 守护 + bit31 门控，普通 bytes 恒 no-op） |
 
 **`biu_type_is_type` 判定顺序**（type 是 base 的扩展）：
 
@@ -439,8 +456,6 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 
 | 留空项 | 说明 |
 |---|---|
-| vTable 全局缓存 hash 表 | **hash 表工具类已实现**（[runtime/hash_map.md](runtime/hash_map.md)）；**vTable 缓存接线（键格式 / 引用计数）仍留空**，两个类型间 vTable 暂每次重新生成 |
-| vTable 引用计数接线 | vTable 数据尾部预留引用计数字段（本阶段恒 0）；`releaseGCItem` 的 IFACE 分支暂不变，缓存落地后接线 |
 | 可变参数表示 | 可变参数在参数描述对象中的表示未定义；§3 涉可变参数分支保守处理；[call.md](runtime/call.md) §6 可变参数功能仍留空 |
 | 外层参数名表 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（§8.2 规则 4） |
 | 注册表迁移 | **已完成**：`call_ctx.builtins` = biu_ptr 指向 builtin module 对象（init 填充）；Union / Intersection 锚点变量尚未定义 → type_exp 分支保守（后续定义后自动生效，[builtin.md](builtin.md) §4） |
@@ -457,4 +472,4 @@ biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *t
 - **GC 底层结构与可达性**：[gc.md](runtime/gc.md) §3.4（tuple 槽位 biu_field 掩码五步顺序，含 hash_map 墓碑 tag=2 排除）、§2.2（六类型结构，`biu_iface`）。
 - **运行时总览**：[runtime.md](runtime/runtime.md)（§2 当前功能清单、§3 规划范围）。
 - **builtin 内置模块**：[builtin.md](builtin.md)（一般对象布局 §2、builtin 中的对象 §3——含已构造的元类型实体与 Bool 枚举、识别与访问机制 §4、两个标准接口 §5）。
-- **测试基准**：`test/type_sys_test.cpp`（Catch2，oracle 本文档）覆盖布局常量、`biu_type_spec`、`biu_fill_type_var`、`biu_vtable_create`、`biu_new`、`biu_type_is_type` / `biu_obj_is_type` 各分支与注册表未设置时的保守行为；`test/gc_test.cpp` 新增 tuple 槽位 biu_field 标记顺序回归（哨兵 / hash_map 墓碑 / tagged 指针 / tagged-NULL，见 [hash_map.md](runtime/hash_map.md) §10）。
+- **测试基准**：`test/type_sys_test.cpp`（Catch2，oracle 本文档）覆盖布局常量、`biu_type_spec`、`biu_fill_type_var`、`biu_vtable_create` / `biu_vtable_get`（缓存恒等命中 / 降级不缓存 / 无效类型对不缓存 / 引用计数 retain-release-条目回收 / GC 跨周期存活）、`biu_new`、`biu_type_is_type` / `biu_obj_is_type` 各分支与注册表未设置时的保守行为；`test/call_test.cpp` 新增 `Call.CtxInit`（`biu_call_ctx_init` 即分配 vtableCache）；`test/gc_test.cpp` 新增 tuple 槽位 biu_field 标记顺序回归（哨兵 / hash_map 墓碑 / tagged 指针 / tagged-NULL，见 [hash_map.md](runtime/hash_map.md) §10）。

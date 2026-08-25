@@ -111,8 +111,12 @@ extern "C"
     {
         gc_head head;
         biu_bytes *vTable; // 类型替代的字段映射表（docs/type_sys.md §9）：biu_bytes 数据，
-                           // 结构 {uintptr_t fromType, toType; uint32_t field_index[]; uint32_t refcount}；
-                           // 头部两个类型为「身份值」（相等性比较用，非 GC 引用，GC 不遍历本字段）
+                           // 结构 {uintptr_t fromType, toType; uint32_t refcount; uint32_t field_index[]}；
+                           // 头部两个类型为「身份值」（相等性比较用，非 GC 引用，GC 不遍历本字段）；
+                           // refcount 槽（头部后固定偏移）编码：bit 31 = cache-managed 标志
+                           // （仅 biu_vtable_get 缓存条目置位），低 31 位 = 引用计数（引用本
+                           // vTable 的活 biu_iface 数，经 biu_vtable_retain/release 维护，
+                           // 见 type_sys.md §9.4）
         biu_object *data;  // 实际实例对象（被替代的原类型实例）
     } biu_iface;
 

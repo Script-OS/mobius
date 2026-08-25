@@ -149,9 +149,27 @@ extern "C"
     biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr env, biu_ptr target);
 
     // vTable 生成（docs/type_sys.md §9.3）：按 toType 成员索引表逐名在 fromType 索引表
-    // 定位 → 生成 biu_bytes 数据（头部 fromType/toType + field_index[] + 尾部引用计数槽 0）；
-    // 缺失成员 → 返回 NULL。
-    biu_bytes *biu_vtable_create(GCState *state, biu_object *fromType, biu_object *toType);
+    // 定位 → 生成 biu_bytes 数据（头部 fromType/toType + 引用计数槽 0 + field_index[]）；
+    // 缺失成员 → 返回 NULL。ctx 契约：仅需 ctx 非 NULL（state 经 ctx->state 用于分配）。
+    biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *toType);
+
+    // vTable 全局缓存查找（docs/type_sys.md §9.4）：key = (uintptr_t)fromType +
+    // (uintptr_t)toType 指针拼接的 biu_bytes，经 ctx->vtableCache（biu_hash_map）命中即返回
+    // 缓存 vTable；未命中生成并缓存（缓存失败仍返回新 vTable）。无效类型对（缺成员/非类
+    // 输入）→ 返回 NULL 且不缓存失败。ctx->vtableCache 为 NULL（未初始化 / 分配失败）→
+    // 降级为不缓存直接创建。ctx 契约同 hash_map set/get：ctx 与 ctx->callerFrame 非 NULL
+    // （hash/eq 调用挂载 args 用）；callerFrame 缺失 → 不缓存降级，不崩溃。
+    biu_bytes *biu_vtable_get(call_ctx *ctx, biu_object *fromType, biu_object *toType);
+
+    // vTable 引用计数（docs/type_sys.md §9.2/§9.4）：vTable 引用计数槽 refcount
+    // （头部后固定偏移 2*sizeof(uintptr_t)、field_index 之前）uint32_t 编码 =
+    // bit 31（cache-managed 标志）+ 低 31 位引用计数（引用该 vTable 的活 biu_iface 数）。
+    // 全部访问器 size 守护（非 vTable 数据 → no-op/0）+ bit31 门控（未标记 → no-op/0），
+    // 对任意 biu_bytes 均安全（普通 bytes 当 vTable 的用法不受影响）。
+    uint32_t biu_vtable_refcount(const biu_bytes *vt);
+    void biu_vtable_retain(biu_bytes *vt);      // 仅标记 vTable：+1（饱和）
+    void biu_vtable_release(biu_bytes *vt);     // 仅标记 vTable：-1（下限 0）
+    void biu_vtable_mark_cached(biu_bytes *vt); // 置 bit31（biu_vtable_get 缓存前调用）
 
     // 类型检查（docs/type_sys.md §16.1）：obj 是否为 type 的实现；type 是否为 base 的扩展。
     // 自 call.h 迁入（call.h include type_sys.h 保持可见）。

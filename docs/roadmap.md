@@ -30,8 +30,8 @@
 
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
-| vTable 全局缓存 hash 表 | 工具类已实现，接线留空 | [type_sys.md](type_sys.md) §16.3 | **hash 表工具类已实现**（[runtime/hash_map.md](runtime/hash_map.md)）；vTable 缓存接线（键格式 / 引用计数）仍留空，两个类型间 vTable 暂每次重新生成 |
-| vTable 引用计数接线 | 未接线 | [type_sys.md](type_sys.md) §16.3 | vTable 数据尾部预留引用计数字段（本阶段恒 0）；`releaseGCItem` 的 IFACE 分支暂不变，缓存落地后接线 |
+| vTable 全局缓存 hash 表 | **已接线** | [type_sys.md](type_sys.md) §9.4 / §16.1、[call.md](runtime/call.md) §3 | `call_ctx.vtableCache` = pin=true 的 `biu_hash_map`，`biu_call_ctx_init` 初始化时立即分配（无惰性创建）；键 = fromType+toType 指针拼接的 `biu_bytes`；`biu_vtable_get` 命中恒等 / 未命中生成缓存 / 无效对 NULL 不缓存 / 缓存 NULL 降级不缓存 |
+| vTable 引用计数接线 | **已接线** | [type_sys.md](type_sys.md) §9.4、[gc.md](runtime/gc.md) §4.4 | 头部后计数槽 refcount：bit31 cache-managed 标志 + 低 31 位引用计数；`createGCIface` retain；`releaseGCItem` IFACE 分支指针等值匹配 → release → rc 归 0 → 移除缓存条目（save/restore args 槽）；context 契约：可能有 iface 被回收时 context 须为 `call_ctx *` |
 | 可变参数表示 | 未定义 | [type_sys.md](type_sys.md) §3 / §16.3 | 可变参数在参数描述对象中的表示未定义；涉可变参数判定分支保守按「无可变参数」处理 |
 | 外层 scope 参数名表 | 不携带 | [type_sys.md](type_sys.md) §8.2 / §16.3 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（文档注明为后续工作） |
 | 接口描述表可读写性 tag 语义 | 未定义 | [type_sys.md](type_sys.md) §16.3、[gc.md](runtime/gc.md) §2.4 | tag 字段定义见 gc.md；读写性语义（读/写/读写）由语言层后续定义 |

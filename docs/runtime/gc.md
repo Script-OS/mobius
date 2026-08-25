@@ -50,7 +50,7 @@ typedef gc_head *biu_ptr; // 一切 GC 对象指针的统一类型
 | `GC_TYPE_TUPLE`（2） | `biu_tuple` | **定长 GC 指针数组**：`size_t size` + 柔性数组 `biu_ptr value[]`，每个元素都是被引用对象（哨兵除外，§3.4） |
 | `GC_TYPE_REF`（3） | `biu_ref` | **getter/setter 代理对**：`biu_ptr getter`、`biu_ptr setter`，两个成员均按子引用遍历（§3.4） |
 | `GC_TYPE_OBJECT`（4） | `biu_object` | **通用对象**：`extendType` / `size` / `type` / `finalizer` / 柔性数组 `biu_field body[]`（§2.2.1） |
-| `GC_TYPE_IFACE`（5） | `biu_iface` | **对象 cast 接口**：`biu_bytes *vTable`（方法表）+ `biu_object *data`（被包装对象），两者均按子引用遍历（§3.4） |
+| `GC_TYPE_IFACE`（5） | `biu_iface` | **对象 cast 接口**：`biu_bytes *vTable`（方法表）+ `biu_object *data`（被包装对象），两者均按子引用遍历（§3.4）；vTable 可为**任意** `biu_bytes`，其头部后引用计数槽（`uint32_t refcount`，位于 `field_index[]` 之前）编码：bit 31 = cache-managed 标志 + 低 31 位引用计数（[type_sys.md](../type_sys.md) §9.2） |
 
 ```c
 typedef struct
@@ -93,7 +93,7 @@ typedef struct
 typedef struct
 {
     gc_head head;
-    biu_bytes *vTable;
+    biu_bytes *vTable; // vTable 可为任意 biu_bytes（gc_test 以小 bytes 代 vTable）；计数槽（头部后）uint32_t = cache-managed 标志 + 引用计数（type_sys.md §9.2）
     biu_object *data;
 } biu_iface;
 ```
@@ -322,6 +322,9 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 | REF | `sizeof(biu_ref)` |
 | OBJECT | 先调用 `finalizer(context, obj, emptyTuple)`（非 NULL 时；`ctx` 为 `GCCollect` / `GCLoop` 传入的 `context` 透传，三参 BIU_FN 调用形态见 §2.5 与 [call.md](call.md) §2.2），再 `sizeof(biu_object) + size * sizeof(biu_field)` |
 | IFACE | `sizeof(biu_iface)` |
+
+> **IFACE 分支的 vTable 引用计数接线**（[type_sys.md](../type_sys.md) §9.4）：回收 iface 时，若其 `vTable` 与 `call_ctx->vtableCache` 中某条目值**指针等值**（只做指针比较、绝不解引用——sweep 按分配序处理，死亡的非缓存 vTable 可能已先被释放），则 `biu_vtable_release`，rc 归 0 时 `biu_hash_map_remove` 移除条目（save/restore `callerFrame->value[BIU_FRAME_ARGS]` 保护在飞挂载）。
+> **context 契约**：GCCollect / GCLoop 的 `context` 在「可能有 iface 被回收」时须为 `call_ctx *`（且 `ctx->vtableCache` 非 NULL）；context 为 NULL / 非 call_ctx 时仅跳过引用计数维护（条目不删、rc 不减），正确性不受损（缓存命中仍返回正确 vTable）。当前测试面：gc_test 的 iface 全 pin（永不触发本分支）；layout_test 传 NULL（早退）；type_sys_test 新 GC 用例传 `&f.ctx`。
 
 ---
 
