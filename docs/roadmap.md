@@ -12,7 +12,16 @@
 | 嵌套宏 / 上下文相关文法 | 暂不支持 | [parser.md](grammar/parser.md) §9.1 | 表达式单遍匹配、无回退（设计功能），代价是上下文相关文法（如嵌套宏）暂不支持 |
 | 表达式语句文法 | 留空 | [parser.md](grammar/parser.md) §8 | `commonExp`（`expression-stmt` 的根节点）为未配置的空占位；当前唯一定义了文法的 `Expression` 是 `builtin/macro_exp`（仅用于宏语句） |
 | 单块限制 | 现状 | [parser.md](grammar/parser.md) §8 | 当前仅有一个块 `commonBlock`；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作 |
-| LLVM 集成 | 未接线 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §1 / §7、`CMakeLists.txt` | `${llvm_libs}` 未定义（链接实际仅 `pcre2-8`）；接入需补 `find_package(LLVM)` 等配置 |
+| LLVM/MLIR 集成 | 部分完成 | [compile.md](compile.md) §1 / §9、`CMakeLists.txt` | MLIR 构建接线完成（MLIR_ROOT 直接定位头文件与 `libMLIR.so`；C API 拆分在静态库 `libMLIRCAPIIR.a` 中，冒烟测试 `mlir_smoke_test` 验证；本机缺 LLVM 20 cmake 配置故不走 `find_package(MLIR)`）；AST→MLIR 降级（$IR 起点）未实现 |
+| 编译上下文骨架 | 当前实现 | [compile.md](compile.md) §2、`src/biuc/compile.hpp` | 单 module 独立编译上下文（词法读取器 + 语法解释环境 + transform 规则表 + 公开内容登记）骨架已落地，顶层解析可用 |
+| transform 管线（五阶段） | 骨架（阶段定义已定，行为留空） | [compile.md](compile.md) §5 | 语义检查 / block-category / 变量名注册 / 变量分析 / 语法转换五阶段定义与 `TransformRule` 结构已落地，各阶段行为留空 |
+| AST→MLIR 降级 | 未实现 | [compile.md](compile.md) §1 / §9 | 纯 `$IR` AST → MLIR 的降级未实现（设计见 compile.md §1 步骤⑤⑥） |
+| import 语句格式 | 未定义 | [compile.md](compile.md) §6 | 多 module 编译的 import 语法格式留空（语义：暂停当前、目标入队、完成后继续；禁循环引用） |
+| macro-import 语句格式 | 未定义 | [compile.md](compile.md) §6 | macro-import 语法格式留空（语义：引用 module 后以当前编译上下文调用其 macro 入口 `biu_module$macro$*` 注入 macro，只改编译上下文、不产 `$IR` AST） |
+| 多 module 编译序列与并行（任务队列） | 未实现 | [compile.md](compile.md) §6 | 任务队列并行编译 + 入口 module 指定未实现 |
+| 编译期 JIT 执行（MLIR ExecutionEngine） | 未实现 | [compile.md](compile.md) §6 | 编译期 JIT 执行刚编译的 module（MLIR ExecutionEngine / mlir-runner）未实现 |
+| CLI 接口 | 未定义 | [compile.md](compile.md) §8 | 命令行接口留待后续另行定义 |
+| 可执行文件入口点构造 | 未实现 | [compile.md](compile.md) §7 | 编译侧补充：runtime 初始化（不含编译环境）+ 调用入口 module 的 init 入口 `biu_module$init$*` 启动用户程序（与 §7 既有「程序入口与启动初始化」行交叉引用） |
 | demo.biu 测试驱动 | 硬编码路径 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7 | `main.cpp` 读取原始绝对路径 `/home/azurity/projects/toys/mobius-bootstrap/cbiuc-2026-2/demo.biu`，其他机器上运行会找不到文件 |
 | `VERISON_STRING` 拼写错误 | 历史遗留 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7 | `config.h.in` 中 `VERISON_STRING` 为历史拼写错误（当前未被源码引用，改名无破坏性） |
 
@@ -72,6 +81,6 @@
 
 ## 8. 文档维护约定
 
-- 本文件是**留空项总表**：各文档中的留空 / 未实现 / 待办章节（[type_sys.md](type_sys.md) §16.3、[call.md](runtime/call.md) §6、[gc.md](runtime/gc.md) §9、[module.md](module.md) §6、[layout.md](runtime/layout.md) §3 / §6.1、[runtime.md](runtime/runtime.md) §3、[macro.md](grammar/macro.md) §2 / §3.2、[parser.md](grammar/parser.md) §8 / §9、[PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7）保留原文并交叉引用本文件。
+- 本文件是**留空项总表**：各文档中的留空 / 未实现 / 待办章节（[type_sys.md](type_sys.md) §16.3、[call.md](runtime/call.md) §6、[gc.md](runtime/gc.md) §9、[module.md](module.md) §6、[layout.md](runtime/layout.md) §3 / §6.1、[runtime.md](runtime/runtime.md) §3、[macro.md](grammar/macro.md) §2 / §3.2、[parser.md](grammar/parser.md) §8 / §9、[compile.md](compile.md) §5 / §6 / §8 / §10、[PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7）保留原文并交叉引用本文件。
 - 新增留空 / 未处理事项时：先在对应规格文档标注，再在本文件登记（事项 | 状态 | 位置引用 | 说明）。
 - 事项完成后：将本文件对应行标记完成（或移除），并同步对应规格文档。

@@ -15,12 +15,28 @@ list(REMOVE_ITEM biuc_src "${CMAKE_CURRENT_SOURCE_DIR}/src/biuc/main.cpp")
 
 find_package(yaml-cpp 0.7 REQUIRED)
 
+# --- MLIR（编译器中间语言，docs/compile.md §1）---
+# 本机 MLIR 20.1.8 装于 /usr/lib/llvm-20；该安装的 MLIRConfig.cmake 依赖
+# find_package(LLVM 20.1.8 EXACT REQUIRED CONFIG)，本机无 LLVM 20 cmake 配置，
+# find_package(MLIR) 不可用 → 按 MLIR_ROOT 直接定位头文件与库。
+# 注意：本安装中 mlir-c/ 的 C API 不在 libMLIR.so 内，而是拆分在静态库
+# libMLIRCAPIIR.a 等中（mlirContextCreate 等符号），故冒烟测试同时链接
+# MLIR_CAPI_LIBRARY（静态 C API）+ MLIR_LIBRARY（核心符号）+ 系统 libLLVM。
+set(MLIR_ROOT "/usr/lib/llvm-20" CACHE PATH "MLIR 安装根目录（含 include/mlir、lib/libMLIR.so）")
+find_path(MLIR_INCLUDE_DIR mlir/IR/MLIRContext.h PATHS "${MLIR_ROOT}/include" NO_DEFAULT_PATH)
+find_library(MLIR_LIBRARY MLIR PATHS "${MLIR_ROOT}/lib" NO_DEFAULT_PATH)
+find_library(MLIR_CAPI_LIBRARY MLIRCAPIIR PATHS "${MLIR_ROOT}/lib" NO_DEFAULT_PATH)
+find_library(MLIR_LLVM_SYSTEM_LIBRARY NAMES LLVM-20)  # libMLIRCAPIIR.a 引用 LLVM 符号，需直接链接（本机 /lib/x86_64-linux-gnu/libLLVM-20.so）
+if(NOT MLIR_INCLUDE_DIR OR NOT MLIR_LIBRARY OR NOT MLIR_CAPI_LIBRARY OR NOT MLIR_LLVM_SYSTEM_LIBRARY)
+  message(FATAL_ERROR "未找到 MLIR（MLIR_ROOT=${MLIR_ROOT}）；中间语言依赖 MLIR（docs/compile.md §1）")
+endif()
+
 add_library(biuc_core STATIC ${biuc_src})
 target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp)
 target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 
 add_executable(compiler src/biuc/main.cpp)
-target_link_libraries(compiler PRIVATE biuc_core ${llvm_libs})
+target_link_libraries(compiler PRIVATE biuc_core)  # 编译器前端依赖 biuc_core；MLIR 接线见 mlir_smoke_test 与 docs/compile.md §1
 set_target_properties(compiler PROPERTIES OUTPUT_NAME "biuc")
 
 # --- runtime ---
@@ -40,10 +56,19 @@ find_package(Catch2 3 REQUIRED)
 include(Catch)
 
 file(GLOB_RECURSE biuc_test_src "test/*.cpp")
+# mlir_smoke_test 为独立冒烟测试（非 Catch2，单独注册 ctest 用例），不并入 unit_test
+list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_smoke_test.cpp")
 add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic)  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）
 catch_discover_tests(unit_test)
+
+# --- MLIR 冒烟测试（docs/compile.md §1/§9）---
+# 独立于 unit_test：libMLIR.so 运行期依赖若无法解析仅本用例失败，不影响既有用例。
+add_executable(mlir_smoke_test test/mlir_smoke_test.cpp)
+target_include_directories(mlir_smoke_test PRIVATE ${MLIR_INCLUDE_DIR})
+target_link_libraries(mlir_smoke_test PRIVATE ${MLIR_CAPI_LIBRARY} ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})
+add_test(NAME mlir_smoke_test COMMAND mlir_smoke_test)
 
 set(CPACK_PROJECT_NAME ${PROJECT_NAME})
 set(CPACK_PROJECT_VERSION ${PROJECT_VERSION})
