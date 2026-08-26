@@ -77,7 +77,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 - **类型种类的识别全面改用 extendType 分派**：8 个 `BIU_*_EXTEND_TYPE` 常量互异（FUNC=1 / CLASS=2 / TYPE_SPEC=3 / TYPE_VAR=4 / ENUM=5 / SYMBOL=6 / INTERFACE=7 / TYPE_EXP=8，定义于 `src/biu_rt/type_sys.h`），不依赖注册表。
 - **builtin 锚点**：余下需要按对象识别的锚点——`Any` / `TypeSpec` / `TypeExp` / `Interface` 为种类锚点，`Union` / `Intersection` 为 type_exp 的 kind 标记符号量——经 **`call_ctx.builtins`**（biu_ptr = builtin module 对象，**由 init 入口填充**，§5.1）在消费点按**规范变量名**经 module 对象 closure 变量环境解析（§3 变量表；var_desc 约定见 [runtime/layout.md](runtime/layout.md) §4）。`ctx->builtins == NULL` = 未注册 → 对应分支保守降级（[type_sys.md](type_sys.md) §16.1/§16.2、[runtime/call.md](runtime/call.md) §3）。
 - **Union / Intersection 为扩展点**：本模块当前**未定义** `Union` / `Intersection` 变量（§3 变量表无此对象）→ 解析为 NULL → type_exp 的 union / intersection 分支保守降级；未来定义后自动生效（测试经合成 module closure 同名变量覆盖该分支）。
-- **`biu_type_sys_builtins` 结构体已删除**：锚点迁移完成（[roadmap.md](roadmap.md) §3 同步）；解析辅助为 `type_sys.c` 静态函数 `biu_builtin_var`（§5.3）。
+- **`biu_type_sys_builtins` 结构体已删除**：锚点迁移完成；解析辅助为 `type_sys.c` 静态函数 `biu_builtin_var`（§5.3）。
 
 ## 5. 作为标准模块的两个接口
 

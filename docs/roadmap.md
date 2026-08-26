@@ -22,22 +22,16 @@
 |---|---|---|---|
 | 可变参数表示 | 未定义 | [call.md](runtime/call.md) §4.1 步骤 5 / §6 | 位置参数超出参数描述范围时，正确行为是构造**列表**类型可变参数对象；功能留空，当前报「越界」错误 |
 | 命名可变参数表示 | 未定义 | [call.md](runtime/call.md) §4.1 步骤 6 / §6 | 未知名参数时，正确行为是构造**字典**类型可变参数对象；功能留空，当前报错 |
-| 泛型函数描述对象未特化直接调用 | 报错（正确语义） | [call.md](runtime/call.md) §4.1 步骤 2 | spec_desc 非空且未先经 `biu_type_spec` → 报错「泛型函数描述对象未特化」；**类型特化的函数描述对象已支持**（extendType 分派） |
-| 特化参数约束惰性消解 | 当前实现 | [call.md](runtime/call.md) §4.2、[type_sys.md](type_sys.md) §16.1 | 逐参数惰性消解（`biu_resolve_param_constraint`，避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存 |
-| `ctx->error` 哨兵 | 当前实现 | [call.md](runtime/call.md) §6 | 现阶段仅作非 NULL 标志；未来替换为真实异常对象 |
 
 ## 3. 运行时-类型系统（type_sys）
 
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
-| vTable 全局缓存 hash 表 | **已接线** | [type_sys.md](type_sys.md) §9.4 / §16.1、[call.md](runtime/call.md) §3 | `call_ctx.vtableCache` = pin=true 的 `biu_hash_map`，`biu_call_ctx_init` 初始化时立即分配（无惰性创建）；键 = fromType+toType 指针拼接的 `biu_bytes`；`biu_vtable_get` 命中恒等 / 未命中生成缓存 / 无效对 NULL 不缓存 / 缓存 NULL 降级不缓存 |
-| vTable 引用计数接线 | **已接线** | [type_sys.md](type_sys.md) §9.4、[gc.md](runtime/gc.md) §4.4 | 头部后计数槽 refcount：bit31 cache-managed 标志 + 低 31 位引用计数；`createGCIface` retain；`releaseGCItem` IFACE 分支指针等值匹配 → release → rc 归 0 → 移除缓存条目（save/restore args 槽）；context 契约：可能有 iface 被回收时 context 须为 `call_ctx *` |
 | 可变参数表示 | 未定义 | [type_sys.md](type_sys.md) §3 / §16.3 | 可变参数在参数描述对象中的表示未定义；涉可变参数判定分支保守按「无可变参数」处理 |
 | 外层 scope 参数名表 | 不携带 | [type_sys.md](type_sys.md) §8.2 / §16.3 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（文档注明为后续工作） |
 | 接口描述表可读写性 tag 语义 | 未定义 | [type_sys.md](type_sys.md) §16.3、[gc.md](runtime/gc.md) §2.4 | tag 字段定义见 gc.md；读写性语义（读/写/读写）由语言层后续定义 |
 | 成员预填充函数内容 | 留空 | [type_sys.md](type_sys.md) §16.3 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
 | `builtin.None` / `builtin.Any` 实体对象 | 部分完成 | [type_sys.md](type_sys.md) §14 / §16.3、[builtin.md](builtin.md) §3 | 除 None 外全部 builtin 内容对象已由 `biu_module$init$builtin` 构造并填充 module closure 变量环境（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3/§5）；None 仍为 C NULL 占位；Any 经 `ctx->builtins`（builtin module 对象，init 填充）按名解析 |
-| `ctx->builtins` 锚点迁移 | **已完成** | [type_sys.md](type_sys.md) §1 / §16.1、[call.md](runtime/call.md) §3、[builtin.md](builtin.md) §4 | `call_ctx.builtins` = biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；类型检查按规范变量名（Any / TypeSpec / TypeExp / Interface / Union / Intersection）经 module closure 变量环境解析（[builtin.md](builtin.md) §4）；Union / Intersection 锚点变量待 builtin 定义后自动生效 |
 
 ## 4. 运行时-布局（layout）
 
