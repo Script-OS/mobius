@@ -59,7 +59,7 @@
 - **公开内容登记表**（`publics`）：`vector<PublicEntry>`，transform 过程中登记的跨 module 可见名称（见 §4）。
 - **顶层语法**（`commonBlock`）：当前唯一的顶层块规则；`parseTopLevel()` = `commonBlock->parse(lexer, 0)`（多行模式，跳过 EOL、逆序匹配子规则、EOF 结束）。
 
-`CompileContext` 构造时装配**内置环境**，与 `main.cpp` 的顶层装配一致（[grammar/parser.md](grammar/parser.md) §8、[grammar/macro.md](grammar/macro.md) §3.3）：
+`CompileContext` 构造时装配**内置环境**，装配逻辑即本构造函数所执行（`test/macro_test.cpp` 的 `makeStandardBlock` 为其复刻，[grammar/parser.md](grammar/parser.md) §8、[grammar/macro.md](grammar/macro.md) §3.3）：
 
 1. `initStandardTokenStream(lexer, keywords)` 注册标识符 / 关键字两个 Word 子类型；
 2. 建 `expression-stmt` 规则（`commonExp`，规则键 `{builtin, expression-stmt}`）、`commonBlock`（规则键 `{builtin, commonBlock}`）；
@@ -157,7 +157,7 @@
 
 ## 8. CLI 接口
 
-CLI 接口（命令行参数、输入输出约定、编译目标配置的指定方式）**尚未定义，留待后续另行定义**（登记 roadmap §1，见 §10）。当前 `biuc` 仍是硬编码测试驱动（读取 `demo.biu` 打印 token 与 AST，见 [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §5.6）。
+CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 当前**解析入口 module**（文件 `.biu` / 带实现的目录 module，`CompileContext` + `parseTopLevel`）并报告错误；**可执行文件生成未实现**（`-o` 接收并预留，登记 roadmap §1「build 产物生成」，见 §10）。
 
 ---
 
@@ -178,12 +178,12 @@ CLI 接口（命令行参数、输入输出约定、编译目标配置的指定�
 | 多 module 编译序列与并行（任务队列 / 入口点指定 / 禁循环引用） | §6.1 | 未实现 |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | §6.3 | 未实现 |
 | 可执行文件入口点构造 | §7 | 未实现 |
-| CLI 接口 | §8 | 未定义 |
+| CLI 接口 | [cli.md](cli.md) | 已实现（`pkg init` / `build`；build 产物生成未实现） |
 | 编译目标配置（MLIR → 二进制） | §1 流程⑥ | 未实现 |
 
 **MLIR 冒烟测试**：`test/mlir_smoke_test.cpp`（独立 ctest 用例 `mlir_smoke_test`）验证 `mlir-c/IR.h` 可用、`libMLIR.so` 可链接可加载；构建接线见 `CMakeLists.txt`（`MLIR_ROOT` 直接定位，原因见 §1）。
 
-**参考索引**：词法 [grammar/tokenizer.md](grammar/tokenizer.md)；解析 [grammar/parser.md](grammar/parser.md)；宏 [grammar/macro.md](grammar/macro.md)；module/package 解析 [module.md](module.md)；运行时总览 [runtime/runtime.md](runtime/runtime.md)；模块入口符号与 module 对象布局 [runtime/layout.md](runtime/layout.md) §6；调用协议 [runtime/call.md](runtime/call.md)；类型系统 [type_sys.md](type_sys.md)；builtin 内置模块 [builtin.md](builtin.md)；留空总表 [roadmap.md](roadmap.md)；项目总览 [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md)。
+**参考索引**：词法 [grammar/tokenizer.md](grammar/tokenizer.md)；解析 [grammar/parser.md](grammar/parser.md)；宏 [grammar/macro.md](grammar/macro.md)；module/package 解析 [module.md](module.md)；CLI 接口 [cli.md](cli.md)；运行时总览 [runtime/runtime.md](runtime/runtime.md)；模块入口符号与 module 对象布局 [runtime/layout.md](runtime/layout.md) §6；调用协议 [runtime/call.md](runtime/call.md)；类型系统 [type_sys.md](type_sys.md)；builtin 内置模块 [builtin.md](builtin.md)；留空总表 [roadmap.md](roadmap.md)；项目总览 [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md)。
 
 ---
 
@@ -200,5 +200,5 @@ CLI 接口（命令行参数、输入输出约定、编译目标配置的指定�
 | 多 module 编译序列与并行（任务队列 / 入口点指定） | §6.1 | roadmap §1「多 module 编译序列与并行（任务队列）」 |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | §6.3 | roadmap §1「编译期 JIT 执行（MLIR ExecutionEngine）」 |
 | 可执行文件入口点构造 | §7 | roadmap §7「程序入口与启动初始化」（既有行，编译侧补充） |
-| CLI 接口 | §8 | roadmap §1「CLI 接口」 |
+| 可执行文件生成（build 产物，默认输出名规则） | §8（[cli.md](cli.md) §3） | roadmap §1「build 产物生成（可执行文件、默认输出名）」 |
 | 编译目标配置（MLIR → 二进制） | §1 流程⑥ | roadmap §1（与「LLVM/MLIR 集成」行关联） |

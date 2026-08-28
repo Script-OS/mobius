@@ -20,9 +20,10 @@
 | macro-import 语句格式 | 未定义 | [compile.md](compile.md) §6 | macro-import 语法格式留空（语义：引用 module 后以当前编译上下文调用其 macro 入口 `biu_module$macro$*` 注入 macro，只改编译上下文、不产 `$IR` AST） |
 | 多 module 编译序列与并行（任务队列） | 未实现 | [compile.md](compile.md) §6 | 任务队列并行编译 + 入口 module 指定未实现 |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | 未实现 | [compile.md](compile.md) §6 | 编译期 JIT 执行刚编译的 module（MLIR ExecutionEngine / mlir-runner）未实现 |
-| CLI 接口 | 未定义 | [compile.md](compile.md) §8 | 命令行接口留待后续另行定义 |
+| CLI 接口（biu：`pkg init` / `build`） | 已实现 | [cli.md](cli.md) | 程序名 `biu`，argparse 解析（`pkg init <name>` 校验 name 并创建 `package.yaml`；`build <module> [-o <file>]` 解析入口 module 并报告错误）；接口定义与参数解析完成 |
+| build 产物生成（可执行文件、默认输出名） | 未实现 | [cli.md](cli.md) §3、[compile.md](compile.md) §1 流程⑥ | `biu build` 当前执行到入口 module 词法 + 语法解析阶段；可执行文件生成（`-o` 已接收预留）未实现 |
+| CLI 其他功能（后续子命令） | 留待补充 | [cli.md](cli.md) §6 | 后续子命令 / 选项按需补充 |
 | 可执行文件入口点构造 | 未实现 | [compile.md](compile.md) §7 | 编译侧补充：runtime 初始化（不含编译环境）+ 调用入口 module 的 init 入口 `biu_module$init$*` 启动用户程序（与 §7 既有「程序入口与启动初始化」行交叉引用） |
-| demo.biu 测试驱动 | 硬编码路径 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7 | `main.cpp` 读取原始绝对路径 `/home/azurity/projects/toys/mobius-bootstrap/cbiuc-2026-2/demo.biu`，其他机器上运行会找不到文件 |
 | `VERISON_STRING` 拼写错误 | 历史遗留 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7 | `config.h.in` 中 `VERISON_STRING` 为历史拼写错误（当前未被源码引用，改名无破坏性） |
 
 ## 2. 运行时-调用协议（call）
@@ -81,6 +82,6 @@
 
 ## 8. 文档维护约定
 
-- 本文件是**留空项总表**：各文档中的留空 / 未实现 / 待办章节（[type_sys.md](type_sys.md) §16.3、[call.md](runtime/call.md) §6、[gc.md](runtime/gc.md) §9、[module.md](module.md) §6、[layout.md](runtime/layout.md) §3 / §6.1、[runtime.md](runtime/runtime.md) §3、[macro.md](grammar/macro.md) §2 / §3.2、[parser.md](grammar/parser.md) §8 / §9、[compile.md](compile.md) §5 / §6 / §8 / §10、[PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7）保留原文并交叉引用本文件。
+- 本文件是**留空项总表**：各文档中的留空 / 未实现 / 待办章节（[type_sys.md](type_sys.md) §16.3、[call.md](runtime/call.md) §6、[gc.md](runtime/gc.md) §9、[module.md](module.md) §6、[layout.md](runtime/layout.md) §3 / §6.1、[runtime.md](runtime/runtime.md) §3、[macro.md](grammar/macro.md) §2 / §3.2、[parser.md](grammar/parser.md) §8 / §9、[compile.md](compile.md) §5 / §6 / §10、[cli.md](cli.md) §6、[PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7）保留原文并交叉引用本文件。
 - 新增留空 / 未处理事项时：先在对应规格文档标注，再在本文件登记（事项 | 状态 | 位置引用 | 说明）。
 - 事项完成后：将本文件对应行标记完成（或移除），并同步对应规格文档。

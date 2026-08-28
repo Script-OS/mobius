@@ -119,7 +119,7 @@ Expression = { rule, opTable, wordMap, wordTypes }
 
 > 本节的留空 / 未来事项已统一收录于 [roadmap.md](../roadmap.md)（总表），随实现进度同步更新。
 
-- **装配**（`main.cpp`）：`commonBlock`（顶层块：`pass` 语句 + `expression-stmt` 规则 + `initMacrosStmt` 注册的宏规则）+ `initStandardTokenStream`（关键词表）；`demo.biu` 的完整 token 流与 AST 见 [macro.md](macro.md) §3.1。
+- **装配**（`CompileContext` 构造，`src/biuc/compile.hpp`；`test/macro_test.cpp` 的 `makeStandardBlock` 为其复刻）：`commonBlock`（顶层块：`pass` 语句 + `expression-stmt` 规则 + `initMacrosStmt` 注册的宏规则）+ `initStandardTokenStream`（关键词表）；`demo.biu` 的完整 token 流与 AST 见 [macro.md](macro.md) §3.1。
 - **表达式**：当前语言注册两条 `Expression` 规则：`builtin/macro_exp`（`macro.hpp` 中 `ruleExp`，**仅用于宏语句**的 `<macro_exp>` 槽位）是当前**唯一定义了文法**（`rule` + `wordTypes` + `wordMap` + `opTable`）的 `Expression`；`commonExp`（`expression-stmt` 的根节点）是未配置的空占位（无 `wordTypes` / `opTable`），表达式语句当前不可用（实测裸数字文件报 `block parse failed.`）。
 - **块**：当前仅有一个块 `commonBlock`（顶层块）；`StmtRule.subBlock` 机制已实现但当前无语句使用——宏语句均无子块（见 [macro.md](macro.md) §2）；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作。
 
@@ -153,6 +153,6 @@ Expression = { rule, opTable, wordMap, wordTypes }
 | `Expression` 配置（`opTable` / `wordMap` / `wordTypes`）、`StmtRule` | `src/biuc/parser.hpp` |
 | `BlockRule::parse`（多行/单行块、逆序匹配、`block parse failed.` / `unexplained dedent.`） | `src/biuc/parser.cpp` |
 | `Expression::parse`（`symbolStack` / `opLevelStack` 折叠） | `src/biuc/parser.cpp` |
-| 顶层块装配、`pass`、`expression-stmt`（`main.cpp`） | `src/biuc/main.cpp` |
+| 顶层块装配、`pass`、`expression-stmt`（`CompileContext` 构造注册） | `src/biuc/compile.hpp` |
 | 宏文法（基于本框架注册的 `macro_block` / `macro_block_add` / `macro_stmt` 规则与 `macro_exp` 表达式） | `src/biuc/macro.hpp` |
 | 单元测试（parser 引擎：TokenNode/SeqNode/SelectNode/RepeatNode 各 Node 的 parse 直接用例、表达式引擎、块/语句规则；自包含迷你文法驱动，本文档为测试基准） | `test/parser_test.cpp` |

@@ -68,7 +68,7 @@ namespace
         writeFile(dir / "package.yaml", "name: " + name + "\n");
     }
 
-    // 默认关键字集合（与 tokenizer 当前词表一致：main.cpp 注册 pass、macro.hpp 注册 macro）
+    // 默认关键字集合（与 tokenizer 当前词表一致：compile.hpp（CompileContext 构造）注册 pass、macro.hpp 注册 macro）
     std::shared_ptr<std::set<std::u8string>> defaultKeywords()
     {
         return std::make_shared<std::set<std::u8string>>(std::set<std::u8string>{u8"macro", u8"pass"});

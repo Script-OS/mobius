@@ -7,8 +7,9 @@
 //   - 可扩展的 transform 规则表（③：按 RuleKey 索引，五阶段回调，macro 可注入）
 //   - 公开内容登记表（publics：非下划线开头名称，docs/compile.md §4）
 //
-// 构造时装配内置环境，与 main.cpp 的顶层装配一致（docs/grammar/parser.md §8、
-// docs/grammar/macro.md §3.3）：commonBlock = expression-stmt + pass + 宏文法系列。
+// 构造时装配内置环境（docs/grammar/parser.md §8、docs/grammar/macro.md §3.3）：
+// commonBlock = expression-stmt + pass + 宏文法系列（test/macro_test.cpp 的
+// makeStandardBlock 为其复刻）。
 //
 // transform 各阶段行为、import / macro-import、AST→MLIR 降级均未实现
 // （docs/compile.md §5/§6/§10 与 docs/roadmap.md §1）。
@@ -106,7 +107,7 @@ namespace biuc
         {
             initStandardTokenStream(this->lexer, keywords);
 
-            // 顶层语法装配（与 main.cpp 一致；docs/grammar/parser.md §8）。
+            // 顶层语法装配（docs/grammar/parser.md §8）。
             auto commonExp = std::make_shared<Expression>();
             commonExp->rule = RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"};
             auto expStmt = std::make_shared<StmtRule>(RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"}, 0, commonExp, nullptr);

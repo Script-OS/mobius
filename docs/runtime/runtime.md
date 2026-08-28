@@ -11,7 +11,7 @@
 
 `biu_rt` 是为编译后的 `.biu` 程序提供**运行时支持**的动态库（shared library），构建产物为 `libbiu_rt.so`（带版本化符号链接，见 §4）。
 
-- **交付形态**：CMake 目标 `biu_rt`（`add_library(biu_rt SHARED ...)`），独立于编译器前端目标 `biuc_core` / `biuc`。
+- **交付形态**：CMake 目标 `biu_rt`（`add_library(biu_rt SHARED ...)`），独立于编译器前端目标 `biuc_core` / `biu`。
 - **边界**：运行时与编译器前端相互独立——编译前端（词法 / 解析 / module·package 解析）**不依赖** `biu_rt`；将来接入代码生成后，由生成产物链接运行时。
 - **实现语言**：纯 C，导出 **C ABI**（无 C++ 名称修饰）——便于与编译后的 `.biu` 程序及外部工具链直接链接。注意 `runtime.h` 含 GNU `asm` 扩展（导出符号名固定），相关翻译单元须以 **gnu17** 编译。
 

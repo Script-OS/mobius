@@ -14,6 +14,7 @@ file(GLOB_RECURSE biuc_src "src/biuc/*.cpp")
 list(REMOVE_ITEM biuc_src "${CMAKE_CURRENT_SOURCE_DIR}/src/biuc/main.cpp")
 
 find_package(yaml-cpp 0.7 REQUIRED)
+find_package(argparse CONFIG REQUIRED)  # CLI 接口解析（docs/cli.md §1；argparse v3.1，header-only，C++17）
 
 # --- MLIR（编译器中间语言，docs/compile.md §1）---
 # 本机 MLIR 20.1.8 装于 /usr/lib/llvm-20；该安装的 MLIRConfig.cmake 依赖
@@ -32,12 +33,12 @@ if(NOT MLIR_INCLUDE_DIR OR NOT MLIR_LIBRARY OR NOT MLIR_CAPI_LIBRARY OR NOT MLIR
 endif()
 
 add_library(biuc_core STATIC ${biuc_src})
-target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp)
+target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp argparse::argparse)  # argparse：CLI 接口解析（docs/cli.md §1），PUBLIC 供 unit_test 传递
 target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 
 add_executable(compiler src/biuc/main.cpp)
 target_link_libraries(compiler PRIVATE biuc_core)  # 编译器前端依赖 biuc_core；MLIR 接线见 mlir_smoke_test 与 docs/compile.md §1
-set_target_properties(compiler PROPERTIES OUTPUT_NAME "biuc")
+set_target_properties(compiler PROPERTIES OUTPUT_NAME "biu")  # 程序名 biu（docs/cli.md §1）
 
 # --- runtime ---
 # 语言运行时动态库（纯 C 实现，导出 C ABI；GC 组件见 docs/runtime/gc.md，布局层见 docs/runtime/layout.md，

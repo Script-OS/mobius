@@ -252,5 +252,5 @@ builtin/commonBlock<0> at demo.biu:1:1 [
 | 组合子与表达式引擎（`TokenNode` / `SeqNode` / `SelectNode` / `RepeatNode` / `Expression` / `StmtRule` / `BlockRule`；框架说明见 [parser.md](parser.md)） | `src/biuc/parser.hpp`、`src/biuc/parser.cpp` |
 | 终结符定义（`identifier` / `keyword` / `str` / `int`） | [tokenizer.md](tokenizer.md) §3.1 |
 | 派生规则 `qualified_name`（macro_exp 格式定义） | 本文 §2.2 |
-| 文法装配（词表 `macro`/`pass`、`commonBlock`、表达式语句） | `src/biuc/main.cpp` |
+| 文法装配（词表 `macro`/`pass`、`commonBlock`、表达式语句） | `src/biuc/compile.hpp`（`CompileContext` 构造注册） |
 | 单元测试（宏文法与顶层装配集成：`macro_block`/`macro_block_add`/`macro_stmt` 三规则形态、`macro_exp` 全部表达式形态、demo.biu 全流程；本文档与 parser.md 为测试基准） | `test/macro_test.cpp` |

@@ -229,7 +229,7 @@ public:
 | package/module 解析 API（`biuc::package`：`Prefix` / `Package` / `ModulePath` / `ModuleResolver`） | `src/biuc/package.hpp`、`src/biuc/package.cpp` |
 | 标识符判定正则 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`） | `src/biuc/constants.cpp`（见 [tokenizer.md](grammar/tokenizer.md) §4） |
 | 正则匹配封装 `biuc::regexp` | `src/biuc/utils/regexp.hpp` |
-| 关键字词表（`macro`、`pass`） | `src/biuc/main.cpp`、`src/biuc/macro.hpp`（见 [tokenizer.md](grammar/tokenizer.md) §3.1）；构造注入 `ModuleResolver`（本文 §6） |
+| 关键字词表（`macro`、`pass`） | `src/biuc/compile.hpp`（`CompileContext` 构造注册）、`src/biuc/macro.hpp`（见 [tokenizer.md](grammar/tokenizer.md) §3.1）；构造注入 `ModuleResolver`（本文 §6） |
 | module 名文法（EBNF 单表述，段约束同 identifier） | 本文 §1 |
 | 解析语义（`resolveModule` 三分支 + UNKNOWN 兜底 + file-wins 严格级联） | 本文 §5 |
 | `package.yaml` 解析（libyaml-cpp，`readPackageName`） | `src/biuc/package.cpp` |

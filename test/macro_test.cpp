@@ -1,4 +1,4 @@
-// 单元测试：宏文法 + 顶层装配集成（main.cpp 式装配）
+// 单元测试：宏文法 + 顶层装配集成（CompileContext 式装配）
 //
 // 测试基准（oracle）：
 //   docs/grammar/macro.md
@@ -15,7 +15,7 @@
 // 自包含迷你文法）的单元测试见 test/parser_test.cpp。
 //
 // 所有输入统一带尾随换行（与 tokenizer 测试同一约定）。
-// 装配 helper 复刻 main.cpp 的顶层装配（oracle: parser.md §8 / macro.md §3.3）。
+// 装配 helper 复刻 CompileContext（compile.hpp）构造的内置环境装配（oracle: parser.md §8 / macro.md §3.3）。
 //
 // 测试框架：Catch2 v3（Catch2::Catch2WithMain）；std::u8string /
 // char8_t 字符串的打印特化见 test/catch2_u8string_maker.hpp。
@@ -52,9 +52,10 @@ namespace
         return Tokenizer(filename, makeStream(text), false);
     }
 
-    // 复刻 main.cpp 的顶层装配：commonBlock（expression-stmt + pass + 宏规则）
-    // （main.cpp 装配细节见 docs/grammar/parser.md §8 与 docs/grammar/macro.md §3.3；
-    //   关键词谓词按值捕获 keywords，故解析期间须保持集合存活）
+    // 复刻 CompileContext（compile.hpp）构造的内置环境装配：commonBlock
+    // （expression-stmt + pass + 宏规则；装配细节见 docs/grammar/parser.md §8 与
+    // docs/grammar/macro.md §3.3；关键词谓词按值捕获 keywords，故解析期间须保持
+    // 集合存活）
     BlockRule::Ptr makeStandardBlock(std::shared_ptr<std::set<std::u8string>> &keywords)
     {
         auto commonExp = std::make_shared<Expression>();
@@ -105,7 +106,7 @@ namespace
         TokenStream stream(std::move(tok));
         auto keywords = std::make_shared<std::set<std::u8string>>();
         initStandardTokenStream(stream, keywords);
-        // 复刻 main.cpp 装配：插入 pass/macro 关键字（影响词法分类 subtype），
+        // 复刻 CompileContext 装配：插入 pass/macro 关键字（影响词法分类 subtype），
         // 否则 demo.biu 的 macro/pass 不会以 keyword（subtype 1）出现
         makeStandardBlock(keywords);
         std::vector<std::string> out;
@@ -224,7 +225,7 @@ TEST_CASE("Macro_DemoBiu.FullTokenStreamAndAst", "[Macro_DemoBiu]")
     REQUIRE(stmt->subNodes.size() == 1); // 仅根 SeqNode；`:` 与子块已从文法移除
 }
 
-// 解析前完整 dump token 后再 reset(0) 重解析（main.cpp 的驱动流程），AST 应一致
+// 解析前完整 dump token 后再 reset(0) 重解析（CompileContext（compile.hpp）的驱动流程），AST 应一致
 TEST_CASE("Macro_DemoBiu.ParseAfterFullTokenDump", "[Macro_DemoBiu]")
 {
     const std::string demo =
