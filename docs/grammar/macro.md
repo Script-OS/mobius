@@ -59,7 +59,7 @@ qualified_name := identifier ( "." identifier )*
 **macro_exp 格式的定义**：
 
 ```
-qualified_name := ( identifier + "." )(0, inf) + identifier
+qualified_name := (Identifier() + "." )(0, inf) + Identifier()
 ```
 
 其中 `( ... )(0, inf)` 为 Repeat 运算符（§2.6，优先级 1），`+` 为 Seq 序列（§2.6，优先级 2）。与实现 `RepeatNode{SeqNode{Word/id, Symbol/"."}, 0, npos} + Word/id`（`src/biuc/macro.hpp` 中 `qualifiedName`）一致。
@@ -77,7 +77,7 @@ macro_block := "macro" "block" identifier
 **macro 格式的定义**：
 
 ```
-macro stmt macro_block None "macro" + "block" + identifier
+macro stmt macro_block None Keyword("macro") + Identifier("block") + Identifier()
 ```
 
 **主要功能**：**声明一个命名的 block 规则**——名称由 `identifier` 给出。
@@ -99,7 +99,7 @@ macro_block_add := "macro" "block" qualified_name "+" qualified_name
 **macro 格式的定义**：
 
 ```
-macro stmt macro_block_add None "macro" + "block" + qualified_name + "+" + qualified_name
+macro stmt macro_block_add None Keyword("macro") + Identifier("block") + qualified_name + Symbol("+") + qualified_name
 ```
 
 **主要功能**：**向指定 block 规则增加一条已声明的 stmt 规则**——左操作数为目标 block，右操作数为被加入的 stmt 规则。
@@ -122,10 +122,10 @@ macro_stmt := "macro" "stmt" identifier ( "None" / qualified_name ) macro_exp
 **macro 格式的定义**：
 
 ```
-macro stmt macro_stmt None "macro" + "stmt" + identifier + ( "None" | qualified_name ) + macro_exp
+macro stmt macro_stmt None Keyword("macro") + Identifier("stmt") + Identifier() + ( Identifier("None") | qualified_name ) + macro_exp
 ```
 
-**主要功能**：**声明一个命名的 stmt 规则**——名称由 `identifier` 给出；`None` 表示无类别，`qualified_name` 表示所属类别/父块；该规则的根节点文法由 `<macro_exp>`（§2.6）给出。
+**主要功能**：**声明一个命名的 stmt 规则**——名称由 `identifier` 给出；`None` 表示无子块，`qualified_name` 表示具体子块规则名；该规则的根节点文法由 `<macro_exp>`（§2.6）给出。
 
 要点：
 
