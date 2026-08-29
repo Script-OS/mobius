@@ -9,7 +9,7 @@ extern "C"
 {
 #endif
 
-    // 函数调用基础上下文（runtime.h 前置声明，此处完成定义；docs/runtime/call.md）：
+    // 函数运行时基础上下文（runtime.h 前置声明，此处完成定义；docs/runtime/call.md）：
     //   state        GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
     //   callerFrame  调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
     //   builtins     builtin 锚点：biu_ptr 指向 builtin module 对象（默认 NULL = 未注册 →
@@ -18,10 +18,10 @@ extern "C"
     //                §4/§5.1）；类型检查经其 closure 变量环境按名解析锚点
     //   error        错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
     //   vtableCache  全局 vTable 缓存：biu_hash_map（pin=true 保活，见 type_sys.md §9.4）；
-    //                biu_call_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
+    //                biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
     //                NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
     //                key = fromType+toType 指针拼接的 biu_bytes，值 = 对应 vTable
-    struct call_ctx
+    struct runtime_ctx
     {
         GCState *state;
         biu_tuple *callerFrame;
@@ -30,11 +30,11 @@ extern "C"
         biu_object *vtableCache;
     };
 
-    // 调用上下文初始化（docs/runtime/call.md §3）：清零全部字段、设置 state；
+    // 运行时上下文初始化（docs/runtime/call.md §3）：清零全部字段、设置 state；
     // state 非 NULL 时立即分配 vtableCache（pin=true 的 biu_hash_map，hash/eq 固定为
     // biu_hash_map_hash_bytes / biu_hash_map_eq_bytes）。分配失败 → vtableCache 保持 NULL，
     // 缓存为优化而非必需（biu_vtable_get 遇 NULL 降级为不缓存直接创建）。
-    void biu_call_ctx_init(call_ctx *ctx, GCState *state);
+    void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state);
 
     // 简化函数调用时的参数填充（docs/runtime/call.md）：
     //   1) 校验 ctx / callee / args 非 NULL（协议要求）；callee 须为函数对象（biu_object，
@@ -54,7 +54,7 @@ extern "C"
     //      （含装配失败）复位为 NULL。
     // 返回被调用函数的结果；出错时返回 NULL 并置 ctx->error（现阶段仅作非 NULL 标志）。
     // kwargs 为 biu_tuple（成对排列：(biu_bytes 参数名, 值)），NULL 表示无命名参数。
-    biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+    biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 
     // 类型检查辅助（docs/type_sys.md §16.1）：实现与声明位于 type_sys.h / type_sys.c。
     //   biu_obj_is_type(ctx, obj, type)：obj（实例或类型对象）是否为 type 的实现。

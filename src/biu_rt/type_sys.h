@@ -125,7 +125,7 @@ extern "C"
     // builtin 类型对象锚点（docs/builtin.md §4）：类型检查分派中除 Any / TypeSpec /
     // TypeExp / Interface 外的种类识别已改经 biu_object.extendType（各 BIU_*_EXTEND_TYPE
     // 互异）完成，不再依赖锚点；余下锚点（unionSym / interSym 为 type_exp 的 kind 标记
-    // 符号量，any / typeSpec / typeExpType / interfaceType 为种类锚点）经 call_ctx.builtins
+    // 符号量，any / typeSpec / typeExpType / interfaceType 为种类锚点）经 runtime_ctx.builtins
     // 传递——builtins 为 biu_ptr 指向 builtin module 对象（由 builtin 模块的 init 入口
     // 填充），消费点按其 closure 变量环境中的规范变量名解析（Any / TypeSpec / TypeExp /
     // Interface / Union / Intersection）。builtins 为 NULL（未注册）或变量不存在 →
@@ -133,12 +133,12 @@ extern "C"
 
     // 类实例化（docs/type_sys.md §5.6）：签名同 biu_call（call.md §4）；
     // callee = 类或类型特化的类；args / kwargs 透传给 __init__。
-    biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+    biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 
     // 类型特化（docs/type_sys.md §7.3）：标准 BIU_FN；callee = 类 / 函数描述对象 /
     // 类型特化的类（缺最后一层）/ 类型特化的函数描述对象（缺最后一层）；
     // args = biu_tuple（每实参须为类型且为对应约束的扩展）；返回新建 type_spec。
-    biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args);
+    biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 
     // 占位符消去（docs/type_sys.md §8.2）：env 与 target 均为类型特化对象，层数须一致；
     // 同层按位置替换占位符（env 对应实参仍为占位符 → 报错）；最内层校验占位符名字；
@@ -146,12 +146,12 @@ extern "C"
     // 无法完全消去 → 返回 NULL 并置 ctx->error。
     // 注：三参签名（含 ctx）与计划初稿的「biu_fill_type_var(env, target)」不同——
     // 消去过程需要分配新对象（GCState）与错误上报（见 docs/type_sys.md §8.2）。
-    biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr env, biu_ptr target);
+    biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr env, biu_ptr target);
 
     // vTable 生成（docs/type_sys.md §9.3）：按 toType 成员索引表逐名在 fromType 索引表
     // 定位 → 生成 biu_bytes 数据（头部 fromType/toType + 引用计数槽 0 + field_index[]）；
     // 缺失成员 → 返回 NULL。ctx 契约：仅需 ctx 非 NULL（state 经 ctx->state 用于分配）。
-    biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *toType);
+    biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object *toType);
 
     // vTable 全局缓存查找（docs/type_sys.md §9.4）：key = (uintptr_t)fromType +
     // (uintptr_t)toType 指针拼接的 biu_bytes，经 ctx->vtableCache（biu_hash_map）命中即返回
@@ -159,7 +159,7 @@ extern "C"
     // 输入）→ 返回 NULL 且不缓存失败。ctx->vtableCache 为 NULL（未初始化 / 分配失败）→
     // 降级为不缓存直接创建。ctx 契约同 hash_map set/get：ctx 与 ctx->callerFrame 非 NULL
     // （hash/eq 调用挂载 args 用）；callerFrame 缺失 → 不缓存降级，不崩溃。
-    biu_bytes *biu_vtable_get(call_ctx *ctx, biu_object *fromType, biu_object *toType);
+    biu_bytes *biu_vtable_get(runtime_ctx *ctx, biu_object *fromType, biu_object *toType);
 
     // vTable 引用计数（docs/type_sys.md §9.2/§9.4）：vTable 引用计数槽 refcount
     // （头部后固定偏移 2*sizeof(uintptr_t)、field_index 之前）uint32_t 编码 =
@@ -178,8 +178,8 @@ extern "C"
     // → 保守降级。
     // NULL = builtin.None（底类型）：obj == NULL 恒为任意 type 的实现；
     // type == NULL 为任意 type 的扩展；无约束不用 NULL 表达，显式写 builtin.Any。
-    bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type);
-    bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base);
+    bool biu_obj_is_type(runtime_ctx *ctx, biu_ptr obj, biu_ptr type);
+    bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base);
 
     // 特化调用参数约束逐参数惰性消解（docs/type_sys.md §16.2 / call.md §4.2）：
     // biu_call 对类型特化的函数描述对象逐参数调用本函数，将参数描述对象的类型约束
@@ -188,7 +188,7 @@ extern "C"
     //   env == NULL → 原样返回；type_var → biu_fill_named_var（名字 → 最内层实参）；
     //   复合含占位符 → biu_fill_composite 递归消去；其余 → 原样。
     // 出错返回 NULL 且置 ctx->error（与 biu_fill_type_var 的消去失败约定一致）。
-    biu_ptr biu_resolve_param_constraint(call_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint);
+    biu_ptr biu_resolve_param_constraint(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint);
 
 #ifdef __cplusplus
 }

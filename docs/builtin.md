@@ -1,7 +1,7 @@
 # Mobius 内置模块参考（builtin）
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的 builtin 内置模块）。以源码为准，本文档为规则说明书。
-> 实现位置：`src/biu_rt/builtin.c`（builtin 模块的两个标准入口）、`src/biu_rt/call.h`（`call_ctx.builtins` = biu_ptr 指向 builtin module 对象）、`src/biu_rt/layout.h`（module 对象布局与入口宏 `BIU_MODULE_*`）。
+> 实现位置：`src/biu_rt/builtin.c`（builtin 模块的两个标准入口）、`src/biu_rt/call.h`（`runtime_ctx.builtins` = biu_ptr 指向 builtin module 对象）、`src/biu_rt/layout.h`（module 对象布局与入口宏 `BIU_MODULE_*`）。
 > 一般对象布局见本文档 §2；类型系统对象（函数描述对象 / class / type_spec / type_var / enum / symbol / interface / type_exp 的布局与判定）见 [type_sys.md](type_sys.md)；module 对象布局与编译产物入口约定见 [runtime/layout.md](runtime/layout.md) §6；GC 底层对象结构（六类型、三色标记）见 [runtime/gc.md](runtime/gc.md)；函数调用协议见 [runtime/call.md](runtime/call.md)。
 
 ---
@@ -75,7 +75,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 ## 4. 识别与访问机制
 
 - **类型种类的识别全面改用 extendType 分派**：8 个 `BIU_*_EXTEND_TYPE` 常量互异（FUNC=1 / CLASS=2 / TYPE_SPEC=3 / TYPE_VAR=4 / ENUM=5 / SYMBOL=6 / INTERFACE=7 / TYPE_EXP=8，定义于 `src/biu_rt/type_sys.h`），不依赖注册表。
-- **builtin 锚点**：余下需要按对象识别的锚点——`Any` / `TypeSpec` / `TypeExp` / `Interface` 为种类锚点，`Union` / `Intersection` 为 type_exp 的 kind 标记符号量——经 **`call_ctx.builtins`**（biu_ptr = builtin module 对象，**由 init 入口填充**，§5.1）在消费点按**规范变量名**经 module 对象 closure 变量环境解析（§3 变量表；var_desc 约定见 [runtime/layout.md](runtime/layout.md) §4）。`ctx->builtins == NULL` = 未注册 → 对应分支保守降级（[type_sys.md](type_sys.md) §16.1/§16.2、[runtime/call.md](runtime/call.md) §3）。
+- **builtin 锚点**：余下需要按对象识别的锚点——`Any` / `TypeSpec` / `TypeExp` / `Interface` 为种类锚点，`Union` / `Intersection` 为 type_exp 的 kind 标记符号量——经 **`runtime_ctx.builtins`**（biu_ptr = builtin module 对象，**由 init 入口填充**，§5.1）在消费点按**规范变量名**经 module 对象 closure 变量环境解析（§3 变量表；var_desc 约定见 [runtime/layout.md](runtime/layout.md) §4）。`ctx->builtins == NULL` = 未注册 → 对应分支保守降级（[type_sys.md](type_sys.md) §16.1/§16.2、[runtime/call.md](runtime/call.md) §3）。
 - **Union / Intersection 为扩展点**：本模块当前**未定义** `Union` / `Intersection` 变量（§3 变量表无此对象）→ 解析为 NULL → type_exp 的 union / intersection 分支保守降级；未来定义后自动生效（测试经合成 module closure 同名变量覆盖该分支）。
 - **`biu_type_sys_builtins` 结构体已删除**：锚点迁移完成；解析辅助为 `type_sys.c` 静态函数 `biu_builtin_var`（§5.3）。
 
@@ -97,7 +97,7 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 - **builtin 内容对象**（§3 实体构造状态）：Class 自指（`type` → 自身）后，Any / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 共 9 个 class 对象（`type` → builtin.Class，成员索引表逐名填充或 NULL）；Bool 枚举（`type` → builtin.Enum，符号表 `[False, True]`）与 False / True 符号（`type` → builtin.Symbol，`body[1]` = Bool）；None 无实体对象（C NULL）；
 - `body[1]`（`BIU_MODULE_VARS_FIELD`）= closure 对象（模块实际变量环境）：**14 个 var_desc 模块变量**（§3 变量表表序 None … True；var_desc 最小约定 `[name, value]` 见 [runtime/layout.md](runtime/layout.md) §4）；
 - `type` = **builtin.Module** 类型对象（§3 变量表中的 Module；[runtime/layout.md](runtime/layout.md) §6.1 旧约定「构造 builtin module 时 `type` 可能尚未填充」已随 builtin.Module 实体构造完成而解除）；
-- `ctx->builtins` = 本 module 对象（`(biu_ptr)mod`；builtin 锚点迁移，§4——call_ctx 构造时清零（默认 NULL），由本入口填充）。
+- `ctx->builtins` = 本 module 对象（`(biu_ptr)mod`；builtin 锚点迁移，§4——runtime_ctx 构造时清零（默认 NULL），由本入口填充）。
 
 ### 5.2 宏入口 `biu_module$macro$builtin`
 
@@ -117,4 +117,4 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 
 - **已实现**：builtin 模块的两个标准入口（`biu_module$init$builtin` 构造 module 对象与全部 builtin 内容对象并填充 closure、`biu_module$macro$builtin` 无操作）；builtin 内容对象经 module 对象 closure 变量环境访问（§3）。
 - **留空（后续工作，见 [roadmap.md](roadmap.md) §3/§4）**：None 实体对象（保持 C NULL）；`Union` / `Intersection` 标记符号量（锚点变量未定义 → type_exp 分支保守）；builtin.Module 成员名定义。
-- **交叉引用**：类型系统对象布局与判定见 [type_sys.md](type_sys.md)；module 对象布局与编译产物入口标准见 [runtime/layout.md](runtime/layout.md) §6；一般对象布局的 GC 标记视角见 [runtime/gc.md](runtime/gc.md) §2.2.1 / §3.4；`call_ctx.builtins` 见 [runtime/call.md](runtime/call.md) §3；前端 module 解析（与运行时打通）见 [module.md](module.md)。
+- **交叉引用**：类型系统对象布局与判定见 [type_sys.md](type_sys.md)；module 对象布局与编译产物入口标准见 [runtime/layout.md](runtime/layout.md) §6；一般对象布局的 GC 标记视角见 [runtime/gc.md](runtime/gc.md) §2.2.1 / §3.4；`runtime_ctx.builtins` 见 [runtime/call.md](runtime/call.md) §3；前端 module 解析（与运行时打通）见 [module.md](module.md)。

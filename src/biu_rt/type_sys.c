@@ -1,5 +1,5 @@
 // 类型系统实现（docs/type_sys.md）。
-// 内容：builtin 锚点（经 call_ctx.builtins = builtin module 对象按名解析，无全局注册表）、
+// 内容：builtin 锚点（经 runtime_ctx.builtins = builtin module 对象按名解析，无全局注册表）、
 // biu_type_is_type / biu_obj_is_type（判定顺序见 type_sys.md §16.1；
 // NULL = builtin.None 底类型，无约束用 builtin.Any 表达）、
 // biu_resolve_param_constraint（§16.2 特化调用参数约束惰性消解）、
@@ -10,14 +10,14 @@
 // 说明：biu_ptr 即 gc_head*（runtime.h）；访问 biu_object 成员须显式转型
 // ((biu_object *)p)，本文件统一采用该内联转型写法。
 
-#include "call.h" // 包含 type_sys.h；提供完整 call_ctx 定义与 biu_call 声明
+#include "call.h" // 包含 type_sys.h；提供完整 runtime_ctx 定义与 biu_call 声明
 #include "hash_map.h" // biu_hash_map_*（biu_vtable_get 的全局缓存，§9.4）
 #include <string.h>
 
 // 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
 static gc_head biu_type_sys_error_sentinel = {0};
 
-static void biu_type_sys_error(call_ctx *ctx)
+static void biu_type_sys_error(runtime_ctx *ctx)
 {
     ctx->error = (biu_ptr)&biu_type_sys_error_sentinel;
 }
@@ -48,7 +48,7 @@ static bool biu_bytes_eq_cstr(biu_ptr p, const char *s)
 // 的 closure 变量环境按名解析模块变量（layout.md §4 var_desc 约定 [name, value]）。
 // ctx == NULL / builtins == NULL / 非 module 对象 / 变量不存在 → NULL（锚点未注册 →
 // 对应分支保守降级）。规范变量名：Any / TypeSpec / TypeExp / Interface / Union / Intersection。
-static biu_ptr biu_builtin_var(call_ctx *ctx, const char *name)
+static biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name)
 {
     if (ctx == NULL || ctx->builtins == NULL)
         return NULL;
@@ -240,7 +240,7 @@ static bool biu_contains_placeholder(biu_ptr value)
 }
 
 // 占位符按名解析：名字 → nameTable 位置 → env 最内层实参（§8.2 名字校验 / biu_new 消占位）
-static biu_ptr biu_fill_named_var(call_ctx *ctx, biu_object *env, biu_ptr typeVar, biu_tuple *nameTable)
+static biu_ptr biu_fill_named_var(runtime_ctx *ctx, biu_object *env, biu_ptr typeVar, biu_tuple *nameTable)
 {
     if (nameTable == NULL)
     {
@@ -271,7 +271,7 @@ static biu_ptr biu_fill_named_var(call_ctx *ctx, biu_object *env, biu_ptr typeVa
 
 // 复合实参递归消去（§8.2 规则 5）：type_spec / type_exp / interface 含占位符时重建；
 // 无占位符 → 原样返回。type_var → 按名解析。其余 → 原样。
-static biu_ptr biu_fill_composite(call_ctx *ctx, biu_object *env, biu_ptr value, biu_tuple *nameTable)
+static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr value, biu_tuple *nameTable)
 {
     if (value == NULL || ((biu_object *)value)->head.type != GC_TYPE_OBJECT)
         return value;
@@ -354,7 +354,7 @@ static biu_ptr biu_fill_composite(call_ctx *ctx, biu_object *env, biu_ptr value,
 //   type_var → biu_fill_named_var（按名 → env 最内层实参）；
 //   复合含占位符 → biu_fill_composite 递归消去；其余 → 原样。
 // 出错返回 NULL 且置 ctx->error（与 biu_fill_type_var 的消去失败约定一致）。
-biu_ptr biu_resolve_param_constraint(call_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint)
+biu_ptr biu_resolve_param_constraint(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint)
 {
     if (ctx == NULL)
         return constraint; // 无 ctx → 无法消解，原样返回（保守）
@@ -379,7 +379,7 @@ biu_ptr biu_resolve_param_constraint(call_ctx *ctx, biu_object *env, biu_object 
 // ---- biu_type_is_type（§16.1 判定顺序） ----
 
 // 函数描述对象扩展判定（§3）：f1 是 f2 的扩展
-static bool biu_func_desc_is_type(call_ctx *ctx, biu_object *f1, biu_object *f2)
+static bool biu_func_desc_is_type(runtime_ctx *ctx, biu_object *f1, biu_object *f2)
 {
     biu_ptr d1Ptr = biu_slot_ptr(f1->body[BIU_FUNC_ARG_DESC_FIELD]);
     biu_ptr d2Ptr = biu_slot_ptr(f2->body[BIU_FUNC_ARG_DESC_FIELD]);
@@ -419,7 +419,7 @@ static bool biu_func_desc_is_type(call_ctx *ctx, biu_object *f1, biu_object *f2)
 
 // 类实现接口 / 接口扩展（§16.1 步骤 8）：type 的成员来源为 class 成员索引表（原始类）
 // 或接口自身描述表；逐成员约束 biu_type_is_type(ctx, 约束_C, 约束_I)
-static bool biu_type_interface_check(call_ctx *ctx, biu_ptr type, biu_object *iface)
+static bool biu_type_interface_check(runtime_ctx *ctx, biu_ptr type, biu_object *iface)
 {
     biu_tuple *source = NULL;
     if (biu_is_interface(type))
@@ -470,7 +470,7 @@ static bool biu_type_interface_check(call_ctx *ctx, biu_ptr type, biu_object *if
 
 // 基类链遍历（§16.1 步骤 9）：type 沿其基类列表是否可达 base；
 // 链上类型特化条目按原始类型参与（depth 上限防循环）
-static bool biu_class_chain_reach(call_ctx *ctx, biu_ptr type, biu_ptr base, unsigned depth)
+static bool biu_class_chain_reach(runtime_ctx *ctx, biu_ptr type, biu_ptr base, unsigned depth)
 {
     if (depth > 1024)
         return false;
@@ -501,7 +501,7 @@ static bool biu_class_chain_reach(call_ctx *ctx, biu_ptr type, biu_ptr base, uns
     return false;
 }
 
-bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
+bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base)
 {
     // builtin 锚点（docs/builtin.md §4）：经 ctx->builtins（builtin module 对象）按名
     // 解析；NULL = 未注册 → 相关分支保守降级（biu_builtin_var 对 ctx == NULL 安全）
@@ -617,7 +617,7 @@ bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base)
 // ---- biu_obj_is_type（§16.1 判定顺序） ----
 
 // 实例 duck-type 检查（§16.1 步骤 5）：经实例所属 class 的成员索引表定位成员名
-static bool biu_obj_interface_check(call_ctx *ctx, biu_ptr obj, biu_object *iface)
+static bool biu_obj_interface_check(runtime_ctx *ctx, biu_ptr obj, biu_object *iface)
 {
     if (obj == NULL || ((biu_object *)obj)->head.type != GC_TYPE_OBJECT)
         return false;
@@ -667,7 +667,7 @@ static bool biu_obj_interface_check(call_ctx *ctx, biu_ptr obj, biu_object *ifac
     return true;
 }
 
-bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type)
+bool biu_obj_is_type(runtime_ctx *ctx, biu_ptr obj, biu_ptr type)
 {
     // builtin 锚点（docs/builtin.md §4）：经 ctx->builtins（builtin module 对象）按名
     // 解析；NULL = 未注册 → 相关分支保守降级（biu_builtin_var 对 ctx == NULL 安全）
@@ -727,7 +727,7 @@ bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type)
 
 // ---- biu_type_spec（§7.3） ----
 
-biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     if (ctx == NULL || ctx->state == NULL)
         return NULL;
@@ -828,7 +828,7 @@ biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args)
 
 // ---- biu_fill_type_var（§8.2） ----
 
-biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr envPtr, biu_ptr targetPtr)
+biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr envPtr, biu_ptr targetPtr)
 {
     if (ctx == NULL || ctx->state == NULL)
         return NULL;
@@ -952,7 +952,7 @@ static BIU_FN biu_func_obj_native(biu_ptr fnObj)
 
 // 执行一个成员预填充函数（§5.5）：args = (实例, 填充后索引表)，直调 BIU_FN；
 // 无预填充函数（body[5] 为 NULL）→ 跳过返回 true
-static bool biu_run_prefill(call_ctx *ctx, biu_ptr clsObj, biu_object *inst, biu_tuple *fillIndex)
+static bool biu_run_prefill(runtime_ctx *ctx, biu_ptr clsObj, biu_object *inst, biu_tuple *fillIndex)
 {
     if (clsObj == NULL || ((biu_object *)clsObj)->head.type != GC_TYPE_OBJECT)
     {
@@ -980,7 +980,7 @@ static bool biu_run_prefill(call_ctx *ctx, biu_ptr clsObj, biu_object *inst, biu
 
 // 成员索引表消占位（§8.2 规则经 biu_new 复用）：名字槽原样复制；
 // 约束槽为占位符 → 按名在原始 class 的 spec_desc 中定位 → env 最内层实参
-static biu_tuple *biu_fill_member_index(call_ctx *ctx, biu_object *env, biu_object *cls, biu_tuple *memberIndex)
+static biu_tuple *biu_fill_member_index(runtime_ctx *ctx, biu_object *env, biu_object *cls, biu_tuple *memberIndex)
 {
     biu_ptr specDescPtr = biu_slot_ptr(cls->body[BIU_CLASS_SPEC_DESC_FIELD]);
     biu_tuple *nameTable = (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)specDescPtr : NULL;
@@ -1011,7 +1011,7 @@ static biu_tuple *biu_fill_member_index(call_ctx *ctx, biu_object *env, biu_obje
     return result;
 }
 
-biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 {
     // ---- 1. 校验 ----
     if (ctx == NULL || ctx->state == NULL || ctx->callerFrame == NULL)
@@ -1228,7 +1228,7 @@ void biu_vtable_mark_cached(biu_bytes *vt)
     memcpy(vt->value + 2 * sizeof(uintptr_t), &word, sizeof(uint32_t));
 }
 
-biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *toType)
+biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object *toType)
 {
     if (ctx == NULL || fromType == NULL || toType == NULL)
         return NULL;
@@ -1291,11 +1291,11 @@ biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *to
 // GC 安全论证：key 在 get/set 期间经 hash/eq 挂载的 args 槽（callerFrame->value[
 // BIU_FRAME_ARGS]）被 GC 保护；hash/eq 为固定纯函数（不分配、不收集）；GC 全显式
 // （仅 GCCollect/GCLoop 收集），本函数窗口内不可能发生回收；缓存 pin=true 在非扫描的
-// call_ctx 字段中每轮 PREPARE 重新置灰而存活；set 失败时废弃的 key 无引用，下轮回收。
+// runtime_ctx 字段中每轮 PREPARE 重新置灰而存活；set 失败时废弃的 key 无引用，下轮回收。
 // 命中条目不按 rc==0 判陈旧：rc==0 只可能是「尚无 iface 引用的新鲜条目」（iface 死亡 →
 // release → rc 归 0 的条目已在同一 sweep 的 releaseGCItem IFACE 分支同步移除，见
 // gc.c），不存在陈旧条目残留；对命中做 rc==0 判断会误删新鲜条目、破坏连续 get 恒等。
-biu_bytes *biu_vtable_get(call_ctx *ctx, biu_object *fromType, biu_object *toType)
+biu_bytes *biu_vtable_get(runtime_ctx *ctx, biu_object *fromType, biu_object *toType)
 {
     if (ctx == NULL || fromType == NULL || toType == NULL)
         return NULL;

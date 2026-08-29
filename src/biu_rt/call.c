@@ -10,12 +10,12 @@
 // 现阶段 ctx->error 只表示「是否出错」，未来替换为真实异常对象。
 static gc_head biu_call_error_sentinel = {0};
 
-// 调用上下文初始化（docs/runtime/call.md §3）：清零全部字段并设置 state；
+// 运行时上下文初始化（docs/runtime/call.md §3）：清零全部字段并设置 state；
 // state 非 NULL 时立即分配全局 vTable 缓存（pin=true 的 biu_hash_map，key =
 // fromType+toType 指针拼接的 biu_bytes，值 = vTable，见 docs/type_sys.md §9.4）。
 // 缓存是优化而非必需：分配失败（OOM）→ vtableCache 保持 NULL，biu_vtable_get
 // 降级为不缓存直接创建（调用方行为不变）。
-void biu_call_ctx_init(call_ctx *ctx, GCState *state)
+void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)
 {
     if (ctx == NULL)
         return;
@@ -28,7 +28,7 @@ void biu_call_ctx_init(call_ctx *ctx, GCState *state)
     }
 }
 
-static void biu_call_error(call_ctx *ctx)
+static void biu_call_error(runtime_ctx *ctx)
 {
     ctx->error = (biu_ptr)&biu_call_error_sentinel;
 }
@@ -55,7 +55,7 @@ static size_t biu_param_count(biu_tuple *paramDesc)
     return paramDesc->size / BIU_PARAM_STRIDE;
 }
 
-biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 {
     // ---- 1. 校验（协议要求 ctx / callee / args 非 NULL；防御性检查） ----
     if (ctx == NULL || callee == NULL || args == NULL || ctx->state == NULL || ctx->callerFrame == NULL)

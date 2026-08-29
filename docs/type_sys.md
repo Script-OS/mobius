@@ -25,7 +25,7 @@
 - 不存在「类型特化函数对象」这一独立对象形态。**类型特化时，函数对象的 `type` 变为一个类型特化的函数描述对象**——即一个 `type` 指向 `builtin.TypeSpec`、`body[0]` 携带特化实参、`body[1]` 指向原始函数描述对象的类型对象（§7）。
 - 因此函数对象的 `type` 有两种合法取值：普通函数描述对象（`type` → `builtin.Func`）或类型特化的函数描述对象（`type` → `builtin.TypeSpec`，raw 为函数描述对象）。类型特化相关能力见 §7。
 
-**builtin 元类型对象**（`builtin.Class` / `builtin.Func` / `builtin.TypeSpec` / `builtin.TypeVar` / `builtin.Enum` / `builtin.Symbol` / `builtin.Interface` / `builtin.TypeExp` / `builtin.Any` 等）的对象细节（成员名表、自指、None/Any 语义）见 [builtin.md](builtin.md) §3；本阶段经 **`call_ctx.builtins`**（biu_ptr 指向 builtin module 对象，经其 closure 变量环境**按名解析**锚点；`NULL` = 未注册 → 保守降级，见 §16.2；由 builtin 模块 init 入口填充，[builtin.md](builtin.md) §5.1）识别，**类型种类的识别全面改用 extendType 分派**（8 个互异常量，见 §16.1），不依赖注册表。
+**builtin 元类型对象**（`builtin.Class` / `builtin.Func` / `builtin.TypeSpec` / `builtin.TypeVar` / `builtin.Enum` / `builtin.Symbol` / `builtin.Interface` / `builtin.TypeExp` / `builtin.Any` 等）的对象细节（成员名表、自指、None/Any 语义）见 [builtin.md](builtin.md) §3；本阶段经 **`runtime_ctx.builtins`**（biu_ptr 指向 builtin module 对象，经其 closure 变量环境**按名解析**锚点；`NULL` = 未注册 → 保守降级，见 §16.2；由 builtin 模块 init 入口填充，[builtin.md](builtin.md) §5.1）识别，**类型种类的识别全面改用 extendType 分派**（8 个互异常量，见 §16.1），不依赖注册表。
 
 ## 2. 函数描述对象
 
@@ -131,7 +131,7 @@
 运行时提供一个工具函数 `biu_new`：
 
 ```c
-biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 ```
 
 - 签名与 `biu_call` 一致（[call.md](runtime/call.md) §4）；其中 `args` / `kwargs` 是实际调用 `__init__` 的参数，`callee` 是需要实例化的类（可以是类，也可以是类型特化的类）。
@@ -175,7 +175,7 @@ biu_ptr biu_new(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 增加辅助函数 `biu_type_spec`（标准 `BIU_FN` 格式）：
 
 ```c
-biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args);
+biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 ```
 
 - `callee` 是：类、函数描述对象、类型特化的类（缺少最后一层）、类型特化的函数描述对象（缺少最后一层）；
@@ -214,7 +214,7 @@ biu_ptr biu_type_spec(call_ctx *ctx, biu_ptr callee, biu_ptr args);
 定义一个辅助函数 `biu_fill_type_var` 执行**占位符消去流程**：
 
 ```c
-biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr env, biu_ptr target);
+biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr env, biu_ptr target);
 ```
 
 - 输入两个类型特化对象：`env`（环境类型特化对象，**已完成特化**）、`target`（需要被消去占位符的类型特化对象）；
@@ -229,7 +229,7 @@ biu_ptr biu_fill_type_var(call_ctx *ctx, biu_ptr env, biu_ptr target);
 5. 复合实参（类型特化对象 / 类型表达式 / 接口）**递归消去**。
 6. 结果为**新建**类型特化对象（原始类型引用共享）；有占位符无法消去 → 报错。
 
-> **签名说明（与计划的偏差）**：计划草案中为两参 `biu_fill_type_var(env, target)`；消去结果需要新分配（`createGCObject`），必须持有 `GCState`——故实际签名为 `biu_fill_type_var(call_ctx *ctx, biu_ptr env, biu_ptr target)`，`ctx` 提供 `state` 与错误标志。`biu_new` 对成员索引表的逐项消占位复用同一规则（type_sys.c 内部辅助函数）。
+> **签名说明（与计划的偏差）**：计划草案中为两参 `biu_fill_type_var(env, target)`；消去结果需要新分配（`createGCObject`），必须持有 `GCState`——故实际签名为 `biu_fill_type_var(runtime_ctx *ctx, biu_ptr env, biu_ptr target)`，`ctx` 提供 `state` 与错误标志。`biu_new` 对成员索引表的逐项消占位复用同一规则（type_sys.c 内部辅助函数）。
 
 ## 9. 类型替代
 
@@ -264,11 +264,11 @@ struct {
 
 ### 9.4 全局缓存与引用计数
 
-**全局缓存已接线**：`call_ctx` 新增 `biu_object *vtableCache` 字段，指向一个 `biu_hash_map`（**pin=true** 保活，与 `ctx->builtins` 同一模式——call_ctx 是普通 C 结构体，GC 不扫描）；由 `biu_call_ctx_init` 在初始化时**立即分配**（无惰性创建，[call.md](runtime/call.md) §3）。`vtableCache == NULL` 只可能是「未调用 init / init 时 state 为 NULL / create OOM」——此时 `biu_vtable_get` **降级为不缓存直接创建**（缓存是优化而非必需）。
+**全局缓存已接线**：`runtime_ctx` 新增 `biu_object *vtableCache` 字段，指向一个 `biu_hash_map`（**pin=true** 保活，与 `ctx->builtins` 同一模式——runtime_ctx 是普通 C 结构体，GC 不扫描）；由 `biu_runtime_ctx_init` 在初始化时**立即分配**（无惰性创建，[call.md](runtime/call.md) §3）。`vtableCache == NULL` 只可能是「未调用 init / init 时 state 为 NULL / create OOM」——此时 `biu_vtable_get` **降级为不缓存直接创建**（缓存是优化而非必需）。
 
 - **缓存键 = `biu_bytes`**，内容 = `(uintptr_t)fromType` + `(uintptr_t)toType` 的 memcpy 指针拼接（与 vTable 头部字节完全一致；key 是独立对象，先于 vTable 存在）。哈希/判等用 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`（按内容，纯函数零分配）：相同指针对 → 恒命中同一条目；不同指针对 → 不同条目。
-- **`biu_bytes *biu_vtable_get(call_ctx *ctx, biu_object *fromType, biu_object *toType)`**：命中 → 直接返回缓存 vt（**不做「rc==0 视为陈旧」的清理判断**——缓存条目 rc==0 只可能是「尚无 iface 引用的新鲜条目」；iface 死亡导致 rc 归 0 的条目已在**同一 sweep 的 IFACE 分支同步移除**，不存在陈旧 rc==0 条目残留）；未命中 → `biu_vtable_create` 生成并缓存，无效类型对 → NULL 且**不缓存失败**；set 失败仍返回 vt。
-- **引用计数**（§9.2 编码）：`createGCIface` 末尾对 vTable `biu_vtable_retain`；`releaseGCItem` 的 IFACE 分支**按指针等值**匹配缓存条目（只做指针比较、不解引用——sweep 按分配序处理，死亡的非缓存 vTable 可能已先被释放；命中 = 缓存活条目，pin=true 必存活）→ `biu_vtable_release` → rc 归 0 → `biu_hash_map_remove` 移除条目（save/restore `callerFrame->value[BIU_FRAME_ARGS]` 保护在飞挂载）。**context 契约**：GCCollect/GCLoop 的 context 在「可能有 iface 被回收」时须为 `call_ctx *`；为 NULL / 非 call_ctx 时仅跳过引用计数维护（条目不删、rc 不减），正确性不受损。
+- **`biu_bytes *biu_vtable_get(runtime_ctx *ctx, biu_object *fromType, biu_object *toType)`**：命中 → 直接返回缓存 vt（**不做「rc==0 视为陈旧」的清理判断**——缓存条目 rc==0 只可能是「尚无 iface 引用的新鲜条目」；iface 死亡导致 rc 归 0 的条目已在**同一 sweep 的 IFACE 分支同步移除**，不存在陈旧 rc==0 条目残留）；未命中 → `biu_vtable_create` 生成并缓存，无效类型对 → NULL 且**不缓存失败**；set 失败仍返回 vt。
+- **引用计数**（§9.2 编码）：`createGCIface` 末尾对 vTable `biu_vtable_retain`；`releaseGCItem` 的 IFACE 分支**按指针等值**匹配缓存条目（只做指针比较、不解引用——sweep 按分配序处理，死亡的非缓存 vTable 可能已先被释放；命中 = 缓存活条目，pin=true 必存活）→ `biu_vtable_release` → rc 归 0 → `biu_hash_map_remove` 移除条目（save/restore `callerFrame->value[BIU_FRAME_ARGS]` 保护在飞挂载）。**context 契约**：GCCollect/GCLoop 的 context 在「可能有 iface 被回收」时须为 `runtime_ctx *`；为 NULL / 非 runtime_ctx 时仅跳过引用计数维护（条目不删、rc 不减），正确性不受损。
 - 4 个访问器（**size 守护** `size >= 2*sizeof(uintptr_t)+sizeof(uint32_t)` + **bit31 门控**，普通 bytes 恒安全 no-op）：
 
 ```c
@@ -278,10 +278,10 @@ void     biu_vtable_release(biu_bytes *vt);        // 仅标记 vTable：-1（�
 void     biu_vtable_mark_cached(biu_bytes *vt);    // 置 bit31
 ```
 
-- 基础生成函数首参统一为 `call_ctx *ctx`（§16.1）：
+- 基础生成函数首参统一为 `runtime_ctx *ctx`（§16.1）：
 
 ```c
-biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *toType);
+biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object *toType);
 ```
 
 按 `toType` 成员索引表逐名在 `fromType` 成员索引表中定位，生成 `field_index[]`；成员缺失 → 返回 NULL（计数槽写 0，未标记 cache-managed）。
@@ -402,7 +402,7 @@ biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *to
 |---|---|---|
 | 布局常量 | `type_sys.h` | 函数描述对象 / 参数描述对象 / 成员索引表 / class / type_spec / type_var / enum / symbol / interface / type_exp 的槽位与 extendType 常量 |
 | `biu_is_type_object` | `type_sys.h`（内联声明） | 实参是否类型：NULL 或 `biu_object` 且 `extendType != 0` |
-| `call_ctx.builtins`（biu_ptr） | `call.h` | builtin module 对象锚点（biu_ptr；**init 入口填充**，[builtin.md](builtin.md) §5.1）；消费点按规范变量名（Any / TypeSpec / TypeExp / Interface / Union / Intersection）经 module closure 变量环境解析（[builtin.md](builtin.md) §4）；`NULL` = 未注册 → 保守降级；其余元类型锚点由 extendType 分派取代 |
+| `runtime_ctx.builtins`（biu_ptr） | `call.h` | builtin module 对象锚点（biu_ptr；**init 入口填充**，[builtin.md](builtin.md) §5.1）；消费点按规范变量名（Any / TypeSpec / TypeExp / Interface / Union / Intersection）经 module closure 变量环境解析（[builtin.md](builtin.md) §4）；`NULL` = 未注册 → 保守降级；其余元类型锚点由 extendType 分派取代 |
 | extendType 分派识别 | `type_sys.h` | 8 个 `BIU_*_EXTEND_TYPE` 常量**互异**（FUNC=1 / CLASS=2 / TYPE_SPEC=3 / TYPE_VAR=4 / ENUM=5 / SYMBOL=6 / INTERFACE=7 / TYPE_EXP=8）；类型种类识别经 extendType 分派（`biu_is_class` 等 8 个辅助函数），与注册表无关 |
 | `biu_type_is_type(ctx, type, base)` | `type_sys.c` | type 是否为 base 的扩展（判定顺序见下）；`ctx` 提供 `ctx->builtins` 锚点（NULL = builtin.None；无约束用 Any） |
 | `biu_obj_is_type(ctx, obj, type)` | `type_sys.c` | obj 是否为 type 的实现（判定顺序见下）；`ctx` 提供 `ctx->builtins` 锚点 |
@@ -410,8 +410,8 @@ biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *to
 | `biu_type_spec(ctx, callee, args)` | `type_sys.c` | 类型特化（§7.3） |
 | `biu_fill_type_var(ctx, env, target)` | `type_sys.c` | 占位符消去（§8.2；三参签名说明见 §8.2） |
 | `biu_new(ctx, callee, args, kwargs)` | `type_sys.c` | 类实例化（§5.4-§5.6） |
-| `call_ctx.vtableCache`（biu_object *） | `call.h` | 全局 vTable 缓存锚点（`biu_hash_map`，pin=true；`biu_call_ctx_init` 初始化时立即分配，无惰性创建；NULL = 未初始化/OOM → `biu_vtable_get` 降级不缓存，[call.md](runtime/call.md) §3） |
-| `biu_vtable_create(ctx, fromType, toType)` | `type_sys.c` | vTable 生成（§9.2-§9.3；首参统一为 `call_ctx *`，计数槽写 0 未标记） |
+| `runtime_ctx.vtableCache`（biu_object *） | `call.h` | 全局 vTable 缓存锚点（`biu_hash_map`，pin=true；`biu_runtime_ctx_init` 初始化时立即分配，无惰性创建；NULL = 未初始化/OOM → `biu_vtable_get` 降级不缓存，[call.md](runtime/call.md) §3） |
+| `biu_vtable_create(ctx, fromType, toType)` | `type_sys.c` | vTable 生成（§9.2-§9.3；首参统一为 `runtime_ctx *`，计数槽写 0 未标记） |
 | `biu_vtable_get(ctx, fromType, toType)` | `type_sys.c` | 全局缓存查询/生成（§9.4；键 = fromType+toType 指针拼接 `biu_bytes`；命中恒等 / 未命中缓存 / 无效对 NULL 不缓存 / 缓存 NULL 降级） |
 | `biu_vtable_refcount / retain / release / mark_cached` | `type_sys.c` | 引用计数访问器（§9.4；size 守护 + bit31 门控，普通 bytes 恒 no-op） |
 
@@ -448,7 +448,7 @@ biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *to
 - **`biu_call` 参数类型检查**：经 `biu_obj_is_type` 完成（[call.md](runtime/call.md) §4.2）；类型槽经 `biu_slot_ptr` 读取，**不再「NULL 跳过」**——槽位 NULL = `builtin.None`（严格：仅 NULL 值通过），无约束显式用 Any；特化调用先经 `biu_resolve_param_constraint` 惰性消解约束。
 - **GC 对类型对象的标记**：类型对象均为 `biu_object`（`extendType != 0`），GC 统一遍历 `type` + `body[0..size)`，与 extendType 无关（[gc.md](runtime/gc.md) §3.4）；接口描述表在 tuple 槽位存放 `biu_field`，tuple 标记按「哨兵[原始值] → 墓碑 tag[原始值] → 掩码 → NULL[掩码后] → gc_gray」五步顺序处理（[gc.md](runtime/gc.md) §3.4）。
 - **`biu_iface`**：结构见 [gc.md](runtime/gc.md) §2.2；vTable 数据格式见 §9.2。
-- **`call_ctx.builtins` 锚点**：`ctx->builtins` = builtin module 对象（biu_ptr，init 入口填充）；锚点按名解析（Any / TypeSpec / TypeExp / Interface / Union / Intersection，[builtin.md](builtin.md) §4）；`NULL` = 未注册 → 保守降级。
+- **`runtime_ctx.builtins` 锚点**：`ctx->builtins` = builtin module 对象（biu_ptr，init 入口填充）；锚点按名解析（Any / TypeSpec / TypeExp / Interface / Union / Intersection，[builtin.md](builtin.md) §4）；`NULL` = 未注册 → 保守降级。
 
 ### 16.3 留空项（后续工作）
 
@@ -458,7 +458,7 @@ biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *to
 |---|---|
 | 可变参数表示 | 可变参数在参数描述对象中的表示未定义；§3 涉可变参数分支保守处理；[call.md](runtime/call.md) §6 可变参数功能仍留空 |
 | 外层参数名表 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（§8.2 规则 4） |
-| 注册表迁移 | **已完成**：`call_ctx.builtins` = biu_ptr 指向 builtin module 对象（init 填充）；Union / Intersection 锚点变量尚未定义 → type_exp 分支保守（后续定义后自动生效，[builtin.md](builtin.md) §4） |
+| 注册表迁移 | **已完成**：`runtime_ctx.builtins` = biu_ptr 指向 builtin module 对象（init 填充）；Union / Intersection 锚点变量尚未定义 → type_exp 分支保守（后续定义后自动生效，[builtin.md](builtin.md) §4） |
 | 泛型函数描述对象未特化直接调用 | 报错「泛型函数描述对象未特化」（[call.md](runtime/call.md) §4.1 步骤 2）；**类型特化的函数描述对象已支持**（extendType 分派） |
 | 特化调用参数约束惰性消解 | `biu_resolve_param_constraint` 逐参数惰性消解（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存 |
 | 接口描述表可读写性 tag 语义 | tag 字段定义见 [gc.md](runtime/gc.md) §2.4；读写性语义（读/写/读写）由语言层后续定义 |
@@ -472,4 +472,4 @@ biu_bytes *biu_vtable_create(call_ctx *ctx, biu_object *fromType, biu_object *to
 - **GC 底层结构与可达性**：[gc.md](runtime/gc.md) §3.4（tuple 槽位 biu_field 掩码五步顺序，含 hash_map 墓碑 tag=2 排除）、§2.2（六类型结构，`biu_iface`）。
 - **运行时总览**：[runtime.md](runtime/runtime.md)（§2 当前功能清单、§3 规划范围）。
 - **builtin 内置模块**：[builtin.md](builtin.md)（一般对象布局 §2、builtin 中的对象 §3——含已构造的元类型实体与 Bool 枚举、识别与访问机制 §4、两个标准接口 §5）。
-- **测试基准**：`test/type_sys_test.cpp`（Catch2，oracle 本文档）覆盖布局常量、`biu_type_spec`、`biu_fill_type_var`、`biu_vtable_create` / `biu_vtable_get`（缓存恒等命中 / 降级不缓存 / 无效类型对不缓存 / 引用计数 retain-release-条目回收 / GC 跨周期存活）、`biu_new`、`biu_type_is_type` / `biu_obj_is_type` 各分支与注册表未设置时的保守行为；`test/call_test.cpp` 新增 `Call.CtxInit`（`biu_call_ctx_init` 即分配 vtableCache）；`test/gc_test.cpp` 新增 tuple 槽位 biu_field 标记顺序回归（哨兵 / hash_map 墓碑 / tagged 指针 / tagged-NULL，见 [hash_map.md](runtime/hash_map.md) §10）。
+- **测试基准**：`test/type_sys_test.cpp`（Catch2，oracle 本文档）覆盖布局常量、`biu_type_spec`、`biu_fill_type_var`、`biu_vtable_create` / `biu_vtable_get`（缓存恒等命中 / 降级不缓存 / 无效类型对不缓存 / 引用计数 retain-release-条目回收 / GC 跨周期存活）、`biu_new`、`biu_type_is_type` / `biu_obj_is_type` 各分支与注册表未设置时的保守行为；`test/call_test.cpp` 新增 `Call.CtxInit`（`biu_runtime_ctx_init` 即分配 vtableCache）；`test/gc_test.cpp` 新增 tuple 槽位 biu_field 标记顺序回归（哨兵 / hash_map 墓碑 / tagged 指针 / tagged-NULL，见 [hash_map.md](runtime/hash_map.md) §10）。

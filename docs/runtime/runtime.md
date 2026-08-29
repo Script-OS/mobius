@@ -45,8 +45,8 @@
 
 **函数调用协议（call）组件已实现**（`src/biu_rt/call.h` / `call.c`）：
 
-- 标准函数接口 `BIU_FN`（三参：`call_ctx *ctx` / `biu_ptr callee` / `biu_ptr args`，定义于 `runtime.h`，同时作为 `biu_object.finalizer` 的类型；旧两参格式已移除）；
-- 调用基础上下文 `call_ctx`（caller 虚拟栈帧、builtin module 对象锚点 `builtins`（biu_ptr）、错误标志）；
+- 标准函数接口 `BIU_FN`（三参：`runtime_ctx *ctx` / `biu_ptr callee` / `biu_ptr args`，定义于 `runtime.h`，同时作为 `biu_object.finalizer` 的类型；旧两参格式已移除）；
+- 运行时基础上下文 `runtime_ctx`（caller 虚拟栈帧、builtin module 对象锚点 `builtins`（biu_ptr）、错误标志）；
 - 参数装配辅助 `biu_call`（位置/命名填充、越界与覆盖报错、默认值工厂、类型检查经 `biu_obj_is_type` 按类型系统规则执行、args 经帧 `value[2]` 全程 GC 可达）；
 - 函数对象布局（见 [layout.md](layout.md) §5.1）；函数描述对象 / 参数描述对象（类型系统对象）见 [type_sys.md](../type_sys.md) §2 / §4。
 

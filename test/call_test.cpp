@@ -1,7 +1,7 @@
 // 单元测试：biu_rt 函数调用协议（src/biu_rt/call.h + call.c）
 //
 // 测试基准（oracle）：docs/runtime/call.md
-//   - BIU_FN 标准接口：biu_ptr (*BIU_FN)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+//   - BIU_FN 标准接口：biu_ptr (*BIU_FN)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 //   - biu_call 辅助函数：位置填充（不越界）→ 命名填充（不覆盖）→ 默认值工厂补齐；
 //     每个参数按参数描述做类型检查（约束槽经 biu_slot_ptr 读取：NULL = builtin.None
 //     严格约束，仅 NULL 实参通过；无约束显式写 Any；经 biu_obj_is_type 判定，
@@ -43,7 +43,7 @@ namespace
     CallRecord *g_record = nullptr;
 
     // 普通测试函数：记录调用信息，返回一个新 native 对象（验证返回值透传）
-    static biu_ptr testFn(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr testFn(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         if (g_record != nullptr)
         {
@@ -56,7 +56,7 @@ namespace
     }
 
     // 默认值工厂：以 (ctx, NULL, args=emptyTuple) 调用（协议要求 args 非 NULL 空元组）
-    static biu_ptr defaultFactory(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr defaultFactory(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)callee;
         if (g_record != nullptr)
@@ -70,7 +70,7 @@ namespace
     // 装配期间执行两次 GCCollect 的默认值工厂：验证 final 中其余「未填」槽位的
     // 全 F 哨兵（BIU_PTR_UNFILLED）在标记阶段被 GC_TYPE_TUPLE 分支显式跳过
     // （gc_mark_step）、不被解引用。
-    static biu_ptr gcingFactory(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr gcingFactory(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)callee;
         GCCollect(ctx->state, nullptr);
@@ -87,7 +87,7 @@ namespace
 
     // 中途执行两次 GCCollect 的函数：验证调用期间 args（经 value[2]）与
     // 挂载于调用方帧 var 槽的临时 callee/self 可被 GC 标记、不被回收。
-    static biu_ptr gcingFn(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr gcingFn(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         GCCollect(ctx->state, nullptr);
         GCCollect(ctx->state, nullptr);
@@ -102,7 +102,7 @@ namespace
     }
 
     // 被调用方职责演示：入口创建自己的虚拟栈帧并挂链，出口断链复位 NULL
-    static biu_ptr frameFn(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr frameFn(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         if (g_record != nullptr)
         {
@@ -175,14 +175,14 @@ namespace
         return fn;
     }
 
-    // RAII 夹具：独立 GCState + pin 固定底部帧 + call_ctx
+    // RAII 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx
     // （builtin 锚点经 ctx->builtins = 合成 builtin module 对象按名解析，builtin.md §4；
     // 无约束参数类型槽统一用 Any）
     struct CallTestFixture
     {
         GCState *state;
         biu_tuple *frame;
-        call_ctx ctx;
+        runtime_ctx ctx;
         CallRecord record;
         biu_object *any;          // builtin.Any（class 元类型对象；无约束参数的类型槽）
         biu_object *typeSpecType; // builtin.TypeSpec（class 元类型对象；biu_type_spec 锚点）
@@ -192,7 +192,7 @@ namespace
               frame(biu_frame_create(state, true, 8)),
               ctx()
         {
-            biu_call_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（本文件不消费，卫生性）
+            biu_runtime_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（本文件不消费，卫生性）
             ctx.callerFrame = frame;
 
             // builtin.Class：自身也是 class（type → 自身）；Any/TypeSpec 为其实例
@@ -235,14 +235,14 @@ namespace
 } // namespace
 
 // ---------------------------------------------------------------------------
-// 调用上下文初始化（docs/runtime/call.md §3）
+// 运行时上下文初始化（docs/runtime/call.md §3）
 // ---------------------------------------------------------------------------
 TEST_CASE("Call.CtxInit", "[call]")
 {
     // 正常初始化：清零 + 设置 state + 立即分配 vTable 缓存（pin=true 空 hash_map）
     GCState *state = createGCState();
-    call_ctx ctx;
-    biu_call_ctx_init(&ctx, state);
+    runtime_ctx ctx;
+    biu_runtime_ctx_init(&ctx, state);
     CHECK(ctx.state == state);
     CHECK(ctx.callerFrame == nullptr);
     CHECK(ctx.builtins == nullptr);
@@ -253,8 +253,8 @@ TEST_CASE("Call.CtxInit", "[call]")
     releaseGCState(state);
 
     // state 为 NULL → 无法分配，vtableCache 保持 NULL（vtable_get 降级不缓存）
-    call_ctx ctx2;
-    biu_call_ctx_init(&ctx2, nullptr);
+    runtime_ctx ctx2;
+    biu_runtime_ctx_init(&ctx2, nullptr);
     CHECK(ctx2.state == nullptr);
     CHECK(ctx2.callerFrame == nullptr);
     CHECK(ctx2.builtins == nullptr);

@@ -9,7 +9,7 @@
 
 ## 1. 定位与设计约束
 
-保序 hash 表工具类：GC 管理的、**严格保序**（遍历按插入顺序）的 hash 表，供 runtime 内部使用。接口 key 为**格式无关的 `biu_ptr`**（当前仅提供 `biu_bytes` 的哈希/判等 BIU_FN 助手），**NULL 也是有效 key**。当前消费方：`call_ctx.vtableCache`（全局 vTable 缓存，[type_sys.md](../type_sys.md) §9.4 / [call.md](call.md) §3）。
+保序 hash 表工具类：GC 管理的、**严格保序**（遍历按插入顺序）的 hash 表，供 runtime 内部使用。接口 key 为**格式无关的 `biu_ptr`**（当前仅提供 `biu_bytes` 的哈希/判等 BIU_FN 助手），**NULL 也是有效 key**。当前消费方：`runtime_ctx.vtableCache`（全局 vTable 缓存，[type_sys.md](../type_sys.md) §9.4 / [call.md](call.md) §3）。
 
 用户修订约束（编号沿用需求记录）与落实：
 
@@ -22,7 +22,7 @@
 | — | 函数对象入 body | body 4 → **6 槽**（body[4] = hashFn、body[5] = eqFn，均为 `biu_native`）；**meta 保持 40 字节零改动** |
 | — | 严格保序遍历 | 条目只追加、删除只置墓碑零搬移、遍历按物理序跳越墓碑段（§4/§6） |
 | — | 墓碑可提升遍历速度 | 墓碑高 32 位 = 跳过数量，first/next 整体跳越墓碑段（§4） |
-| ⑦ | 不存储 GCState | `create` / `set` / `get` / `contains` / `remove` 以 `call_ctx *` 为首参传入（state 经 `ctx->state` 取得，见 §8 ctx 契约）；纯访问函数不分配、不传 ctx |
+| ⑦ | 不存储 GCState | `create` / `set` / `get` / `contains` / `remove` 以 `runtime_ctx *` 为首参传入（state 经 `ctx->state` 取得，见 §8 ctx 契约）；纯访问函数不分配、不传 ctx |
 | ⑧ | 数据全经 GC 对象 | 见上「存储全部基于 GC」；实现内无任何自定义结构体承载数据 |
 | ⑨ | 无自定义 C 类型持有 GC 指针 | map 主对象即 `biu_object`，无句柄层、无自定义 C 结构体 |
 | ⑩ | map 主对象为 `biu_object` | `extendType = BIU_HASH_MAP_EXTEND_TYPE`（9，与既有 1–8 互异），type/finalizer 均 NULL |
@@ -139,11 +139,11 @@ keys 槽位低 2 位为 tag（`biu_field` 编码，见 type_sys.md §12）：**t
 ## 8. API
 
 ```c
-biu_object *biu_hash_map_create(call_ctx *ctx, bool pin, uint32_t seed, BIU_FN hashFn, BIU_FN eqFn);
-bool        biu_hash_map_set(call_ctx *ctx, biu_object *map, biu_ptr key, biu_ptr value);
-biu_ptr     biu_hash_map_get(call_ctx *ctx, biu_object *map, biu_ptr key);
-bool        biu_hash_map_contains(call_ctx *ctx, biu_object *map, biu_ptr key);
-bool        biu_hash_map_remove(call_ctx *ctx, biu_object *map, biu_ptr key);
+biu_object *biu_hash_map_create(runtime_ctx *ctx, bool pin, uint32_t seed, BIU_FN hashFn, BIU_FN eqFn);
+bool        biu_hash_map_set(runtime_ctx *ctx, biu_object *map, biu_ptr key, biu_ptr value);
+biu_ptr     biu_hash_map_get(runtime_ctx *ctx, biu_object *map, biu_ptr key);
+bool        biu_hash_map_contains(runtime_ctx *ctx, biu_object *map, biu_ptr key);
+bool        biu_hash_map_remove(runtime_ctx *ctx, biu_object *map, biu_ptr key);
 void        biu_hash_map_clear(biu_object *map);
 size_t      biu_hash_map_size(biu_object *map);
 size_t      biu_hash_map_first(biu_object *map);
@@ -151,8 +151,8 @@ size_t      biu_hash_map_next(biu_object *map, size_t idx);
 biu_ptr     biu_hash_map_key_at(biu_object *map, size_t idx);
 biu_ptr     biu_hash_map_value_at(biu_object *map, size_t idx);
 // —— 格式助手（标准 BIU_FN；biu_bytes 场景显式传给 create）——
-biu_ptr     biu_hash_map_hash_bytes(call_ctx *ctx, biu_ptr callee, biu_ptr args); // 返回低 32 位 = 哈希
-biu_ptr     biu_hash_map_eq_bytes(call_ctx *ctx, biu_ptr callee, biu_ptr args);   // 非 NULL = 相等
+biu_ptr     biu_hash_map_hash_bytes(runtime_ctx *ctx, biu_ptr callee, biu_ptr args); // 返回低 32 位 = 哈希
+biu_ptr     biu_hash_map_eq_bytes(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);   // 非 NULL = 相等
 ```
 
 | 函数 | 语义 |
@@ -174,7 +174,7 @@ biu_ptr     biu_hash_map_eq_bytes(call_ctx *ctx, biu_ptr callee, biu_ptr args); 
 ## 9. 现状与后续
 
 - **已实现**：§1-§8 全部功能；测试见 §10。
-- **vTable 缓存已接线**：`call_ctx.vtableCache` = 本工具类实例（pin=true，`biu_call_ctx_init` 初始化时立即分配），键 = fromType+toType 指针拼接的 `biu_bytes`，值 = 对应 vTable；消费方为 `biu_vtable_get` 与 `releaseGCItem` 的 IFACE 分支（引用计数 retain/release/条目移除，见 [type_sys.md](../type_sys.md) §9.4）。
+- **vTable 缓存已接线**：`runtime_ctx.vtableCache` = 本工具类实例（pin=true，`biu_runtime_ctx_init` 初始化时立即分配），键 = fromType+toType 指针拼接的 `biu_bytes`，值 = 对应 vTable；消费方为 `biu_vtable_get` 与 `releaseGCItem` 的 IFACE 分支（引用计数 retain/release/条目移除，见 [type_sys.md](../type_sys.md) §9.4）。
 - **范围边界**：不改 type_sys.c 的接口描述表填充路径（其 tag=1 约束 tag 掩码后正常标记、不受墓碑影响，见 §4.2）；GC 接线（GCLoop 进运行时）后按 §4.2 新边界（tuple 槽位 tag=2 活引用）评估。
 
 ## 10. 测试基准

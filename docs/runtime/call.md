@@ -8,19 +8,19 @@
 
 ## 1. 定位
 
-函数调用协议规定**任意一个函数的标准接口格式**（`BIU_FN`）、**调用方/被调用方职责划分**、**调用基础上下文 `call_ctx`**、**参数装配辅助函数 `biu_call`**。协议层叠在布局层与类型系统之上——函数对象布局见 [layout.md](layout.md) §5.1，函数描述对象 / 参数描述对象（类型系统对象）见 [type_sys.md](../type_sys.md) §2 / §4，虚拟栈帧 / closure / var_desc 见 [layout.md](layout.md) §2-§4。
+函数调用协议规定**任意一个函数的标准接口格式**（`BIU_FN`）、**调用方/被调用方职责划分**、**运行时基础上下文 `runtime_ctx`**、**参数装配辅助函数 `biu_call`**。协议层叠在布局层与类型系统之上——函数对象布局见 [layout.md](layout.md) §5.1，函数描述对象 / 参数描述对象（类型系统对象）见 [type_sys.md](../type_sys.md) §2 / §4，虚拟栈帧 / closure / var_desc 见 [layout.md](layout.md) §2-§4。
 
 ## 2. 标准函数接口 `BIU_FN`
 
 ```c
-typedef biu_ptr (*BIU_FN)(call_ctx *ctx, biu_ptr callee, biu_ptr args);
+typedef biu_ptr (*BIU_FN)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 ```
 
 参数语义：
 
 | 参数 | 含义 | 约束 |
 |---|---|---|
-| `ctx` | 函数调用基础上下文（§3）：存储各类需要全局传递的信息，无须使用全局变量管理 | **应当保证非 NULL** |
+| `ctx` | 函数运行时基础上下文（§3）：存储各类需要全局传递的信息，无须使用全局变量管理 | **应当保证非 NULL** |
 | `callee` | 实际被调用的对象（函数对象，布局见 [layout.md](layout.md) §5.1） | **应当保证非 NULL** |
 | `args` | 指向一个 `biu_tuple` 对象，其数组元素为按顺序填充的全部实际调用参数 | **应当保证非 NULL**（空调用传非 NULL 的空 `biu_tuple`） |
 
@@ -40,26 +40,26 @@ typedef biu_ptr (*BIU_FN)(call_ctx *ctx, biu_ptr callee, biu_ptr args);
 `biu_object.finalizer` 字段的类型即 `BIU_FN`（三参形式）。GC 回收对象时以如下形态调用终结器（见 [gc.md](gc.md) §4.2）：
 
 ```c
-obj->finalizer((call_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple);
+obj->finalizer((runtime_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple);
 ```
 
-- `ctx == context`：`GCCollect` / `GCLoop` 传入的 `context` 参数**透传**（`call_ctx *`）——回收路径以调用方提供的调用上下文调用终结器：调用方应传入非 NULL 的 `call_ctx`（如正在执行的调用上下文），终结器可据此访问调用信息；`context` 为 NULL 时终结器收到 NULL（调用方责任）；
+- `ctx == context`：`GCCollect` / `GCLoop` 传入的 `context` 参数**透传**（`runtime_ctx *`）——回收路径以调用方提供的运行时上下文调用终结器：调用方应传入非 NULL 的 `runtime_ctx`（如正在执行的运行时上下文），终结器可据此访问调用信息；`context` 为 NULL 时终结器收到 NULL（调用方责任）；
 - `callee == obj`：被终结的对象本身；
 - `args == state->emptyTuple`：**非 NULL 的空 `biu_tuple`**——「args 应当保证非 NULL」的协议要求对终结器同样成立。`emptyTuple` 是每个 `GCState` 持有、创建时 pin 固定、全程复用的单例空元组（见 [gc.md](gc.md) §6.1）。
 
-## 3. 调用基础上下文 `call_ctx`
+## 3. 运行时基础上下文 `runtime_ctx`
 
-`runtime.h` 中前置声明 `typedef struct call_ctx call_ctx;`，完整定义在 `call.h`（标准 C 惯用法，避免头文件循环依赖）：
+`runtime.h` 中前置声明 `typedef struct runtime_ctx runtime_ctx;`，完整定义在 `call.h`（标准 C 惯用法，避免头文件循环依赖）：
 
 ```c
-struct call_ctx
+struct runtime_ctx
 {
     GCState *state;         // GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
     biu_tuple *callerFrame; // 调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
     biu_ptr builtins; // builtin module 对象锚点（biu_ptr；NULL = 未注册 → 类型判定保守降级；由 builtin 模块 init 入口填充，见 builtin.md §5.1）
     biu_ptr error;          // 错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
     biu_object *vtableCache; // 全局 vTable 缓存：biu_hash_map（pin=true 保活，见 type_sys.md §9.4）；
-                             // biu_call_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
+                             // biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
                              // NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
                              // key = fromType+toType 指针拼接的 biu_bytes，值 = 对应 vTable
 };
@@ -67,12 +67,12 @@ struct call_ctx
 
 - 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`ctx->builtins` = builtin module 对象，init 入口填充；锚点按名解析见 [type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）。
 - `error` 现阶段仅作「是否出错」标志（非 NULL 即出错，见 §4.3），未来替换为真实异常对象。
-- **`void biu_call_ctx_init(call_ctx *ctx, GCState *state)`**：调用上下文初始化——清零全部字段、设置 `state`；`state` 非 NULL 时**立即分配** `vtableCache`（pin=true 的 `biu_hash_map`，hash/eq 固定为 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`，无惰性创建）。分配失败 → `vtableCache` 保持 NULL（缓存为优化而非必需，`biu_vtable_get` 遇 NULL 降级不缓存）。`ctx == NULL` → no-op。
+- **`void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)`**：运行时上下文初始化——清零全部字段、设置 `state`；`state` 非 NULL 时**立即分配** `vtableCache`（pin=true 的 `biu_hash_map`，hash/eq 固定为 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`，无惰性创建）。分配失败 → `vtableCache` 保持 NULL（缓存为优化而非必需，`biu_vtable_get` 遇 NULL 降级不缓存）。`ctx == NULL` → no-op。
 
 ## 4. 参数装配辅助函数 `biu_call`
 
 ```c
-biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 ```
 
 - `callee`：被调用目标（函数对象，布局见 [layout.md](layout.md) §5.1）。
@@ -112,8 +112,8 @@ biu_ptr biu_call(call_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 ## 5. 类型检查辅助函数
 
 ```c
-bool biu_obj_is_type(call_ctx *ctx, biu_ptr obj, biu_ptr type);   // obj 是否是 type 的实现
-bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base); // type 是否是 base 的扩展
+bool biu_obj_is_type(runtime_ctx *ctx, biu_ptr obj, biu_ptr type);   // obj 是否是 type 的实现
+bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是否是 base 的扩展
 ```
 
 - 声明已自 call.h **迁入** `src/biu_rt/type_sys.h`（call.h 包含 type_sys.h 保持可见），实现位于 `src/biu_rt/type_sys.c`——完整判定规则（`ctx->builtins` 锚点 + extendType 分派、基类链、接口 duck-type、type_exp、函数描述对象逆变协变等）见 [type_sys.md](../type_sys.md) §16.1。`ctx->builtins` = builtin module 对象（NULL = 未注册 → 保守降级）；**NULL = `builtin.None`（严格），无约束用 Any**（不再用 NULL 描述无约束）。
@@ -128,7 +128,7 @@ bool biu_type_is_type(call_ctx *ctx, biu_ptr type, biu_ptr base); // type 是否
 3. **泛型函数描述对象未特化直接调用 → 报错**：spec_desc（`body[BIU_FUNC_SPEC_DESC_FIELD]`）非空且未先经 `biu_type_spec` → 报错「泛型函数描述对象未特化，须先经 biu_type_spec」；**类型特化的函数描述对象（`extendType == BIU_TYPE_SPEC_EXTEND_TYPE`）已支持**——`biu_call` 经 extendType 分派识别并惰性消解参数约束（函数描述对象布局见 [type_sys.md](../type_sys.md) §2；特化对象见 §7）。
 4. **类型检查已实现**：`biu_obj_is_type` / `biu_type_is_type` 已按类型系统规则实现（[type_sys.md](../type_sys.md) §16.1）；参数类型描述与返回值类型字段现按规则参与判定（参数约束逆变 / 返回类型协变见 [type_sys.md](../type_sys.md) §3）；**类型槽 NULL = `builtin.None`（严格），无约束显式用 Any**。
 5. **特化调用参数约束惰性消解**：特化函数调用逐参数经 `biu_resolve_param_constraint` 惰性消解约束（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存。
-6. **`ctx->builtins` = builtin module 对象**：`call_ctx.builtins` 为 biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；锚点按名解析（[type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）；NULL = 未注册 → 保守降级。
+6. **`ctx->builtins` = builtin module 对象**：`runtime_ctx.builtins` 为 biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；锚点按名解析（[type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）；NULL = 未注册 → 保守降级。
 7. **`error` 为哨兵**：现阶段仅作非 NULL 标志，未来替换为真实异常对象。
 
 ## 7. 交叉引用与测试基准

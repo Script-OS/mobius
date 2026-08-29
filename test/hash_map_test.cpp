@@ -29,19 +29,19 @@
 
 namespace
 {
-    // RAII 夹具：独立 GCState（含独立 GC 堆与队列堆）+ pin 固定底部帧 + call_ctx
+    // RAII 夹具：独立 GCState（含独立 GC 堆与队列堆）+ pin 固定底部帧 + runtime_ctx
     //（帧经 value[2]（BIU_FRAME_ARGS）挂载 hash/eq 调用的 args 元组，GC 保护；
     // 参照 test/call_test.cpp 的 CallTestFixture 模式）
     struct HashMapTestFixture
     {
         GCState *state;
         biu_tuple *frame;
-        call_ctx ctx;
+        runtime_ctx ctx;
 
         HashMapTestFixture() : state(createGCState())
         {
             frame = biu_frame_create(state, true, 8);
-            biu_call_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（本文件不消费，卫生性）
+            biu_runtime_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（本文件不消费，卫生性）
             ctx.callerFrame = frame;
         }
 
@@ -112,7 +112,7 @@ namespace
     static FnRecord g_rec;
 
     // hash：key 指针低位作桶位（确定性、可复算验证「返回低 32 位被用作桶位」）
-    static biu_ptr ptrLowHash(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr ptrLowHash(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)ctx;
         g_rec.hashCalls++;
@@ -123,7 +123,7 @@ namespace
     }
 
     // hash：恒返回 42（强制全 key 同桶 → 线性探测链压力）
-    static biu_ptr constHash(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr constHash(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)ctx;
         (void)callee;
@@ -132,7 +132,7 @@ namespace
     }
 
     // eq：指针恒等（非 NULL = 相等）；记录调用约定（callee / args / 结果）
-    static biu_ptr identityEq(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr identityEq(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)ctx;
         g_rec.eqCalls++;
@@ -144,7 +144,7 @@ namespace
     }
 
     // hash：内部 GC×2 → 读 key 内容计算哈希；校验搜索键未被回收（mount 保护）
-    static biu_ptr gcHash(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr gcHash(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)callee;
         biu_ptr key = ((biu_tuple *)args)->value[0];
@@ -175,7 +175,7 @@ namespace
     }
 
     // eq：内部 GC×2 → 内容比较；校验两键未被回收（mount 保护）
-    static biu_ptr gcEq(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr gcEq(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)callee;
         biu_ptr a = ((biu_tuple *)args)->value[0];
@@ -1004,7 +1004,7 @@ TEST_CASE("HashMap.InvalidInput", "[hash_map]")
     CHECK(biu_hash_map_get(nullptr, map, nullptr) == nullptr);
     CHECK_FALSE(biu_hash_map_contains(nullptr, map, nullptr));
     CHECK_FALSE(biu_hash_map_remove(nullptr, map, nullptr));
-    call_ctx noFrame{};
+    runtime_ctx noFrame{};
     noFrame.state = f.state;
     noFrame.callerFrame = nullptr;
     CHECK_FALSE(biu_hash_map_set(&noFrame, map, nullptr, nullptr));

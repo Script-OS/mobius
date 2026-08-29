@@ -158,9 +158,9 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 
 ```c
 // 使用示例（foo.bar → foo_bar）：前置声明携带 asm 标签，定义不可携带
-biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+biu_ptr BIU_MODULE_INIT_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     asm(BIU_MODULE_INIT_SYMBOL(foo_bar));   // 前置声明：导出符号 biu_module$init$foo_bar
-biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+biu_ptr BIU_MODULE_INIT_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     return callee;                          // 定义：经前置声明绑定 asm 符号
 }

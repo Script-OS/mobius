@@ -2,7 +2,7 @@
 // 设计约束（用户修订要求，全部落实，见 hash_map.h 顶部注释）：
 //   - map 主对象为 biu_object（extendType = 9），body 6 槽（keys/values/hashIndex/meta/
 //     hashFn/eqFn），无自定义 C 类型持有 GC 指针；
-//   - 不存储 GCState：分配/调用类函数以 call_ctx* 传入（state 经 ctx->state 取得），纯访问函数不分配；
+//   - 不存储 GCState：分配/调用类函数以 runtime_ctx* 传入（state 经 ctx->state 取得），纯访问函数不分配；
 //   - 全部数据存于 GC 对象：keys/values 为 biu_tuple、hashIndex/meta 为 biu_bytes、
 //     hashFn/eqFn 为 biu_native（value 存 BIU_FN 代码指针，不被 GC 追踪）；
 //   - 墓碑 = keys 槽位 tag=2（BIU_TUPLE_TAG_TOMBSTONE），高 32 位 = 跳过数量，
@@ -130,9 +130,9 @@ static bool valid_map(const biu_object *map)
            map->extendType == BIU_HASH_MAP_EXTEND_TYPE;
 }
 
-// 调用上下文契约：基于 key 的操作内部经 hashFn/eqFn 调用需把 args 元组挂载到
+// 运行时上下文契约：基于 key 的操作内部经 hashFn/eqFn 调用需把 args 元组挂载到
 // callerFrame->value[BIU_FRAME_ARGS]（GC 保护，biu_run_prefill 先例），故须非 NULL。
-static bool valid_ctx(const call_ctx *ctx)
+static bool valid_ctx(const runtime_ctx *ctx)
 {
     return ctx != NULL && ctx->callerFrame != NULL;
 }
@@ -142,7 +142,7 @@ static bool valid_ctx(const call_ctx *ctx)
 // 返回低 32 位 = 哈希（零分配编码，rebuild 逐条目重哈希频繁）。
 // OOM（args 元组分配失败）→ false，表不变。
 
-static bool map_hash(call_ctx *ctx, const biu_object *map, biu_ptr key, uint32_t *out)
+static bool map_hash(runtime_ctx *ctx, const biu_object *map, biu_ptr key, uint32_t *out)
 {
     if (!valid_ctx(ctx))
         return false;
@@ -169,7 +169,7 @@ static bool map_hash(call_ctx *ctx, const biu_object *map, biu_ptr key, uint32_t
 // eqArgs 分配失败（OOM）→ false（表不变）。负载因子 3/4 保证恒有 EMPTY，
 // 防御性探测上限 = capacity。
 
-static bool probe(call_ctx *ctx, const biu_object *map, uint32_t h, biu_ptr key,
+static bool probe(runtime_ctx *ctx, const biu_object *map, uint32_t h, biu_ptr key,
                   size_t *found, size_t *foundBucket,
                   size_t *firstDeleted, size_t *stopBucket)
 {
@@ -234,7 +234,7 @@ static bool probe(call_ctx *ctx, const biu_object *map, uint32_t h, biu_ptr key,
 // 结果稳定）→ 重建索引 → 经 memcpy 写入新 meta → 换入 map body；旧存储失去引用交 GC。
 // 中途分配失败：已建对象未接线即不可达 → GC 回收，返回 false，表保持原状。
 
-static bool rebuild(call_ctx *ctx, biu_object *map, bool grow)
+static bool rebuild(runtime_ctx *ctx, biu_object *map, bool grow)
 {
     GCState *state = ctx->state;
     size_t capacity = map_capacity(map);
@@ -294,7 +294,7 @@ static bool rebuild(call_ctx *ctx, biu_object *map, bool grow)
 
 // ---------- 公共 API ----------
 
-biu_object *biu_hash_map_create(call_ctx *ctx, bool pin, uint32_t seed, BIU_FN hashFn, BIU_FN eqFn)
+biu_object *biu_hash_map_create(runtime_ctx *ctx, bool pin, uint32_t seed, BIU_FN hashFn, BIU_FN eqFn)
 {
     if (ctx == NULL)
         return NULL; // ctx 契约：create 仅需 ctx 非 NULL（不调用 BIU_FN，state 仅用于分配）
@@ -336,7 +336,7 @@ biu_object *biu_hash_map_create(call_ctx *ctx, bool pin, uint32_t seed, BIU_FN h
     return map;
 }
 
-bool biu_hash_map_set(call_ctx *ctx, biu_object *map, biu_ptr key, biu_ptr value)
+bool biu_hash_map_set(runtime_ctx *ctx, biu_object *map, biu_ptr key, biu_ptr value)
 {
     if (!valid_map(map))
         return false;
@@ -391,7 +391,7 @@ bool biu_hash_map_set(call_ctx *ctx, biu_object *map, biu_ptr key, biu_ptr value
     return true;
 }
 
-biu_ptr biu_hash_map_get(call_ctx *ctx, biu_object *map, biu_ptr key)
+biu_ptr biu_hash_map_get(runtime_ctx *ctx, biu_object *map, biu_ptr key)
 {
     if (!valid_map(map))
         return NULL;
@@ -406,7 +406,7 @@ biu_ptr biu_hash_map_get(call_ctx *ctx, biu_object *map, biu_ptr key)
     return map_values(map)->value[found];
 }
 
-bool biu_hash_map_contains(call_ctx *ctx, biu_object *map, biu_ptr key)
+bool biu_hash_map_contains(runtime_ctx *ctx, biu_object *map, biu_ptr key)
 {
     if (!valid_map(map))
         return false;
@@ -419,7 +419,7 @@ bool biu_hash_map_contains(call_ctx *ctx, biu_object *map, biu_ptr key)
     return found != BIU_HASH_MAP_NPOS;
 }
 
-bool biu_hash_map_remove(call_ctx *ctx, biu_object *map, biu_ptr key)
+bool biu_hash_map_remove(runtime_ctx *ctx, biu_object *map, biu_ptr key)
 {
     if (!valid_map(map))
         return false;
@@ -527,7 +527,7 @@ biu_ptr biu_hash_map_value_at(biu_object *map, size_t idx)
 
 // ---------- 格式助手（标准 BIU_FN；biu_bytes 场景传给 create） ----------
 
-biu_ptr biu_hash_map_hash_bytes(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+biu_ptr biu_hash_map_hash_bytes(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     (void)ctx;
     // callee = 被操作 map（读 meta seed）；非 map 时按 seed=0 降级（助手本身不依赖 map）
@@ -557,7 +557,7 @@ biu_ptr biu_hash_map_hash_bytes(call_ctx *ctx, biu_ptr callee, biu_ptr args)
     return (biu_ptr)(uintptr_t)h;
 }
 
-biu_ptr biu_hash_map_eq_bytes(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+biu_ptr biu_hash_map_eq_bytes(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     (void)ctx;
     (void)callee;

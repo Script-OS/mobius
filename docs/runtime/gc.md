@@ -2,7 +2,7 @@
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt` 的 GC 组件）。以源码为准，本文档为规则说明书。
 > 实现位置：`src/biu_rt/gc/`（`gc.h` / `gc.c` / `mm.h` / `mm.c` / `queue.h` / `queue.c`），动态库目标 `biu_rt`。
-> 运行时整体定位见 [runtime.md](runtime.md)；特殊类型对象布局（虚拟栈帧 / closure / var_desc / 函数对象）见 [layout.md](layout.md)；函数描述对象 / 参数描述对象等类型系统对象见 [type_sys.md](../type_sys.md)；函数调用协议（BIU_FN / call_ctx / biu_call）见 [call.md](call.md)；builtin 内置模块（一般对象布局、builtin 中的对象、两个标准接口）见 [builtin.md](../builtin.md)；语言前端文档见 [tokenizer.md](../grammar/tokenizer.md)、[parser.md](../grammar/parser.md)、[macro.md](../grammar/macro.md)、[module.md](../module.md)。
+> 运行时整体定位见 [runtime.md](runtime.md)；特殊类型对象布局（虚拟栈帧 / closure / var_desc / 函数对象）见 [layout.md](layout.md)；函数描述对象 / 参数描述对象等类型系统对象见 [type_sys.md](../type_sys.md)；函数调用协议（BIU_FN / runtime_ctx / biu_call）见 [call.md](call.md)；builtin 内置模块（一般对象布局、builtin 中的对象、两个标准接口）见 [builtin.md](../builtin.md)；语言前端文档见 [tokenizer.md](../grammar/tokenizer.md)、[parser.md](../grammar/parser.md)、[macro.md](../grammar/macro.md)、[module.md](../module.md)。
 
 ---
 
@@ -149,15 +149,15 @@ typedef enum
 ### 2.5 函数指针类型 `BIU_FN`
 
 ```c
-// runtime.h：前置声明 call_ctx（完整定义见 call.h），随后定义标准函数接口
-typedef struct call_ctx call_ctx;
-typedef biu_ptr (*BIU_FN)(call_ctx *ctx, biu_ptr callee, biu_ptr args);
+// runtime.h：前置声明 runtime_ctx（完整定义见 call.h），随后定义标准函数接口
+typedef struct runtime_ctx runtime_ctx;
+typedef biu_ptr (*BIU_FN)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 ```
 
 - **旧两参格式（`args` + `context`）已弃用并移除**——当前唯一的标准函数接口即上述三参形式。
 - `BIU_FN` 同时用作 `biu_object.finalizer`（§2.2）与函数描述对象中的实际函数指针 / 默认值工厂（见 [call.md](call.md) §2；函数描述对象 / 参数描述对象布局见 [type_sys.md](../type_sys.md) §2 / §4）。
-- 函数调用协议的完整定义（参数语义、调用方/被调用方职责、`call_ctx`、`biu_call`）见 **[call.md](call.md)**。
-- **终结器调用形态**（`releaseGCItem`，§4.2）：GC 回收对象时以 `obj->finalizer((call_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple)` 调用——`ctx` 为 `GCCollect` / `GCLoop` 传入的 `context` 参数**透传**（`call_ctx *`；调用方应提供非 NULL 的调用上下文，终结器可据此访问调用信息；`context` 为 NULL 则终结器收到 NULL，属调用方责任）、`callee` 为被终结的对象本身、`args` 为 `GCState` 持有的固定空 `biu_tuple`（协议要求 args 非 NULL，见 [call.md](call.md) §2.2）。
+- 函数调用协议的完整定义（参数语义、调用方/被调用方职责、`runtime_ctx`、`biu_call`）见 **[call.md](call.md)**。
+- **终结器调用形态**（`releaseGCItem`，§4.2）：GC 回收对象时以 `obj->finalizer((runtime_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple)` 调用——`ctx` 为 `GCCollect` / `GCLoop` 传入的 `context` 参数**透传**（`runtime_ctx *`；调用方应提供非 NULL 的运行时上下文，终结器可据此访问调用信息；`context` 为 NULL 则终结器收到 NULL，属调用方责任）、`callee` 为被终结的对象本身、`args` 为 `GCState` 持有的固定空 `biu_tuple`（协议要求 args 非 NULL，见 [call.md](call.md) §2.2）。
 
 ### 2.6 规划中的模块创建 API
 
@@ -323,8 +323,8 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 | OBJECT | 先调用 `finalizer(context, obj, emptyTuple)`（非 NULL 时；`ctx` 为 `GCCollect` / `GCLoop` 传入的 `context` 透传，三参 BIU_FN 调用形态见 §2.5 与 [call.md](call.md) §2.2），再 `sizeof(biu_object) + size * sizeof(biu_field)` |
 | IFACE | `sizeof(biu_iface)` |
 
-> **IFACE 分支的 vTable 引用计数接线**（[type_sys.md](../type_sys.md) §9.4）：回收 iface 时，若其 `vTable` 与 `call_ctx->vtableCache` 中某条目值**指针等值**（只做指针比较、绝不解引用——sweep 按分配序处理，死亡的非缓存 vTable 可能已先被释放），则 `biu_vtable_release`，rc 归 0 时 `biu_hash_map_remove` 移除条目（save/restore `callerFrame->value[BIU_FRAME_ARGS]` 保护在飞挂载）。
-> **context 契约**：GCCollect / GCLoop 的 `context` 在「可能有 iface 被回收」时须为 `call_ctx *`（且 `ctx->vtableCache` 非 NULL）；context 为 NULL / 非 call_ctx 时仅跳过引用计数维护（条目不删、rc 不减），正确性不受损（缓存命中仍返回正确 vTable）。当前测试面：gc_test 的 iface 全 pin（永不触发本分支）；layout_test 传 NULL（早退）；type_sys_test 新 GC 用例传 `&f.ctx`。
+> **IFACE 分支的 vTable 引用计数接线**（[type_sys.md](../type_sys.md) §9.4）：回收 iface 时，若其 `vTable` 与 `runtime_ctx->vtableCache` 中某条目值**指针等值**（只做指针比较、绝不解引用——sweep 按分配序处理，死亡的非缓存 vTable 可能已先被释放），则 `biu_vtable_release`，rc 归 0 时 `biu_hash_map_remove` 移除条目（save/restore `callerFrame->value[BIU_FRAME_ARGS]` 保护在飞挂载）。
+> **context 契约**：GCCollect / GCLoop 的 `context` 在「可能有 iface 被回收」时须为 `runtime_ctx *`（且 `ctx->vtableCache` 非 NULL）；context 为 NULL / 非 runtime_ctx 时仅跳过引用计数维护（条目不删、rc 不减），正确性不受损（缓存命中仍返回正确 vTable）。当前测试面：gc_test 的 iface 全 pin（永不触发本分支）；layout_test 传 NULL（早退）；type_sys_test 新 GC 用例传 `&f.ctx`。
 
 ---
 

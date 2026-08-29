@@ -9,7 +9,7 @@
 // 设计约束（用户修订要求，全部落实）：
 //   - 句柄不是 C 结构体：map 主对象为 biu_object（extendType = BIU_HASH_MAP_EXTEND_TYPE），
 //     body 6 槽（keys / values / hashIndex / meta / hashFn / eqFn），不存在自定义 C 类型持有 GC 指针；
-//   - 不存储 GCState：分配/调用类函数以 call_ctx* 传入（state 经 ctx->state 取得），纯访问函数不分配；
+//   - 不存储 GCState：分配/调用类函数以 runtime_ctx* 传入（state 经 ctx->state 取得），纯访问函数不分配；
 //   - 所有数据存于 GC 对象：keys/values 为 biu_tuple，hashIndex/meta 为 biu_bytes，
 //     hashFn/eqFn 为 biu_native（value 存 BIU_FN 代码指针，不被 GC 追踪）；
 //   - 墓碑不使用 NULL：keys 槽位 tag=2（BIU_TUPLE_TAG_TOMBSTONE）标记墓碑，
@@ -70,19 +70,19 @@ extern "C"
     //   eqFn：callee = 被操作 map；args = (存储键, 搜索键) 2 槽；非 NULL = 相等。
     // 两函数均不得修改被操作 map；hash 结果须对同一 key 稳定（rebuild 重哈希依赖）。
     // ctx 契约：仅需 ctx != NULL（create 不调用 BIU_FN，state 经 ctx->state 用于分配）。
-    biu_object *biu_hash_map_create(call_ctx *ctx, bool pin, uint32_t seed, BIU_FN hashFn, BIU_FN eqFn);
+    biu_object *biu_hash_map_create(runtime_ctx *ctx, bool pin, uint32_t seed, BIU_FN hashFn, BIU_FN eqFn);
 
     // key 可为 NULL（NULL 是有效 key，由 hashFn/eqFn 判别）。命中 → 仅更新 value（键对象
     // 保持原样、位置不变）；未命中 → 追加（严格保序，不复用洞）。失败（OOM / 入参非法）
     // 返回 false。ctx 须非 NULL 且 ctx->callerFrame 非 NULL（内部 hash/判等调用挂载 args 用）。
-    bool biu_hash_map_set(call_ctx *ctx, biu_object *map, biu_ptr key, biu_ptr value);
+    bool biu_hash_map_set(runtime_ctx *ctx, biu_object *map, biu_ptr key, biu_ptr value);
 
     // key 可为 NULL；返回 NULL = 不存在或值为 NULL（存在性用 contains 判别）。ctx 契约同 set。
-    biu_ptr biu_hash_map_get(call_ctx *ctx, biu_object *map, biu_ptr key);
-    bool biu_hash_map_contains(call_ctx *ctx, biu_object *map, biu_ptr key);
+    biu_ptr biu_hash_map_get(runtime_ctx *ctx, biu_object *map, biu_ptr key);
+    bool biu_hash_map_contains(runtime_ctx *ctx, biu_object *map, biu_ptr key);
 
     // key 可为 NULL；false = 键不存在或入参非法。ctx 契约同 set。
-    bool biu_hash_map_remove(call_ctx *ctx, biu_object *map, biu_ptr key);
+    bool biu_hash_map_remove(runtime_ctx *ctx, biu_object *map, biu_ptr key);
 
     // 清空（保留存储）：槽全 NULL（tag 0）、桶全 EMPTY、meta 计数归零。
     void biu_hash_map_clear(biu_object *map);
@@ -104,10 +104,10 @@ extern "C"
     // key 哈希：callee = 被操作 map（读 meta seed；非 map 时按 seed=0 降级）；args = (key,) 1 槽；
     // NULL key 按 len=0 哈希；非 NULL key 须为 biu_bytes（size > INT_MAX → 返回 0，
     // murmur 长度参数为 int 的上限检查）；返回低 32 位 = 哈希。
-    biu_ptr biu_hash_map_hash_bytes(call_ctx *ctx, biu_ptr callee, biu_ptr args);
+    biu_ptr biu_hash_map_hash_bytes(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
     // key 判等：args = (a, b) 2 槽；NULL==NULL 相等、一 NULL 一非 NULL 不等、两个非 NULL
     // biu_bytes 按 size + 内容相等；非 NULL = 相等。
-    biu_ptr biu_hash_map_eq_bytes(call_ctx *ctx, biu_ptr callee, biu_ptr args);
+    biu_ptr biu_hash_map_eq_bytes(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 
 #ifdef __cplusplus
 }

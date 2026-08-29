@@ -1,5 +1,5 @@
 #include "gc.h"
-#include "call.h"      // 完整 call_ctx 定义（releaseGCItem IFACE 分支读 ctx->vtableCache）
+#include "call.h"      // 完整 runtime_ctx 定义（releaseGCItem IFACE 分支读 ctx->vtableCache）
 #include "hash_map.h"  // biu_hash_map_*（IFACE 分支的缓存条目匹配 / 移除）
 #include <stdatomic.h>
 #include <string.h>
@@ -98,7 +98,7 @@ biu_iface *createGCIface(GCState *state, bool pin, biu_bytes *vTable, biu_object
 
 void releaseGCItem(GCState *state, biu_ptr ptr, void *context)
 {
-    // context 为 GCCollect / GCLoop 传入的调用上下文（call_ctx*）：透传给终结器作为其 ctx（见 call.md §2.2）
+    // context 为 GCCollect / GCLoop 传入的运行时上下文（runtime_ctx*）：透传给终结器作为其 ctx（见 call.md §2.2）
     switch (ptr->type)
     {
     case GC_TYPE_NATIVE:
@@ -119,8 +119,8 @@ void releaseGCItem(GCState *state, biu_ptr ptr, void *context)
         if (obj->finalizer != NULL)
         {
             // 三参 BIU_FN（见 call.md）：ctx=GCCollect / GCLoop 传入的 context（透传，调用方应提供
-            // 非 NULL 的调用上下文）、callee=被终结对象本身、args=固定空 biu_tuple（协议要求非 NULL）
-            obj->finalizer((call_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple);
+            // 非 NULL 的运行时上下文）、callee=被终结对象本身、args=固定空 biu_tuple（协议要求非 NULL）
+            obj->finalizer((runtime_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple);
         }
         mm_free(state->heap, ptr, sizeof(biu_object) + obj->size * sizeof(biu_field));
         break;
@@ -132,11 +132,11 @@ void releaseGCItem(GCState *state, biu_ptr ptr, void *context)
         // 指针等值时触碰该 vTable——sweep 按分配序处理对象队列，死亡的非缓存 vTable 可能
         // 已被本 sweep 先释放（早于引用它的 iface），故绝不解引用 iface->vTable 内容，
         // 只做指针等值比较；命中 = 缓存活条目（map pin=true → 必存活）→ 可安全 release。
-        // context 契约：可能有 iface 被回收时 GCCollect/GCLoop 的 context 应为 call_ctx*；
-        // 非 call_ctx / NULL → 跳过引用计数维护（缓存条目驻留为 memo，正确性不受损）。
+        // context 契约：可能有 iface 被回收时 GCCollect/GCLoop 的 context 应为 runtime_ctx*；
+        // 非 runtime_ctx / NULL → 跳过引用计数维护（缓存条目驻留为 memo，正确性不受损）。
         if (iface->vTable != NULL)
         {
-            call_ctx *ctx = (call_ctx *)context;
+            runtime_ctx *ctx = (runtime_ctx *)context;
             if (ctx != NULL && ctx->vtableCache != NULL)
             {
                 for (size_t i = biu_hash_map_first(ctx->vtableCache); i != BIU_HASH_MAP_NPOS;

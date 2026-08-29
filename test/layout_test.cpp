@@ -152,9 +152,9 @@ TEST_CASE("Layout.FrameChainGC", "[layout]")
 // （定义不可携带，GCC 禁止 asm 规格出现在函数定义上），C++ 翻译单元须 extern "C"）。
 // 声明见下方、定义见文件底部。
 // ---------------------------------------------------------------------------
-extern "C" biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+extern "C" biu_ptr BIU_MODULE_INIT_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     asm(BIU_MODULE_INIT_SYMBOL(foo_bar));
-extern "C" biu_ptr BIU_MODULE_MACRO_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+extern "C" biu_ptr BIU_MODULE_MACRO_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     asm(BIU_MODULE_MACRO_SYMBOL(foo_bar));
 
 // 符号串宏经 #name 字符串化，编译期验证展开结果（layout.md §6.3）
@@ -174,14 +174,14 @@ TEST_CASE("Layout.ModuleMacros", "[layout]")
     CHECK(BIU_MODULE_MACRO_FN(foo_bar) != nullptr);
 }
 
-extern "C" biu_ptr BIU_MODULE_INIT_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+extern "C" biu_ptr BIU_MODULE_INIT_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     (void)ctx;
     (void)args;
     return callee; // 返回构造好的 module 对象（即 callee 本身），见 layout.md §6.2
 }
 
-extern "C" biu_ptr BIU_MODULE_MACRO_FN(foo_bar)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+extern "C" biu_ptr BIU_MODULE_MACRO_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     (void)ctx;
     (void)args;

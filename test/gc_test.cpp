@@ -22,7 +22,7 @@
 
 namespace
 {
-    // finalizer 计数目标：终结器为三参 BIU_FN（call_ctx*, callee, args），其 ctx 即
+    // finalizer 计数目标：终结器为三参 BIU_FN（runtime_ctx*, callee, args），其 ctx 即
     // GCCollect 传入的 context（透传，见 call.md §2.2）——本文件所有 GCCollect 均传
     // &finalizes，测试经静态目标指针计数并断言 ctx 透传（单线程、每用例独立 fixture，安全）。
     struct FinalizeCount
@@ -35,9 +35,9 @@ namespace
     // 验证调用契约：ctx == GCCollect 传入的 context（即 &finalizes，非 NULL）；
     // args 非 NULL（GC 以 (context, obj, emptyTuple) 调用终结器，emptyTuple 为
     // GCState 持有的固定空 biu_tuple，见 call.md）——每个 GC 用例都验证该保证。
-    static biu_ptr countFinalizer(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr countFinalizer(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
-        CHECK(ctx == (call_ctx *)g_finalizeTarget);
+        CHECK(ctx == (runtime_ctx *)g_finalizeTarget);
         (void)callee;
         CHECK(args != nullptr);
         if (g_finalizeTarget != nullptr)

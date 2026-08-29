@@ -28,15 +28,15 @@
 #include <cstring>
 #include <string>
 
-#include "../src/biu_rt/call.h" // 完整 call_ctx 定义（经 layout.h / gc.h 引入）
+#include "../src/biu_rt/call.h" // 完整 runtime_ctx 定义（经 layout.h / gc.h 引入）
 
 // 标准模块入口声明（layout.md §6.3）：前置声明携带 asm 标签绑定导出符号
 // （定义不可携带 asm，GCC 禁止 asm 规格出现在函数定义上），C++ 翻译单元须
 // extern "C"——与 layout_test.cpp foo_bar 同机制；本处引用 .so 导出的
 // biu_module$init$builtin / biu_module$macro$builtin（实现于 src/biu_rt/builtin.c）。
-extern "C" biu_ptr BIU_MODULE_INIT_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+extern "C" biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     asm(BIU_MODULE_INIT_SYMBOL(builtin));
-extern "C" biu_ptr BIU_MODULE_MACRO_FN(builtin)(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+extern "C" biu_ptr BIU_MODULE_MACRO_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     asm(BIU_MODULE_MACRO_SYMBOL(builtin));
 
 // 符号串宏经 #name 字符串化，编译期验证展开结果（layout.md §6.3）
@@ -61,14 +61,14 @@ namespace
         "Symbol", "Interface", "TypeExp", "Module", "Bool", "False", "True",
     };
 
-    // 夹具：独立 GCState + pin 固定底部帧 + call_ctx
+    // 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx
     // （init 入口构造后填充 ctx->builtins = module 对象（锚点迁移，builtin.md §4），
     // 其余字段由夹具预置）
     struct BuiltinTestFixture
     {
         GCState *state;
         biu_tuple *frame;
-        call_ctx ctx;
+        runtime_ctx ctx;
 
         BuiltinTestFixture()
             : state(createGCState()),
@@ -334,7 +334,7 @@ TEST_CASE("Builtin.TypeSystemIntegration", "[builtin]")
     CHECK(biu_type_is_type(&f.ctx, (biu_ptr)falseSym, (biu_ptr)boolObj));
 
     // 零锚点（未注册）→ 保守降级：Any 规则不生效；5b 元类型规则不依赖锚点仍成立
-    call_ctx zero = f.ctx;
+    runtime_ctx zero = f.ctx;
     zero.builtins = nullptr; // 清零内置锚点（等价于未注册）
     CHECK(!biu_type_is_type(&zero, (biu_ptr)classObj, (biu_ptr)anyObj));
     CHECK(biu_type_is_type(&zero, (biu_ptr)boolObj, (biu_ptr)enumType));

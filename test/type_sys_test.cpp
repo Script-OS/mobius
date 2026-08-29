@@ -23,7 +23,7 @@
 #include <cstring>
 #include <vector>
 
-#include "../src/biu_rt/call.h"    // 完整 call_ctx 定义（type_sys.h 经 call.h 引入）
+#include "../src/biu_rt/call.h"    // 完整 runtime_ctx 定义（type_sys.h 经 call.h 引入）
 #include "../src/biu_rt/hash_map.h" // biu_hash_map_*（vTable 缓存用例断言用）
 
 namespace
@@ -94,7 +94,7 @@ namespace
     biu_object *g_initFn = nullptr; // mock 预填充写入实例 __init__ 槽位的函数对象
 
     // mock 预填充：记录 (callee, inst, fillIndex)；将 g_initFn 写入实例 __init__ 槽位
-    static biu_ptr mockPrefill(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr mockPrefill(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)ctx;
         biu_tuple *a = (biu_tuple *)args;
@@ -125,7 +125,7 @@ namespace
     }
 
     // mock __init__：记录调用与透传参数（args / kwargs 装配后的 final）
-    static biu_ptr mockInit(call_ctx *ctx, biu_ptr callee, biu_ptr args)
+    static biu_ptr mockInit(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     {
         (void)ctx;
         if (g_newRecord != nullptr)
@@ -137,7 +137,7 @@ namespace
         return nullptr;
     }
 
-    // 夹具：独立 GCState + pin 固定底部帧 + call_ctx
+    // 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx
     // （builtin 锚点经 ctx->builtins = 合成 builtin module 对象按名解析，builtin.md §4；
     //   builtin.Class 自身也是 class：type → 自身；其余 metatype 对象均为 class 的实例——
     //   元类型对象自身也是 class，extendType = BIU_CLASS_EXTEND_TYPE；类型种类识别
@@ -146,7 +146,7 @@ namespace
     {
         GCState *state;
         biu_tuple *frame;
-        call_ctx ctx;
+        runtime_ctx ctx;
 
         biu_object *any;         // builtin.Any（顶类型；仅按指针识别）
         biu_object *classType;   // builtin.Class（自身也是 class）
@@ -174,7 +174,7 @@ namespace
               frame(biu_frame_create(state, true, 16)),
               ctx()
         {
-            biu_call_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（§9.4 缓存测试用）
+            biu_runtime_ctx_init(&ctx, state); // 清零 + 分配 vtableCache（§9.4 缓存测试用）
             ctx.callerFrame = frame;
 
             // builtin.Class：自身也是 class（type → 自身）
@@ -780,7 +780,7 @@ TEST_CASE("TypeSys.VTableGetFallback", "[type_sys]")
     biu_object *classB = f.makeClass(f.state, "B", makeMemberIndex(f.state, {{"a", nullptr}}), nullptr);
 
     // 未调用 init 的 ctx（vtableCache 为 NULL）→ 降级为不缓存直接创建
-    call_ctx rawCtx;
+    runtime_ctx rawCtx;
     memset(&rawCtx, 0, sizeof(rawCtx));
     rawCtx.state = f.state;
     rawCtx.vtableCache = nullptr; // 模拟未初始化 / init OOM
@@ -832,7 +832,7 @@ TEST_CASE("TypeSys.VTableRefcount", "[type_sys]")
     biu_iface *ifc2 = createGCIface(f.state, false, vt, data2);
     CHECK(biu_vtable_refcount(vt) == 2);
 
-    // iface 全部不可达 → GCCollect×2（context = call_ctx*）→ 回收并 release → rc 归 0、
+    // iface 全部不可达 → GCCollect×2（context = runtime_ctx*）→ 回收并 release → rc 归 0、
     // 缓存条目同步移除。
     // 一周期宽限：新创建未 pin 对象入灰队列时 mark = cw ^ GC_MARKING，第一轮 collect
     // 只将其标记为黑（存活），第二轮才真正回收（见 gc.c PREPARE / sweep 注释）。

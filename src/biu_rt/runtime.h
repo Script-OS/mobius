@@ -64,18 +64,18 @@ extern "C"
         biu_ptr value[];
     } biu_tuple;
 
-    // 函数调用基础上下文（前置声明）：完整定义见 call.h（函数调用协议，docs/runtime/call.md）
-    typedef struct call_ctx call_ctx;
+    // 函数运行时基础上下文（前置声明）：完整定义见 call.h（函数调用协议，docs/runtime/call.md）
+    typedef struct runtime_ctx runtime_ctx;
 
     // 标准函数接口（函数调用协议，docs/runtime/call.md）：
-    //   ctx    函数调用基础上下文，用于传递各类需全局传递的信息（调用时非 NULL）
+    //   ctx    函数运行时基础上下文，用于传递各类需全局传递的信息（调用时非 NULL）
     //   callee 实际被调用的对象（调用时非 NULL）
     //   args   按顺序填充的全部实际调用参数（biu_tuple，调用时非 NULL）
     // 该类型同时作为 biu_object.finalizer 的类型：GC 回收对象时以
     // (context, obj, emptyTuple) 调用（ctx 为 GCCollect / GCLoop 传入的 context
-    // 参数透传——调用方应传入非 NULL 的调用上下文；callee 为被终结的对象本身，
+    // 参数透传——调用方应传入非 NULL 的运行时上下文；callee 为被终结的对象本身，
     // args 为 GCState 持有的固定空 biu_tuple）。
-    typedef biu_ptr (*BIU_FN)(call_ctx *ctx, biu_ptr callee, biu_ptr args);
+    typedef biu_ptr (*BIU_FN)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 
     typedef uintptr_t biu_field;
 #define BIU_FIELD_TAG_MASK ((uintptr_t)0b11)
