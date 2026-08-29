@@ -169,9 +169,8 @@ namespace biuc
         // 即失败（block parse failed.），语义层不再校验。
         auto macroSemanticCheck = [](CompileContext &, AST &node) {
             // 根 block 放置检查：macro 的 parent 必须存在且为根（根的 parent 为 nullptr）。
-            if (node.parent == nullptr || node.parent->parent != nullptr)
-                throw error(*node.filename, node.position,
-                            "macro 语句必须在文件根 block 下（macro 的 parent 节点不得再有 parent）");
+            if (node.parent == nullptr || node.parent->parent == nullptr || node.parent->parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
+                throw error(*node.filename, node.position, "macro 语句必须在文件根 block 下");
         };
         static constexpr std::array<std::u8string_view, 4> macroRuleNames{
             u8"macro_block", u8"macro_block_add", u8"macro_stmt", u8"macro_import"};

@@ -207,9 +207,9 @@ macro stmt macro_import None Keyword("macro") + Keyword("import") + qualified_na
 
 要点：
 
-- **包名合法性**：语义层**不做任何包名校验**（无 IdentifierRE 整段校验、无关键字校验；macro.hpp `initMacrosStmt` 注册的语义检查回调仅做根 block 放置检查）。包名段的合法性全部由**解析层**覆盖：关键字（macro/pass/import）恒为 `<Word,1>`（关键字子类型），`qualified_name` 只消费 `<Word,0>`；含非标识符字符（如 `bad-name` 的 `-` 拆为 Symbol）同样不匹配——故关键字段 / 非法名作包名段时 `qualified_name` 无法识别、**解析期即失败**（`macro import lib.import` 与 `macro import bad-name` 均报 `block parse failed.`，测试见 `Macro_Import.KeywordSegmentFailsAtParse` 与 `Cli.BuildMacroImportInvalidPackage`）。
-- **语义检查（仅根 block 放置校验）**：`biu build` 在解析成功后调用 transform 管线 `CompileContext::runTransforms`（[compile.md](../compile.md) §5）；`initMacrosStmt`（`macro.hpp`）在 `transforms` 表为四条 macro 语句规则（`builtin/macro_block`、`macro_block_add`、`macro_stmt`、`macro_import`）各注册一条语义检查回调，管线按 `RuleKey` 分发——校验所有 macro 语句必须在文件根 block 下（§3.2 已知问题 4）。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，[runtime/layout.md](../runtime/layout.md) §6.2），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（[runtime/layout.md](../runtime/layout.md) §6.2）进行。
-- **实际加载未实现**：本语句目前完成「格式定义 + 语义检查（根 block 放置校验）」，宏规则的真正加载（解析目标包、导入其规则）留待后续（[compile.md](../compile.md) §6.2、[roadmap.md](../roadmap.md) §1）。
+- **包名合法性**：语义层**不做任何包名校验**（无 IdentifierRE 整段校验、无关键字校验；macro.hpp `initMacrosStmt` 注册的语义检查回调仅校验文件根 block 归属）。包名段的合法性全部由**解析层**覆盖：关键字（macro/pass/import）恒为 `<Word,1>`（关键字子类型），`qualified_name` 只消费 `<Word,0>`；含非标识符字符（如 `bad-name` 的 `-` 拆为 Symbol）同样不匹配——故关键字段 / 非法名作包名段时 `qualified_name` 无法识别、**解析期即失败**（`macro import lib.import` 与 `macro import bad-name` 均报 `block parse failed.`，测试见 `Macro_Import.KeywordSegmentFailsAtParse` 与 `Cli.BuildMacroImportInvalidPackage`）。
+- **语义检查（仅文件根 block 归属校验）**：`biu build` 在解析成功后调用 transform 管线 `CompileContext::runTransforms`（[compile.md](../compile.md) §5）；`initMacrosStmt`（`macro.hpp`）在 `transforms` 表为四条 macro 语句规则（`builtin/macro_block`、`macro_block_add`、`macro_stmt`、`macro_import`）各注册一条语义检查回调，管线按 `RuleKey` 分发——校验所有 macro 语句必须位于文件根 block 下（直接 parent 为文件根 block 且祖父 rule 为 `builtin/moduleRoot`，见 §3.2 已知问题 4）。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，[runtime/layout.md](../runtime/layout.md) §6.2），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（[runtime/layout.md](../runtime/layout.md) §6.2）进行。
+- **实际加载未实现**：本语句目前完成「格式定义 + 语义检查（文件根 block 归属校验）」，宏规则的真正加载（解析目标包、导入其规则）留待后续（[compile.md](../compile.md) §6.2、[roadmap.md](../roadmap.md) §1）。
 - **无冲突**：`import` 升级为关键字后，`macro_stmt` 的 `Identifier("stmt")` 位不可能吃到 `import`；现有规则均无法匹配 `macro import ...` 前缀，新规则无歧义。
 
 ---
@@ -278,6 +278,8 @@ builtin/commonBlock<0> at demo.biu:1:1 [
 ]
 ```
 
+> 注：以上 AST dump 根为 `builtin/commonBlock`，来自**直接块解析**路径（`parseAll` = `block->parse(stream, 0)`，不经 `parseTopLevel`）。`biu build` 的 `parseTopLevel` 路径（[compile.md](../compile.md) §2）会在此基础上把文件根 block 再包装进 `builtin/moduleRoot` 节点：子0 = 本 dump 的文件根 block（承载 `biu_module$init` 入口）、子1 = 增补的空 `commonBlock` 节点（承载 `biu_module$macro` 入口）。
+
 `macro import lib.vec`（macro_import，2026-08-29 由当前实现实测输出）：
 
 Token 流（实测）：
@@ -310,7 +312,7 @@ builtin/macro_import<0> at test.biu:3:1 [
 ]
 ```
 
-对应语义检查结果（实测）：**语义检查不再登记任何内容**（宏登记数据结构已随请求 K 移除）——四条 macro 语句仅通过根 block 放置检查；宏注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（见 §3.3、[compile.md](../compile.md) §5/§6.2）。
+对应语义检查结果（实测）：**语义检查不再登记任何内容**（宏登记数据结构已随请求 K 移除）——四条 macro 语句仅通过文件根 block 归属检查（直接 parent 为文件根 block、祖父 rule 为 `builtin/moduleRoot`）；宏注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（见 §3.3、[compile.md](../compile.md) §5/§6.2）。
 
 ### 3.2 已知问题与限制
 
@@ -319,8 +321,8 @@ builtin/macro_import<0> at test.biu:3:1 [
 1. **自举不是目标**：四条宏规则由 `initMacrosStmt()` C++ 硬编码注册（§2 各节的 macro 格式自描述仅是文档约定，不构成实现目标）；`macro_block` / `macro_stmt` 的名字解析、`+` 的继承/扩展语义、`None` / `qualified_name` 的类别绑定均属未来语义层工作，当前仅做语法匹配。
 2. **表达式不跨行**：宏表达式在行内消费，行尾 `EOL` 终止；不支持跨行宏表达式。
 3. **宏语句均无子块**：`StmtRule.subBlock` 机制框架已实现（见 [parser.md](parser.md) §5），但宏语法层面暂无对应形式——带子块的语句（如旧版 `macro stmt ... : <block>`）当前无法用宏语句表达，属未来扩展。
-4. **macro 语句必须位于文件根 block 下**：语义检查阶段（[compile.md](../compile.md) §5，`CompileContext::runTransforms` 分发的语义检查规则）校验每条 macro 语句的 parent 节点不得再有 parent——即宏语句必须直接位于文件根 block 下（等价于顶层语句），嵌套（如置于子 block 内）时抛「macro 语句必须在文件根 block 下」。
-5. **macro-import 加载未实现**：`macro import <qualified_name>` 的格式与语义检查（根 block 放置校验）已实现（§2.8），但真正加载外部包的宏规则尚未实现（[compile.md](../compile.md) §6.2、[roadmap.md](../roadmap.md) §1）。
+4. **macro 语句必须位于文件根 block 下**：语义检查阶段（[compile.md](../compile.md) §5，`CompileContext::runTransforms` 分发的语义检查规则）校验每条 macro 语句的直接 parent 必须是文件根 block（`commonBlock`），且该 block 的祖父节点 rule 必须为 `builtin/moduleRoot`（`parseTopLevel` 包装出的顶层结构，见 [compile.md](../compile.md) §2）——即宏语句必须是文件根 block 的直接子语句（等价于顶层语句）；parent 缺失、祖父缺失或祖父 rule 不是 `moduleRoot`（如置于子 block 内）时抛「macro 语句必须在文件根 block 下」。
+5. **macro-import 加载未实现**：`macro import <qualified_name>` 的格式与语义检查（文件根 block 归属校验）已实现（§2.8），但真正加载外部包的宏规则尚未实现（[compile.md](../compile.md) §6.2、[roadmap.md](../roadmap.md) §1）。
 
 ### 3.3 实现参考索引
 
@@ -332,5 +334,5 @@ builtin/macro_import<0> at test.biu:3:1 [
 | 终结符定义（`identifier` / `keyword` / `str` / `int`） | [tokenizer.md](tokenizer.md) §3.1 |
 | 派生规则 `qualified_name`（macro_exp 格式定义） | 本文 §2.2 |
 | 文法装配（词表 `macro`/`pass`/`import`、`commonBlock`、表达式语句） | `src/biuc/compile.hpp`（`CompileContext` 构造注册） |
-| 语义检查（注册于 `transforms` 表：`macro.hpp` `initMacrosStmt` 为四条 macro 规则注册语义检查回调——仅根 block 放置检查，不再登记；`compile.hpp` `runTransforms` 驱动） | `src/biuc/transform.hpp` / `src/biuc/macro.hpp` |
+| 语义检查（注册于 `transforms` 表：`macro.hpp` `initMacrosStmt` 为四条 macro 规则注册语义检查回调——仅校验 macro 语句位于文件根 block 下（祖父 rule 须为 `builtin/moduleRoot`），不再登记；`compile.hpp` `runTransforms` 驱动） | `src/biuc/transform.hpp` / `src/biuc/macro.hpp` |
 | 单元测试（宏文法与顶层装配集成：`macro_block`/`macro_block_add`/`macro_stmt`/`macro_import` 四规则形态、`macro_exp` 全部表达式形态、demo.biu 全流程；本文档与 parser.md 为测试基准） | `test/macro_test.cpp` |

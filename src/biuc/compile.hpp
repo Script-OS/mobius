@@ -106,7 +106,23 @@ namespace biuc
         // 逆序匹配子规则、EOF 结束；失败抛异常，docs/compile.md §2）。
         std::optional<AST> parseTopLevel()
         {
-            return commonBlock->parse(lexer, 0);
+            AST fileRoot = commonBlock->parse(lexer, 0);
+            return AST{
+                .rule = RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"},
+                .subId = 0,
+                .filename = fileRoot.filename,
+                .position = {},
+                .subNodes = {
+                    std::move(fileRoot), // 文件根block默认用于承载biu_module$init入口
+                    AST{
+                        .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
+                        .subId = 0,
+                        .filename = fileRoot.filename,
+                        .position = {},
+                        .subNodes = {},
+                    }, // 增补一个节点，用于承载biu_module$macro入口
+                }
+            };
         }
 
         std::vector<AST> convertNode(CompileContext &ctx, AST &ast, const TransformRule &transformer)

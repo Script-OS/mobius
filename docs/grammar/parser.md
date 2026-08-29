@@ -45,6 +45,7 @@ AST（RuleKey + subId + 位置 + 子节点，debug() 树状打印）
 - **`AST`**：`rule`（规则键）、`subId`（规则内节点序号）、`filename`、`position`（`CodePosition`）、`subNodes`（`std::variant<monostate, Token, AST>`）、`parent`（父节点指针，默认 `nullptr`）。
 - 组合子包装节点（`SeqNode` / `RepeatNode`）产生**空规则键** `/<0>` 的中间节点；`Expression` 产出的节点带自身规则键（如 `builtin/macro_exp<subId>`）。
 - `debug()` 生成缩进树状文本：每行 `rule/subId` + `at 文件名:行:列`，缩进表示嵌套。
+- **文件根包装（moduleRoot）**：`CompileContext::parseTopLevel`（[compile.md](../compile.md) §2）返回的最终树根为 `builtin/moduleRoot` 节点——**子0 = 文件根 block**（`builtin/commonBlock`，承载 `biu_module$init` 入口）、**子1 = 增补的空 `commonBlock` 节点**（承载 `biu_module$macro` 入口）。直接块解析路径（如测试的 `parseAll` = `block->parse(stream, 0)`）不经过该包装，树根即 `commonBlock`。
 
 ### 3.1 parent 指针与 linkParents
 
@@ -127,7 +128,7 @@ Expression = { rule, opTable, wordMap, wordTypes }
 > 本节的留空 / 未来事项已统一收录于 [roadmap.md](../roadmap.md)（总表），随实现进度同步更新。
 
 - **装配**（`CompileContext` 构造，`src/biuc/compile.hpp`；`test/macro_test.cpp` 的 `makeStandardBlock` 为其复刻）：`commonBlock`（顶层块：`pass` 语句 + `expression-stmt` 规则 + `initMacrosStmt` 注册的宏规则）+ `initStandardTokenStream`（关键词表）；`demo.biu` 的完整 token 流与 AST 见 [macro.md](macro.md) §3.1。
-- **语义检查**（`CompileContext::runTransforms`，`src/biuc/compile.hpp`）：`biu build` 在 `parseTopLevel` 成功后调用 transform 管线。入口先 `linkParents(root)`（§3.1）建立 parent 链，再按五阶段顺序先遍历 transform 阶段、按阶段要求遍历——语义检查等节点驱动阶段按源码顺序先序遍历 AST、逐节点按 `RuleKey` 分发到 `transforms` 表注册的规则回调（内置四条 macro 语句规则的语义检查回调仅校验根 block 放置，不再登记——宏注册运行期经模块 macro 入口进行，见 [compile.md](../compile.md) §5/§6.2；包名段合法性由解析层覆盖）。
+- **语义检查**（`CompileContext::runTransforms`，`src/biuc/compile.hpp`）：`biu build` 在 `parseTopLevel` 成功后调用 transform 管线。入口先 `linkParents(root)`（§3.1）建立 parent 链，再按五阶段顺序先遍历 transform 阶段、按阶段要求遍历——语义检查等节点驱动阶段按源码顺序先序遍历 AST、逐节点按 `RuleKey` 分发到 `transforms` 表注册的规则回调（内置四条 macro 语句规则的语义检查回调仅校验 macro 语句位于文件根 block 下——直接 parent 为文件根 block 且祖父 rule 为 `builtin/moduleRoot`，见 [macro.md](macro.md) §3.2；不再登记——宏注册运行期经模块 macro 入口进行，见 [compile.md](../compile.md) §5/§6.2；包名段合法性由解析层覆盖）。
 - **表达式**：当前语言注册两条 `Expression` 规则：`builtin/macro_exp`（`macro.hpp` 中 `ruleExp`，**仅用于宏语句**的 `<macro_exp>` 槽位）是当前**唯一定义了文法**（`rule` + `wordTypes` + `wordMap` + `opTable`）的 `Expression`；`commonExp`（`expression-stmt` 的根节点）是未配置的空占位（无 `wordTypes` / `opTable`），表达式语句当前不可用（实测裸数字文件报 `block parse failed.`）。
 - **块**：当前仅有一个块 `commonBlock`（顶层块）；`StmtRule.subBlock` 机制已实现但当前无语句使用——宏语句均无子块（见 [macro.md](macro.md) §2）；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作。
 
