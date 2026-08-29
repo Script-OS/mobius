@@ -247,6 +247,7 @@ TEST_CASE("Call.CtxInit", "[call]")
     CHECK(ctx.callerFrame == nullptr);
     CHECK(ctx.builtins == nullptr);
     CHECK(ctx.error == nullptr);
+    CHECK(ctx.compilerCtx == nullptr); // 编译器上下文指针默认 NULL（可为空；编译器调用宏入口时设置）
     REQUIRE(ctx.vtableCache != nullptr);
     CHECK(((biu_object *)ctx.vtableCache)->extendType == BIU_HASH_MAP_EXTEND_TYPE);
     CHECK(biu_hash_map_size(ctx.vtableCache) == 0);

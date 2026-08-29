@@ -31,11 +31,7 @@ biu build <module> [-o <file>]      # 编译入口 module（默认生成可执�
 name: <name>
 ```
 
-`<name>` 必选 positional 参数（缺失报参数错误，退出码 1）。**name 校验规则**（与 module 名段校验一致，[module.md](module.md) §1/§6；`ModuleResolver::isValidSegment` 为私有实现，CLI 按相同判定复刻）：
-
-1. 非空；
-2. 整段匹配标识符 `_*\p{L}[\p{L}\d_]*`（`constants::IdentifierRE`，[tokenizer.md](grammar/tokenizer.md) §4）；
-3. 非关键字（当前关键字集合 `{macro, pass}`，[tokenizer.md](grammar/tokenizer.md) §3.1）。
+`<name>` 必选 positional 参数（缺失报参数错误，退出码 1）。**不做 name 校验**：所给名字原样写入 `package.yaml` 的 `name` 字段（`bad-name`、关键字 `pass` / `import` 等均可）。非法名（非标识符段 / 关键字）在**消费层** resolve 期由 `ModuleResolver::isValidSegment` 拒绝（[module.md](module.md) §1/§6）。
 
 `package.yaml` 已存在 → 报错且**不覆盖**（原内容保留）。
 
@@ -50,7 +46,7 @@ name: <name>
 
 `-o <file>` / `--output <file>` 可选：指定输出文件名（当前**接收并预留**；默认输出名规则随代码生成阶段定义，见 §6）。
 
-**当前行为**：解析入口 module 到词法 + 语法阶段（`CompileContext` 构造 + `parseTopLevel`，[compile.md](compile.md) §2）并报告错误；**可执行文件生成未实现**（[roadmap.md](roadmap.md) §1「build 产物生成（可执行文件、默认输出名）」）。
+**当前行为**：解析入口 module 到词法 + 语法阶段（`CompileContext` 构造 + `parseTopLevel`，[compile.md](compile.md) §2）并报告错误；随后执行 **transform 管线**（`CompileContext::runTransforms`，[compile.md](compile.md) §5）——语义检查阶段经 `transforms` 表注册的规则（四条内置 macro 语句规则）仅校验 macro 语句必须位于文件根 block 下（「macro 语句必须在文件根 block 下」；不再登记——宏注册运行期经模块 macro 入口 `biu_module$macro$*` 进行，见 [compile.md](compile.md) §6.2）；macro-import 包名段合法性由**解析层**覆盖——关键字恒为 subtype-1、`qualified_name` 只消费 subtype-0 标识符，含非标识符字符（如 `bad-name` 的 `-` 拆为 Symbol）同样不匹配，故关键字段 / 非法名包名均在解析期即失败（`block parse failed.`，见 [macro.md](grammar/macro.md) §2.8）。**可执行文件生成未实现**（[roadmap.md](roadmap.md) §1「build 产物生成（可执行文件、默认输出名）」）。
 
 ---
 
@@ -59,7 +55,7 @@ name: <name>
 | 退出码 | 含义 |
 |---|---|
 | 0 | 成功（`pkg init` 创建 `package.yaml`；`build` 解析通过；`--help` / `--version`） |
-| 1 | 错误：参数错误（未知参数 / 缺必选参数 / 未知子命令）、package 名无效、`package.yaml` 已存在、找不到入口 module、目录 module 缺实现文件、词法 / 语法解析失败 |
+| 1 | 错误：参数错误（未知参数 / 缺必选参数 / 未知子命令）、`package.yaml` 已存在、找不到入口 module、目录 module 缺实现文件、词法 / 语法解析失败、语义检查失败（macro 语句根 block 放置违规） |
 
 错误统一输出到 **stderr**，格式 `biu: <原因>`（子命令上下文内为 `biu pkg: <原因>`；解析错误带 `文件:行:列` 定位）。参数错误附 `（--help 查看用法）`。
 
@@ -82,8 +78,16 @@ $ biu build demo.biu
 $ biu build lib/vec -o vec
 解析通过：lib/vec（-o vec 已接收）；可执行文件生成未实现（见 docs/roadmap.md）
 
-$ biu pkg init bad-name
-biu: 无效的 package 名 'bad-name'（需匹配标识符 _*\p{L}[\p{L}\d_]* 且非关键字 macro/pass）
+$ biu pkg init bad-name            # 名字原样写入，不做校验；非法名由消费层 resolve 期拒绝
+已初始化 package 'bad-name'（package.yaml）
+$ cat package.yaml
+name: bad-name
+
+$ biu pkg init import              # 关键字名同样原样写入（消费层覆盖）
+已初始化 package 'import'（package.yaml）
+
+$ biu build imp.biu                    # imp.biu 内容：macro import lib.vec
+解析通过：imp.biu；可执行文件生成未实现（见 docs/roadmap.md）
 
 $ biu build lib/empty
 biu: 目录 module 缺少实现文件（lib/empty/empty.biu），不能作为编译入口

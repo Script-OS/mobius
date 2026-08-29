@@ -42,9 +42,16 @@ AST（RuleKey + subId + 位置 + 子节点，debug() 树状打印）
 ## 3. AST
 
 - **`RuleKey`** = `{module, rule}`（`std::tuple<u8string, u8string>`），如 `builtin/macro_stmt`。
-- **`AST`**：`rule`（规则键）、`subId`（规则内节点序号）、`filename`、`position`（`CodePosition`）、`subNodes`（`std::variant<monostate, Token, AST>`）。
+- **`AST`**：`rule`（规则键）、`subId`（规则内节点序号）、`filename`、`position`（`CodePosition`）、`subNodes`（`std::variant<monostate, Token, AST>`）、`parent`（父节点指针，默认 `nullptr`）。
 - 组合子包装节点（`SeqNode` / `RepeatNode`）产生**空规则键** `/<0>` 的中间节点；`Expression` 产出的节点带自身规则键（如 `builtin/macro_exp<subId>`）。
 - `debug()` 生成缩进树状文本：每行 `rule/subId` + `at 文件名:行:列`，缩进表示嵌套。
+
+### 3.1 parent 指针与 linkParents
+
+- **`parent` 默认 `nullptr`**：组合子内部构造 AST 时均不设置 parent，既有解析逻辑零影响。
+- **按值存储 → 地址不稳定**：AST 节点以值语义存放在 `vector<ASTSub>` 中，解析过程中（组合子回溯、移动）节点地址不断变化——**不能在解析时维护 parent 链**。
+- **`linkParents(root)` 后处理**（`src/biuc/parser.hpp`）：在 **parseTopLevel 返回后的最终树**上调用一次，递归为每个子节点设置 `parent`（根节点的 `parent` 置空，其余节点指向其父节点）。此后不再移动 / 拷贝该树，否则 parent 失效。
+- **调用方**：`CompileContext::runTransforms`（[compile.md](../compile.md) §5）在 transform 管线入口调用 `linkParents`（见 §8）。
 
 ---
 
@@ -120,6 +127,7 @@ Expression = { rule, opTable, wordMap, wordTypes }
 > 本节的留空 / 未来事项已统一收录于 [roadmap.md](../roadmap.md)（总表），随实现进度同步更新。
 
 - **装配**（`CompileContext` 构造，`src/biuc/compile.hpp`；`test/macro_test.cpp` 的 `makeStandardBlock` 为其复刻）：`commonBlock`（顶层块：`pass` 语句 + `expression-stmt` 规则 + `initMacrosStmt` 注册的宏规则）+ `initStandardTokenStream`（关键词表）；`demo.biu` 的完整 token 流与 AST 见 [macro.md](macro.md) §3.1。
+- **语义检查**（`CompileContext::runTransforms`，`src/biuc/compile.hpp`）：`biu build` 在 `parseTopLevel` 成功后调用 transform 管线。入口先 `linkParents(root)`（§3.1）建立 parent 链，再按五阶段顺序先遍历 transform 阶段、按阶段要求遍历——语义检查等节点驱动阶段按源码顺序先序遍历 AST、逐节点按 `RuleKey` 分发到 `transforms` 表注册的规则回调（内置四条 macro 语句规则的语义检查回调仅校验根 block 放置，不再登记——宏注册运行期经模块 macro 入口进行，见 [compile.md](../compile.md) §5/§6.2；包名段合法性由解析层覆盖）。
 - **表达式**：当前语言注册两条 `Expression` 规则：`builtin/macro_exp`（`macro.hpp` 中 `ruleExp`，**仅用于宏语句**的 `<macro_exp>` 槽位）是当前**唯一定义了文法**（`rule` + `wordTypes` + `wordMap` + `opTable`）的 `Expression`；`commonExp`（`expression-stmt` 的根节点）是未配置的空占位（无 `wordTypes` / `opTable`），表达式语句当前不可用（实测裸数字文件报 `block parse failed.`）。
 - **块**：当前仅有一个块 `commonBlock`（顶层块）；`StmtRule.subBlock` 机制已实现但当前无语句使用——宏语句均无子块（见 [macro.md](macro.md) §2）；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作。
 
@@ -135,7 +143,7 @@ Expression = { rule, opTable, wordMap, wordTypes }
    - 两者都不中则整体失败——**不存在"匹配失败后回退重新匹配"**。
    - 失败时（折叠失败或收尾 `symbolStack` 非 1）仅**整体复位到表达式起点**返回 `std::nullopt`，交由上层（`StmtRule` / `BlockRule`）决定是否尝试其他规则。
    - `Expression::parse` 中被注释的 `ctx.mark/reset`（上下文回滚）即因这一设计而不再需要——表达式解析不修改、不依赖上下文；代价是上下文相关文法（如嵌套宏）暂不支持（属未来语义层工作，见 [roadmap.md](../roadmap.md) §1）。
-2. **块规则逆序匹配（设计功能）**：`BlockRule` 对 `subRules` **从后向前**尝试，**后注册者优先匹配**——新语句规则追加到块尾即自动获得更高优先级（可覆盖/细化先注册的同形规则），无需调整已有注册顺序。当前 `commonBlock` 的匹配顺序即由此决定：`macro_stmt` > `macro_block_add` > `macro_block` > `pass` > `expression-stmt`（见 [macro.md](macro.md) §2）。
+2. **块规则逆序匹配（设计功能）**：`BlockRule` 对 `subRules` **从后向前**尝试，**后注册者优先匹配**——新语句规则追加到块尾即自动获得更高优先级（可覆盖/细化先注册的同形规则），无需调整已有注册顺序。当前 `commonBlock` 的匹配顺序即由此决定：`macro_import` > `macro_stmt` > `macro_block_add` > `macro_block` > `pass` > `expression-stmt`（见 [macro.md](macro.md) §2）。
 
 ---
 
@@ -149,10 +157,10 @@ Expression = { rule, opTable, wordMap, wordTypes }
 
 | 内容 | 位置 |
 |---|---|
-| `AST` / `RuleKey` / `parseNode` 分派、`TokenNode` / `SeqNode` / `SelectNode` / `RepeatNode` | `src/biuc/parser.hpp` |
+| `AST` / `RuleKey` / `parseNode` 分派、`TokenNode` / `SeqNode` / `SelectNode` / `RepeatNode`、`linkParents`（§3.1） | `src/biuc/parser.hpp` |
 | `Expression` 配置（`opTable` / `wordMap` / `wordTypes`）、`StmtRule` | `src/biuc/parser.hpp` |
 | `BlockRule::parse`（多行/单行块、逆序匹配、`block parse failed.` / `unexplained dedent.`） | `src/biuc/parser.cpp` |
 | `Expression::parse`（`symbolStack` / `opLevelStack` 折叠） | `src/biuc/parser.cpp` |
-| 顶层块装配、`pass`、`expression-stmt`（`CompileContext` 构造注册） | `src/biuc/compile.hpp` |
-| 宏文法（基于本框架注册的 `macro_block` / `macro_block_add` / `macro_stmt` 规则与 `macro_exp` 表达式） | `src/biuc/macro.hpp` |
+| 顶层块装配、`pass`、`expression-stmt`、transform 管线与语义检查（`CompileContext::runTransforms`，§8；四条 macro 规则语义检查回调注册于 `transforms` 表） | `src/biuc/compile.hpp` |
+| 宏文法（基于本框架注册的 `macro_block` / `macro_block_add` / `macro_stmt` / `macro_import` 规则与 `macro_exp` 表达式） | `src/biuc/macro.hpp` |
 | 单元测试（parser 引擎：TokenNode/SeqNode/SelectNode/RepeatNode 各 Node 的 parse 直接用例、表达式引擎、块/语句规则；自包含迷你文法驱动，本文档为测试基准） | `test/parser_test.cpp` |

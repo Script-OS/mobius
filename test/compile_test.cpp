@@ -3,13 +3,15 @@
 // 测试基准（oracle）：
 //   docs/compile.md
 //     §2    编译上下文（三组件：① 词法读取器 / ② 语法解释环境 / ③ transform 规则表；
-//           构造时装配内置环境 = commonBlock（expression-stmt + pass + 宏文法系列），
-//           与 main.cpp 一致）
+//           构造时装配内置环境 = commonBlock（expression-stmt + pass + 宏文法系列，
+//           与 compile.hpp CompileContext 构造一致））
 //     §3    RuleKey（规则集 + 语法条目；$IR / builtin 规则集常量）
 //     §4    公开内容（isPublicName 判定、PublicEntry 登记）
-//     §5    transform 五阶段（TransformStage 顺序与 TransformRule 骨架）
-//   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配）
-//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass）
+//     §5    transform 五阶段（TransformStage 顺序与 TransformRule 骨架；
+//           语义检查阶段的内置 macro 注册行为 = transforms 表注册 + CompileContext::runTransforms）
+//   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配；§3 linkParents）
+//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass/import）
+//   docs/grammar/macro.md（§2.8 macro_import 语句）
 //
 // 所有输入统一带尾随换行（与 tokenizer 测试同一约定）。
 //
@@ -20,6 +22,7 @@
 #include "catch2_u8string_maker.hpp"
 
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -102,13 +105,14 @@ TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 {
     // oracle: docs/compile.md §2 —— 语法解释环境（②）与顶层解析；
     // 构造后 blocks/expressions 各含 1 项（commonBlock / commonExp）、
-    // transforms/publics 初始为空；parseTopLevel() 对 "pass\n" 产出
-    // commonBlock 块 AST，其唯一子节点为 pass 语句 AST（{builtin, pass}，subId 0）。
+    // transforms 初始含 4 条内置 macro 语句的语义检查规则、publics 初始为空；
+    // parseTopLevel() 对 "pass\n" 产出 commonBlock 块 AST，其唯一子节点为
+    // pass 语句 AST（{builtin, pass}，subId 0）。
     CompileContext ctx = makeCtx("pass\n");
 
     REQUIRE(ctx.blocks.size() == 1);
     REQUIRE(ctx.expressions.size() == 1);
-    REQUIRE(ctx.transforms.empty());
+    REQUIRE(ctx.transforms.size() == 4); // 内置 macro 语句的语义检查规则（macro_block/macro_block_add/macro_stmt/macro_import）
     REQUIRE(ctx.publics.empty());
 
     auto ast = ctx.parseTopLevel();
@@ -136,11 +140,17 @@ TEST_CASE("Compile.TransformTableExtensible", "[Compile]")
         std::nullopt,
         [](CompileContext &, AST &) {},
     });
-    REQUIRE(ctx.transforms.size() == 1);
-    REQUIRE(std::get<0>(ctx.transforms[0].rule) == u8"builtin");
-    REQUIRE(std::get<1>(ctx.transforms[0].rule) == u8"pass");
-    REQUIRE(ctx.transforms[0].semanticCheck.has_value() == false);
-    REQUIRE(ctx.transforms[0].syntaxConvert.has_value() == true);
+    // 前 4 条为构造时注册的内置 macro 语义检查规则，第 5 条为手动追加的 pass 规则；
+    // 按规则键查找 pass 条目（不依赖下标）。
+    REQUIRE(ctx.transforms.size() == 5);
+    const TransformRule *passRule = nullptr;
+    for (const auto &tr : ctx.transforms)
+        if (std::get<1>(tr.rule) == u8"pass")
+            passRule = &tr;
+    REQUIRE(passRule != nullptr);
+    REQUIRE(std::get<0>(passRule->rule) == u8"builtin");
+    REQUIRE(passRule->semanticCheck.has_value() == false);
+    REQUIRE(passRule->syntaxConvert.has_value() == true);
 }
 
 TEST_CASE("Compile.PublicsRegistration", "[Compile]")
@@ -154,4 +164,225 @@ TEST_CASE("Compile.PublicsRegistration", "[Compile]")
     REQUIRE(isPublicName(ctx.publics[0].name));
     REQUIRE(std::get<0>(ctx.publics[0].rule) == u8"builtin");
     REQUIRE(std::get<1>(ctx.publics[0].rule) == u8"expression-stmt");
+}
+
+TEST_CASE("Compile.SemanticCheckParentLinks", "[Compile]")
+{
+    // oracle: docs/compile.md §5 / parser.md §3 —— runTransforms 前置 linkParents
+    // 在最终树上建立 parent 链：根 parent == nullptr；语句节点 parent == 根；
+    // 包装节点 parent == 语句。
+    CompileContext ctx = makeCtx("macro block demo\nmacro stmt dbgStmt None Keyword(\"debugger\")\n");
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    REQUIRE(ast->subNodes.size() == 2);
+
+    ctx.runTransforms(*ast);
+
+    CHECK(ast->parent == nullptr); // 根节点 parent 为 nullptr
+    const auto &stmt1 = std::get<AST>(ast->subNodes[0]);
+    CHECK(stmt1.parent == &*ast); // 语句直接挂根下
+    const auto &wrapper = std::get<AST>(stmt1.subNodes[0]);
+    CHECK(wrapper.parent == &stmt1); // 根 SeqNode 包装的 parent 为语句
+    const auto &stmt2 = std::get<AST>(ast->subNodes[1]);
+    CHECK(stmt2.parent == &*ast);
+    CHECK(ast->subNodes.size() == 2); // 语义检查不改变树结构
+}
+
+TEST_CASE("Compile.SemanticCheckMacroStatements", "[Compile]")
+{
+    // oracle: docs/compile.md §5 / macro.md §2.8 —— 所有 macro 语句的语义检查回调
+    //（注册于 transforms 表，initMacrosStmt；runTransforms 驱动）仅校验根 block 放置，
+    // 不再登记任何内容——macro 注册操作编译进模块的 macro 入口函数，运行期经
+    // call_ctx.compilerCtx 访问编译器上下文（docs/compile.md §6.2、runtime/call.md §3）。
+    // 此处验证合法 macro 语句通过语义检查（不抛错）、不改树结构，parent 链正常建立。
+    CompileContext ctx = makeCtx("macro block demo\nmacro stmt dbgStmt None Keyword(\"debugger\")\nmacro import lib.vec\n");
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    REQUIRE(ast->subNodes.size() == 3);
+
+    CHECK_NOTHROW(ctx.runTransforms(*ast));
+
+    // 语义检查不改树结构（各语句仍挂根下，parent 链由 linkParents 建立）。
+    REQUIRE(ast->subNodes.size() == 3);
+    for (const auto &sub : ast->subNodes)
+    {
+        const auto &stmt = std::get<AST>(sub);
+        CHECK(stmt.parent == &*ast);
+    }
+}
+
+TEST_CASE("Compile.SemanticCheckMacroImportNoPackageValidation", "[Compile]")
+{
+    // oracle: docs/compile.md §5 / macro.md §2.8 —— 语义检查阶段不再校验 macro-import
+    // 包名（无 IdentifierRE 整段校验、无关键字校验），仅做根 block 放置检查（不再登记
+    // 任何内容——macro 注册编译进模块 macro 入口函数，运行期经 call_ctx.compilerCtx
+    // 访问编译器上下文）。包名段合法性全部由解析层覆盖：关键字恒为 subtype-1（KeywordTokenId）、
+    // qualified_name 只消费 subtype-0 标识符；'bad-name' 的 '-' 拆为 Symbol 同样不匹配
+    // → 均在解析期即失败（block parse failed.，见 Macro_Import.KeywordSegmentFailsAtParse
+    // 与 Cli.BuildMacroImportInvalidPackage）。此处以 subtype-0 手工构造 AST 验证语义层
+    // 对任意标识符段（含非法字符段与关键字段段）均接受并按标识符登记
+    // （结构对齐 Macro_Import.* 实测：
+    // root → stmt{builtin/macro_import} → 包装 SeqNode{macro, import, qname}）。
+    auto makeTree = [](std::initializer_list<TokenStream::Token> segs) {
+        AST qname{
+            .rule = RuleKey{u8"", u8""},
+            .subId = 0,
+            .filename = std::make_shared<std::string>("test.biu"),
+            .position = {1, 1},
+            .subNodes = {},
+        };
+        for (const auto &t : segs)
+        {
+            qname.subNodes.emplace_back(t);
+        }
+        AST wrapper{
+            .rule = RuleKey{u8"", u8""},
+            .subId = 0,
+            .filename = std::make_shared<std::string>("test.biu"),
+            .position = {1, 1},
+            .subNodes = {},
+        };
+        wrapper.subNodes.emplace_back(TokenStream::Token{Tokenizer::TokenType::Word, KeywordTokenId, {1, 1}, u8"macro"});
+        wrapper.subNodes.emplace_back(TokenStream::Token{Tokenizer::TokenType::Word, KeywordTokenId, {1, 7}, u8"import"});
+        wrapper.subNodes.emplace_back(std::move(qname));
+        AST stmt{
+            .rule = RuleKey{BUILTIN_RULE_SET, u8"macro_import"},
+            .subId = 0,
+            .filename = std::make_shared<std::string>("test.biu"),
+            .position = {1, 1},
+            .subNodes = {},
+        };
+        stmt.subNodes.emplace_back(std::move(wrapper));
+        AST root{
+            .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
+            .subId = 0,
+            .filename = std::make_shared<std::string>("test.biu"),
+            .position = {1, 1},
+            .subNodes = {},
+        };
+        root.subNodes.emplace_back(std::move(stmt));
+        return root;
+    };
+    {
+        // 段含非法字符（'-' 不在标识符字符集内）：真实源码下 '-' 拆为 Symbol，
+        // qualified_name 不匹配 → 解析期即失败（block parse failed.，覆盖机制）；
+        // 此处以 subtype-0 手工构造验证语义层不再校验包名：接受（语义检查仅做根
+        // block 放置检查，不登记任何内容）。
+        CompileContext ctx = makeCtx("pass\n");
+        AST root = makeTree({TokenStream::Token{Tokenizer::TokenType::Word, IdentifierTokenId, {1, 14}, u8"bad-name"}});
+        CHECK_NOTHROW(ctx.runTransforms(root));
+        REQUIRE(root.subNodes.size() == 1); // 语义检查不改树结构
+    }
+    {
+        // 段为关键字 import：真实源码不可达——import 为 subtype-1 关键字，qualified_name
+        // 只消费 subtype-0，解析期即失败（block parse failed.，覆盖机制）；此处以 subtype-0
+        // 手工构造验证语义层不再校验关键字：接受（不登记）。
+        CompileContext ctx = makeCtx("pass\n");
+        AST root = makeTree({
+            TokenStream::Token{Tokenizer::TokenType::Word, IdentifierTokenId, {1, 14}, u8"lib"},
+            TokenStream::Token{Tokenizer::TokenType::Word, IdentifierTokenId, {1, 18}, u8"import"},
+        });
+        CHECK_NOTHROW(ctx.runTransforms(root));
+        REQUIRE(root.subNodes.size() == 1); // 语义检查不改树结构
+    }
+}
+
+TEST_CASE("Compile.SemanticCheckRootPlacement", "[Compile]")
+{
+    // oracle: docs/compile.md §5 —— macro 语句必须在文件根 block 下（parent 节点不得
+    // 再有 parent）。当前文法无子块，真实源码不可达该路径；手工构造嵌套树验证：
+    // root(commonBlock) → innerBlock(commonBlock) → macro_import 语句（空 subNodes）。
+    CompileContext ctx = makeCtx("pass\n");
+    AST root{
+        .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
+        .subId = 0,
+        .filename = std::make_shared<std::string>("test.biu"),
+        .position = {1, 1},
+        .subNodes = {},
+    };
+    AST inner{
+        .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
+        .subId = 0,
+        .filename = std::make_shared<std::string>("test.biu"),
+        .position = {1, 1},
+        .subNodes = {},
+    };
+    AST stmt{
+        .rule = RuleKey{BUILTIN_RULE_SET, u8"macro_import"},
+        .subId = 0,
+        .filename = std::make_shared<std::string>("test.biu"),
+        .position = {1, 1},
+        .subNodes = {},
+    };
+    inner.subNodes.emplace_back(std::move(stmt));
+    root.subNodes.emplace_back(std::move(inner));
+
+    CHECK_THROWS_WITH(ctx.runTransforms(root), Catch::Matchers::ContainsSubstring("根 block"));
+}
+
+TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
+{
+    // oracle: docs/compile.md §5 —— 构造时在 transforms 表注册四条内置 macro 语句规则
+    //（builtin/macro_block、macro_block_add、macro_stmt、macro_import），各自仅设置
+    // 语义检查阶段回调（其余四阶段未设置）。
+    CompileContext ctx = makeCtx("pass\n");
+    REQUIRE(ctx.transforms.size() == 4);
+    std::set<std::u8string> names;
+    for (const auto &tr : ctx.transforms)
+    {
+        REQUIRE(std::get<0>(tr.rule) == u8"builtin");
+        names.insert(std::get<1>(tr.rule));
+        REQUIRE(tr.semanticCheck.has_value());
+        REQUIRE(!tr.blockCategory.has_value());
+        REQUIRE(!tr.varRegister.has_value());
+        REQUIRE(!tr.varAnalysis.has_value());
+        REQUIRE(!tr.syntaxConvert.has_value());
+    }
+    REQUIRE(names == std::set<std::u8string>{
+                         u8"macro_block", u8"macro_block_add", u8"macro_stmt", u8"macro_import"});
+}
+
+TEST_CASE("Compile.TransformPipelineDispatchesStages", "[Compile]")
+{
+    // oracle: docs/compile.md §5 —— runTransforms 按阶段顺序先序遍历 AST，逐节点按
+    // RuleKey 分发到 transforms 表注册的规则回调；手动注册的非内置规则同样被驱动。
+    CompileContext ctx = makeCtx("pass\n");
+    int hits = 0;
+    ctx.transforms.push_back(TransformRule{
+        RuleKey{BUILTIN_RULE_SET, u8"pass"},
+        std::nullopt,
+        std::nullopt,
+        [&](CompileContext &, AST &) { ++hits; }, // varRegister 阶段回调
+        std::nullopt,
+        std::nullopt,
+    });
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    ctx.runTransforms(*ast);
+    REQUIRE(hits == 1);
+}
+
+TEST_CASE("Compile.TransformPipelineSyntaxConvertReverseOrder", "[Compile]")
+{
+    // oracle: docs/compile.md §5 —— SyntaxConvert 为规则驱动：按规则注册逆序逐条
+    // 遍历 AST 应用回调（先注册的语法不会使用后注册的语法规则），且每条规则在
+    // 一遍树遍历中对全部匹配节点应用。
+    CompileContext ctx = makeCtx("pass\npass\n");
+    std::vector<std::string> log;
+    // 注册顺序：pass 先、commonBlock 后 → 应用顺序应相反（commonBlock 先）。
+    ctx.transforms.push_back(TransformRule{
+        RuleKey{BUILTIN_RULE_SET, u8"pass"},
+        std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+        [&](CompileContext &, AST &) { log.push_back("pass-rule"); },
+    });
+    ctx.transforms.push_back(TransformRule{
+        RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
+        std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+        [&](CompileContext &, AST &) { log.push_back("block-rule"); },
+    });
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    ctx.runTransforms(*ast);
+    // 逆序应用：commonBlock 规则先于 pass 规则；pass 规则一遍遍历命中两个 pass 语句。
+    REQUIRE(log == std::vector<std::string>{"block-rule", "pass-rule", "pass-rule"});
 }

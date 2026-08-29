@@ -14,14 +14,14 @@
 | 单块限制 | 现状 | [parser.md](grammar/parser.md) §8 | 当前仅有一个块 `commonBlock`；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作 |
 | LLVM/MLIR 集成 | 部分完成 | [compile.md](compile.md) §1 / §9、`CMakeLists.txt` | MLIR 构建接线完成（MLIR_ROOT 直接定位头文件与 `libMLIR.so`；C API 拆分在静态库 `libMLIRCAPIIR.a` 中，冒烟测试 `mlir_smoke_test` 验证；本机缺 LLVM 20 cmake 配置故不走 `find_package(MLIR)`）；AST→MLIR 降级（$IR 起点）未实现 |
 | 编译上下文骨架 | 当前实现 | [compile.md](compile.md) §2、`src/biuc/compile.hpp` | 单 module 独立编译上下文（词法读取器 + 语法解释环境 + transform 规则表 + 公开内容登记）骨架已落地，顶层解析可用 |
-| transform 管线（五阶段） | 骨架（阶段定义已定，行为留空） | [compile.md](compile.md) §5 | 语义检查 / block-category / 变量名注册 / 变量分析 / 语法转换五阶段定义与 `TransformRule` 结构已落地，各阶段行为留空 |
+| transform 管线（五阶段） | 骨架（阶段定义已定；四条内置 macro 语句规则注册于 transforms 表，runTransforms 管线驱动（节点驱动四阶段 + 规则驱动 SyntaxConvert 逆序）） | [compile.md](compile.md) §5 | 语义检查 / block-category / 变量名注册 / 变量分析 / 语法转换五阶段定义与 `TransformRule` 结构已落地（`transform.hpp`）；**语义检查阶段已实现并注册进 transform 规则表**：`macro.hpp` `initMacrosStmt` 为四条内置 macro 语句规则（`builtin/macro_block`、`macro_block_add`、`macro_stmt`、`macro_import`）各注册一条 `TransformRule`，语义检查回调**仅校验根 block 放置**（macro 注册操作编译进模块 macro 入口函数，运行期经 `call_ctx.compilerCtx` 访问编译器上下文进行，不再登记），由 `CompileContext::runTransforms` 管线驱动——先遍历 transform 阶段、按阶段要求遍历（语义检查 / block-category / 变量名注册 / 变量分析为节点驱动：按源码顺序先序遍历 AST、逐节点按 `RuleKey` 分发；SyntaxConvert 为规则驱动：按注册逆序逐条规则遍历 AST），其余阶段行为留空 |
 | AST→MLIR 降级 | 未实现 | [compile.md](compile.md) §1 / §9 | 纯 `$IR` AST → MLIR 的降级未实现（设计见 compile.md §1 步骤⑤⑥） |
 | import 语句格式 | 未定义 | [compile.md](compile.md) §6 | 多 module 编译的 import 语法格式留空（语义：暂停当前、目标入队、完成后继续；禁循环引用） |
-| macro-import 语句格式 | 未定义 | [compile.md](compile.md) §6 | macro-import 语法格式留空（语义：引用 module 后以当前编译上下文调用其 macro 入口 `biu_module$macro$*` 注入 macro，只改编译上下文、不产 `$IR` AST） |
+| macro-import 语句格式 | 已定义（格式 + 语义检查——根 block 放置校验已实现；实际加载未实现） | [compile.md](compile.md) §6、[macro.md](grammar/macro.md) §2.8 | 格式 `macro import <qualified_name>`（规则键 `builtin/macro_import`）；语义检查阶段仅校验根 block 放置（不再登记，见「transform 管线」行）；包名段合法性（标识符 / 非关键字）全部由解析层覆盖——关键字恒为 subtype-1（KeywordTokenId）、`qualified_name` 只消费 subtype-0，含非标识符字符（如 `bad-name` 的 `-` 拆为 Symbol）亦然，故关键字段 / 非法名作包名段时解析期即失败（`block parse failed.`），语义层不再做包名校验；**实际加载**（引用 module 后以携带 `compilerCtx` 的 `call_ctx` 调用其 macro 入口 `biu_module$macro$*` 注入 macro，只改编译上下文、不产 `$IR` AST）未实现 |
 | 多 module 编译序列与并行（任务队列） | 未实现 | [compile.md](compile.md) §6 | 任务队列并行编译 + 入口 module 指定未实现 |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | 未实现 | [compile.md](compile.md) §6 | 编译期 JIT 执行刚编译的 module（MLIR ExecutionEngine / mlir-runner）未实现 |
-| CLI 接口（biu：`pkg init` / `build`） | 已实现 | [cli.md](cli.md) | 程序名 `biu`，argparse 解析（`pkg init <name>` 校验 name 并创建 `package.yaml`；`build <module> [-o <file>]` 解析入口 module 并报告错误）；接口定义与参数解析完成 |
-| build 产物生成（可执行文件、默认输出名） | 未实现 | [cli.md](cli.md) §3、[compile.md](compile.md) §1 流程⑥ | `biu build` 当前执行到入口 module 词法 + 语法解析阶段；可执行文件生成（`-o` 已接收预留）未实现 |
+| CLI 接口（biu：`pkg init` / `build`） | 已实现 | [cli.md](cli.md) | 程序名 `biu`，argparse 解析（`pkg init <name>` 创建 `package.yaml`，名字原样写入、非法名由消费层 resolve 期拒绝；`build <module> [-o <file>]` 解析入口 module 并报告错误）；接口定义与参数解析完成 |
+| build 产物生成（可执行文件、默认输出名） | 未实现 | [cli.md](cli.md) §3、[compile.md](compile.md) §1 流程⑥ | `biu build` 当前执行到入口 module 词法 + 语法解析 + 语义检查（macro 语句根 block 放置校验）阶段；可执行文件生成（`-o` 已接收预留）未实现 |
 | CLI 其他功能（后续子命令） | 留待补充 | [cli.md](cli.md) §6 | 后续子命令 / 选项按需补充 |
 | 可执行文件入口点构造 | 未实现 | [compile.md](compile.md) §7 | 编译侧补充：runtime 初始化（不含编译环境）+ 调用入口 module 的 init 入口 `biu_module$init$*` 启动用户程序（与 §7 既有「程序入口与启动初始化」行交叉引用） |
 | `VERISON_STRING` 拼写错误 | 历史遗留 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7 | `config.h.in` 中 `VERISON_STRING` 为历史拼写错误（当前未被源码引用，改名无破坏性） |
@@ -84,4 +84,4 @@
 
 - 本文件是**留空项总表**：各文档中的留空 / 未实现 / 待办章节（[type_sys.md](type_sys.md) §16.3、[call.md](runtime/call.md) §6、[gc.md](runtime/gc.md) §9、[module.md](module.md) §6、[layout.md](runtime/layout.md) §3 / §6.1、[runtime.md](runtime/runtime.md) §3、[macro.md](grammar/macro.md) §2 / §3.2、[parser.md](grammar/parser.md) §8 / §9、[compile.md](compile.md) §5 / §6 / §10、[cli.md](cli.md) §6、[PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §7）保留原文并交叉引用本文件。
 - 新增留空 / 未处理事项时：先在对应规格文档标注，再在本文件登记（事项 | 状态 | 位置引用 | 说明）。
-- 事项完成后：将本文件对应行标记完成（或移除），并同步对应规格文档。
+- 事项完成后：将本文件对应行标记完成（或移除），并同步对应规格文档。示例（请求 G 的完成形态）：宏语句语义检查注册已完成——本文件 transform 管线行与 [compile.md](compile.md) §5 同步为「四条内置 macro 语句规则注册于 transforms 表，`CompileContext::runTransforms` 管线驱动」；macro-import 语句格式行同步为「已定义（实际加载未实现）」，对应 [macro.md](grammar/macro.md) §2.8。

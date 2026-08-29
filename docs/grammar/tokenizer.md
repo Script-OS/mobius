@@ -75,7 +75,7 @@ __foo
 - 仅 `Word` token 参与子类型判定；通过 `addSubTypes(predicate)` 注册判定谓词，**逆序尝试、首个命中者胜出**，`subtype` 即谓词下标。
 - 标准注册（`initStandardTokenStream`，规则键常量定义于 `tokenizer.hpp` 末尾）：
   - `IdentifierTokenId = 0`：`IdentifierRE` 全匹配 → 标识符
-  - `KeywordTokenId = 1`：关键词词表成员（当前词表：`macro`、`pass`）
+  - `KeywordTokenId = 1`：关键词词表成员（当前词表：`macro`、`pass`、`import`）
 - **无任何子类型命中 → 抛 `illegal token.`**（防御性路径，实际不可达：Word 由 `IdentifierRE` 前缀匹配产出，token 数据即匹配前缀，子类型 0 的全匹配谓词必然成功；关键字先按逆序命中子类型 1）。
 - 注：数字 0-9 不属于 `\p{L}`，`IdentifierRE` 要求首字符为字母——数字开头的输入**不成为 Word**，而是落入 `ConstantDecIntRE` 产出 `Int`（如 `123`、`1_000`）；`123abc` 两规则均不匹配，报 `can't parse token here.`（见 §4 与 §8）。
 
@@ -86,13 +86,13 @@ __foo
 | 终结符 | token 类型 / 子类型 | 说明 |
 |---|---|---|
 | `identifier` | `Word`，subtype `0` | 标识符（正则见 §4 `IdentifierRE`） |
-| `keyword` | `Word`，subtype `1` | 关键词词表成员（当前词表：`macro`、`pass`） |
+| `keyword` | `Word`，subtype `1` | 关键词词表成员（当前词表：`macro`、`pass`、`import`） |
 | `str` | `Str`，subtype `0` | 单/双引号字符串字面量（正则见 §4 `StrRE`） |
 | `int` | `Int`，subtype `0` | 十进制整数（正则见 §4 `ConstantDecIntRE`） |
 
 派生规则 `qualified_name`（`identifier ( "." identifier )*`）不属于终结符，定义见 [macro.md](macro.md) §2.2。
 
-注意：关键词词表只有 `macro`、`pass`（subtype 1）；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。文法对它们的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
+注意：关键词词表只有 `macro`、`pass`、`import`（subtype 1）；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。`import` 为关键字（macro-import 语句，见 [macro.md](macro.md) §2.8），不能作标识符/包名段使用。文法对 `block` 等词的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
 
 ---
 

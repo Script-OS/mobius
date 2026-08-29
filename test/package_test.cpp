@@ -68,10 +68,11 @@ namespace
         writeFile(dir / "package.yaml", "name: " + name + "\n");
     }
 
-    // 默认关键字集合（与 tokenizer 当前词表一致：compile.hpp（CompileContext 构造）注册 pass、macro.hpp 注册 macro）
+    // 默认关键字集合（与 tokenizer 当前词表一致：compile.hpp（CompileContext 构造）
+    // 注册 pass、macro.hpp 注册 macro/import）
     std::shared_ptr<std::set<std::u8string>> defaultKeywords()
     {
-        return std::make_shared<std::set<std::u8string>>(std::set<std::u8string>{u8"macro", u8"pass"});
+        return std::make_shared<std::set<std::u8string>>(std::set<std::u8string>{u8"macro", u8"pass", u8"import"});
     }
 
     bool operator==(const Package &a, const Package &b)
@@ -174,6 +175,32 @@ TEST_CASE("Package_Resolver.InvalidSegments", "[Package_Resolver]")
         {u8""},      // 空段
         {u8"macro"}, // 关键字
         {u8"pass"},  // 关键字
+    };
+    for (const auto &parts : invalid)
+    {
+        for (Prefix prefix : {Prefix::ROOT, Prefix::LIBS, Prefix::UNKNOWN})
+        {
+            INFO("prefix=" << prefixName(prefix) << " parts=" << partsToDot(parts));
+            CHECK_FALSE(resolver.resolveModule(atRoot(current), prefix, ModulePath{current, parts}).has_value());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 段校验：关键字 import（macro/pass/import 词表）在单段/多段中 → nullopt（任一 prefix）
+// ---------------------------------------------------------------------------
+TEST_CASE("Package_Resolver.KeywordSegmentImport", "[Package_Resolver]")
+{
+    TempDir tmp;
+    auto appDir = tmp.path / "app";
+    writePackage(appDir, "app");
+    Package current{appDir, "app"};
+    ModuleResolver resolver(tmp.path / "libs", defaultKeywords());
+
+    const std::vector<std::u8string> invalid[] = {
+        {u8"import"},         // 关键字（单段）
+        {u8"lib", u8"import"}, // 多段中的关键字段
+        {u8"import", u8"vec"},
     };
     for (const auto &parts : invalid)
     {
@@ -593,8 +620,9 @@ TEST_CASE("Package_Resolver.InjectedKeywords", "[Package_Resolver]")
     checkModule(onlyPass.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"macro"}}),
                 pkgDir, "app", {u8"macro"}, pkgDir / "macro.biu", false);
 
-    // 默认词表 {macro, pass}：二者均为关键字 → nullopt
+    // 默认词表 {macro, pass, import}：三者均为关键字 → nullopt
     ModuleResolver def(tmp.path / "libs", defaultKeywords());
     CHECK_FALSE(def.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"macro"}}).has_value());
     CHECK_FALSE(def.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"pass"}}).has_value());
+    CHECK_FALSE(def.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {u8"import"}}).has_value());
 }

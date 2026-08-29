@@ -16,6 +16,7 @@ namespace biuc
         std::shared_ptr<std::string> filename;
         Tokenizer::CodePosition position;
         std::vector<ASTSub> subNodes;
+        AST *parent = nullptr; // 父节点指针（默认 nullptr；由 linkParents 在最终树上建立，docs/grammar/parser.md §3）
         std::string debug(size_t indent = 0, std::shared_ptr<std::stringstream> stream = nullptr) const
         {
             bool streamValid = stream != nullptr;
@@ -51,6 +52,30 @@ namespace biuc
     inline std::runtime_error error(const std::string &filename, const Tokenizer::CodePosition &position, const std::string &reason)
     {
         return std::runtime_error(std::format("{}:{}:{}: {}", filename, position.row, position.col, reason));
+    }
+
+    // 递归建立 root 子树各节点的 parent 链（root 自身除外；由 linkParents 调用）。
+    // 注意：不能在递归入口置空子节点的 parent——那会覆盖父节点刚建立的链接。
+    inline void linkParentsRec(AST &root)
+    {
+        for (auto &sub : root.subNodes)
+        {
+            if (std::holds_alternative<AST>(sub))
+            {
+                auto &child = std::get<AST>(sub);
+                child.parent = &root;
+                linkParentsRec(child);
+            }
+        }
+    }
+
+    // 在最终 AST 树上建立 parent 链（AST 按值存储，解析过程中地址不稳定，须在
+    // parseTopLevel 返回后的最终树上调用一次；浅拷贝/移动会使 parent 失效，
+    // docs/grammar/parser.md §3）。root.parent 置空，其余节点 parent 指向其父节点。
+    inline void linkParents(AST &root)
+    {
+        root.parent = nullptr;
+        linkParentsRec(root);
     }
 
     struct StmtRule;

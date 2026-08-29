@@ -7,21 +7,21 @@
 // 行为约定（docs/cli.md）：
 //   - 退出码：0 成功；1 参数 / 输入 / 解析错误；--help / --version 退出 0。
 //   - 错误统一输出 `biu: <原因>` 到 stderr。
-//   - `pkg init` 的 name 校验 = IdentifierRE 整段匹配 + 非关键字（{macro, pass}），
-//     与 ModuleResolver 段校验一致（docs/module.md §1/§6；isValidSegment 为私有，
-//     此处复刻其 3 步判定）。
+//   - `pkg init` 不校验 name：所给名字原样写入 package.yaml；非法名（非标识符段 /
+//     关键字）在消费层 resolve 期由 ModuleResolver 段校验拒绝（docs/module.md §1/§6）。
 //   - `build` 入口 module 解析：`.biu` 文件，或带实现的目录 module
 //     （<dir>/<dir名>.biu，docs/module.md §2）；包根 module（仅有 package.yaml）
 //     无实现文件，不能作为编译入口。
-//   - `build` 当前执行到入口 module 的词法 + 语法解析（CompileContext +
-//     parseTopLevel）并报告错误；可执行文件生成未实现（docs/roadmap.md §1）。
+//   - `build` 当前执行到入口 module 的词法 + 语法解析 + transform 管线（CompileContext +
+//     parseTopLevel + runTransforms；语义检查阶段经 transforms 表注册的规则登记 macro
+//     语句，docs/compile.md §5）并报告错误；
+//     可执行文件生成未实现（docs/roadmap.md §1）。
 
 #include "cli.hpp"
 
 #include "config.h"
 #include "compile.hpp"
 #include "tokenizer.hpp"
-#include "utils/regexp.hpp"
 
 #include <argparse/argparse.hpp>
 
@@ -29,7 +29,6 @@
 #include <format>
 #include <iostream>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -40,21 +39,6 @@ namespace
     // 程序版本与程序名（与项目版本一致；docs/cli.md §1）。
     constexpr const char *PROGRAM_VERSION = VERISON_STRING;
     constexpr const char *PROGRAM_NAME = "biu";
-
-    // package 名校验（docs/cli.md §2）：非空、IdentifierRE 整段匹配、非关键字
-    //（关键字集合与 ModuleResolver 默认词表一致：{macro, pass}）。
-    bool isValidPackageName(const std::u8string &name)
-    {
-        if (name.empty())
-            return false;
-        regexp::MatchResult result;
-        if (!regexp::regexp_match(name, result, constants::IdentifierRE))
-            return false;
-        if (result.empty() || result[0].first != 0 || result[0].second != name.size())
-            return false;
-        static const std::set<std::u8string> keywords{u8"macro", u8"pass"};
-        return !keywords.contains(name);
-    }
 
     // 解析 build 入口 module（docs/cli.md §3）：返回实现文件路径；失败时
     // 填充 err 并返回 nullopt。
@@ -85,14 +69,8 @@ namespace
     // biu pkg init <name>（docs/cli.md §2）
     int cmdPkgInit(const std::string &name, const std::filesystem::path &cwd)
     {
-        std::u8string u8name(reinterpret_cast<const char8_t *>(name.data()), name.size());
-        if (!isValidPackageName(u8name))
-        {
-            std::cerr << "biu: 无效的 package 名 '" << name
-                      << "'（需匹配标识符 _*\\p{L}[\\p{L}\\d_]* 且非关键字 macro/pass）\n";
-            return 1;
-        }
-
+        // 名字原样写入 package.yaml，不做校验；非法名（非标识符段/关键字）在消费层
+        // resolve 期由 ModuleResolver 段校验拒绝（docs/module.md §1/§6）。
         auto yaml = cwd / "package.yaml";
         if (std::filesystem::exists(yaml))
         {
@@ -136,7 +114,7 @@ namespace
         {
             CompileContext ctx(source->string());
             auto ast = ctx.parseTopLevel();
-            (void)ast;
+            ctx.runTransforms(*ast); // transform 管线（docs/compile.md §5）：语义检查阶段经 transforms 表注册的 macro 规则处理
         }
         catch (const std::runtime_error &e)
         {
@@ -172,7 +150,7 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
 
     argparse::ArgumentParser init("init");
     init.add_description("在当前目录初始化 package（创建 package.yaml）");
-    init.add_argument("name").help("package 名（标识符，非关键字 macro/pass）");
+    init.add_argument("name").help("package 名（原样写入 package.yaml）");
     pkg.add_subparser(init);
 
     argparse::ArgumentParser build("build");

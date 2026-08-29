@@ -101,7 +101,7 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 
 ### 5.2 宏入口 `biu_module$macro$builtin`
 
-**无操作**（不需要做任何工作）：builtin 由 runtime 实现，不存在需经编译期宏机制处理的源码；按标准返回 callee（已初始化 module 对象）。
+**无操作**（不需要做任何工作）：builtin 由 runtime 实现，不存在需经编译期宏机制处理的源码；按标准返回 callee（已初始化 module 对象）。编译器调用宏入口时经 `ctx->compilerCtx` 可访问编译器上下文（可为 NULL；当前无操作，不消费该通道，见 [runtime/call.md](runtime/call.md) §3）。
 
 ### 5.3 相关代码描述
 

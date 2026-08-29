@@ -78,20 +78,28 @@ TEST_CASE("Cli.PkgInitCreatesYaml", "[cli]")
     CHECK(readFile(yaml) == "name: vec\n");
 }
 
-TEST_CASE("Cli.PkgInitInvalidName", "[cli]")
+TEST_CASE("Cli.PkgInitAcceptsNonIdentifierName", "[cli]")
 {
+    // docs/cli.md §2 —— pkg init 不校验 name：'bad-name' 原样写入 package.yaml；
+    // 非法名的失败由消费层 resolve 期覆盖（ModuleResolver 段校验，module.md §1）。
     TempDir dir;
     int rc = biuc::cli::runArgs({"pkg", "init", "bad-name"}, dir.path);
-    CHECK(rc == 1);
-    CHECK(!std::filesystem::exists(dir.path / "package.yaml"));
+    CHECK(rc == 0);
+    auto yaml = dir.path / "package.yaml";
+    REQUIRE(std::filesystem::is_regular_file(yaml));
+    CHECK(readFile(yaml) == "name: bad-name\n");
 }
 
-TEST_CASE("Cli.PkgInitKeywordName", "[cli]")
+TEST_CASE("Cli.PkgInitAcceptsKeywordName", "[cli]")
 {
+    // docs/cli.md §2 —— pkg init 不校验 name：关键字 'pass' 原样写入 package.yaml；
+    // 关键字名作模块/包名的失败由消费层 resolve 期覆盖（module.md §1/§6）。
     TempDir dir;
     int rc = biuc::cli::runArgs({"pkg", "init", "pass"}, dir.path);
-    CHECK(rc == 1);
-    CHECK(!std::filesystem::exists(dir.path / "package.yaml"));
+    CHECK(rc == 0);
+    auto yaml = dir.path / "package.yaml";
+    REQUIRE(std::filesystem::is_regular_file(yaml));
+    CHECK(readFile(yaml) == "name: pass\n");
 }
 
 TEST_CASE("Cli.PkgInitExisting", "[cli]")
@@ -192,4 +200,35 @@ TEST_CASE("Cli.UnknownSubcommand", "[cli]")
     TempDir dir;
     int rc = biuc::cli::runArgs({"frobnicate"}, dir.path);
     CHECK(rc == 1);
+}
+
+TEST_CASE("Cli.BuildWithMacroImport", "[cli]")
+{
+    // macro-import 语句（macro.md §2.8）：语法 + 语义检查通过（包名 lib.vec 合法）→ 0
+    TempDir dir;
+    writeFile(dir.path / "imp.biu", "macro import lib.vec\n");
+    int rc = biuc::cli::runArgs({"build", "imp.biu"}, dir.path);
+    CHECK(rc == 0);
+}
+
+TEST_CASE("Cli.BuildMacroImportInvalidPackage", "[cli]")
+{
+    // macro-import 包名含非法段（bad-name 的 '-' 拆为 Symbol，qualified_name 不匹配）
+    // → 解析期失败（block parse failed.）→ 1
+    TempDir dir;
+    writeFile(dir.path / "imp.biu", "macro import bad-name\n");
+    int rc = biuc::cli::runArgs({"build", "imp.biu"}, dir.path);
+    CHECK(rc == 1);
+}
+
+TEST_CASE("Cli.PkgInitAcceptsKeywordNameImport", "[cli]")
+{
+    // docs/cli.md §2 —— pkg init 不校验 name：关键字 'import' 原样写入 package.yaml；
+    // 关键字名在消费层 resolve 期由 ModuleResolver 段校验拒绝（module.md §1/§6）。
+    TempDir dir;
+    int rc = biuc::cli::runArgs({"pkg", "init", "import"}, dir.path);
+    CHECK(rc == 0);
+    auto yaml = dir.path / "package.yaml";
+    REQUIRE(std::filesystem::is_regular_file(yaml));
+    CHECK(readFile(yaml) == "name: import\n");
 }

@@ -18,7 +18,7 @@
 2. **逐步解析代码文件到 AST**：上下文内建词法读取器（①）与语法解释环境（②），将源文件逐步解析为 AST 结构。
 3. 解析产物 AST 的每个节点携带 **`RuleKey`**（见 §3）——标识该 AST 节点对应的**具体语法规则**。
 4. 按照具体语法条目的规则（规则逻辑**内置实现**或**通过 macro 定义**）做 AST 转换 / 替换（**transform**，见 §5），直到转换到最基本的语法层；同时**存储公开内容**的相关信息（见 §4）。
-5. 最基本的语法层 RuleKey 的规则集叫 **`$IR`**（`compile.hpp` 常量 `IR_RULE_SET`）。将完全由 `$IR` 构成的 AST 树转换为实际的 **MLIR 代码**（AST→MLIR 降级，未实现，见 §9/§10）。
+5. 最基本的语法层 RuleKey 的规则集叫 **`$IR`**（`transform.hpp` 常量 `IR_RULE_SET`）。将完全由 `$IR` 构成的 AST 树转换为实际的 **MLIR 代码**（AST→MLIR 降级，未实现，见 §9/§10）。
 6. 后续根据配置的**具体编译目标**，将 MLIR 编译为具体的二进制文件（按目标配置选择 LLVM 后端流水线，未实现）。
 
 ```
@@ -39,7 +39,7 @@
    ⑥ 按配置的编译目标将 MLIR 编译为具体二进制
 ```
 
-多 module 的关联（`import` / `macro-import` / 任务队列 / JIT）见 §6；可执行文件的入口点构造见 §7；CLI 接口留待后续定义（§8）。
+多 module 的关联（`import` / `macro-import` / 任务队列 / JIT）见 §6；可执行文件的入口点构造见 §7；CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 §8 与 [cli.md](cli.md)）。
 
 ---
 
@@ -64,7 +64,7 @@
 1. `initStandardTokenStream(lexer, keywords)` 注册标识符 / 关键字两个 Word 子类型；
 2. 建 `expression-stmt` 规则（`commonExp`，规则键 `{builtin, expression-stmt}`）、`commonBlock`（规则键 `{builtin, commonBlock}`）；
 3. 插入关键字 `pass` 并注册 `pass` 语句规则（`{builtin, pass}`）；
-4. `initMacrosStmt(commonBlock, keywords)` 注册内置宏文法（`macro block` / `macro block A + B` / `macro stmt` 与宏表达式 `macro_exp`）；
+4. `initMacrosStmt(commonBlock, keywords, transforms)` 注册内置宏文法（`macro block` / `macro block A + B` / `macro stmt` / `macro import` 与宏表达式 `macro_exp`；并把 `macro`、`import` 注册为关键字），并在 `transforms` 表注册四条内置 macro 语句的 transform 规则——为 `builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt`、`builtin/macro_import` 各注册一条 `TransformRule`（语义检查阶段回调仅做根 block 放置检查；其余阶段未设置）；
 5. `blocks.push_back(commonBlock)`、`expressions.push_back(commonExp)` 登记语法解释环境。
 
 **独立原则**：编译上下文按 module 独立构造，**module 之间不共享任何组件**（词法读取器、语法解释环境、transform 规则表各自独立）。这与 module/package 解析侧现状一致——`resolveModule` 每次重新读 `package.yaml` 与目录、无解析缓存（[module.md](module.md) §6）。
@@ -75,8 +75,8 @@
 
 **`RuleKey` = （规则集，语法条目）二元组**（`std::tuple<u8string, u8string>`，`src/biuc/parser.hpp`），如 `builtin/pass`、`builtin/macro_stmt`。AST 节点的 `rule` 字段标识该节点对应的具体语法规则（[grammar/parser.md](grammar/parser.md) §3）。
 
-- **内置规则集 `builtin`**（`compile.hpp` 常量 `BUILTIN_RULE_SET`）：C++ 硬编码注册的语法条目归属该规则集（tokenizer 子类型、`commonBlock` / `expression-stmt` / `pass`、宏文法系列）。
-- **最底层语法层规则集 `$IR`**（`compile.hpp` 常量 `IR_RULE_SET`）：transform 的目标语法层；**完全由 `$IR` 构成的 AST 树可直接转换为 MLIR**（§1 流程⑤）。`$IR` 的具体语法条目（指令形态）由 AST→MLIR 降级设计定义，当前未定（见 §10）。
+- **内置规则集 `builtin`**（`transform.hpp` 常量 `BUILTIN_RULE_SET`）：C++ 硬编码注册的语法条目归属该规则集（tokenizer 子类型、`commonBlock` / `expression-stmt` / `pass`、宏文法系列）。
+- **最底层语法层规则集 `$IR`**（`transform.hpp` 常量 `IR_RULE_SET`）：transform 的目标语法层；**完全由 `$IR` 构成的 AST 树可直接转换为 MLIR**（§1 流程⑤）。`$IR` 的具体语法条目（指令形态）由 AST→MLIR 降级设计定义，当前未定（见 §10）。
 - **macro 定义的新语法条目**归属其声明时所在的规则集（由 `macro stmt` / `macro block` 声明指定）；新语法条目仅在别的 module 实际 `macro-import` 时才会被注入对应编译上下文（见 §6.2），未注入前不参与该上下文的解析与 transform。
 
 ---
@@ -110,11 +110,11 @@
 | 变量分析 | `VarAnalysis` | 检查变量是否在定义前使用、变量是否需要添加到闭包中等等 |
 | 语法转换 | `SyntaxConvert` | 将当前规则集的 AST 转换为其他规则集的 AST（最终降至 `$IR`） |
 
-**规则表**（`TransformRule`，`compile.hpp`）：按 `RuleKey` 索引的一条规则 = 语法条目 + 五个阶段各一个可选回调（`std::optional<std::function<void(CompileContext&, AST&)>>`，未设置的回调跳过该阶段）。规则逻辑可以是**内置实现**（C++ 注册）或 **macro 定义**（注入规则表）。
+**规则表**（`TransformRule`，`transform.hpp`）：按 `RuleKey` 索引的一条规则 = 语法条目 + 五个阶段各一个可选回调（`std::optional<std::function<void(CompileContext&, AST&)>>`，未设置的回调跳过该阶段）。规则逻辑可以是**内置实现**（C++ 注册）或 **macro 定义**（注入规则表）。
 
 **语法转换顺序**：`SyntaxConvert` 阶段按照规则**添加的数据逆序**进行。受限于 module 不允许循环引用（§6.1），**先注册的语法不会使用后注册的语法规则**，因此可以在一遍遍历后转换到最底层规则集 `$IR`（论证：依赖图按注册序有向无环，逆序应用各条 `SyntaxConvert` 规则时，被引用规则集必已先完成降级，无需回溯或重遍历）。
 
-当前实现状态：五阶段定义与 `TransformRule` 结构已落地（`compile.hpp`）；各阶段的**具体行为留空**（未注册任何规则），待语义层 / 代码生成阶段展开（登记 [roadmap.md](roadmap.md) §1，见 §10）。
+当前实现状态：五阶段定义与 `TransformRule` 结构已落地（`transform.hpp`）；**语义检查阶段已实现并注册进 transform 规则表**——`macro.hpp` 的 `initMacrosStmt` 为四条内置 macro 语句规则（`builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt`、`builtin/macro_import`）各注册一条 `TransformRule`，语义检查阶段回调仅执行**根 block 放置检查**（macro 的 parent 节点不得再有 parent，否则抛「macro 语句必须在文件根 block 下」）。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，见 §6.2），运行期经调用上下文的 `call_ctx.compilerCtx` 指针访问当前编译器上下文（[runtime/call.md](runtime/call.md) §3）。macro-import 的包名段合法性**由解析层覆盖**——关键字恒为 subtype-1（`KeywordTokenId`）、`qualified_name` 只消费 subtype-0 标识符、tokenizer 标识符谓词为整段 `IdentifierRE` 匹配，故关键字或含非标识符字符（如 `bad-name` 的 `-` 拆为 Symbol）的包名段在**解析期**即失败（`block parse failed.`，见 [grammar/macro.md](grammar/macro.md) §2.8），语义层不再做任何包名校验。`biu build` 在 `parseTopLevel` 成功后调用管线入口 `CompileContext::runTransforms(AST&)`：先 `linkParents(root)` 建立 parent 链（[grammar/parser.md](grammar/parser.md) §3.1），再**先遍历 transform 阶段、按阶段要求选遍历策略**——语义检查 / block-category / 变量名注册 / 变量分析为**节点驱动**（按源码顺序先序遍历 AST，逐节点按 `RuleKey` 分发到 `transforms` 表注册的该阶段回调）；语法转换（`SyntaxConvert`）为**规则驱动**（按注册逆序逐条规则遍历 AST 并应用回调，见上文「语法转换顺序」）。其余四个阶段的具体行为仍留空（未注册任何规则），待语义层 / 代码生成阶段展开（登记 [roadmap.md](roadmap.md) §1，见 §10）。
 
 ---
 
@@ -131,10 +131,10 @@
 ### 6.2 macro-import
 
 - 当出现 `macro-import` 语句时：**首先引用这个 module**（同 import 的编译依赖语义），之后使用**当前的编译上下文**调用该 module 的 **macro 入口**，实现 macro 的注入。
-- **macro 入口符号**：`biu_module$macro$<name>`（`name` = 完整 module 名点号转下划线；[runtime/layout.md](runtime/layout.md) §6.2 宏入口契约——`args` 为一个 `biu_tuple`，内含一个 `biu_native` 指向**编译器上下文**，与本节的「使用当前编译上下文调用」直接对应；builtin 模块的宏入口 `biu_module$macro$builtin` 当前为无操作，见 [builtin.md](builtin.md) §5）。
+- **macro 入口符号**：`biu_module$macro$<name>`（`name` = 完整 module 名点号转下划线；[runtime/layout.md](runtime/layout.md) §6.2 宏入口契约——`args` 为一个 `biu_tuple`，内含一个 `biu_native` 指向**编译器上下文**；调用方（编译器）亦将自身的 `call_ctx.compilerCtx` 置为该编译器上下文指针（可为 NULL，见 [runtime/call.md](runtime/call.md) §3），宏入口运行期经此访问编译器上下文；与本节的「使用当前编译上下文调用」直接对应；builtin 模块的宏入口 `biu_module$macro$builtin` 当前为无操作，见 [builtin.md](builtin.md) §5）。
 - **macro 定义的新语法不会立即生效**：只有在其他 module 实际 `macro-import` 时，才会在**对应的编译上下文**中生效（注入该上下文的语法解释环境 ② 与 transform 规则表 ③）。
 - `macro-import` 并不会产生除了修改编译上下文之外的功能，即**它不会产生实际的 `$IR` 规则集的 AST**（对运行期无副作用）。
-- `macro-import` 语句的具体格式**后续另行定义**（留空，登记 roadmap）。
+- `macro-import` 语句格式**已定义**：`macro import <qualified_name>`（文法见 [grammar/macro.md](grammar/macro.md) §2.8，规则键 `builtin/macro_import`）。`biu build` 在语义检查阶段（§5）仅做根 block 放置校验（不再登记任何内容；包名段合法性由解析层覆盖，见 §5）；**实际加载**（引用目标 module、经其 macro 入口 `biu_module$macro$<name>` 注入语法 / transform 规则）未实现（登记 roadmap，见 §10）。
 
 ### 6.3 编译期 JIT 执行
 
@@ -157,7 +157,7 @@
 
 ## 8. CLI 接口
 
-CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 当前**解析入口 module**（文件 `.biu` / 带实现的目录 module，`CompileContext` + `parseTopLevel`）并报告错误；**可执行文件生成未实现**（`-o` 接收并预留，登记 roadmap §1「build 产物生成」，见 §10）。
+CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 当前**解析入口 module**（文件 `.biu` / 带实现的目录 module，`CompileContext` + `parseTopLevel` + `runTransforms`（transform 管线，语义检查见 §5））并报告错误；**可执行文件生成未实现**（`-o` 接收并预留，登记 roadmap §1「build 产物生成」，见 §10）。
 
 ---
 
@@ -169,12 +169,13 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 | 语法框架（AST / 组合子 / 块 / 语句 / 表达式） | `parser.hpp` / `parser.cpp`、[grammar/parser.md](grammar/parser.md) | 已实现 |
 | 内置宏文法 | `macro.hpp`、[grammar/macro.md](grammar/macro.md) | 已实现 |
 | 编译上下文骨架（三组件 + 关键字 + 公开内容登记 + 顶层语法） | `compile.hpp`、§2 | **骨架（当前实现）** |
-| RuleKey（规则集 + 语法条目） | `parser.hpp`、§3 | 已实现（`builtin` / `$IR` 常量见 `compile.hpp`） |
+| RuleKey（规则集 + 语法条目） | `parser.hpp`、§3 | 已实现（`builtin` / `$IR` 常量见 `transform.hpp`） |
 | 公开内容判定与登记条目 | `compile.hpp`（`isPublicName` / `PublicEntry`）、§4 | 骨架 |
-| transform 管线（五阶段） | `compile.hpp`（`TransformStage` / `TransformRule`）、§5 | **骨架**（阶段定义已定，行为留空） |
+| transform 管线（五阶段） | `compile.hpp`（`TransformStage` / `TransformRule` / `runTransforms`）、§5 | **骨架**（阶段定义已定；语义检查阶段已实现：四条内置 macro 规则注册于 `transforms` 表，`runTransforms` 驱动（节点驱动四阶段 + 规则驱动 SyntaxConvert 逆序）；其余阶段行为留空） |
+| macro 语句语义检查注册 | `transform.hpp` / `macro.hpp`（`initMacrosStmt` 注册）、§5 | 已实现（四条 macro 规则注册于 `transforms` 表，`runTransforms` 驱动：linkParents + 语义检查回调仅校验根 block 放置；宏注册运行期经模块 macro 入口进行，见 §6.2） |
 | AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 流程⑤ | 未实现 |
 | import 语句格式 | §6.1 | 未定义 |
-| macro-import 语句格式 | §6.2 | 未定义 |
+| macro-import 语句格式 | §6.2 | 已定义（文法 [grammar/macro.md](grammar/macro.md) §2.8；语义检查（仅根 block 放置校验）已实现，实际加载未实现） |
 | 多 module 编译序列与并行（任务队列 / 入口点指定 / 禁循环引用） | §6.1 | 未实现 |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | §6.3 | 未实现 |
 | 可执行文件入口点构造 | §7 | 未实现 |
@@ -193,10 +194,10 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 
 | 事项 | 本文件位置 | roadmap 登记 |
 |---|---|---|
-| transform 各阶段行为（五阶段规则内容） | §5 | roadmap §1「transform 管线（五阶段）」 |
+| transform 各阶段行为（五阶段规则内容；语义检查阶段的内置 macro 注册已实现并注册于 transforms 表，见 §5） | §5 | roadmap §1「transform 管线（五阶段）」 |
 | AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 / §9 | roadmap §1「AST→MLIR 降级」 |
 | import 语句格式 | §6.1 | roadmap §1「import 语句格式」 |
-| macro-import 语句格式 | §6.2 | roadmap §1「macro-import 语句格式」 |
+| macro-import 实际加载（引用 module + macro 入口注入；语句格式已实现，见 §2.8/§5） | §6.2 | roadmap §1「macro-import 语句格式」 |
 | 多 module 编译序列与并行（任务队列 / 入口点指定） | §6.1 | roadmap §1「多 module 编译序列与并行（任务队列）」 |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | §6.3 | roadmap §1「编译期 JIT 执行（MLIR ExecutionEngine）」 |
 | 可执行文件入口点构造 | §7 | roadmap §7「程序入口与启动初始化」（既有行，编译侧补充） |
