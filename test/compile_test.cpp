@@ -138,7 +138,7 @@ TEST_CASE("Compile.TransformTableExtensible", "[Compile]")
         std::nullopt,
         std::nullopt,
         std::nullopt,
-        [](CompileContext &, AST &) {},
+        [](CompileContext &, AST &ast) { return std::vector<AST>{std::move(ast)}; }, // 恒等转换（新实现：syntaxConvert 回调返回替换节点向量，docs/compile.md §5）
     });
     // 前 4 条为构造时注册的内置 macro 语义检查规则，第 5 条为手动追加的 pass 规则；
     // 按规则键查找 pass 条目（不依赖下标）。
@@ -193,7 +193,7 @@ TEST_CASE("Compile.SemanticCheckMacroStatements", "[Compile]")
     // oracle: docs/compile.md §5 / macro.md §2.8 —— 所有 macro 语句的语义检查回调
     //（注册于 transforms 表，initMacrosStmt；runTransforms 驱动）仅校验根 block 放置，
     // 不再登记任何内容——macro 注册操作编译进模块的 macro 入口函数，运行期经
-    // call_ctx.compilerCtx 访问编译器上下文（docs/compile.md §6.2、runtime/call.md §3）。
+    // 宏入口 args 的 biu_native（指向编译器上下文）访问（runtime/layout.md §6.2）。
     // 此处验证合法 macro 语句通过语义检查（不抛错）、不改树结构，parent 链正常建立。
     CompileContext ctx = makeCtx("macro block demo\nmacro stmt dbgStmt None Keyword(\"debugger\")\nmacro import lib.vec\n");
     auto ast = ctx.parseTopLevel();
@@ -215,8 +215,8 @@ TEST_CASE("Compile.SemanticCheckMacroImportNoPackageValidation", "[Compile]")
 {
     // oracle: docs/compile.md §5 / macro.md §2.8 —— 语义检查阶段不再校验 macro-import
     // 包名（无 IdentifierRE 整段校验、无关键字校验），仅做根 block 放置检查（不再登记
-    // 任何内容——macro 注册编译进模块 macro 入口函数，运行期经 call_ctx.compilerCtx
-    // 访问编译器上下文）。包名段合法性全部由解析层覆盖：关键字恒为 subtype-1（KeywordTokenId）、
+    // 任何内容——macro 注册编译进模块 macro 入口函数，运行期经宏入口 args 的
+    // biu_native（指向编译器上下文）访问（runtime/layout.md §6.2））。包名段合法性全部由解析层覆盖：关键字恒为 subtype-1（KeywordTokenId）、
     // qualified_name 只消费 subtype-0 标识符；'bad-name' 的 '-' 拆为 Symbol 同样不匹配
     // → 均在解析期即失败（block parse failed.，见 Macro_Import.KeywordSegmentFailsAtParse
     // 与 Cli.BuildMacroImportInvalidPackage）。此处以 subtype-0 手工构造 AST 验证语义层
@@ -365,24 +365,86 @@ TEST_CASE("Compile.TransformPipelineDispatchesStages", "[Compile]")
 TEST_CASE("Compile.TransformPipelineSyntaxConvertReverseOrder", "[Compile]")
 {
     // oracle: docs/compile.md §5 —— SyntaxConvert 为规则驱动：按规则注册逆序逐条
-    // 遍历 AST 应用回调（先注册的语法不会使用后注册的语法规则），且每条规则在
-    // 一遍树遍历中对全部匹配节点应用。
+    // 对整棵树后序递归转换（convertNode：AST 子节点先转换、结果 splice 进父节点、
+    // 非 AST 子节点（token）原样保留；仅对规则匹配的节点（ast.rule == transformer.rule）
+    // 调用 syntaxConvert 回调，不匹配节点直接恒等返回；根转换结果必须恰为 1 个节点，
+    // 否则抛 wrong rule.）。先注册的语法不会使用后注册的语法规则。
     CompileContext ctx = makeCtx("pass\npass\n");
     std::vector<std::string> log;
     // 注册顺序：pass 先、commonBlock 后 → 应用顺序应相反（commonBlock 先）。
     ctx.transforms.push_back(TransformRule{
         RuleKey{BUILTIN_RULE_SET, u8"pass"},
         std::nullopt, std::nullopt, std::nullopt, std::nullopt,
-        [&](CompileContext &, AST &) { log.push_back("pass-rule"); },
+        // convertNode 按 rule 分发：本回调仅对 rule == pass 的节点（两个 pass 语句）调用，
+        // 无需自过滤；返回替换节点向量（恒等：原样放回）。
+        [&](CompileContext &, AST &ast) {
+            log.push_back("pass-rule");
+            return std::vector<AST>{std::move(ast)};
+        },
     });
     ctx.transforms.push_back(TransformRule{
         RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
         std::nullopt, std::nullopt, std::nullopt, std::nullopt,
-        [&](CompileContext &, AST &) { log.push_back("block-rule"); },
+        // 本回调仅对 rule == commonBlock 的节点（根）调用。
+        [&](CompileContext &, AST &ast) {
+            log.push_back("block-rule");
+            return std::vector<AST>{std::move(ast)};
+        },
     });
     auto ast = ctx.parseTopLevel();
     REQUIRE(ast.has_value());
-    ctx.runTransforms(*ast);
-    // 逆序应用：commonBlock 规则先于 pass 规则；pass 规则一遍遍历命中两个 pass 语句。
+    auto converted = ctx.runTransforms(*ast);
+    // 逆序应用：commonBlock 规则先于 pass 规则；pass 规则命中两个 pass 语句。
     REQUIRE(log == std::vector<std::string>{"block-rule", "pass-rule", "pass-rule"});
+    // token 保留：每个 pass 语句的 subNodes 仍恰含 1 个 pass Token（非 AST 子节点原样保留）。
+    REQUIRE(converted.subNodes.size() == 2);
+    for (const auto &sub : converted.subNodes)
+    {
+        const auto &passStmt = std::get<AST>(sub);
+        REQUIRE(passStmt.subNodes.size() == 1);
+        REQUIRE(std::holds_alternative<TokenStream::Token>(passStmt.subNodes[0]));
+    }
+}
+
+TEST_CASE("Compile.TransformPipelineSyntaxConvertReplaceAndError", "[Compile]")
+{
+    // oracle: docs/compile.md §5 —— convertNode 后序递归：AST 子节点转换结果 splice
+    // 进父节点（可替换/增殖）；非 AST 子节点（token）原样保留；根转换结果必须恰为
+    // 1 个节点，否则抛 wrong rule.。
+    CompileContext ctx = makeCtx("pass\npass\n");
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+
+    SECTION("子节点转换结果 splice 进父节点（token 保留）")
+    {
+        // pass 规则：对每个 pass 节点返回 2 份拷贝 → 两个 pass 语句各翻倍，父节点
+        // subNodes 变为 4 个（AST 可拷贝：shared_ptr 文件名等）；每个拷贝仍携带
+        // 原 token（非 AST 子节点原样保留）。
+        ctx.transforms.push_back(TransformRule{
+            RuleKey{BUILTIN_RULE_SET, u8"pass"},
+            std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            [](CompileContext &, AST &ast) { return std::vector<AST>{ast, ast}; },
+        });
+        auto converted = ctx.runTransforms(*ast);
+        REQUIRE(converted.subNodes.size() == 4);
+        for (const auto &sub : converted.subNodes)
+        {
+            const auto &passStmt = std::get<AST>(sub);
+            REQUIRE(passStmt.subNodes.size() == 1);
+            REQUIRE(std::holds_alternative<TokenStream::Token>(passStmt.subNodes[0]));
+        }
+    }
+
+    SECTION("错误路径：根转换结果不为 1 个节点")
+    {
+        // commonBlock 规则：对根（rule == commonBlock）返回空向量 → 转换结果为空
+        // （≠ 1 个节点）→ runTransforms 抛 wrong rule.。
+        ctx.transforms.push_back(TransformRule{
+            RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
+            std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            [](CompileContext &, AST &) { return std::vector<AST>{}; },
+        });
+        CHECK_THROWS_WITH(ctx.runTransforms(*ast),
+                          Catch::Matchers::ContainsSubstring("wrong rule."));
+    }
 }

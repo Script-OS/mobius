@@ -21,9 +21,6 @@ extern "C"
     //                biu_call_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
     //                NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
     //                key = fromType+toType 指针拼接的 biu_bytes，值 = 对应 vTable
-    //   compilerCtx  指向当前编译器上下文的指针（void*，可为 NULL）：编译器（biu）在调用
-    //                模块 macro 入口（biu_module$macro$*，docs/runtime/layout.md §6.2）前
-    //                设置，宏入口经此访问编译器上下文；非编译期调用保持 NULL
     struct call_ctx
     {
         GCState *state;
@@ -31,7 +28,6 @@ extern "C"
         biu_ptr builtins;
         biu_ptr error;
         biu_object *vtableCache;
-        void *compilerCtx;
     };
 
     // 调用上下文初始化（docs/runtime/call.md §3）：清零全部字段、设置 state；

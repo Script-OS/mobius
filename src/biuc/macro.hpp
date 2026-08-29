@@ -162,8 +162,8 @@ namespace biuc
         // 内置 macro 语句的语义检查规则（docs/compile.md §5、docs/grammar/macro.md §2.8）：
         // 四条语句规则各注册一条 TransformRule，语义检查阶段回调仅校验根 block 放置。
         // macro 注册不在语义检查阶段进行——注册操作编译进模块的 macro 入口函数
-        //（biu_module$macro$*，docs/runtime/layout.md §6.2），运行期经调用上下文的
-        // call_ctx.compilerCtx 指针访问当前编译器上下文（docs/runtime/call.md §3）。
+        //（biu_module$macro$*，docs/runtime/layout.md §6.2），运行期经宏入口 args 的
+        // biu_native（指向编译器上下文）访问。
         // 包名段合法性（标识符/非关键字）由解析层覆盖：关键字恒为 subtype-1
         //（KeywordTokenId）、qualified_name 只消费 subtype-0 标识符，非法段在解析期
         // 即失败（block parse failed.），语义层不再校验。

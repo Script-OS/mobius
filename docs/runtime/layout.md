@@ -136,8 +136,7 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 | `args` | 一个 `biu_tuple`，**包含一个 `biu_native`**；该 `biu_native` 实际指向一个**编译器上下文** |
 | 返回值 | 由宏实现决定（本规格不限定） |
 
-- **编译器上下文的结构不在运行时环境中定义**：宏入口是编译期宏机制与运行时之间的桥，`biu_native` 只承载编译器传入的不透明指针；其内容与运行时无关。
-- **调用方侧通道**：编译器调用宏入口时，其 `call_ctx.compilerCtx` 亦指向该编译器上下文（`void*`，可为 NULL，见 [call.md](call.md) §3）；`args` 中的 `biu_native` 与 `compilerCtx` 指向同一编译器上下文（前者为参数承载，后者为调用上下文通道）。
+- **编译器上下文的结构不在运行时环境中定义**：宏入口是编译期宏机制与运行时之间的桥，`biu_native` 只承载编译器传入的不透明指针；其内容与运行时无关。`args` 中的 `biu_native` 是宏入口访问编译器上下文的**唯一通道**。
 - **builtin 模块的两个入口已由 runtime 提供**（`src/biu_rt/builtin.c`），作为标准模块接口的参考实现：init 构造 module 对象、宏入口无操作（见 [builtin.md](../builtin.md) §5）。
 
 ### 6.3 宏（layout.h）

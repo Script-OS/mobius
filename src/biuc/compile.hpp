@@ -12,8 +12,9 @@
 // 内置 macro 语句规则的语义检查 TransformRule（回调仅校验根 block 放置，见 macro.hpp；
 // test/macro_test.cpp 的 makeStandardBlock 为其复刻）。
 //
-// transform 各阶段行为（语义检查阶段已实现并注册：内置 macro 语句规则；
-// 其余阶段留空）、import / macro-import 实际加载、AST→MLIR 降级均未实现
+// transform 各阶段行为：语义检查阶段已实现并注册（内置 macro 语句规则）；
+// SyntaxConvert 管线机制已实现（convertNode 后序递归 + 注册逆序循环，见 runTransforms），
+// 当前无注册规则；其余阶段留空。import / macro-import 实际加载、AST→MLIR 降级均未实现
 // （docs/compile.md §5/§6/§10 与 docs/roadmap.md §1）。
 
 #ifndef BIUC_COMPILE_HPP
@@ -108,15 +109,36 @@ namespace biuc
             return commonBlock->parse(lexer, 0);
         }
 
+        std::vector<AST> convertNode(CompileContext &ctx, AST &ast, const TransformRule &transformer)
+        {
+            std::vector<ASTSub> newItems;
+            for (auto &item : ast.subNodes) {
+                if (std::holds_alternative<AST>(item)) {
+                    auto res = convertNode(ctx, std::get<AST>(item), transformer);
+                    std::move(res.begin(), res.end(), std::back_inserter(newItems));
+                } else {
+                    newItems.push_back(item);
+                }
+            }
+            ast.subNodes.swap(newItems);
+            if (ast.rule != transformer.rule) {
+                return {ast};
+            }
+            return transformer.syntaxConvert.value()(ctx, ast);
+        };
+
         // transform 管线（docs/compile.md §5）：先 linkParents 建立 parent 链（parser.md §3.1），
         // 再按阶段顺序驱动各阶段；内层遍历方式按阶段要求选择（先遍历 transform 阶段，
         // 再按阶段要求遍历 AST 树或规则）：
         //   - 节点驱动（SemanticCheck / BlockCategory / VarRegister / VarAnalysis）：按源码
         //     顺序先序遍历 AST 树，逐节点按 RuleKey 匹配 transforms 表并调用该阶段回调；
-        //   - 规则驱动（SyntaxConvert）：按规则注册逆序逐条遍历 AST 并应用 syntaxConvert
-        //     回调（先注册的语法不会使用后注册的语法规则，逆序一遍降至 $IR，docs/compile.md §5）。
+        //   - 规则驱动（SyntaxConvert）：按注册逆序逐条规则、对整棵树后序递归转换
+        //     （convertNode）：AST 子节点先转换、结果 splice 进父节点、非 AST 子节点
+        //     （token）原样保留；仅对规则匹配的节点（ast.rule == transformer.rule）调用
+        //     syntaxConvert 回调，不匹配节点直接恒等返回；根转换结果必须恰为 1 个节点，
+        //     否则抛 wrong rule.（先注册的语法不会使用后注册的语法规则，docs/compile.md §5）。
         // 当前仅语义检查阶段注册了内置 macro 语句规则；其余阶段无注册规则时为无操作。
-        void runTransforms(AST &root)
+        AST runTransforms(AST &root)
         {
             linkParents(root);
 
@@ -174,28 +196,21 @@ namespace biuc
             nodeDriven(TransformStage::VarAnalysis);
 
             // 语法转换（SyntaxConvert）为规则驱动：按注册逆序逐条规则遍历 AST
-            //（docs/compile.md §5）。注意：转换回调可能改写树结构，遍历与替换的
-            // 交互语义待语法转换阶段实现时定义；当前无注册规则，为空转。
+            //（docs/compile.md §5）。
+            AST result = root;
             for (size_t i = transforms.size(); i > 0; --i)
             {
                 auto &tr = transforms[i - 1];
                 if (!tr.syntaxConvert)
                     continue;
-                std::vector<AST *> stack{&root};
-                while (!stack.empty())
-                {
-                    AST *node = stack.back();
-                    stack.pop_back();
-                    if (tr.rule == node->rule)
-                        (*tr.syntaxConvert)(*this, *node);
-                    for (size_t j = node->subNodes.size(); j > 0; --j)
-                    {
-                        auto &sub = node->subNodes[j - 1];
-                        if (std::holds_alternative<AST>(sub))
-                            stack.push_back(&std::get<AST>(sub));
-                    }
+                auto converted = convertNode(*this, result, tr);
+                if (converted.size() != 1) {
+                    throw std::runtime_error("wrong rule.");
                 }
+                result = converted.front();
             }
+
+            return result;
         }
     };
 } // namespace biuc

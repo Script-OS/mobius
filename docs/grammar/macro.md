@@ -208,7 +208,7 @@ macro stmt macro_import None Keyword("macro") + Keyword("import") + qualified_na
 要点：
 
 - **包名合法性**：语义层**不做任何包名校验**（无 IdentifierRE 整段校验、无关键字校验；macro.hpp `initMacrosStmt` 注册的语义检查回调仅做根 block 放置检查）。包名段的合法性全部由**解析层**覆盖：关键字（macro/pass/import）恒为 `<Word,1>`（关键字子类型），`qualified_name` 只消费 `<Word,0>`；含非标识符字符（如 `bad-name` 的 `-` 拆为 Symbol）同样不匹配——故关键字段 / 非法名作包名段时 `qualified_name` 无法识别、**解析期即失败**（`macro import lib.import` 与 `macro import bad-name` 均报 `block parse failed.`，测试见 `Macro_Import.KeywordSegmentFailsAtParse` 与 `Cli.BuildMacroImportInvalidPackage`）。
-- **语义检查（仅根 block 放置校验）**：`biu build` 在解析成功后调用 transform 管线 `CompileContext::runTransforms`（[compile.md](../compile.md) §5）；`initMacrosStmt`（`macro.hpp`）在 `transforms` 表为四条 macro 语句规则（`builtin/macro_block`、`macro_block_add`、`macro_stmt`、`macro_import`）各注册一条语义检查回调，管线按 `RuleKey` 分发——校验所有 macro 语句必须在文件根 block 下（§3.2 已知问题 4）。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，[runtime/layout.md](../runtime/layout.md) §6.2），运行期经调用上下文的 `call_ctx.compilerCtx` 指针访问当前编译器上下文（[runtime/call.md](../runtime/call.md) §3）进行。
+- **语义检查（仅根 block 放置校验）**：`biu build` 在解析成功后调用 transform 管线 `CompileContext::runTransforms`（[compile.md](../compile.md) §5）；`initMacrosStmt`（`macro.hpp`）在 `transforms` 表为四条 macro 语句规则（`builtin/macro_block`、`macro_block_add`、`macro_stmt`、`macro_import`）各注册一条语义检查回调，管线按 `RuleKey` 分发——校验所有 macro 语句必须在文件根 block 下（§3.2 已知问题 4）。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，[runtime/layout.md](../runtime/layout.md) §6.2），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（[runtime/layout.md](../runtime/layout.md) §6.2）进行。
 - **实际加载未实现**：本语句目前完成「格式定义 + 语义检查（根 block 放置校验）」，宏规则的真正加载（解析目标包、导入其规则）留待后续（[compile.md](../compile.md) §6.2、[roadmap.md](../roadmap.md) §1）。
 - **无冲突**：`import` 升级为关键字后，`macro_stmt` 的 `Identifier("stmt")` 位不可能吃到 `import`；现有规则均无法匹配 `macro import ...` 前缀，新规则无歧义。
 
@@ -310,7 +310,7 @@ builtin/macro_import<0> at test.biu:3:1 [
 ]
 ```
 
-对应语义检查结果（实测）：**语义检查不再登记任何内容**（宏登记数据结构已随请求 K 移除）——四条 macro 语句仅通过根 block 放置检查；宏注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`），运行期经 `call_ctx.compilerCtx` 访问编译器上下文进行（见 §3.3、[compile.md](../compile.md) §5/§6.2）。
+对应语义检查结果（实测）：**语义检查不再登记任何内容**（宏登记数据结构已随请求 K 移除）——四条 macro 语句仅通过根 block 放置检查；宏注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（见 §3.3、[compile.md](../compile.md) §5/§6.2）。
 
 ### 3.2 已知问题与限制
 

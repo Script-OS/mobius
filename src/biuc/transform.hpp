@@ -47,6 +47,6 @@ namespace biuc
         std::optional<std::function<void(CompileContext &, AST &)>> blockCategory;
         std::optional<std::function<void(CompileContext &, AST &)>> varRegister;
         std::optional<std::function<void(CompileContext &, AST &)>> varAnalysis;
-        std::optional<std::function<void(CompileContext &, AST &)>> syntaxConvert;
+        std::optional<std::function<std::vector<AST>(CompileContext &, AST &)>> syntaxConvert;
     };
 } // namespace biuc
