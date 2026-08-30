@@ -8,10 +8,13 @@
 //     §3    RuleKey（规则集 + 语法条目；$IR / builtin 规则集常量）
 //     §4    公开内容（isPublicName 判定、PublicEntry 登记）
 //     §5    transform 五阶段（TransformStage 顺序与 TransformRule 骨架；
-//           语义检查阶段的内置 macro 注册行为 = transforms 表注册 + CompileContext::runTransforms）
+//           语义检查阶段已独立拆分：CompileContext::semanticCheck 返回 import 列表、
+//           runTransforms 驱动其余阶段；内置 macro 注册行为 = transforms 表注册）
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配；§3 linkParents）
 //   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass/import）
-//   docs/grammar/macro.md（§2.8 macro_import 语句）
+//   docs/grammar/macro.md（§2 宏语句文法）
+//   docs/compile.md（§6.4 编译器注释：文件开头注释段、#biu:macro 指令、ROOT/LIBS 头、
+//     返回 ModulePath 列表、重置 tokenizer；§6.1 语义检查后 import 触发机制）
 //
 // 所有输入统一带尾随换行（与 tokenizer 测试同一约定）。
 //
@@ -21,6 +24,8 @@
 #include <catch2/catch_all.hpp>
 #include "catch2_u8string_maker.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -45,6 +50,74 @@ namespace
     {
         return CompileContext(TokenStream(Tokenizer("test.biu", makeStream(text), false)));
     }
+
+    // RAII 临时目录：唯一命名，析构递归删除（仿 package_test / compile_manager_test）
+    struct TempDir
+    {
+        std::filesystem::path path;
+
+        TempDir()
+        {
+            static unsigned long long counter = 0;
+            path = std::filesystem::temp_directory_path() / ("biuc_compile_test_" + std::to_string(++counter));
+            std::filesystem::create_directories(path);
+        }
+
+        ~TempDir()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    // 写文件（自动创建父目录）
+    void writeFile(const std::filesystem::path &file, const std::string &content)
+    {
+        std::filesystem::create_directories(file.parent_path());
+        std::ofstream out(file);
+        REQUIRE(out.good());
+        out << content;
+    }
+
+    // 建 package 目录并写 package.yaml（仅 name 字段）
+    void writePackage(const std::filesystem::path &dir, const std::string &name)
+    {
+        writeFile(dir / "package.yaml", "name: " + name + "\n");
+    }
+
+    // 编译器注释用例环境（docs/compile.md §6.4 / docs/module.md §5）：
+    // 临时目录下建包根 app（package.yaml）与 ModuleResolver（libraryPath = libs）；
+    // current = app 包根 module。ROOT 头解析 app 内文件，LIBS 头解析 libs 下 package。
+    struct CommentEnv
+    {
+        TempDir tmp;
+        std::filesystem::path appDir;
+        package::Package app;
+        package::ModuleResolver resolver;
+
+        CommentEnv()
+            : appDir(tmp.path / "app"),
+              app{appDir, "app"},
+              resolver(tmp.path / "libs")
+        {
+            writePackage(appDir, "app");
+        }
+
+        // 建 libs 下的 package（LIBS 头解析用）：files = {相对路径, 内容}
+        void addLib(const std::string &name, const std::vector<std::pair<std::string, std::string>> &files)
+        {
+            auto dir = tmp.path / "libs" / name;
+            writePackage(dir, name);
+            for (const auto &[rel, content] : files)
+                writeFile(dir / rel, content);
+        }
+
+        // 当前 module = app 包根 module（空 parts；sourceFile/isDir 为查询侧值，解析器忽略并覆盖）
+        package::ModulePath current() const
+        {
+            return package::ModulePath{app, {}};
+        }
+    };
 
 } // namespace
 
@@ -113,7 +186,7 @@ TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 
     REQUIRE(ctx.blocks.size() == 1);
     REQUIRE(ctx.expressions.size() == 1);
-    REQUIRE(ctx.transforms.size() == 4); // 内置 macro 语句的语义检查规则（macro_block/macro_block_add/macro_stmt/macro_import）
+    REQUIRE(ctx.transforms.size() == 3); // 内置 macro 语句的语义检查规则（macro_block/macro_block_add/macro_stmt）
     REQUIRE(ctx.publics.empty());
 
     auto ast = ctx.parseTopLevel();
@@ -149,9 +222,9 @@ TEST_CASE("Compile.TransformTableExtensible", "[Compile]")
         std::nullopt,
         [](CompileContext &, AST &ast) { return std::vector<AST>{std::move(ast)}; }, // 恒等转换（新实现：syntaxConvert 回调返回替换节点向量，docs/compile.md §5）
     });
-    // 前 4 条为构造时注册的内置 macro 语义检查规则，第 5 条为手动追加的 pass 规则；
+    // 前 3 条为构造时注册的内置 macro 语义检查规则，第 4 条为手动追加的 pass 规则；
     // 按规则键查找 pass 条目（不依赖下标）。
-    REQUIRE(ctx.transforms.size() == 5);
+    REQUIRE(ctx.transforms.size() == 4);
     const TransformRule *passRule = nullptr;
     for (const auto &tr : ctx.transforms)
         if (std::get<1>(tr.rule) == u8"pass")
@@ -177,16 +250,18 @@ TEST_CASE("Compile.PublicsRegistration", "[Compile]")
 
 TEST_CASE("Compile.SemanticCheckParentLinks", "[Compile]")
 {
-    // oracle: docs/compile.md §5 / parser.md §3 —— runTransforms 前置 linkParents
-    // 在最终树上建立 parent 链：根（moduleRoot）parent == nullptr；子0 文件根 block
-    // 与子1 增补空 block 的 parent == 根；文件根 block 下的语句 parent == 文件根 block；
-    // 包装节点 parent == 语句。
+    // oracle: docs/compile.md §5 / parser.md §3 —— 语义检查阶段独立拆分：semanticCheck
+    // 先 linkParents 在最终树上建立 parent 链：根（moduleRoot）parent == nullptr；
+    // 子0 文件根 block 与子1 增补空 block 的 parent == 根；文件根 block 下的语句
+    // parent == 文件根 block；包装节点 parent == 语句。语义检查不改树结构。
     CompileContext ctx = makeCtx("macro block demo\nmacro stmt dbgStmt None Keyword(\"debugger\")\n");
     auto ast = ctx.parseTopLevel();
     REQUIRE(ast.has_value());
     REQUIRE(ast->subNodes.size() == 2);
 
-    ctx.runTransforms(*ast);
+    auto imports = ctx.semanticCheck(*ast);
+    REQUIRE(imports.empty()); // 无 import 语句规则注册 → import 列表为空
+    ctx.runTransforms(*ast);  // 其余节点驱动阶段 + 语法转换
 
     CHECK(ast->parent == nullptr); // 根节点（moduleRoot）parent 为 nullptr
     const auto &fileRoot = std::get<AST>(ast->subNodes[0]);
@@ -203,23 +278,24 @@ TEST_CASE("Compile.SemanticCheckParentLinks", "[Compile]")
 
 TEST_CASE("Compile.SemanticCheckMacroStatements", "[Compile]")
 {
-    // oracle: docs/compile.md §5 / macro.md §2.8 —— 所有 macro 语句的语义检查回调
-    //（注册于 transforms 表，initMacrosStmt；runTransforms 驱动）仅校验文件根 block
-    // 归属（直接 parent 为文件根 block、祖父 rule 为 builtin/moduleRoot），不再登记
-    // 任何内容——macro 注册操作编译进模块的 macro 入口函数，运行期经
+    // oracle: docs/compile.md §5 / macro.md §2 —— 所有 macro 语句的语义检查回调
+    //（注册于 transforms 表，initMacrosStmt；由独立拆分的 semanticCheck 阶段驱动）
+    // 仅校验文件根 block 归属（直接 parent 为文件根 block、祖父 rule 为 builtin/moduleRoot），
+    // 不再登记任何内容——macro 注册操作编译进模块的 macro 入口函数，运行期经
     // 宏入口 args 的 biu_native（指向编译器上下文）访问（runtime/layout.md §6.2）。
     // 此处验证合法 macro 语句通过语义检查（不抛错）、不改树结构，parent 链正常建立。
-    CompileContext ctx = makeCtx("macro block demo\nmacro stmt dbgStmt None Keyword(\"debugger\")\nmacro import lib.vec\n");
+    CompileContext ctx = makeCtx("macro block demo\nmacro stmt dbgStmt None Keyword(\"debugger\")\n");
     auto ast = ctx.parseTopLevel();
     REQUIRE(ast.has_value());
     REQUIRE(ast->subNodes.size() == 2); // moduleRoot：文件根 block + 增补空 block
 
-    CHECK_NOTHROW(ctx.runTransforms(*ast));
+    CHECK_NOTHROW(ctx.semanticCheck(*ast)); // 语义检查阶段独立驱动
+    CHECK_NOTHROW(ctx.runTransforms(*ast)); // 其余阶段正常
 
     // 语义检查不改树结构（各语句仍挂文件根 block 下，parent 链由 linkParents 建立）。
     REQUIRE(ast->subNodes.size() == 2);
     const auto &fileRoot = std::get<AST>(ast->subNodes[0]);
-    REQUIRE(fileRoot.subNodes.size() == 3);
+    REQUIRE(fileRoot.subNodes.size() == 2);
     for (const auto &sub : fileRoot.subNodes)
     {
         const auto &stmt = std::get<AST>(sub);
@@ -227,139 +303,13 @@ TEST_CASE("Compile.SemanticCheckMacroStatements", "[Compile]")
     }
 }
 
-TEST_CASE("Compile.SemanticCheckMacroImportNoPackageValidation", "[Compile]")
-{
-    // oracle: docs/compile.md §5 / macro.md §2.8 —— 语义检查阶段不再校验 macro-import
-    // 包名（无 IdentifierRE 整段校验、无关键字校验），仅做文件根 block 归属检查（不再登记
-    // 任何内容——macro 注册编译进模块 macro 入口函数，运行期经宏入口 args 的
-    // biu_native（指向编译器上下文）访问（runtime/layout.md §6.2））。包名段合法性全部由解析层覆盖：关键字恒为 subtype-1（KeywordTokenId）、
-    // qualified_name 只消费 subtype-0 标识符；'bad-name' 的 '-' 拆为 Symbol 同样不匹配
-    // → 均在解析期即失败（block parse failed.，见 Macro_Import.KeywordSegmentFailsAtParse
-    // 与 Cli.BuildMacroImportInvalidPackage）。此处以 subtype-0 手工构造 AST 验证语义层
-    // 对任意标识符段（含非法字符段与关键字段段）均接受（结构对齐 parseTopLevel 实测：
-    // moduleRoot → 文件根 block{commonBlock} → stmt{builtin/macro_import} →
-    // 包装 SeqNode{macro, import, qname}；增补空 block 作 moduleRoot 子1）。
-    auto makeTree = [](std::initializer_list<TokenStream::Token> segs) {
-        AST qname{
-            .rule = RuleKey{u8"", u8""},
-            .subId = 0,
-            .filename = std::make_shared<std::string>("test.biu"),
-            .position = {1, 1},
-            .subNodes = {},
-        };
-        for (const auto &t : segs)
-        {
-            qname.subNodes.emplace_back(t);
-        }
-        AST wrapper{
-            .rule = RuleKey{u8"", u8""},
-            .subId = 0,
-            .filename = std::make_shared<std::string>("test.biu"),
-            .position = {1, 1},
-            .subNodes = {},
-        };
-        wrapper.subNodes.emplace_back(TokenStream::Token{Tokenizer::TokenType::Word, KeywordTokenId, {1, 1}, u8"macro"});
-        wrapper.subNodes.emplace_back(TokenStream::Token{Tokenizer::TokenType::Word, KeywordTokenId, {1, 7}, u8"import"});
-        wrapper.subNodes.emplace_back(std::move(qname));
-        AST stmt{
-            .rule = RuleKey{BUILTIN_RULE_SET, u8"macro_import"},
-            .subId = 0,
-            .filename = std::make_shared<std::string>("test.biu"),
-            .position = {1, 1},
-            .subNodes = {},
-        };
-        stmt.subNodes.emplace_back(std::move(wrapper));
-        AST fileRoot{
-            .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
-            .subId = 0,
-            .filename = std::make_shared<std::string>("test.biu"),
-            .position = {1, 1},
-            .subNodes = {},
-        };
-        fileRoot.subNodes.emplace_back(std::move(stmt));
-        AST moduleRoot{
-            .rule = RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"},
-            .subId = 0,
-            .filename = std::make_shared<std::string>("test.biu"),
-            .position = {1, 1},
-            .subNodes = {},
-        };
-        moduleRoot.subNodes.emplace_back(std::move(fileRoot));
-        moduleRoot.subNodes.emplace_back(AST{ // 子1：增补空 commonBlock（macro 入口承载）
-            .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
-            .subId = 0,
-            .filename = std::make_shared<std::string>("test.biu"),
-            .position = {1, 1},
-            .subNodes = {},
-        });
-        return moduleRoot;
-    };
-    {
-        // 段含非法字符（'-' 不在标识符字符集内）：真实源码下 '-' 拆为 Symbol，
-        // qualified_name 不匹配 → 解析期即失败（block parse failed.，覆盖机制）；
-        // 此处以 subtype-0 手工构造验证语义层不再校验包名：接受（语义检查仅做文件根
-        // block 归属检查，不登记任何内容）。
-        CompileContext ctx = makeCtx("pass\n");
-        AST root = makeTree({TokenStream::Token{Tokenizer::TokenType::Word, IdentifierTokenId, {1, 14}, u8"bad-name"}});
-        CHECK_NOTHROW(ctx.runTransforms(root));
-        REQUIRE(root.subNodes.size() == 2); // 语义检查不改树结构（moduleRoot 恒 2 子节点）
-    }
-    {
-        // 段为关键字 import：真实源码不可达——import 为 subtype-1 关键字，qualified_name
-        // 只消费 subtype-0，解析期即失败（block parse failed.，覆盖机制）；此处以 subtype-0
-        // 手工构造验证语义层不再校验关键字：接受（不登记）。
-        CompileContext ctx = makeCtx("pass\n");
-        AST root = makeTree({
-            TokenStream::Token{Tokenizer::TokenType::Word, IdentifierTokenId, {1, 14}, u8"lib"},
-            TokenStream::Token{Tokenizer::TokenType::Word, IdentifierTokenId, {1, 18}, u8"import"},
-        });
-        CHECK_NOTHROW(ctx.runTransforms(root));
-        REQUIRE(root.subNodes.size() == 2); // 语义检查不改树结构（moduleRoot 恒 2 子节点）
-    }
-}
-
-TEST_CASE("Compile.SemanticCheckRootPlacement", "[Compile]")
-{
-    // oracle: docs/compile.md §5 —— macro 语句必须位于文件根 block 下（直接 parent 为
-    // 文件根 block 且祖父 rule 为 builtin/moduleRoot）。当前文法无子块，真实源码不可达
-    // 该路径；手工构造嵌套树验证：root(commonBlock) → innerBlock(commonBlock) →
-    // macro_import 语句（空 subNodes）——祖父 rule 为 commonBlock 而非 moduleRoot
-    // （且祖父 parent 为 nullptr），语义检查抛「macro 语句必须在文件根 block 下」。
-    CompileContext ctx = makeCtx("pass\n");
-    AST root{
-        .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
-        .subId = 0,
-        .filename = std::make_shared<std::string>("test.biu"),
-        .position = {1, 1},
-        .subNodes = {},
-    };
-    AST inner{
-        .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
-        .subId = 0,
-        .filename = std::make_shared<std::string>("test.biu"),
-        .position = {1, 1},
-        .subNodes = {},
-    };
-    AST stmt{
-        .rule = RuleKey{BUILTIN_RULE_SET, u8"macro_import"},
-        .subId = 0,
-        .filename = std::make_shared<std::string>("test.biu"),
-        .position = {1, 1},
-        .subNodes = {},
-    };
-    inner.subNodes.emplace_back(std::move(stmt));
-    root.subNodes.emplace_back(std::move(inner));
-
-    CHECK_THROWS_WITH(ctx.runTransforms(root), Catch::Matchers::ContainsSubstring("根 block"));
-}
-
 TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
 {
-    // oracle: docs/compile.md §5 —— 构造时在 transforms 表注册四条内置 macro 语句规则
-    //（builtin/macro_block、macro_block_add、macro_stmt、macro_import），各自仅设置
+    // oracle: docs/compile.md §5 —— 构造时在 transforms 表注册三条内置 macro 语句规则
+    //（builtin/macro_block、macro_block_add、macro_stmt），各自仅设置
     // 语义检查阶段回调（其余四阶段未设置）。
     CompileContext ctx = makeCtx("pass\n");
-    REQUIRE(ctx.transforms.size() == 4);
+    REQUIRE(ctx.transforms.size() == 3);
     std::set<std::u8string> names;
     for (const auto &tr : ctx.transforms)
     {
@@ -372,7 +322,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
         REQUIRE(!tr.syntaxConvert.has_value());
     }
     REQUIRE(names == std::set<std::u8string>{
-                         u8"macro_block", u8"macro_block_add", u8"macro_stmt", u8"macro_import"});
+                         u8"macro_block", u8"macro_block_add", u8"macro_stmt"});
 }
 
 TEST_CASE("Compile.TransformPipelineDispatchesStages", "[Compile]")
@@ -491,4 +441,192 @@ TEST_CASE("Compile.TransformPipelineSyntaxConvertReplaceAndError", "[Compile]")
         CHECK_THROWS_WITH(ctx.runTransforms(*ast),
                           Catch::Matchers::ContainsSubstring("wrong rule."));
     }
+}
+
+// oracle: docs/compile.md §6.4 / docs/module.md §1 —— 编译器注释：文件开头
+//「空行 / #! 行 / #biu: 行」构成的注释段；段结束 = EOF / 非 EOL token（普通代码行）/
+// 其它 '#' 注释行；#biu:macro <qualified_name> 为宏引入指令，支持 ROOT/LIBS 头
+//（首段恰为 ROOT / LIBS → 对应 Prefix，其余段为解析名；无头 → UNKNOWN）；
+// 返回已解析目标的 ModulePath 列表（解析失败静默跳过）；解析完成后 tokenizer
+// 重置到文件开始。段校验仅 IdentifierRE 全匹配（关键字不再受限）。
+TEST_CASE("Compile.CompilerCommentsMacroDirective", "[Compile]")
+{
+    // 前导空行被 tokenizer 跳过（无 token）；#biu:macro ROOT.vec 整行作为单个 EOL
+    // token（data = 注释原文）。解析返回已解析目标的 ModulePath 列表（1 项：app 包、
+    // parts={vec}、vec.biu 文件形态），且 reset(0) 后 parseTopLevel 可继续使用
+    //（普通代码行 pass 正常解析）。
+    CommentEnv env;
+    writeFile(env.appDir / "vec.biu", "pass\n");
+    CompileContext ctx = makeCtx("\n\n#biu:macro ROOT.vec\npass\n");
+    auto targets = ctx.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0].package.path == env.appDir);
+    CHECK(targets[0].package.name == "app");
+    CHECK(targets[0].parts == std::vector<std::u8string>{u8"vec"});
+    CHECK(targets[0].sourceFile == env.appDir / "vec.biu");
+    CHECK(targets[0].isDir == false);
+
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    REQUIRE(ast->subNodes.size() == 2);
+    const auto &fileRoot = std::get<AST>(ast->subNodes[0]);
+    REQUIRE(fileRoot.subNodes.size() == 1); // 单个 pass 语句
+}
+
+TEST_CASE("Compile.CompilerCommentsShebangIgnored", "[Compile]")
+{
+    // #! 行为兼容性内容：被忽略（无实际语义），其后 #biu:macro 指令仍生效。
+    CommentEnv env;
+    writeFile(env.appDir / "vec.biu", "pass\n");
+    CompileContext ctx = makeCtx("#!/usr/bin/env biu\n#biu:macro ROOT.vec\npass\n");
+    auto targets = ctx.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0].parts == std::vector<std::u8string>{u8"vec"});
+}
+
+TEST_CASE("Compile.CompilerCommentsMultipleDirectives", "[Compile]")
+{
+    // 多条 #biu:macro 指令依序收集；空行穿插不中断注释段。
+    CommentEnv env;
+    writeFile(env.appDir / "a.biu", "pass\n");
+    writeFile(env.appDir / "b.biu", "pass\n");
+    CompileContext ctx = makeCtx("#biu:macro ROOT.a\n\n#biu:macro ROOT.b\npass\n");
+    auto targets = ctx.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.size() == 2);
+    CHECK(targets[0].parts == std::vector<std::u8string>{u8"a"});
+    CHECK(targets[1].parts == std::vector<std::u8string>{u8"b"});
+}
+
+TEST_CASE("Compile.CompilerCommentsPlainCommentEndsSection", "[Compile]")
+{
+    // 普通 '#' 注释行不符合段规则（仅 空行/#!/#biu: 属于段）→ 注释段结束：
+    // 其后行不再被当作编译器注释消费，但正常解析仍天然忽略注释行。
+    CommentEnv env;
+    writeFile(env.appDir / "a.biu", "pass\n");
+    writeFile(env.appDir / "b.biu", "pass\n");
+    CompileContext ctx = makeCtx("#biu:macro ROOT.a\n# plain comment\n#biu:macro ROOT.b\npass\n");
+    auto targets = ctx.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0].parts == std::vector<std::u8string>{u8"a"});
+
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    const auto &fileRoot = std::get<AST>(ast->subNodes[0]);
+    REQUIRE(fileRoot.subNodes.size() == 1); // 仅 pass；两个注释行均被忽略
+}
+
+TEST_CASE("Compile.CompilerCommentsNoComments", "[Compile]")
+{
+    // 无编译器注释：首个 token 即普通代码行 → 段立即结束，返回空。
+    CommentEnv env;
+    CompileContext ctx = makeCtx("pass\n");
+    auto targets = ctx.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.empty());
+}
+
+TEST_CASE("Compile.CompilerCommentsInvalidName", "[Compile]")
+{
+    // 模块名段不是有效标识符（连字符）→ 编译错误（rc 1 语义）。
+    CommentEnv env;
+    CompileContext ctx = makeCtx("#biu:macro bad-name\npass\n");
+    REQUIRE_THROWS_WITH(ctx.parseCompilerComments(env.current(), env.resolver),
+                        Catch::Matchers::ContainsSubstring("编译器注释格式错误：模块名段不是有效标识符"));
+}
+
+TEST_CASE("Compile.CompilerCommentsKeywordSegmentIsValidIdentifier", "[Compile]")
+{
+    // 关键字不再是模块名段的拒绝条件（ModuleResolver 已移除关键字列表，module.md §1）：
+    // #biu:macro pass 中 pass 为合法标识符段，仅因无此 module 而解析失败 → 静默跳过
+    //（返回空列表，不抛错）。
+    CommentEnv env;
+    CompileContext ctx = makeCtx("#biu:macro pass\n");
+    auto targets = ctx.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.empty());
+
+    // 关键字名 module 存在（app 下 pass.biu）→ 可正常解析
+    CommentEnv env2;
+    writeFile(env2.appDir / "pass.biu", "pass\n");
+    CompileContext ctx2 = makeCtx("#biu:macro ROOT.pass\n");
+    auto targets2 = ctx2.parseCompilerComments(env2.current(), env2.resolver);
+    REQUIRE(targets2.size() == 1);
+    CHECK(targets2[0].parts == std::vector<std::u8string>{u8"pass"});
+}
+
+TEST_CASE("Compile.CompilerCommentsUnknownDirective", "[Compile]")
+{
+    // #biu: 指令命令字非 macro → 编译错误（当前仅支持 #biu:macro）。
+    CommentEnv env;
+    CompileContext ctx = makeCtx("#biu:foo lib.vec\n");
+    REQUIRE_THROWS_WITH(ctx.parseCompilerComments(env.current(), env.resolver),
+                        Catch::Matchers::ContainsSubstring("编译器注释格式错误：未知指令"));
+}
+
+TEST_CASE("Compile.CompilerCommentsTrailingContent", "[Compile]")
+{
+    // 模块名后存在多余内容 → 编译错误。
+    CommentEnv env;
+    CompileContext ctx = makeCtx("#biu:macro lib.vec extra\n");
+    REQUIRE_THROWS_WITH(ctx.parseCompilerComments(env.current(), env.resolver),
+                        Catch::Matchers::ContainsSubstring("编译器注释格式错误：模块名后存在多余内容"));
+}
+
+TEST_CASE("Compile.CompilerCommentsRootHead", "[Compile]")
+{
+    // ROOT 头（docs/module.md §1/§5.2）：#biu:macro ROOT 裸头（空 parts）= 当前
+    // package 根 module（isDir、sourceFile=nullopt）；#biu:macro ROOT.a = 相对包根的
+    // 兄弟 module（文件形态）。
+    CommentEnv env;
+    writeFile(env.appDir / "a.biu", "pass\n");
+    CompileContext ctx = makeCtx("#biu:macro ROOT\n#biu:macro ROOT.a\npass\n");
+    auto targets = ctx.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.size() == 2);
+    CHECK(targets[0].package.path == env.appDir);
+    CHECK(targets[0].package.name == "app");
+    CHECK(targets[0].parts.empty());
+    CHECK(targets[0].sourceFile == std::nullopt);
+    CHECK(targets[0].isDir == true); // 包根 module（package.yaml 已确认存在）
+    CHECK(targets[1].parts == std::vector<std::u8string>{u8"a"});
+    CHECK(targets[1].sourceFile == env.appDir / "a.biu");
+    CHECK(targets[1].isDir == false);
+}
+
+TEST_CASE("Compile.CompilerCommentsLibsHead", "[Compile]")
+{
+    // LIBS 头（docs/module.md §1/§5.2）：#biu:macro LIBS.lib.vec = 依赖库 lib 包下
+    // vec module（parts[0] = package 名，按 package.yaml 的 name 匹配）；
+    // LIBS 裸头（空 parts）→ resolveModule nullopt → 静默跳过。
+    CommentEnv env;
+    env.addLib("lib", {{"vec.biu", "pass\n"}});
+    CompileContext ctx = makeCtx("#biu:macro LIBS.lib.vec\n#biu:macro LIBS\npass\n");
+    auto targets = ctx.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0].package.name == "lib");
+    CHECK(targets[0].parts == std::vector<std::u8string>{u8"vec"});
+    CHECK(targets[0].sourceFile == env.tmp.path / "libs" / "lib" / "vec.biu");
+    CHECK(targets[0].isDir == false);
+}
+
+TEST_CASE("Compile.SemanticCheckReturnsImportList", "[Compile]")
+{
+    // oracle: docs/compile.md §5/§6.1 —— 语义检查阶段独立拆分：semanticCheck 返回
+    // import 列表（规则回调签名 void(CompileContext&, AST&)，把目标登记进 ctx.imports，
+    // semanticCheck 汇总返回）。import 语句语法未实现 → 内置规则不登记任何目标；
+    // 本用例以自定义规则验证机制本身——compile() 将对返回的每个目标 emit + co_await
+    //（挂起释放 worker），随后继续 runTransforms。
+    CompileContext ctx = makeCtx("pass\n");
+    ctx.transforms.push_back(TransformRule{
+        RuleKey{BUILTIN_RULE_SET, u8"pass"},
+        [](CompileContext &c, AST &) {
+            c.imports.push_back(package::ModulePath{{}, {u8"imported"}}); // 占位目标
+        },
+        std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+    });
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    auto imports = ctx.semanticCheck(*ast);
+    REQUIRE(imports.size() == 1);
+    CHECK(imports[0].parts == std::vector<std::u8string>{u8"imported"});
+    // 语义检查后 runTransforms 正常进行（不再重复驱动语义检查阶段）
+    REQUIRE_NOTHROW(ctx.runTransforms(*ast));
+    CHECK(ctx.transforms.size() == 4); // 3 条内置 macro 规则 + 1 条自定义规则
 }

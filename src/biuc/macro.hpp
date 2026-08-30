@@ -21,7 +21,7 @@ namespace biuc
                                std::vector<TransformRule> &transforms)
     {
         keywordSet->insert(u8"macro");
-        keywordSet->insert(u8"import"); // macro-import 关键字（docs/grammar/macro.md §2.8；Keyword("import") 要求 import 为 keyword）
+        keywordSet->insert(u8"import"); // import 保留字（为将来 import 语句预留，docs/compile.md §6.1；Keyword("import") 测试要求 import 为 keyword）
         Expression::Ptr ruleExp = std::make_shared<Expression>();
         ruleExp->rule = RuleKey{u8"builtin", u8"macro_exp"};
         ruleExp->wordTypes.insert(Tokenizer::TokenType::Word);
@@ -146,21 +146,8 @@ namespace biuc
             }},
             nullptr));
 
-        // Keyword("macro") + Keyword("import") + qualified_name（macro-import，docs/grammar/macro.md §2.8）
-        // 规则键 (builtin, macro_import)；qualified_name 的包名段合法性由解析层覆盖（见 §2.8），
-        // 语义检查（下文注册的回调）仅校验根 block 放置，不再登记
-        commonBlock->subRules.push_back(std::make_shared<StmtRule>(
-            RuleKey{u8"builtin", u8"macro_import"},
-            0,
-            SeqNode{{
-                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"macro"},
-                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"import"},
-                qualifiedName,
-            }},
-            nullptr));
-
-        // 内置 macro 语句的语义检查规则（docs/compile.md §5、docs/grammar/macro.md §2.8）：
-        // 四条语句规则各注册一条 TransformRule，语义检查阶段回调仅校验根 block 放置。
+        // 内置 macro 语句的语义检查规则（docs/compile.md §5、docs/grammar/macro.md §2）：
+        // 三条语句规则各注册一条 TransformRule，语义检查阶段回调仅校验根 block 放置。
         // macro 注册不在语义检查阶段进行——注册操作编译进模块的 macro 入口函数
         //（biu_module$macro$*，docs/runtime/layout.md §6.2），运行期经宏入口 args 的
         // biu_native（指向编译器上下文）访问。
@@ -172,8 +159,8 @@ namespace biuc
             if (node.parent == nullptr || node.parent->parent == nullptr || node.parent->parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
                 throw error(*node.filename, node.position, "macro 语句必须在文件根 block 下");
         };
-        static constexpr std::array<std::u8string_view, 4> macroRuleNames{
-            u8"macro_block", u8"macro_block_add", u8"macro_stmt", u8"macro_import"};
+        static constexpr std::array<std::u8string_view, 3> macroRuleNames{
+            u8"macro_block", u8"macro_block_add", u8"macro_stmt"};
         for (const auto &ruleName : macroRuleNames)
         {
             transforms.push_back(TransformRule{

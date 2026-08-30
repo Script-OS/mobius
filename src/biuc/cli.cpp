@@ -12,15 +12,16 @@
 //   - `build` 入口 module 解析：`.biu` 文件，或带实现的目录 module
 //     （<dir>/<dir名>.biu，docs/module.md §2）；包根 module（仅有 package.yaml）
 //     无实现文件，不能作为编译入口。
-//   - `build` 当前执行到入口 module 的词法 + 语法解析 + transform 管线（CompileContext +
-//     parseTopLevel + runTransforms；语义检查阶段经 transforms 表注册的规则登记 macro
-//     语句，docs/compile.md §5）并报告错误；
-//     可执行文件生成未实现（docs/roadmap.md §1）。
+//   - `build` 流程（docs/cli.md §3）：入口路径 →（包路径, 目标 ModulePath）
+//     → 缓存目录 .biu_cache → ModuleResolver → CompileManager（clean 清理缓存 →
+//     emit 编译 → link 链接）；解析/编译错误经 CompileManager 抛 runtime_error，
+//     统一输出 `biu: <what>`；可执行文件生成未实现（docs/roadmap.md §1）。
 
 #include "cli.hpp"
 
 #include "config.h"
-#include "compile.hpp"
+#include "compile_manager.hpp"
+#include "package.hpp"
 #include "tokenizer.hpp"
 
 #include <argparse/argparse.hpp>
@@ -28,7 +29,9 @@
 #include <fstream>
 #include <format>
 #include <iostream>
+#include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -40,9 +43,16 @@ namespace
     constexpr const char *PROGRAM_VERSION = VERISON_STRING;
     constexpr const char *PROGRAM_NAME = "biu";
 
+    // build 入口解析结果：implPath = 实现文件（.biu）；isDir = 目录形态入口。
+    struct BuildEntry
+    {
+        std::filesystem::path implPath;
+        bool isDir = false;
+    };
+
     // 解析 build 入口 module（docs/cli.md §3）：返回实现文件路径；失败时
     // 填充 err 并返回 nullopt。
-    std::optional<std::filesystem::path> resolveBuildEntry(const std::filesystem::path &modulePath, std::string &err)
+    std::optional<BuildEntry> resolveBuildEntry(const std::filesystem::path &modulePath, std::string &err)
     {
         namespace fs = std::filesystem;
         if (fs::is_regular_file(modulePath))
@@ -52,18 +62,56 @@ namespace
                 err = "入口模块必须是 .biu 文件或带有实现的目录 module：" + modulePath.string();
                 return std::nullopt;
             }
-            return modulePath;
+            return BuildEntry{modulePath, false};
         }
         if (fs::is_directory(modulePath))
         {
             auto impl = modulePath / (modulePath.filename().string() + ".biu");
             if (fs::is_regular_file(impl))
-                return impl;
+                return BuildEntry{impl, true};
             err = "目录 module 缺少实现文件（" + impl.string() + "），不能作为编译入口";
             return std::nullopt;
         }
         err = "找不到入口模块：" + modulePath.string();
         return std::nullopt;
+    }
+
+    // 解析入口为 (包路径, ModulePath)（docs/cli.md §3）：从入口所在目录逐级向上找
+    // 最近的 package.yaml 所在目录为包根（找不到则以入口所在目录为包根）；
+    // parts = 入口相对包根的分量（文件形态去掉 .biu 扩展名；目录形态保留目录名分量，
+    // 且包根查找从入口的父目录起，避免「目录自身是包根 → parts 为空 → 包根 module
+    // 无实现」边界）。解析失败（非法段 / file-wins 严格失败）→ nullopt。
+    std::optional<package::ModulePath> resolveEntryModulePath(
+        const std::filesystem::path &entry, bool isDir,
+        const std::shared_ptr<package::ModuleResolver> &resolver, std::string &err)
+    {
+        namespace fs = std::filesystem;
+        fs::path packageRoot = entry.parent_path();
+        for (fs::path dir = entry.parent_path();; dir = dir.parent_path())
+        {
+            if (fs::is_regular_file(dir / "package.yaml"))
+            {
+                packageRoot = dir;
+                break;
+            }
+            if (dir == dir.parent_path())
+                break; // 已到文件系统根
+        }
+        fs::path rel = fs::relative(entry, packageRoot);
+        if (!isDir)
+            rel.replace_extension();
+        std::vector<std::u8string> parts;
+        for (const auto &comp : rel)
+            parts.push_back(comp.u8string());
+        auto name = package::ModuleResolver::readPackageName(packageRoot);
+        package::ModulePath query{
+            package::Package{packageRoot, name.value_or("")},
+            parts,
+            std::nullopt,
+            isDir,
+        };
+        (void)err; // 失败原因统一由 cmdBuild 输出「入口模块解析失败：<module>」
+        return resolver->resolveModule(query, package::Prefix::ROOT, query);
     }
 
     // biu pkg init <name>（docs/cli.md §2）
@@ -102,19 +150,34 @@ namespace
         if (entry.is_relative())
             entry = cwd / entry;
 
+        // ① 入口路径解析：实现文件 + 形态（.biu 文件 / 目录 module）
         std::string err;
-        auto source = resolveBuildEntry(entry, err);
-        if (!source)
+        auto be = resolveBuildEntry(entry, err);
+        if (!be)
         {
             std::cerr << "biu: " << err << "\n";
             return 1;
         }
 
+        // ② 包路径与目标 ModulePath：包根 = 最近的 package.yaml 目录（无则入口所在目录）；
+        //    parts = 入口相对包根的分量（文件形态去掉 .biu，目录形态保留目录名）
+        auto resolver = std::make_shared<package::ModuleResolver>(cwd);
+        auto mp = resolveEntryModulePath(entry, be->isDir, resolver, err);
+        if (!mp)
+        {
+            std::cerr << "biu: 入口模块解析失败：" << module << "\n";
+            return 1;
+        }
+
+        // ③ CompileManager：缓存目录 .biu_cache（当前工作目录下）→ clean 清理缓存 →
+        //    emit 提交编译（返回可等待完成对象，.wait() 同步等待完成）→ link 完成链接输出可执行文件
         try
         {
-            CompileContext ctx(source->string());
-            auto ast = ctx.parseTopLevel();
-            ctx.runTransforms(*ast); // transform 管线（docs/compile.md §5）：语义检查阶段经 transforms 表注册的 macro 规则处理
+            CompileManager manager(cwd / ".biu_cache", resolver);
+            manager.clean();
+            auto done = manager.emit(*mp);
+            done.wait();
+            manager.link(*mp, output);
         }
         catch (const std::runtime_error &e)
         {
@@ -154,7 +217,7 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
     pkg.add_subparser(init);
 
     argparse::ArgumentParser build("build");
-    build.add_description("编译：默认生成可执行文件（当前实现到入口 module 解析阶段）");
+    build.add_description("编译：入口解析（包路径 + ModulePath）→ CompileManager（clean/emit/link；当前生成到解析通过，可执行文件生成未实现）");
     build.add_argument("module").help("入口模块文件路径：.biu 文件，或带有实现的目录 module");
     build.add_argument("-o", "--output").help("输出文件名（代码生成未实现，当前预留）").default_value(std::string{});
 

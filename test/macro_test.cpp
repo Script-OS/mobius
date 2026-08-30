@@ -2,10 +2,9 @@
 //
 // 测试基准（oracle）：
 //   docs/grammar/macro.md
-//     §2    语句文法（macro_block / macro_block_add / macro_stmt / macro_import，匹配序）
+//     §2    语句文法（macro_block / macro_block_add / macro_stmt，匹配序）
 //     §2.6  宏表达式文法（优先级表与 MacroExpId）
 //     §2.7  原子词形（Keyword("...") / Identifier() / Identifier("...")）
-//     §2.8  macro_import 语句（builtin/macro_import）
 //     §3.1  demo.biu 实测 token 流与 AST
 //     §3.2  已知问题与限制
 //   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword = macro/pass/import 词表；
@@ -543,12 +542,14 @@ TEST_CASE("Macro_Exp.InvalidForms", "[Macro_Exp]")
 }
 
 // ---------------------------------------------------------------------------
-// macro_import 语句（oracle: macro.md §2.8 原子词形 Keyword("import") + qualified_name）
+// import 关键字（oracle: macro.md §2 原子词形 Keyword("import")；保留字，宏引入
+// 改由编译器注释 #biu:macro 触发，见 docs/compile.md §6.4 / test/compile_test.cpp）
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Macro_Import.ImportIsKeyword", "[Macro_Import]")
 {
-    // import 已注册为关键字（initMacrosStmt 词表 macro/pass/import，oracle: macro.md §2.8）
+    // import 已注册为关键字（initMacrosStmt 词表 macro/pass/import，oracle: macro.md §2；
+    // import 为将来 import 语句预留的保留字，docs/compile.md §6.1）
     // → 词法分类为 subtype 1（KeywordTokenId），与 block 等普通标识符（subtype 0）不同。
     auto toks = collectTokenStream("import\n");
     REQUIRE(toks.size() == 3);
@@ -560,104 +561,4 @@ TEST_CASE("Macro_Import.ImportIsKeyword", "[Macro_Import]")
     auto toks2 = collectTokenStream("block\n");
     REQUIRE(toks2.size() == 3);
     CHECK(toks2[0] == "<Word,0@1:1> `block`");
-}
-
-TEST_CASE("Macro_Import.SingleSegmentAst", "[Macro_Import]")
-{
-    // macro import lib.vec（oracle: macro.md §2.8）：qualified_name 为共享派生规则（§2.2），
-    // 形如 (Identifier() + ".")(0, inf) + Identifier()。
-    auto ast = parseAll("macro import lib.vec\n");
-    CHECK(ruleOf(ast) == "builtin/commonBlock");
-    REQUIRE(ast.subNodes.size() == 1);
-
-    const AST *stmt = subAst(ast, 0);
-    REQUIRE(stmt != nullptr);
-    CHECK(ruleOf(*stmt) == "builtin/macro_import");
-    CHECK(stmt->subId == 0);
-    CHECK(stmt->position.row == 1);
-    CHECK(stmt->position.col == 1);
-
-    const AST *root = subAst(*stmt, 0);
-    REQUIRE(root != nullptr);
-    REQUIRE(root->subNodes.size() == 3);
-    // Keyword("macro")：关键字 token，具体值 macro
-    const auto *macroTok = subToken(*root, 0);
-    REQUIRE(macroTok != nullptr);
-    CHECK(macroTok->type == Tokenizer::TokenType::Word);
-    CHECK(macroTok->subtype == KeywordTokenId);
-    CHECK(std::string(macroTok->data.begin(), macroTok->data.end()) == "macro");
-    CHECK(macroTok->position.row == 1);
-    CHECK(macroTok->position.col == 1);
-    // Keyword("import")：关键字 token，具体值 import
-    const auto *importTok = subToken(*root, 1);
-    REQUIRE(importTok != nullptr);
-    CHECK(importTok->type == Tokenizer::TokenType::Word);
-    CHECK(importTok->subtype == KeywordTokenId);
-    CHECK(std::string(importTok->data.begin(), importTok->data.end()) == "import");
-    CHECK(importTok->position.row == 1);
-    CHECK(importTok->position.col == 7);
-
-    // qualified_name：RepeatNode{(Identifier() + ".")(0,inf)} + Identifier()
-    const AST *qname = subAst(*root, 2);
-    REQUIRE(qname != nullptr);
-    REQUIRE(qname->subNodes.size() == 2);
-    const AST *repeat = subAst(*qname, 0);
-    REQUIRE(repeat != nullptr);
-    REQUIRE(repeat->subNodes.size() == 1); // 1 次迭代：lib.
-    const AST *seg = subAst(*repeat, 0);
-    REQUIRE(seg != nullptr);
-    REQUIRE(seg->subNodes.size() == 2);
-    const auto *libTok = subToken(*seg, 0);
-    REQUIRE(libTok != nullptr);
-    CHECK(libTok->subtype == IdentifierTokenId);
-    CHECK(std::string(libTok->data.begin(), libTok->data.end()) == "lib");
-    CHECK(libTok->position.row == 1);
-    CHECK(libTok->position.col == 14);
-    const auto *dotTok = subToken(*seg, 1);
-    REQUIRE(dotTok != nullptr);
-    CHECK(dotTok->type == Tokenizer::TokenType::Symbol);
-    CHECK(std::string(dotTok->data.begin(), dotTok->data.end()) == ".");
-    CHECK(dotTok->position.row == 1);
-    CHECK(dotTok->position.col == 17);
-    const auto *vecTok = subToken(*qname, 1);
-    REQUIRE(vecTok != nullptr);
-    CHECK(vecTok->subtype == IdentifierTokenId);
-    CHECK(std::string(vecTok->data.begin(), vecTok->data.end()) == "vec");
-    CHECK(vecTok->position.row == 1);
-    CHECK(vecTok->position.col == 18);
-}
-
-TEST_CASE("Macro_Import.MultiSegment", "[Macro_Import]")
-{
-    // 多段限定名 a.b.c：RepeatNode 迭代 2 次（a. b.）+ 尾段 c
-    auto ast = parseAll("macro import a.b.c\n");
-    REQUIRE(ast.subNodes.size() == 1);
-    const AST *stmt = subAst(ast, 0);
-    REQUIRE(stmt != nullptr);
-    CHECK(ruleOf(*stmt) == "builtin/macro_import");
-    const AST *root = subAst(*stmt, 0);
-    REQUIRE(root != nullptr);
-    const AST *qname = subAst(*root, 2);
-    REQUIRE(qname != nullptr);
-    REQUIRE(qname->subNodes.size() == 2);
-    const AST *repeat = subAst(*qname, 0);
-    REQUIRE(repeat != nullptr);
-    REQUIRE(repeat->subNodes.size() == 2);
-    const auto *cTok = subToken(*qname, 1);
-    REQUIRE(cTok != nullptr);
-    CHECK(std::string(cTok->data.begin(), cTok->data.end()) == "c");
-}
-
-TEST_CASE("Macro_Import.KeywordSegmentFailsAtParse", "[Macro_Import]")
-{
-    // oracle: macro.md §2.8 —— 关键字段包名在解析期即失败：关键字（macro/pass/import）
-    // 恒为 subtype-1（KeywordTokenId），qualified_name 只消费 subtype-0 标识符，
-    // 关键字段作包名段时解析失败 → block parse failed.。此即「编译时无法正确识别时
-    // 的潜在报错覆盖」——语义检查阶段不再显式校验关键字（compile.hpp 构造器 macroSemanticCheck）。
-    CHECK(parseError("macro import lib.import\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("macro import lib.pass\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("macro import lib.macro\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("macro import import\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("macro import pass\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("macro import macro\n") == "test.biu:1:1: block parse failed.");
 }

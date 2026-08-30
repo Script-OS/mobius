@@ -92,7 +92,7 @@ __foo
 
 派生规则 `qualified_name`（`identifier ( "." identifier )*`）不属于终结符，定义见 [macro.md](macro.md) §2.2。
 
-注意：关键词词表只有 `macro`、`pass`、`import`（subtype 1）；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。`import` 为关键字（macro-import 语句，见 [macro.md](macro.md) §2.8），不能作标识符/包名段使用。文法对 `block` 等词的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
+注意：关键词词表只有 `macro`、`pass`、`import`（subtype 1）；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。`import` 为**保留关键字**（为将来 import 语句预留；macro-import 现经编译器注释 `#biu:macro` 触发，见 [macro.md](macro.md) §2.8 与 [compile.md](../compile.md) §6.4）——tokenizer 层恒为关键字子类型（不会是标识符子类型 0）；**模块名解析不受关键字限制**：`ModuleResolver` 段校验仅 `IdentifierRE` 全匹配，`macro` / `pass` / `import` 等关键字名段与普通标识符同样可作为包名 / 模块名段（见 [module.md](../module.md) §1/§6）。文法对 `block` 等词的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
 
 ---
 
@@ -131,6 +131,7 @@ __foo
 - `#` 到行尾为注释；**注释以 `EOL` token 返回**，`data` 为注释原文（实测：`macro block demo # trailing comment` 产出 `<EOL,0@1:18> \`# trailing comment\``）。
 - 行内注释（token 之后的 `#…`）与整行注释均可：每次取 token 前会先 trim 行首空白，故行内注释可被 `CommentRE` 命中。
 - 空行（仅空白）直接跳过，不产生 token。
+- **`#biu:` 前缀行的编译期语义**：文件开头的 `#biu:macro <qualified_name>` 等编译器指令由**编译器注释解析器**消费（`CompileContext::parseCompilerComments(current, resolver)`，返回目标 ModulePath 列表，见 [compile.md](../compile.md) §6.4；解析后 tokenizer 重置到文件开始）——tokenizer 本身不变，`#biu:` 行仍按注释规则作为单个 `EOL` token 返回。
 
 ---
 

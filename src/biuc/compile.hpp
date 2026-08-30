@@ -1,4 +1,4 @@
-// 编译上下文与 transform 管线（docs/compile.md §2/§3/§4/§5）
+// 编译上下文与 transform 管线（docs/compile.md §2/§3/§4/§5/§6.4）
 //
 // 本头文件定义编译一个 module 所需的独立编译上下文（CompileContext）：
 //   - 词法读取器（①：TokenStream，经 Tokenizer 构造，docs/compile.md §2）
@@ -8,14 +8,18 @@
 //   - 公开内容登记表（publics：非下划线开头名称，docs/compile.md §4）
 //
 // 构造时装配内置环境（docs/grammar/parser.md §8、docs/grammar/macro.md §3.3）：
-// commonBlock = expression-stmt + pass + 宏文法系列；initMacrosStmt 同时注册四条
+// commonBlock = expression-stmt + pass + 宏文法系列；initMacrosStmt 同时注册三条
 // 内置 macro 语句规则的语义检查 TransformRule（回调仅校验根 block 放置，见 macro.hpp；
 // test/macro_test.cpp 的 makeStandardBlock 为其复刻）。
 //
-// transform 各阶段行为：语义检查阶段已实现并注册（内置 macro 语句规则）；
-// SyntaxConvert 管线机制已实现（convertNode 后序递归 + 注册逆序循环，见 runTransforms），
-// 当前无注册规则；其余阶段留空。import / macro-import 实际加载、AST→MLIR 降级均未实现
-// （docs/compile.md §5/§6/§10 与 docs/roadmap.md §1）。
+// transform 各阶段行为：语义检查阶段已拆分独立（semanticCheck，返回 import 列表；
+// import 目标由规则回调登记进 imports 成员，compile() 在语义检查后 emit+等待，
+// 见 compile_manager.cpp）；SyntaxConvert 管线机制已实现（convertNode 后序递归 +
+// 注册逆序循环，见 runTransforms），当前无注册规则；其余阶段留空。macro-import 经
+// 编译器注释 #biu:macro 触发（parseCompilerComments，docs/compile.md §6.4；支持
+// ROOT/LIBS 头，返回 ModulePath 列表；解析后 tokenizer 重置到文件开始），宏入口
+// 实际注入（JIT）与 AST→MLIR 降级均未实现；import 语句语法尚未实现
+//（docs/compile.md §6.1/§10 与 docs/roadmap.md §1）。
 
 #ifndef BIUC_COMPILE_HPP
 #define BIUC_COMPILE_HPP
@@ -33,6 +37,7 @@
 #include "tokenizer.hpp"
 #include "macro.hpp"
 #include "transform.hpp"
+#include "package.hpp"
 
 namespace biuc
 {
@@ -54,7 +59,8 @@ namespace biuc
     // 独立编译上下文（docs/compile.md §2）：每个 module 一个，互不共享。
     // 三组件：① 词法读取器（lexer）；② 语法解释环境（blocks / expressions /
     // commonBlock，macro 可扩展）；③ transform 规则表（transforms，macro 可扩展）。
-    // 另含关键字词表（keywords，tokenizer 子类型判定用）与公开内容登记表（publics）。
+    // 另含关键字词表（keywords，tokenizer 子类型判定用）、公开内容登记表（publics）
+    // 与 import 目标收集表（imports：语义检查阶段由规则回调登记，semanticCheck 返回）。
     struct CompileContext
     {
         TokenStream lexer;
@@ -64,6 +70,11 @@ namespace biuc
         BlockRule::Ptr commonBlock;
         std::vector<TransformRule> transforms;
         std::vector<PublicEntry> publics;
+        // import 目标收集表（docs/compile.md §5/§6.1）：语义检查阶段（semanticCheck）
+        // 中各规则回调（签名 void(CompileContext&, AST&)）把 import 目标登记到此，
+        // semanticCheck 结束后返回本列表，由 compile() 对每个目标 emit + co_await。
+        // 当前无 import 语句规则注册（语法未实现），恒为空——机制本身已实现可测。
+        std::vector<package::ModulePath> imports;
 
         // 从文件路径构造（文件词法读取器；docs/compile.md §2 组件①）。
         explicit CompileContext(const std::string &filename)
@@ -93,7 +104,7 @@ namespace biuc
                 nullptr));
 
             // 内置宏文法（docs/grammar/macro.md §3.3）：macro block / macro block A+B /
-            // macro stmt / macro import，并在 transforms 表注册四条宏语句规则的语义检查
+            // macro stmt 三条语句规则，并在 transforms 表注册三条宏语句规则的语义检查
             // TransformRule（回调仅校验根 block 放置；macro 注册不在语义检查阶段进行，
             // 见 macro.hpp 注册块注释）。
             initMacrosStmt(commonBlock, keywords, transforms);
@@ -125,6 +136,106 @@ namespace biuc
             };
         }
 
+        // 编译器注释解析（docs/compile.md §6.4）：文件开头「空行 / #! 行 / #biu: 行」
+        // 构成的注释段；段结束 = EOF / 非 EOL token（普通代码行）/ 其它 '#' 注释行
+        //（规格字面：仅 空行、#!、#biu: 属于段）。解析完成后将 tokenizer 重置到文件
+        // 开始（reset(0)，由本解析函数完成）。
+        //
+        // 每条 #biu:macro 指令的 qualified_name 支持 ROOT/LIBS 头（首段恰为 "ROOT" /
+        // "LIBS" → Prefix::ROOT / Prefix::LIBS，其余段为解析名；无头 → UNKNOWN，
+        // docs/module.md §1），经 resolver 解析为 ModulePath；解析失败（module 不存在、
+        // LIBS 裸头等）静默跳过。返回已解析目标的 ModulePath 列表（顺序与指令一致）；
+        // 格式错误（未知指令、缺少模块名、非法段、以 '.' 结尾、多余内容）抛
+        //「编译器注释格式错误：…」（file:row:col: 格式，rc 1 语义）。
+        std::vector<package::ModulePath> parseCompilerComments(const package::ModulePath &current, package::ModuleResolver &resolver)
+        {
+            std::vector<package::ModulePath> result;
+            while (true)
+            {
+                auto token = lexer.next();
+                if (token.type == Tokenizer::TokenType::EndOfFile)
+                    break;
+                if (token.type != Tokenizer::TokenType::EOL)
+                    break; // 普通代码行 → 注释段结束
+                if (!token.data.starts_with(u8"#biu:"))
+                {
+                    if (token.data.starts_with(u8"#!"))
+                        continue; // 兼容性内容，忽略（无实际语义）
+                    break;        // 其它 '#' 注释行 → 不符合段规则 → 段结束（规格字面）
+                }
+                // 指令解析：#biu:<命令字> <qualified_name>；命令字须为 "macro"。
+                size_t i = 5; // 跳过 "#biu:" 前缀
+                auto skipWs = [&] {
+                    while (i < token.data.size() && (token.data[i] == u8' ' || token.data[i] == u8'\t'))
+                        ++i;
+                };
+                auto word = [&] {
+                    size_t j = i;
+                    while (j < token.data.size() && token.data[j] != u8' ' && token.data[j] != u8'\t')
+                        ++j;
+                    std::u8string w = token.data.substr(i, j - i);
+                    i = j;
+                    return w;
+                };
+                skipWs();
+                if (word() != u8"macro")
+                    throw error(*lexer.filename, token.position, "编译器注释格式错误：未知指令（当前仅支持 #biu:macro <模块名>）");
+                skipWs();
+                if (i >= token.data.size())
+                    throw error(*lexer.filename, token.position, "编译器注释格式错误：缺少模块名");
+                // qualified_name：'.' 分隔的标识符段；每段须全段匹配 IdentifierRE
+                //（关键字不再受限——ModuleResolver 已移除关键字列表，docs/module.md §1/§5）。
+                std::vector<std::u8string> parts;
+                while (true)
+                {
+                    size_t j = i;
+                    while (j < token.data.size() && token.data[j] != u8'.' && token.data[j] != u8' ' && token.data[j] != u8'\t')
+                        ++j;
+                    std::u8string seg = token.data.substr(i, j - i);
+                    regexp::MatchResult matched;
+                    bool fullMatch = regexp::regexp_match(seg, matched, biuc::constants::IdentifierRE) &&
+                                     (matched[0].second - matched[0].first) == seg.length();
+                    if (!fullMatch)
+                        throw error(*lexer.filename, token.position, "编译器注释格式错误：模块名段不是有效标识符：" + std::string(seg.begin(), seg.end()));
+                    parts.push_back(seg);
+                    if (j < token.data.size() && token.data[j] == u8'.')
+                    {
+                        i = j + 1;
+                        if (i >= token.data.size())
+                            throw error(*lexer.filename, token.position, "编译器注释格式错误：模块名不能以 '.' 结尾");
+                        continue;
+                    }
+                    i = j;
+                    break;
+                }
+                skipWs();
+                if (i != token.data.size())
+                    throw error(*lexer.filename, token.position, "编译器注释格式错误：模块名后存在多余内容");
+                // ROOT/LIBS 头判定（docs/module.md §1）：首段恰为 "ROOT" / "LIBS" →
+                // 对应 Prefix，其余段为解析名；否则整体按 UNKNOWN 解析。非首段的
+                // ROOT/LIBS 为普通标识符段。
+                package::Prefix prefix = package::Prefix::UNKNOWN;
+                std::vector<std::u8string> queryParts = std::move(parts);
+                if (!queryParts.empty() && queryParts[0] == u8"ROOT")
+                {
+                    prefix = package::Prefix::ROOT;
+                    queryParts.erase(queryParts.begin());
+                }
+                else if (!queryParts.empty() && queryParts[0] == u8"LIBS")
+                {
+                    prefix = package::Prefix::LIBS;
+                    queryParts.erase(queryParts.begin());
+                }
+                package::ModulePath query{current.package, std::move(queryParts), std::nullopt, false};
+                auto target = resolver.resolveModule(current, prefix, query);
+                if (!target)
+                    continue; // 解析失败（module 不存在 / LIBS 裸头空 parts）→ 静默跳过
+                result.push_back(std::move(*target));
+            }
+            lexer.reset(0); // 重置到文件开始（由本解析函数完成），供后续正常编译流程使用
+            return result;
+        }
+
         std::vector<AST> convertNode(CompileContext &ctx, AST &ast, const TransformRule &transformer)
         {
             std::vector<ASTSub> newItems;
@@ -143,11 +254,72 @@ namespace biuc
             return transformer.syntaxConvert.value()(ctx, ast);
         };
 
-        // transform 管线（docs/compile.md §5）：先 linkParents 建立 parent 链（parser.md §3.1），
-        // 再按阶段顺序驱动各阶段；内层遍历方式按阶段要求选择（先遍历 transform 阶段，
-        // 再按阶段要求遍历 AST 树或规则）：
-        //   - 节点驱动（SemanticCheck / BlockCategory / VarRegister / VarAnalysis）：按源码
-        //     顺序先序遍历 AST 树，逐节点按 RuleKey 匹配 transforms 表并调用该阶段回调；
+        // 节点驱动：先序遍历 AST 树（逆序压栈 → 弹栈按源码顺序），逐节点按 RuleKey
+        // 分发到 transforms 表对应规则的该阶段回调（规则表按 RuleKey 索引，规则唯一）。
+        void runNodeDriven(AST &root, TransformStage stage)
+        {
+            std::vector<AST *> stack{&root};
+            while (!stack.empty())
+            {
+                AST *node = stack.back();
+                stack.pop_back();
+                for (auto &tr : transforms)
+                {
+                    if (tr.rule != node->rule)
+                        continue;
+                    switch (stage)
+                    {
+                    case TransformStage::SemanticCheck:
+                        if (tr.semanticCheck)
+                            (*tr.semanticCheck)(*this, *node);
+                        break;
+                    case TransformStage::BlockCategory:
+                        if (tr.blockCategory)
+                            (*tr.blockCategory)(*this, *node);
+                        break;
+                    case TransformStage::VarRegister:
+                        if (tr.varRegister)
+                            (*tr.varRegister)(*this, *node);
+                        break;
+                    case TransformStage::VarAnalysis:
+                        if (tr.varAnalysis)
+                            (*tr.varAnalysis)(*this, *node);
+                        break;
+                    case TransformStage::SyntaxConvert:
+                        if (tr.syntaxConvert)
+                            (*tr.syntaxConvert)(*this, *node);
+                        break;
+                    }
+                    break;
+                }
+                for (size_t i = node->subNodes.size(); i > 0; --i)
+                {
+                    auto &sub = node->subNodes[i - 1];
+                    if (std::holds_alternative<AST>(sub))
+                        stack.push_back(&std::get<AST>(sub));
+                }
+            }
+        }
+
+        // 语义检查阶段（docs/compile.md §5/§6.1）：独立于 runTransforms 拆分——
+        // linkParents 建立 parent 链（parser.md §3.1）→ 节点驱动 SemanticCheck 阶段。
+        // 语义检查回调（TransformRule::semanticCheck，签名 void）把 import 目标登记进
+        // imports 成员；本方法返回 import 列表（docs/compile.md §6.1：语义检查后
+        // compile() 对每个 import 目标 emit + co_await，再继续 runTransforms）。
+        // import 语句语法尚未实现（无 import 规则注册）→ 本轮恒返回空列表；
+        // 机制本身已实现（compile_test 以自定义规则回调验证）。
+        std::vector<package::ModulePath> semanticCheck(AST &root)
+        {
+            linkParents(root);
+            runNodeDriven(root, TransformStage::SemanticCheck);
+            return std::move(imports);
+        }
+
+        // transform 管线（docs/compile.md §5）：先 linkParents 建立 parent 链（parser.md
+        // §3.1，幂等；语义检查阶段已拆分独立为 semanticCheck，compile() 在其后调用），
+        // 再按阶段顺序驱动其余节点驱动阶段与语法转换；内层遍历方式按阶段要求选择：
+        //   - 节点驱动（BlockCategory / VarRegister / VarAnalysis）：按源码顺序先序
+        //     遍历 AST 树，逐节点按 RuleKey 匹配 transforms 表并调用该阶段回调；
         //   - 规则驱动（SyntaxConvert）：按注册逆序逐条规则、对整棵树后序递归转换
         //     （convertNode）：AST 子节点先转换、结果 splice 进父节点、非 AST 子节点
         //     （token）原样保留；仅对规则匹配的节点（ast.rule == transformer.rule）调用
@@ -158,58 +330,11 @@ namespace biuc
         {
             linkParents(root);
 
-            // 节点驱动：先序遍历 AST 树（逆序压栈 → 弹栈按源码顺序），逐节点按 RuleKey
-            // 分发到 transforms 表对应规则的该阶段回调（规则表按 RuleKey 索引，规则唯一）。
-            auto nodeDriven = [&](TransformStage stage) {
-                std::vector<AST *> stack{&root};
-                while (!stack.empty())
-                {
-                    AST *node = stack.back();
-                    stack.pop_back();
-                    for (auto &tr : transforms)
-                    {
-                        if (tr.rule != node->rule)
-                            continue;
-                        switch (stage)
-                        {
-                        case TransformStage::SemanticCheck:
-                            if (tr.semanticCheck)
-                                (*tr.semanticCheck)(*this, *node);
-                            break;
-                        case TransformStage::BlockCategory:
-                            if (tr.blockCategory)
-                                (*tr.blockCategory)(*this, *node);
-                            break;
-                        case TransformStage::VarRegister:
-                            if (tr.varRegister)
-                                (*tr.varRegister)(*this, *node);
-                            break;
-                        case TransformStage::VarAnalysis:
-                            if (tr.varAnalysis)
-                                (*tr.varAnalysis)(*this, *node);
-                            break;
-                        case TransformStage::SyntaxConvert:
-                            if (tr.syntaxConvert)
-                                (*tr.syntaxConvert)(*this, *node);
-                            break;
-                        }
-                        break;
-                    }
-                    for (size_t i = node->subNodes.size(); i > 0; --i)
-                    {
-                        auto &sub = node->subNodes[i - 1];
-                        if (std::holds_alternative<AST>(sub))
-                            stack.push_back(&std::get<AST>(sub));
-                    }
-                }
-            };
-
-            // 先遍历 transform 阶段；语义检查 / block-category / 变量名注册 / 变量分析
-            // 为节点驱动（遍历 AST 树）。
-            nodeDriven(TransformStage::SemanticCheck);
-            nodeDriven(TransformStage::BlockCategory);
-            nodeDriven(TransformStage::VarRegister);
-            nodeDriven(TransformStage::VarAnalysis);
+            // 节点驱动阶段（语义检查已由 semanticCheck 独立驱动，此处不再包含）：
+            // block-category / 变量名注册 / 变量分析。
+            runNodeDriven(root, TransformStage::BlockCategory);
+            runNodeDriven(root, TransformStage::VarRegister);
+            runNodeDriven(root, TransformStage::VarAnalysis);
 
             // 语法转换（SyntaxConvert）为规则驱动：按注册逆序逐条规则遍历 AST
             //（docs/compile.md §5）。

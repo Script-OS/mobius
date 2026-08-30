@@ -144,7 +144,7 @@ Expression = { rule, opTable, wordMap, wordTypes }
    - 两者都不中则整体失败——**不存在"匹配失败后回退重新匹配"**。
    - 失败时（折叠失败或收尾 `symbolStack` 非 1）仅**整体复位到表达式起点**返回 `std::nullopt`，交由上层（`StmtRule` / `BlockRule`）决定是否尝试其他规则。
    - `Expression::parse` 中被注释的 `ctx.mark/reset`（上下文回滚）即因这一设计而不再需要——表达式解析不修改、不依赖上下文；代价是上下文相关文法（如嵌套宏）暂不支持（属未来语义层工作，见 [roadmap.md](../roadmap.md) §1）。
-2. **块规则逆序匹配（设计功能）**：`BlockRule` 对 `subRules` **从后向前**尝试，**后注册者优先匹配**——新语句规则追加到块尾即自动获得更高优先级（可覆盖/细化先注册的同形规则），无需调整已有注册顺序。当前 `commonBlock` 的匹配顺序即由此决定：`macro_import` > `macro_stmt` > `macro_block_add` > `macro_block` > `pass` > `expression-stmt`（见 [macro.md](macro.md) §2）。
+2. **块规则逆序匹配（设计功能）**：`BlockRule` 对 `subRules` **从后向前**尝试，**后注册者优先匹配**——新语句规则追加到块尾即自动获得更高优先级（可覆盖/细化先注册的同形规则），无需调整已有注册顺序。当前 `commonBlock` 的匹配顺序即由此决定：`macro_stmt` > `macro_block_add` > `macro_block` > `pass` > `expression-stmt`（见 [macro.md](macro.md) §2；macro-import 已非语句——经编译器注释 `#biu:macro` 触发，见 [macro.md](macro.md) §2.8）。
 
 ---
 
@@ -162,6 +162,6 @@ Expression = { rule, opTable, wordMap, wordTypes }
 | `Expression` 配置（`opTable` / `wordMap` / `wordTypes`）、`StmtRule` | `src/biuc/parser.hpp` |
 | `BlockRule::parse`（多行/单行块、逆序匹配、`block parse failed.` / `unexplained dedent.`） | `src/biuc/parser.cpp` |
 | `Expression::parse`（`symbolStack` / `opLevelStack` 折叠） | `src/biuc/parser.cpp` |
-| 顶层块装配、`pass`、`expression-stmt`、transform 管线与语义检查（`CompileContext::runTransforms`，§8；四条 macro 规则语义检查回调注册于 `transforms` 表） | `src/biuc/compile.hpp` |
-| 宏文法（基于本框架注册的 `macro_block` / `macro_block_add` / `macro_stmt` / `macro_import` 规则与 `macro_exp` 表达式） | `src/biuc/macro.hpp` |
+| 顶层块装配、`pass`、`expression-stmt`、编译器注释解析（`parseCompilerComments(current, resolver)`，见 [compile.md](../compile.md) §6.4）、语义检查（`CompileContext::semanticCheck`，独立方法，返回 import 目标列表，见 [compile.md](../compile.md) §5；三条 macro 规则语义检查回调注册于 `transforms` 表）与 transform 管线（`CompileContext::runTransforms`，§8；不再含语义检查阶段） | `src/biuc/compile.hpp` |
+| 宏文法（基于本框架注册的 `macro_block` / `macro_block_add` / `macro_stmt` 规则与 `macro_exp` 表达式） | `src/biuc/macro.hpp` |
 | 单元测试（parser 引擎：TokenNode/SeqNode/SelectNode/RepeatNode 各 Node 的 parse 直接用例、表达式引擎、块/语句规则；自包含迷你文法驱动，本文档为测试基准） | `test/parser_test.cpp` |

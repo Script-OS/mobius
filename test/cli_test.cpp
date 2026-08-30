@@ -204,27 +204,72 @@ TEST_CASE("Cli.UnknownSubcommand", "[cli]")
 
 TEST_CASE("Cli.BuildWithMacroImport", "[cli]")
 {
-    // macro-import 语句（macro.md §2.8）：语法 + 语义检查通过（包名 lib.vec 合法）→ 0
+    // macro-import（编译器注释 #biu:macro，compile.md §6.4）：包名 lib.vec 合法，
+    // 但 resolve 失败（无此包）→ 静默跳过 → 0
     TempDir dir;
-    writeFile(dir.path / "imp.biu", "macro import lib.vec\n");
+    writeFile(dir.path / "imp.biu", "#biu:macro lib.vec\npass\n");
     int rc = biuc::cli::runArgs({"build", "imp.biu"}, dir.path);
     CHECK(rc == 0);
 }
 
 TEST_CASE("Cli.BuildMacroImportInvalidPackage", "[cli]")
 {
-    // macro-import 包名含非法段（bad-name 的 '-' 拆为 Symbol，qualified_name 不匹配）
-    // → 解析期失败（block parse failed.）→ 1
+    // macro-import 模块名含非法段（bad-name 的 '-' 不是标识符字符）→ 编译器注释
+    // 格式错误（编译错误）→ 1
     TempDir dir;
-    writeFile(dir.path / "imp.biu", "macro import bad-name\n");
+    writeFile(dir.path / "imp.biu", "#biu:macro bad-name\npass\n");
     int rc = biuc::cli::runArgs({"build", "imp.biu"}, dir.path);
     CHECK(rc == 1);
+}
+
+TEST_CASE("Cli.BuildWithPackage", "[cli]")
+{
+    // docs/cli.md §3 —— 包内构建：package.yaml 存在 → 包根 = 入口所在目录，
+    // parts = [foo]；CompileManager.clean 创建 .biu_cache 缓存目录
+    TempDir dir;
+    writeFile(dir.path / "package.yaml", "name: pkg\n");
+    writeFile(dir.path / "foo.biu", "pass\n");
+    int rc = biuc::cli::runArgs({"build", "foo.biu"}, dir.path);
+    CHECK(rc == 0);
+    CHECK(std::filesystem::is_directory(dir.path / ".biu_cache"));
+}
+
+TEST_CASE("Cli.BuildInvalidEntryName", "[cli]")
+{
+    // docs/cli.md §3 —— 入口 module 名非法段（my-file 的 '-' 不是标识符段）：
+    // ModuleResolver 段校验拒绝 → 入口模块解析失败 → 1
+    TempDir dir;
+    writeFile(dir.path / "my-file.biu", "pass\n");
+    int rc = biuc::cli::runArgs({"build", "my-file.biu"}, dir.path);
+    CHECK(rc == 1);
+}
+
+TEST_CASE("Cli.BuildImportCycle", "[cli]")
+{
+    // docs/cli.md §4 —— macro-import 依赖成环（a -> b -> a，经 #biu:macro 注释）：
+    // CompileManager 环检测报错 → 1
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro b\npass\n");
+    writeFile(dir.path / "b.biu", "#biu:macro a\npass\n");
+    int rc = biuc::cli::runArgs({"build", "a.biu"}, dir.path);
+    CHECK(rc == 1);
+}
+
+TEST_CASE("Cli.BuildMacroImportResolvable", "[cli]")
+{
+    // docs/cli.md §3 —— macro-import 可解析（a 经 #biu:macro 导入 b，b 存在）
+    // → 依赖先编译，通过 → 0
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro b\npass\n");
+    writeFile(dir.path / "b.biu", "pass\n");
+    int rc = biuc::cli::runArgs({"build", "a.biu"}, dir.path);
+    CHECK(rc == 0);
 }
 
 TEST_CASE("Cli.PkgInitAcceptsKeywordNameImport", "[cli]")
 {
     // docs/cli.md §2 —— pkg init 不校验 name：关键字 'import' 原样写入 package.yaml；
-    // 关键字名在消费层 resolve 期由 ModuleResolver 段校验拒绝（module.md §1/§6）。
+    // 关键字不构成限制——消费层 resolve 期段校验仅 IdentifierRE 全匹配，关键字名与普通名同样可用（module.md §1/§6）。
     TempDir dir;
     int rc = biuc::cli::runArgs({"pkg", "init", "import"}, dir.path);
     CHECK(rc == 0);

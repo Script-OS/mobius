@@ -10,8 +10,8 @@
 ## 1. module 名的定义
 
 - module 名形如 `foo.bar.xxx`，以 `.` 分隔，**每段**须满足：
-  - 是合法的 identifier——即 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`，见 [tokenizer.md](grammar/tokenizer.md) §4）**全匹配**整段；
-  - **不是关键字**——关键字集合由 `ModuleResolver` 构造注入（§6），默认与语言当前词表一致（`macro`、`pass`、`import`，见 [tokenizer.md](grammar/tokenizer.md) §3.1；`import` 为关键字，不能作包名/模块名段）。
+  - 是合法的 identifier——即 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`，见 [tokenizer.md](grammar/tokenizer.md) §4）**全匹配**整段。
+  - **关键字不构成限制**：`ModuleResolver` 无关键字列表（§6），关键字名段（如 `macro`、`pass`、`import`——见 [tokenizer.md](grammar/tokenizer.md) §3.1）与普通标识符同样可作为包名/模块名段。
 - module 名的**第一段**如果是 `ROOT` 或 `LIBS` 具有特殊含义：
   - `ROOT`：表示项目根 module；
   - `LIBS`：表示依赖库根 module。
@@ -130,7 +130,7 @@ name: vec
 - `current`：当前正在编译的 module（其 `package` 为解析基准）。
 - `prefix`：引用首段的解析方式——`ROOT` / `LIBS` / `UNKNOWN`（§1 的引用形式中，首段为 `ROOT` 则 `ROOT`，首段为 `LIBS` 则 `LIBS`，其余普通名则 `UNKNOWN`）。
 - `query`：引用中除去 `ROOT` / `LIBS` 前缀后的各段（`query.parts`）。
-- **前置校验**：`query.parts` 每一段须满足 §1（`IdentifierRE` 全匹配且非关键字），任一不满足 → `nullopt`。
+- **前置校验**：`query.parts` 每一段须满足 §1（`IdentifierRE` 全匹配；关键字不构成限制），任一不满足 → `nullopt`。
 
 ### 5.2 各分支算法
 
@@ -156,7 +156,7 @@ name: vec
 
 ### 5.3 失败情形汇总（均返回 `nullopt`）
 
-- `query.parts` 含非法段（非 identifier / 关键字）；
+- `query.parts` 含非法段（非 identifier）；
 - `UNKNOWN` / `LIBS` 的 `query.parts` 为空；
 - `ROOT` 空 parts 但当前 package 无 `package.yaml`；
 - 目标 module 不存在（§2 形态判定失败：前缀处文件、目录皆无）；
@@ -200,17 +200,18 @@ struct ModulePath {
 ```cpp
 class ModuleResolver {
 public:
-    // keywords：语言关键字集合（std::shared_ptr，可与语言词表共享同一对象）；
-    // nullptr 等价空集合 = 无关键字限制。libraryPath = 依赖库根（LIBS）
-    ModuleResolver(const std::filesystem::path &libraryPath, std::shared_ptr<std::set<std::u8string>> keywords);
+    // libraryPath = 依赖库根（LIBS 分支在其直接子目录中按 package.yaml 的 name 查找）
+    ModuleResolver(const std::filesystem::path &libraryPath);
     std::optional<ModulePath> resolveModule(const ModulePath &current, Prefix prefix, const ModulePath &query);
+    // 读取 dir/package.yaml 的 name 字段（libyaml-cpp）；根须为映射、name 须为非空标量，
+    // 缺失 / 解析失败 / 类型不符 → nullopt（§4）
+    static std::optional<std::string> readPackageName(const std::filesystem::path &dir);
 };
 ```
 
-- `ModuleResolver` 构造时记录 `libraryPath` 与 `keywords`；解析时在 `libraryPath` 直接子目录（每个应为一个 package）中查找。
+- `ModuleResolver` 构造时记录 `libraryPath`；解析时在 `libraryPath` 直接子目录（每个应为一个 package）中查找。**无关键字列表**——段校验仅 `IdentifierRE` 全匹配（§1/§5）。
 - `resolveModule` 的完整语义见 §5；失败（结构非法 / module 或 package 不存在）返回 `std::nullopt`。查询侧（`current` / `query`）的 `sourceFile` / `isDir` 字段被忽略，返回结果中的值由解析器按 §2/§5 填充。
-- 段校验（§1）：每段须 `IdentifierRE` 全匹配且**不在 `keywords` 集合中**；`keywords` 为 `nullptr` 时只要求 identifier 匹配（无关键字限制）。
-- 关键字集合通过构造参数注入，不再在 `package.cpp` 中硬编码——词表扩展只需更新调用方（默认传与语言词表一致的对象，如 `{macro, pass, import}`，见 [tokenizer.md](grammar/tokenizer.md) §3.1）。
+- 段校验（§1）：每段须 `IdentifierRE` 全匹配；**无关键字限制**（关键字词表仅用于 tokenizer 子类型判定，不参与 module 名解析，见 [tokenizer.md](grammar/tokenizer.md) §3.1）。
 
 ### 当前限制
 
@@ -218,7 +219,7 @@ public:
 - 不检测嵌套 package（§3 的"不支持嵌套"为约定，解析时只扫描依赖库根的**直接**子目录）；
 - `LIBS` 下重名 package 属定义错误，取按文件名排序后的首个；
 - 同名文件/目录并存时目录格式整体非法，按严格解释执行（§2 file-wins）；
-- 解析无缓存（每次 `resolveModule` 重新读 `package.yaml` 与目录）；`ROOT` / `LIBS` 解析语义与语言前端（`RuleKey{module, rule}` 的 module 概念）尚未打通，属未来工作（见 [roadmap.md](roadmap.md)）。
+- `ModuleResolver` 自身解析无缓存（每次 `resolveModule` 重新读 `package.yaml` 与目录）；编译期结果缓存由 `CompileManager`（`src/biuc/compile_manager.hpp/.cpp`，内存缓存，见 [compile.md](compile.md) §6.1）提供，`.biu_cache` 落盘未实现；`ROOT` / `LIBS` 解析语义与语言前端（`RuleKey{module, rule}` 的 module 概念）尚未打通，属未来工作（见 [roadmap.md](roadmap.md)）。
 
 ---
 
@@ -229,8 +230,8 @@ public:
 | package/module 解析 API（`biuc::package`：`Prefix` / `Package` / `ModulePath` / `ModuleResolver`） | `src/biuc/package.hpp`、`src/biuc/package.cpp` |
 | 标识符判定正则 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`） | `src/biuc/constants.cpp`（见 [tokenizer.md](grammar/tokenizer.md) §4） |
 | 正则匹配封装 `biuc::regexp` | `src/biuc/utils/regexp.hpp` |
-| 关键字词表（`macro`、`pass`、`import`） | `src/biuc/compile.hpp`（`CompileContext` 构造注册）、`src/biuc/macro.hpp`（见 [tokenizer.md](grammar/tokenizer.md) §3.1）；构造注入 `ModuleResolver`（本文 §6） |
+| 关键字词表（`macro`、`pass`、`import`） | `src/biuc/compile.hpp`（`CompileContext` 构造注册）、`src/biuc/macro.hpp`（见 [tokenizer.md](grammar/tokenizer.md) §3.1）；仅用于 tokenizer 子类型判定，不参与 `ModuleResolver` 段校验 |
 | module 名文法（EBNF 单表述，段约束同 identifier） | 本文 §1 |
 | 解析语义（`resolveModule` 三分支 + UNKNOWN 兜底 + file-wins 严格级联） | 本文 §5 |
-| `package.yaml` 解析（libyaml-cpp，`readPackageName`） | `src/biuc/package.cpp` |
+| `package.yaml` 解析（libyaml-cpp，公开静态 `readPackageName`） | `src/biuc/package.cpp` |
 | 单元测试 | `test/package_test.cpp` |

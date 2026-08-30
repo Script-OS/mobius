@@ -8,30 +8,6 @@ namespace biuc::package
 {
     namespace
     {
-        // 解析 package.yaml 的 name 字段（module.md §4）：
-        // 标准 YAML（libyaml-cpp）——根节点须为映射，name 须为标量且取值非空；
-        // 文件缺失 / YAML 解析失败 / 类型不符 → nullopt。
-        std::optional<std::string> readPackageName(const std::filesystem::path &dir)
-        {
-            try
-            {
-                YAML::Node root = YAML::LoadFile((dir / "package.yaml").string());
-                if (!root || !root.IsMap())
-                    return std::nullopt;
-                YAML::Node name = root["name"];
-                if (!name || !name.IsScalar())
-                    return std::nullopt;
-                std::string value = name.as<std::string>();
-                if (value.empty())
-                    return std::nullopt;
-                return value;
-            }
-            catch (const YAML::Exception &)
-            {
-                return std::nullopt;
-            }
-        }
-
         // module 形态（module.md §2）：
         //   isDir      = true 目录形态（包根 / 纯目录 / 目录 + 同名 biu）；false 文件形态
         //   sourceFile = 实际实现文件：文件形态为该 *.biu；目录形态为目录内同名 biu（无则 nullopt）
@@ -76,12 +52,36 @@ namespace biuc::package
         }
     }
 
-    ModuleResolver::ModuleResolver(const std::filesystem::path &libraryPath, std::shared_ptr<std::set<std::u8string>> keywords)
-        : libraryPath(libraryPath), keywords(std::move(keywords))
+    ModuleResolver::ModuleResolver(const std::filesystem::path &libraryPath)
+        : libraryPath(libraryPath)
     {
     }
 
-    // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）且非关键字；keywords 为 nullptr 时无关键字限制
+    // 解析 package.yaml 的 name 字段（module.md §4）：
+    // 标准 YAML（libyaml-cpp）——根节点须为映射，name 须为标量且取值非空；
+    // 文件缺失 / YAML 解析失败 / 类型不符 → nullopt。
+    std::optional<std::string> ModuleResolver::readPackageName(const std::filesystem::path &dir)
+    {
+        try
+        {
+            YAML::Node root = YAML::LoadFile((dir / "package.yaml").string());
+            if (!root || !root.IsMap())
+                return std::nullopt;
+            YAML::Node name = root["name"];
+            if (!name || !name.IsScalar())
+                return std::nullopt;
+            std::string value = name.as<std::string>();
+            if (value.empty())
+                return std::nullopt;
+            return value;
+        }
+        catch (const YAML::Exception &)
+        {
+            return std::nullopt;
+        }
+    }
+
+    // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）
     bool ModuleResolver::isValidSegment(const std::u8string &segment) const
     {
         if (segment.empty())
@@ -91,7 +91,7 @@ namespace biuc::package
             return false;
         if (result.empty() || result[0].first != 0 || result[0].second != segment.size())
             return false;
-        return !keywords || keywords->count(segment) == 0;
+        return true;
     }
 
     std::optional<ModulePath> ModuleResolver::resolveFromLibs(const ModulePath &query) const

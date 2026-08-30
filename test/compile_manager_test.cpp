@@ -1,0 +1,255 @@
+// 单元测试：CompileManager 编译管理（biuc::CompileManager）
+//
+// 测试基准（oracle）：
+//   docs/compile.md
+//     §6    import / macro-import 依赖处理（环检测、被依赖项传播、等待目标完成；
+//           macro-import 经编译器注释 #biu:macro 触发，docs/compile.md §6.4）
+//     §8    build 流程（入口解析 → .biu_cache → ModuleResolver → CompileManager
+//           clean/emit/link）
+//     §9    编译管理状态（结果缓存、任务队列 + 单 worker、协程 compile、emit 返回
+//           可等待完成对象（协程内 co_await / 同步调用 .wait()）、错误传播、link 校验）
+//
+// 约定：
+//   - 每个用例使用 RAII 临时目录（TempDir，析构递归删除），互不污染。
+//   - resolver 无关键字列表（ModuleResolver 已移除关键字集合；resolveModule 的
+//     段校验仅 IdentifierRE，module.md §1/§5）。
+//   - CompileManager 随用例作用域析构（stop + join worker）。
+//
+// 测试框架：Catch2 v3（Catch2::Catch2WithMain）。
+
+#include <catch2/catch_all.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+
+#include "../src/biuc/compile_manager.hpp"
+
+using biuc::CompileManager;
+using biuc::package::ModulePath;
+using biuc::package::ModuleResolver;
+using biuc::package::Package;
+
+namespace
+{
+
+    // RAII 临时目录：唯一命名，析构递归删除
+    struct TempDir
+    {
+        std::filesystem::path path;
+
+        TempDir()
+        {
+            static unsigned long long counter = 0;
+            path = std::filesystem::temp_directory_path() / ("biuc_cm_test_" + std::to_string(++counter));
+            std::filesystem::create_directories(path);
+        }
+
+        ~TempDir()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    // 写文件（自动创建父目录）
+    void writeFile(const std::filesystem::path &file, const std::string &content)
+    {
+        std::filesystem::create_directories(file.parent_path());
+        std::ofstream out(file);
+        REQUIRE(out.good());
+        out << content;
+    }
+
+    // 文件形态 module：<dir>/<name>.biu
+    ModulePath fileModule(const std::filesystem::path &dir, const std::u8string &name)
+    {
+        return ModulePath{
+            Package{dir, "test"},
+            {name},
+            dir / (name + u8".biu"),
+            false,
+        };
+    }
+
+    // 新建测试管理器（clean 已调用：缓存目录就绪、记录为空）
+    std::shared_ptr<ModuleResolver> makeResolver(const std::filesystem::path &dir)
+    {
+        return std::make_shared<ModuleResolver>(dir);
+    }
+
+} // namespace
+
+TEST_CASE("CompileManager.EmitSuccess", "[CompileManager]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "pass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_NOTHROW(mgr.emit(a).wait());
+    REQUIRE_NOTHROW(mgr.link(a, dir.path / "out.bin"));
+}
+
+TEST_CASE("CompileManager.EmitTwiceCacheHit", "[CompileManager]")
+{
+    // 结果缓存：同一 module 二次 emit 直接命中（不重新编译）
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "pass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_NOTHROW(mgr.emit(a).wait());
+    REQUIRE_NOTHROW(mgr.emit(a).wait()); // 缓存命中
+    REQUIRE_NOTHROW(mgr.link(a, dir.path / "out.bin"));
+}
+
+TEST_CASE("CompileManager.EmitParseError", "[CompileManager]")
+{
+    // 编译失败：parse 错误文本传播（含文件名）
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "@\n"); // @ 不在符号表，tokenizer 必错
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_THROWS_WITH(mgr.emit(a).wait(), Catch::Matchers::ContainsSubstring("a.biu"));
+}
+
+TEST_CASE("CompileManager.EmitMissingSourceFile", "[CompileManager]")
+{
+    // 无实现文件的 module（如包根 module）→ 报「模块没有源文件」
+    TempDir dir;
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    ModulePath rootModule{Package{dir.path, "test"}, {}, std::nullopt, true};
+    REQUIRE_THROWS_WITH(mgr.emit(rootModule).wait(), Catch::Matchers::ContainsSubstring("没有源文件"));
+}
+
+TEST_CASE("CompileManager.LinkWithoutCompile", "[CompileManager]")
+{
+    // link 前置校验：未编译 → 报「模块尚未编译」
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "pass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_THROWS_WITH(mgr.link(a, dir.path / "out.bin"), Catch::Matchers::ContainsSubstring("尚未编译"));
+}
+
+TEST_CASE("CompileManager.CleanThenLink", "[CompileManager]")
+{
+    // clean 清空结果缓存：编译后的 module 清理后 link 失败
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "pass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_NOTHROW(mgr.emit(a).wait());
+    mgr.clean();
+    REQUIRE_THROWS_WITH(mgr.link(a, dir.path / "out.bin"), Catch::Matchers::ContainsSubstring("尚未编译"));
+}
+
+TEST_CASE("CompileManager.Cycle", "[CompileManager]")
+{
+    // macro-import 成环（编译器注释）：a -> b -> a，报「import 循环依赖」
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro b\npass\n");
+    writeFile(dir.path / "b.biu", "#biu:macro a\npass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_THROWS_WITH(mgr.emit(a).wait(), Catch::Matchers::ContainsSubstring("循环依赖"));
+}
+
+TEST_CASE("CompileManager.SelfImport", "[CompileManager]")
+{
+    // 自 macro-import：a -> a，报「import 循环依赖」
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro a\npass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_THROWS_WITH(mgr.emit(a).wait(), Catch::Matchers::ContainsSubstring("循环依赖"));
+}
+
+TEST_CASE("CompileManager.TargetErrorPropagates", "[CompileManager]")
+{
+    // 目标编译失败向导入方传播：a 导入 b，b parse 错误 → wait() 报错文本含 b
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro b\npass\n");
+    writeFile(dir.path / "b.biu", "@\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_THROWS_WITH(mgr.emit(a).wait(), Catch::Matchers::ContainsSubstring("b.biu"));
+}
+
+TEST_CASE("CompileManager.MacroImportResolvable", "[CompileManager]")
+{
+    // macro-import 可解析：a 导入 b → 依赖先编译，两者均 Done，可 link
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro b\npass\n");
+    writeFile(dir.path / "b.biu", "pass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    auto b = fileModule(dir.path, u8"b");
+    REQUIRE_NOTHROW(mgr.emit(a).wait());
+    REQUIRE_NOTHROW(mgr.link(a, dir.path / "out.bin"));
+    REQUIRE_NOTHROW(mgr.link(b, dir.path / "out.bin")); // 依赖已编译
+}
+
+TEST_CASE("CompileManager.MacroImportRootHead", "[CompileManager]")
+{
+    // macro-import ROOT 头（module.md §1）：a 以 #biu:macro ROOT.b 引用同包兄弟
+    // module b → 依赖先编译，两者均 Done，可 link
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro ROOT.b\npass\n");
+    writeFile(dir.path / "b.biu", "pass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    auto b = fileModule(dir.path, u8"b");
+    REQUIRE_NOTHROW(mgr.emit(a).wait());
+    REQUIRE_NOTHROW(mgr.link(a, dir.path / "out.bin"));
+    REQUIRE_NOTHROW(mgr.link(b, dir.path / "out.bin")); // 依赖已编译
+}
+
+TEST_CASE("CompileManager.MacroImportUnresolvableSkip", "[CompileManager]")
+{
+    // macro-import 不可解析：静默跳过（oracle：Cli.BuildWithMacroImport 须 rc 0）
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro nope.zzz\npass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_NOTHROW(mgr.emit(a).wait());
+    REQUIRE_NOTHROW(mgr.link(a, dir.path / "out.bin"));
+}
+
+TEST_CASE("CompileManager.EmitReturnsAwaitable", "[CompileManager]")
+{
+    // emit 拆分：emit 返回可等待完成的对象、立即返回（不等待编译结束）；
+    // 编译错误在 .wait()（或协程内 co_await）时抛出。
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "@\n"); // @ 不在符号表，tokenizer 必错
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    auto done = mgr.emit(a); // 不等待：enqueue 后立即返回
+    REQUIRE_THROWS_WITH(done.wait(), Catch::Matchers::ContainsSubstring("a.biu"));
+}

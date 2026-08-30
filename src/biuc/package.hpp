@@ -36,20 +36,22 @@ namespace biuc::package
     class ModuleResolver
     {
     public:
-        // keywords：语言关键字集合（与 tokenizer 共享词表的 shared_ptr）；
-        // 段为关键字则解析失败。nullptr 等价于空集合（无关键字限制）。
-        ModuleResolver(const std::filesystem::path &libraryPath, std::shared_ptr<std::set<std::u8string>> keywords);
+        // libraryPath = 依赖库根（LIBS 分支在其直接子目录中按 package.yaml 的 name 查找）
+        ModuleResolver(const std::filesystem::path &libraryPath);
 
         std::optional<ModulePath> resolveModule(const ModulePath &current, Prefix prefix, const ModulePath &query);
 
+        // 解析 package.yaml 的 name 字段（module.md §4）：根须为映射、name 须为非空标量；
+        // 文件缺失 / YAML 解析失败 / 类型不符 → nullopt。
+        static std::optional<std::string> readPackageName(const std::filesystem::path &dir);
+
     private:
-        // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）且非关键字
+        // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）
         bool isValidSegment(const std::u8string &segment) const;
 
         // LIBS 分支：parts[0] 视为 package 名，在 libraryPath 直接子目录中按 package.yaml 的 name 查找
         std::optional<ModulePath> resolveFromLibs(const ModulePath &query) const;
 
         std::filesystem::path libraryPath;
-        std::shared_ptr<std::set<std::u8string>> keywords;
     };
 }
