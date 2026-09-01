@@ -5,11 +5,16 @@
 //     §2    编译上下文（三组件：① 词法读取器 / ② 语法解释环境 / ③ transform 规则表；
 //           构造时装配内置环境 = commonBlock（expression-stmt + pass + 宏文法系列，
 //           与 compile.hpp CompileContext 构造一致））
-//     §3    RuleKey（规则集 + 语法条目；$IR / builtin 规则集常量）
+//     §3    RuleKey（规则集 + 语法条目；$IR / builtin 规则集常量；$IR 规则集 =
+//           module / func / macro_block / macro_block_add / macro_stmt）
 //     §4    公开内容（isPublicName 判定、PublicEntry 登记）
 //     §5    transform 五阶段（TransformStage 顺序与 TransformRule 骨架；
 //           语义检查阶段已独立拆分：CompileContext::semanticCheck 返回 import 列表、
-//           runTransforms 驱动其余阶段；内置 macro 注册行为 = transforms 表注册）
+//           runTransforms 驱动其余阶段；内置 macro 注册行为 = transforms 表注册；
+//           SyntaxConvert：三条内置 macro 语句 → $IR/macro_* 追加到 macro 入口 block
+//           并返回空数组；builtin/commonBlock 转换规则把 moduleRoot 子0/子1 两个顶层
+//           commonBlock 包装为 $IR/func；builtin/moduleRoot → $IR/module（最先注册于
+//           initMacrosStmt 之前，应用逆序最后执行，收齐追加））
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配；§3 linkParents）
 //   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass/import）
 //   docs/grammar/macro.md（§2 宏语句文法）
@@ -178,7 +183,9 @@ TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 {
     // oracle: docs/compile.md §2 —— 语法解释环境（②）与顶层解析；
     // 构造后 blocks/expressions 各含 1 项（commonBlock / commonExp）、
-    // transforms 初始含 4 条内置 macro 语句的语义检查规则、publics 初始为空；
+    // transforms 初始含 5 条规则（builtin/moduleRoot 转换规则 + builtin/commonBlock
+    // 转换规则 + 三条内置 macro 语句的 transform 规则：语义检查 + SyntaxConvert）、
+    // publics 初始为空；
     // parseTopLevel() 对 "pass\n" 产出 moduleRoot 包装树：子0 = 文件根 block
     //（commonBlock，唯一子节点为 pass 语句 AST（{builtin, pass}，subId 0））、
     // 子1 = 增补的空 commonBlock 节点（承载 biu_module$macro 入口，见 §6.2）。
@@ -186,7 +193,7 @@ TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 
     REQUIRE(ctx.blocks.size() == 1);
     REQUIRE(ctx.expressions.size() == 1);
-    REQUIRE(ctx.transforms.size() == 3); // 内置 macro 语句的语义检查规则（macro_block/macro_block_add/macro_stmt）
+    REQUIRE(ctx.transforms.size() == 5); // builtin/moduleRoot + builtin/commonBlock 转换规则 + 三条内置 macro 语句规则
     REQUIRE(ctx.publics.empty());
 
     auto ast = ctx.parseTopLevel();
@@ -222,9 +229,10 @@ TEST_CASE("Compile.TransformTableExtensible", "[Compile]")
         std::nullopt,
         [](CompileContext &, AST &ast) { return std::vector<AST>{std::move(ast)}; }, // 恒等转换（新实现：syntaxConvert 回调返回替换节点向量，docs/compile.md §5）
     });
-    // 前 3 条为构造时注册的内置 macro 语义检查规则，第 4 条为手动追加的 pass 规则；
+    // 前 5 条为构造时注册的规则（builtin/moduleRoot 转换规则 + builtin/commonBlock
+    // 转换规则 + 三条内置 macro 语句规则），第 6 条为手动追加的 pass 规则；
     // 按规则键查找 pass 条目（不依赖下标）。
-    REQUIRE(ctx.transforms.size() == 4);
+    REQUIRE(ctx.transforms.size() == 6);
     const TransformRule *passRule = nullptr;
     for (const auto &tr : ctx.transforms)
         if (std::get<1>(tr.rule) == u8"pass")
@@ -305,24 +313,55 @@ TEST_CASE("Compile.SemanticCheckMacroStatements", "[Compile]")
 
 TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
 {
-    // oracle: docs/compile.md §5 —— 构造时在 transforms 表注册三条内置 macro 语句规则
-    //（builtin/macro_block、macro_block_add、macro_stmt），各自仅设置
-    // 语义检查阶段回调（其余四阶段未设置）。
+    // oracle: docs/compile.md §3/§5 —— 构造时在 transforms 表注册 5 条规则：
+    // builtin/moduleRoot 转换规则（仅 SyntaxConvert 回调，把根 rule 改为 $IR/module；
+    // 最先注册 → SyntaxConvert 应用逆序最后执行）、builtin/commonBlock 转换规则
+    //（仅 SyntaxConvert 回调，把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为
+    // $IR/func；注册于 initMacrosStmt 之前）与三条内置 macro 语句规则
+    //（builtin/macro_block、macro_block_add、macro_stmt，各设语义检查回调 +
+    // SyntaxConvert 回调——SyntaxConvert 把语句转换为 $IR/macro_* 追加到 macro
+    // 入口 block 并返回空数组）。
     CompileContext ctx = makeCtx("pass\n");
-    REQUIRE(ctx.transforms.size() == 3);
-    std::set<std::u8string> names;
+    REQUIRE(ctx.transforms.size() == 5);
+    std::set<std::u8string> macroNames;
+    const TransformRule *moduleRootRule = nullptr;
+    const TransformRule *commonBlockRule = nullptr;
     for (const auto &tr : ctx.transforms)
     {
         REQUIRE(std::get<0>(tr.rule) == u8"builtin");
-        names.insert(std::get<1>(tr.rule));
+        if (std::get<1>(tr.rule) == u8"moduleRoot")
+        {
+            moduleRootRule = &tr;
+            continue;
+        }
+        if (std::get<1>(tr.rule) == u8"commonBlock")
+        {
+            commonBlockRule = &tr;
+            continue;
+        }
+        macroNames.insert(std::get<1>(tr.rule));
         REQUIRE(tr.semanticCheck.has_value());
         REQUIRE(!tr.blockCategory.has_value());
         REQUIRE(!tr.varRegister.has_value());
         REQUIRE(!tr.varAnalysis.has_value());
-        REQUIRE(!tr.syntaxConvert.has_value());
+        REQUIRE(tr.syntaxConvert.has_value());
     }
-    REQUIRE(names == std::set<std::u8string>{
-                         u8"macro_block", u8"macro_block_add", u8"macro_stmt"});
+    REQUIRE(macroNames == std::set<std::u8string>{
+                             u8"macro_block", u8"macro_block_add", u8"macro_stmt"});
+    REQUIRE(moduleRootRule != nullptr);
+    REQUIRE(!moduleRootRule->semanticCheck.has_value());
+    REQUIRE(!moduleRootRule->blockCategory.has_value());
+    REQUIRE(!moduleRootRule->varRegister.has_value());
+    REQUIRE(!moduleRootRule->varAnalysis.has_value());
+    REQUIRE(moduleRootRule->syntaxConvert.has_value());
+    // moduleRoot 规则最先注册（transforms[0]）→ SyntaxConvert 应用逆序最后执行
+    REQUIRE(std::get<1>(ctx.transforms[0].rule) == u8"moduleRoot");
+    REQUIRE(commonBlockRule != nullptr);
+    REQUIRE(!commonBlockRule->semanticCheck.has_value());
+    REQUIRE(!commonBlockRule->blockCategory.has_value());
+    REQUIRE(!commonBlockRule->varRegister.has_value());
+    REQUIRE(!commonBlockRule->varAnalysis.has_value());
+    REQUIRE(commonBlockRule->syntaxConvert.has_value());
 }
 
 TEST_CASE("Compile.TransformPipelineDispatchesStages", "[Compile]")
@@ -377,13 +416,21 @@ TEST_CASE("Compile.TransformPipelineSyntaxConvertReverseOrder", "[Compile]")
     auto ast = ctx.parseTopLevel();
     REQUIRE(ast.has_value());
     auto converted = ctx.runTransforms(*ast);
-    // 逆序应用：moduleRoot 规则先于 pass 规则；pass 规则命中两个 pass 语句。
+    // 逆序应用：手动 moduleRoot 规则先于手动 pass 规则，构造时的内置 commonBlock
+    // 规则次之（把两个顶层 commonBlock 包装为 $IR/func）、内置 moduleRoot 转换规则
+    // 最后执行（改根 rule 为 $IR/module）；pass 规则命中两个 pass 语句。
     REQUIRE(log == std::vector<std::string>{"block-rule", "pass-rule", "pass-rule"});
     // token 保留：每个 pass 语句的 subNodes 仍恰含 1 个 pass Token（非 AST 子节点原样保留）；
-    // 转换不改树结构——moduleRoot 恒 2 子节点（文件根 block + 增补空 block），
-    // 两个 pass 语句挂在文件根 block 下。
+    // 最终树 = $IR/module：子0 = $IR/func（subId 0，init 入口）承载文件根 block
+    //（含两个 pass 语句）、子1 = $IR/func（subId 1，macro 入口）承载增补空 block。
+    REQUIRE(converted.rule == RuleKey{IR_RULE_SET, u8"module"});
     REQUIRE(converted.subNodes.size() == 2);
-    const auto &fileRoot = std::get<AST>(converted.subNodes[0]);
+    const auto &initFunc = std::get<AST>(converted.subNodes[0]);
+    REQUIRE(initFunc.rule == RuleKey{IR_RULE_SET, u8"func"});
+    REQUIRE(initFunc.subId == 0);
+    REQUIRE(initFunc.subNodes.size() == 1);
+    const auto &fileRoot = std::get<AST>(initFunc.subNodes[0]);
+    REQUIRE(fileRoot.rule == RuleKey{BUILTIN_RULE_SET, u8"commonBlock"});
     REQUIRE(fileRoot.subNodes.size() == 2);
     for (const auto &sub : fileRoot.subNodes)
     {
@@ -391,7 +438,11 @@ TEST_CASE("Compile.TransformPipelineSyntaxConvertReverseOrder", "[Compile]")
         REQUIRE(passStmt.subNodes.size() == 1);
         REQUIRE(std::holds_alternative<TokenStream::Token>(passStmt.subNodes[0]));
     }
-    const auto &macroEntryBlock = std::get<AST>(converted.subNodes[1]);
+    const auto &macroFunc = std::get<AST>(converted.subNodes[1]);
+    REQUIRE(macroFunc.rule == RuleKey{IR_RULE_SET, u8"func"});
+    REQUIRE(macroFunc.subId == 1);
+    REQUIRE(macroFunc.subNodes.size() == 1);
+    const auto &macroEntryBlock = std::get<AST>(macroFunc.subNodes[0]);
     REQUIRE(macroEntryBlock.subNodes.empty());
 }
 
@@ -408,16 +459,23 @@ TEST_CASE("Compile.TransformPipelineSyntaxConvertReplaceAndError", "[Compile]")
     {
         // pass 规则：对每个 pass 节点返回 2 份拷贝 → 两个 pass 语句各翻倍，文件根
         // block 的 subNodes 变为 4 个（AST 可拷贝：shared_ptr 文件名等）；每个拷贝仍
-        // 携带原 token（非 AST 子节点原样保留）。moduleRoot 恒 2 子节点（文件根 block
-        // + 增补空 block），翻倍发生在文件根 block 内部。
+        // 携带原 token（非 AST 子节点原样保留）。随后构造时的内置 commonBlock 转换
+        // 规则把文件根 block 包装进 init 入口 $IR/func，内置 moduleRoot 转换规则把
+        // 根 rule 改为 $IR/module：翻倍后的文件根 block 承载于 init 入口 $IR/func 内。
         ctx.transforms.push_back(TransformRule{
             RuleKey{BUILTIN_RULE_SET, u8"pass"},
             std::nullopt, std::nullopt, std::nullopt, std::nullopt,
             [](CompileContext &, AST &ast) { return std::vector<AST>{ast, ast}; },
         });
         auto converted = ctx.runTransforms(*ast);
+        REQUIRE(converted.rule == RuleKey{IR_RULE_SET, u8"module"});
         REQUIRE(converted.subNodes.size() == 2);
-        const auto &fileRoot = std::get<AST>(converted.subNodes[0]);
+        const auto &initFunc = std::get<AST>(converted.subNodes[0]);
+        REQUIRE(initFunc.rule == RuleKey{IR_RULE_SET, u8"func"});
+        REQUIRE(initFunc.subId == 0);
+        REQUIRE(initFunc.subNodes.size() == 1);
+        const auto &fileRoot = std::get<AST>(initFunc.subNodes[0]);
+        REQUIRE(fileRoot.rule == RuleKey{BUILTIN_RULE_SET, u8"commonBlock"});
         REQUIRE(fileRoot.subNodes.size() == 4);
         for (const auto &sub : fileRoot.subNodes)
         {
@@ -425,8 +483,10 @@ TEST_CASE("Compile.TransformPipelineSyntaxConvertReplaceAndError", "[Compile]")
             REQUIRE(passStmt.subNodes.size() == 1);
             REQUIRE(std::holds_alternative<TokenStream::Token>(passStmt.subNodes[0]));
         }
-        const auto &macroEntryBlock = std::get<AST>(converted.subNodes[1]);
-        REQUIRE(macroEntryBlock.subNodes.empty());
+        const auto &macroFunc = std::get<AST>(converted.subNodes[1]);
+        REQUIRE(macroFunc.rule == RuleKey{IR_RULE_SET, u8"func"});
+        REQUIRE(macroFunc.subId == 1);
+        REQUIRE(std::get<AST>(macroFunc.subNodes[0]).subNodes.empty());
     }
 
     SECTION("错误路径：根转换结果不为 1 个节点")
@@ -441,6 +501,61 @@ TEST_CASE("Compile.TransformPipelineSyntaxConvertReplaceAndError", "[Compile]")
         CHECK_THROWS_WITH(ctx.runTransforms(*ast),
                           Catch::Matchers::ContainsSubstring("wrong rule."));
     }
+}
+
+// oracle: docs/compile.md §3/§5 —— $IR 规则集：builtin/commonBlock 转换规则把
+// moduleRoot 子0/子1 两个顶层 commonBlock 包装为两个 $IR/func（subId 0 =
+// biu_module$init$ 入口、subId 1 = biu_module$macro$ 入口），builtin/moduleRoot
+// 转换规则（最先注册、应用逆序最后执行）把根 rule 改为 $IR/module；三条内置 macro
+// 语句在 SyntaxConvert 阶段转换为 $IR/macro_* 节点追加到 moduleRoot 子1（macro
+// 入口 block）并返回空数组（stmt 从 init 入口 block 移除 = init 阶段无操作）。
+TEST_CASE("Compile.IRRuleSetModuleTransform", "[Compile]")
+{
+    // 源码：macro block / macro stmt 两条宏语句 + 一条 pass 语句。
+    // runTransforms 后：
+    // - 根 = $IR/module，恰 2 个子节点（$IR/func）；
+    // - 子0（subId 0，init 入口）承载文件根 block：宏语句已移除，仅剩 pass 语句；
+    // - 子1（subId 1，macro 入口）承载增补 block：含 2 个 $IR/macro_* 节点，
+    //   顺序与源码一致（macro_block 先、macro_stmt 后），token 树原样保留。
+    CompileContext ctx = makeCtx("macro block demo\nmacro stmt dbgStmt None Keyword(\"debugger\")\npass\n");
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+
+    auto converted = ctx.runTransforms(*ast);
+
+    REQUIRE(converted.rule == RuleKey{IR_RULE_SET, u8"module"});
+    REQUIRE(converted.subId == 0);
+    REQUIRE(converted.subNodes.size() == 2);
+
+    // 子0：$IR/func（init 入口），承载文件根 block
+    const auto &initFunc = std::get<AST>(converted.subNodes[0]);
+    REQUIRE(initFunc.rule == RuleKey{IR_RULE_SET, u8"func"});
+    REQUIRE(initFunc.subId == 0);
+    REQUIRE(initFunc.subNodes.size() == 1);
+    const auto &initBlock = std::get<AST>(initFunc.subNodes[0]);
+    REQUIRE(initBlock.rule == RuleKey{BUILTIN_RULE_SET, u8"commonBlock"});
+    REQUIRE(initBlock.subNodes.size() == 1); // 宏语句已从 init 入口移除
+    const auto &passStmt = std::get<AST>(initBlock.subNodes[0]);
+    REQUIRE(passStmt.rule == RuleKey{BUILTIN_RULE_SET, u8"pass"});
+
+    // 子1：$IR/func（macro 入口），block 含追加的 $IR/macro_* 节点（顺序与源码一致）
+    const auto &macroFunc = std::get<AST>(converted.subNodes[1]);
+    REQUIRE(macroFunc.rule == RuleKey{IR_RULE_SET, u8"func"});
+    REQUIRE(macroFunc.subId == 1);
+    REQUIRE(macroFunc.subNodes.size() == 1);
+    const auto &macroBlock = std::get<AST>(macroFunc.subNodes[0]);
+    REQUIRE(macroBlock.rule == RuleKey{BUILTIN_RULE_SET, u8"commonBlock"});
+    REQUIRE(macroBlock.subNodes.size() == 2);
+    const auto &irBlock = std::get<AST>(macroBlock.subNodes[0]);
+    REQUIRE(irBlock.rule == RuleKey{IR_RULE_SET, u8"macro_block"});
+    REQUIRE(irBlock.subId == 0);
+    REQUIRE(irBlock.subNodes.size() == 1); // 根 SeqNode 包装的 token 树原样保留
+    REQUIRE(std::holds_alternative<AST>(irBlock.subNodes[0]));
+    const auto &irStmt = std::get<AST>(macroBlock.subNodes[1]);
+    REQUIRE(irStmt.rule == RuleKey{IR_RULE_SET, u8"macro_stmt"});
+    REQUIRE(irStmt.subId == 0);
+    REQUIRE(irStmt.subNodes.size() == 1);
+    REQUIRE(std::holds_alternative<AST>(irStmt.subNodes[0]));
 }
 
 // oracle: docs/compile.md §6.4 / docs/module.md §1 —— 编译器注释：文件开头
@@ -628,5 +743,5 @@ TEST_CASE("Compile.SemanticCheckReturnsImportList", "[Compile]")
     CHECK(imports[0].parts == std::vector<std::u8string>{u8"imported"});
     // 语义检查后 runTransforms 正常进行（不再重复驱动语义检查阶段）
     REQUIRE_NOTHROW(ctx.runTransforms(*ast));
-    CHECK(ctx.transforms.size() == 4); // 3 条内置 macro 规则 + 1 条自定义规则
+    CHECK(ctx.transforms.size() == 6); // builtin/moduleRoot + builtin/commonBlock 转换规则 + 3 条内置 macro 规则 + 1 条自定义规则
 }

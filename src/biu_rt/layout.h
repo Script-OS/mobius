@@ -48,8 +48,11 @@ extern "C"
     //     以 asm(BIU_MODULE_INIT_SYMBOL(name)) 将导出符号强制命名为 biu_module$init$name
     //   BIU_MODULE_MACRO_FN(name) → 源标识符 biu_module_macro_fn_##name，
     //     以 asm(BIU_MODULE_MACRO_SYMBOL(name)) 将导出符号强制命名为 biu_module$macro$name
-    // name 须为「完整 module 名点号转下划线」后的段名（foo.bar → foo_bar），转换由代码生成阶段完成
-    // （C 预处理不做字符串处理）。asm 标签须置于**前置声明**的完整声明符/参数表之后；
+    // name 须为 C 标识符形态段名（## 拼接需要，如 builtin / foo_bar；C 预处理不做字符串处理）。
+    // codegen 侧符号名约定见 docs/runtime/layout.md §6.2：模块名逐段 mangle（ASCII 段原样
+    // 保留点号、非 ASCII 段整体 base64（b64$ 前缀））；C 侧手写模块如需与点号/非 ASCII 符号
+    // 一致，须自行书写 asm 字符串标签（如 asm("biu_module$init$foo.bar")）。
+    // asm 标签须置于**前置声明**的完整声明符/参数表之后；
     // 定义不可携带（GCC 禁止 asm 规格出现在函数定义上），经前置声明完成符号绑定。
     // $ 仅出现在 asm 符号串中（与 biu_runtime$create_module 同机制，见 gc.md §6.4），
     // 不再依赖 GNU 标识符扩展；C++ 翻译单元须 extern "C"。

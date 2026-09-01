@@ -168,7 +168,8 @@ TEST_CASE("Layout.ModuleMacros", "[layout]")
     CHECK(BIU_MODULE_VARS_FIELD == 1);   // body[1]: closure 变量环境
     CHECK(BIU_MODULE_EXTEND_TYPE != 0);  // 非 0 extendType（GC 不读取）
 
-    // 入口符号宏：模块名 foo.bar → 段名 foo_bar（点号转下划线由代码生成阶段完成）；
+    // 入口符号宏：name 为 C 标识符形态段名（foo_bar 式，## 拼接需要）；codegen 侧符号名
+    // 约定见 layout.md §6.2（模块名逐段 mangle：ASCII 段原样保留点号、非 ASCII 段 base64）
     // 取址验证宏展开后的符号已编译链接（标准 BIU_FN 接口，layout.md §6.2）
     CHECK(BIU_MODULE_INIT_FN(foo_bar) != nullptr);
     CHECK(BIU_MODULE_MACRO_FN(foo_bar) != nullptr);

@@ -9,16 +9,23 @@
 //
 // 构造时装配内置环境（docs/grammar/parser.md §8、docs/grammar/macro.md §3.3）：
 // commonBlock = expression-stmt + pass + 宏文法系列；initMacrosStmt 同时注册三条
-// 内置 macro 语句规则的语义检查 TransformRule（回调仅校验根 block 放置，见 macro.hpp；
+// 内置 macro 语句规则的 transform TransformRule（语义检查回调校验根 block 放置、
+// SyntaxConvert 回调把语句转换为 $IR/macro_* 追加到 macro 入口 block，见 macro.hpp；
 // test/macro_test.cpp 的 makeStandardBlock 为其复刻）。
 //
 // transform 各阶段行为：语义检查阶段已拆分独立（semanticCheck，返回 import 列表；
 // import 目标由规则回调登记进 imports 成员，compile() 在语义检查后 emit+等待，
 // 见 compile_manager.cpp）；SyntaxConvert 管线机制已实现（convertNode 后序递归 +
-// 注册逆序循环，见 runTransforms），当前无注册规则；其余阶段留空。macro-import 经
+// 注册逆序循环，见 runTransforms），现注册三条路径：构造时先注册 builtin/moduleRoot
+// 转换规则（最先注册 → 应用逆序最后执行，仅把根 rule 改为 $IR/module），再注册
+// builtin/commonBlock 转换规则（把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为
+// $IR/func），initMacrosStmt 为三条内置 macro 语句规则挂载 SyntaxConvert（向
+// moduleRoot 子1 追加 $IR/macro_*）；其余阶段留空。macro-import 经
 // 编译器注释 #biu:macro 触发（parseCompilerComments，docs/compile.md §6.4；支持
 // ROOT/LIBS 头，返回 ModulePath 列表；解析后 tokenizer 重置到文件开始），宏入口
-// 实际注入（JIT）与 AST→MLIR 降级均未实现；import 语句语法尚未实现
+// 实际注入（JIT）未实现；AST→MLIR 降级已实现纯 $IR 部分（generateIR，mlir_gen.hpp，
+// MLIR C++ API：输入 MLIRContext&、返回 OwningOpRef<ModuleOp>），尚未接入
+// compile()（mlir 字段暂为空）；import 语句语法尚未实现
 //（docs/compile.md §6.1/§10 与 docs/roadmap.md §1）。
 
 #ifndef BIUC_COMPILE_HPP
@@ -104,9 +111,55 @@ namespace biuc
                 nullptr));
 
             // 内置宏文法（docs/grammar/macro.md §3.3）：macro block / macro block A+B /
-            // macro stmt 三条语句规则，并在 transforms 表注册三条宏语句规则的语义检查
-            // TransformRule（回调仅校验根 block 放置；macro 注册不在语义检查阶段进行，
-            // 见 macro.hpp 注册块注释）。
+            // macro stmt 三条语句规则，并在 transforms 表注册三条宏语句规则的 transform
+            // TransformRule（语义检查回调校验根 block 放置、SyntaxConvert 回调把语句
+            // 转换为 $IR/macro_* 追加到 macro 入口 block，见 macro.hpp）。
+            //
+            // $IR 规则集转换（docs/compile.md §3/§5）：moduleRoot 规则最先注册、
+            // commonBlock 规则次之、macro 规则最后（initMacrosStmt）——SyntaxConvert
+            // 按注册逆序应用：macro 规则先向 moduleRoot 子1（macro 入口 block）追加
+            // $IR/macro_* 节点，commonBlock 规则把子0/子1 两个顶层 commonBlock 包装为
+            // $IR/func，moduleRoot 规则（最后执行）把根 rule 改为 $IR/module 收齐。
+            transforms.push_back(TransformRule{
+                RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"}, // 最先注册 → 应用逆序最后执行
+                std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                [](CompileContext &, AST &node) -> std::vector<AST> {
+                    // node：builtin/moduleRoot；两个子节点已由 commonBlock 转换规则
+                    // 包装为 $IR/func（subId 0 = biu_module$init$ 入口、subId 1 =
+                    // biu_module$macro$ 入口）——本回调仅把根 rule 改为 $IR/module。
+                    node.rule = RuleKey{IR_RULE_SET, u8"module"};
+                    return {std::move(node)}; // 恰 1 个节点 → 根替换（wrong rule. 检查通过）
+                },
+            });
+            // builtin/commonBlock 转换规则：SyntaxConvert 阶段把 moduleRoot 子0/子1
+            // 两个顶层 commonBlock 包装为 $IR/func（subId = 在 parent.subNodes 中的
+            // 下标 0/1，block 作 subNodes[0] 并置空 parent——父链由后续 linkParents
+            // 重建）；非顶层 commonBlock（嵌套块，当前文法不可达）原样返回。
+            transforms.push_back(TransformRule{
+                RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
+                std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                [](CompileContext &, AST &node) -> std::vector<AST> {
+                    if (node.parent == nullptr ||
+                        node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
+                        return {std::move(node)}; // 非顶层 commonBlock：恒等返回
+                    size_t subId = 0;
+                    for (size_t i = 0; i < node.parent->subNodes.size(); ++i)
+                        if (std::holds_alternative<AST>(node.parent->subNodes[i]) &&
+                            &std::get<AST>(node.parent->subNodes[i]) == &node)
+                        {
+                            subId = i;
+                            break;
+                        }
+                    AST func;
+                    func.rule = RuleKey{IR_RULE_SET, u8"func"};
+                    func.subId = static_cast<decltype(func.subId)>(subId);
+                    func.filename = node.filename;
+                    func.position = node.position;
+                    func.subNodes = {std::move(node)};
+                    std::get<AST>(func.subNodes[0]).parent = nullptr; // 父链由后续 linkParents 重建
+                    return {std::move(func)}; // 恰 1 节点 → 替换进 moduleRoot.subNodes[下标]
+                },
+            });
             initMacrosStmt(commonBlock, keywords, transforms);
 
             blocks.push_back(commonBlock);
@@ -325,7 +378,11 @@ namespace biuc
         //     （token）原样保留；仅对规则匹配的节点（ast.rule == transformer.rule）调用
         //     syntaxConvert 回调，不匹配节点直接恒等返回；根转换结果必须恰为 1 个节点，
         //     否则抛 wrong rule.（先注册的语法不会使用后注册的语法规则，docs/compile.md §5）。
-        // 当前仅语义检查阶段注册了内置 macro 语句规则；其余阶段无注册规则时为无操作。
+        // 当前已注册 SyntaxConvert 的规则：builtin/moduleRoot 转换规则（ctor，最先
+        // 注册 → 应用逆序最后执行，把根 rule 改为 $IR/module）、builtin/commonBlock
+        // 转换规则（ctor，把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为 $IR/func）
+        // 与三条内置 macro 语句规则（macro.hpp initMacrosStmt，→ $IR/macro_* 追加到
+        // moduleRoot 子1 并返回空数组）；其余阶段无注册规则时为无操作。
         AST runTransforms(AST &root)
         {
             linkParents(root);
@@ -344,6 +401,13 @@ namespace biuc
                 auto &tr = transforms[i - 1];
                 if (!tr.syntaxConvert)
                     continue;
+                // result 为 root 的拷贝（其节点 parent 指针仍指向调用方原树），且
+                // convertNode 的后序递归会 move 各节点（结果 splice 进父节点）使上一轮
+                // 建立的 parent 链失效——故每轮应用前对 result 重链 parent（幂等，
+                // parser.hpp linkParents）。SyntaxConvert 回调（如内置 macro 规则经
+                // node.parent->parent 向 moduleRoot 子1 追加 $IR/macro_*）依赖有效
+                // 的 parent 链（docs/compile.md §5/§6.2）。
+                linkParents(result);
                 auto converted = convertNode(*this, result, tr);
                 if (converted.size() != 1) {
                     throw std::runtime_error("wrong rule.");

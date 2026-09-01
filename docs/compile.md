@@ -18,7 +18,7 @@
 2. **逐步解析代码文件到 AST**：上下文内建词法读取器（①）与语法解释环境（②），将源文件逐步解析为 AST 结构。
 3. 解析产物 AST 的每个节点携带 **`RuleKey`**（见 §3）——标识该 AST 节点对应的**具体语法规则**。
 4. 按照具体语法条目的规则（规则逻辑**内置实现**或**通过 macro 定义**）做 AST 转换 / 替换（**transform**，见 §5），直到转换到最基本的语法层；同时**存储公开内容**的相关信息（见 §4）。
-5. 最基本的语法层 RuleKey 的规则集叫 **`$IR`**（`transform.hpp` 常量 `IR_RULE_SET`）。将完全由 `$IR` 构成的 AST 树转换为实际的 **MLIR 代码**（AST→MLIR 降级，未实现，见 §9/§10）。
+5. 最基本的语法层 RuleKey 的规则集叫 **`$IR`**（`transform.hpp` 常量 `IR_RULE_SET`）。将完全由 `$IR` 构成的 AST 树转换为实际的 **MLIR 代码**（AST→MLIR 降级：**纯 `$IR` 部分已实现**——`generateIR`，`src/biuc/mlir_gen.hpp`，**MLIR C++ API**：输入 `mlir::MLIRContext&`、返回 `mlir::OwningOpRef<mlir::ModuleOp>`；尚未接入 `compile()`，见 §3/§9/§10）。
 6. 后续根据配置的**具体编译目标**，将 MLIR 编译为具体的二进制文件（按目标配置选择 LLVM 后端流水线，未实现）。
 
 ```
@@ -34,7 +34,7 @@
    │     ├─ 语法转换直至全部降至规则集 $IR
    │     └─ 同时登记公开内容（非下划线开头名称，见 §4）
    │
-   ⑤ 纯 $IR AST → MLIR 代码（AST→MLIR 降级，未实现）
+   ⑤ 纯 $IR AST → MLIR 代码（AST→MLIR 降级：generateIR 已实现未接线，见 §9）
    │
    ⑥ 按配置的编译目标将 MLIR 编译为具体二进制
 ```
@@ -65,7 +65,7 @@
 1. `initStandardTokenStream(lexer, keywords)` 注册标识符 / 关键字两个 Word 子类型；
 2. 建 `expression-stmt` 规则（`commonExp`，规则键 `{builtin, expression-stmt}`）、`commonBlock`（规则键 `{builtin, commonBlock}`）；
 3. 插入关键字 `pass` 并注册 `pass` 语句规则（`{builtin, pass}`）；
-4. `initMacrosStmt(commonBlock, keywords, transforms)` 注册内置宏文法（`macro block` / `macro block A + B` / `macro stmt` 与宏表达式 `macro_exp`；并把 `macro`、`import` 注册为关键字——其中 `import` 为**保留关键字**，为将来 import 语句预留，当前无对应语法规则），并在 `transforms` 表注册三条内置 macro 语句的 transform 规则——为 `builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt` 各注册一条 `TransformRule`（语义检查阶段回调仅校验 macro 语句位于文件根 block 下——直接 parent 为文件根 block 且祖父 rule 为 `builtin/moduleRoot`，见 §5；其余阶段未设置）；
+4. 在 `initMacrosStmt` **之前**向 `transforms` 表注册两条 SyntaxConvert 转换规则：**先注册 `builtin/moduleRoot`**（最先注册 → SyntaxConvert 应用逆序**最后**执行，仅把根 rule 改为 `$IR/module`，见 §3/§5），再注册 `builtin/commonBlock`（把 moduleRoot 子0/子1 两个顶层 commonBlock 按在 `parent.subNodes` 中的下标包装为两个 `$IR/func`；非顶层 commonBlock 原样返回，见 §3/§5）；`initMacrosStmt(commonBlock, keywords, transforms)` 注册内置宏文法（`macro block` / `macro block A + B` / `macro stmt` 与宏表达式 `macro_exp`；并把 `macro`、`import` 注册为关键字——其中 `import` 为**保留关键字**，为将来 import 语句预留，当前无对应语法规则），并在 `transforms` 表注册三条内置 macro 语句的 transform 规则——为 `builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt` 各注册一条 `TransformRule`（语义检查阶段回调仅校验 macro 语句位于文件根 block 下——直接 parent 为文件根 block 且祖父 rule 为 `builtin/moduleRoot`，见 §5；SyntaxConvert 阶段回调把语句转换为对应 `$IR/macro_*` 节点追加到 moduleRoot 子1（macro 入口 block）并返回空数组，见 §3/§6.2；其余阶段未设置）；
 5. `blocks.push_back(commonBlock)`、`expressions.push_back(commonExp)` 登记语法解释环境。
 
 **独立原则**：编译上下文按 module 独立构造，**module 之间不共享任何组件**（词法读取器、语法解释环境、transform 规则表各自独立）。这与 module/package 解析侧现状一致——`resolveModule` 每次重新读 `package.yaml` 与目录、无解析缓存（[module.md](module.md) §6）。
@@ -77,7 +77,15 @@
 **`RuleKey` = （规则集，语法条目）二元组**（`std::tuple<u8string, u8string>`，`src/biuc/parser.hpp`），如 `builtin/pass`、`builtin/macro_stmt`。AST 节点的 `rule` 字段标识该节点对应的具体语法规则（[grammar/parser.md](grammar/parser.md) §3）。
 
 - **内置规则集 `builtin`**（`transform.hpp` 常量 `BUILTIN_RULE_SET`）：C++ 硬编码注册的语法条目归属该规则集（tokenizer 子类型、`commonBlock` / `expression-stmt` / `pass`、宏文法系列）。
-- **最底层语法层规则集 `$IR`**（`transform.hpp` 常量 `IR_RULE_SET`）：transform 的目标语法层；**完全由 `$IR` 构成的 AST 树可直接转换为 MLIR**（§1 流程⑤）。`$IR` 的具体语法条目（指令形态）由 AST→MLIR 降级设计定义，当前未定（见 §10）。
+- **最底层语法层规则集 `$IR`**（`transform.hpp` 常量 `IR_RULE_SET`）：transform 的目标语法层；**完全由 `$IR` 构成的 AST 树可直接转换为 MLIR**（§1 流程⑤，`generateIR` 见 §9）。`$IR` 规则集当前定义如下（各规则的来源 / 转换去向见 §5 SyntaxConvert 挂载、§6.2 与 [grammar/macro.md](grammar/macro.md) §3.3）：
+
+| `$IR` 规则 | 来源 / 语义 | AST 结构 |
+|---|---|---|
+| `$IR.module` | 由 `builtin/moduleRoot` 经 `SyntaxConvert` 转换得到——`builtin/commonBlock` 转换规则把子0/子1 两个顶层 commonBlock 包装为两个 `$IR/func`，`builtin/moduleRoot` 转换规则（最先注册、应用逆序最后执行）把根 rule 改为 `$IR/module`；对应 MLIR 基本编译单元 `ModuleOp`（`generateIR` 创建 module op，子节点经**表驱动** `irGenTable`/`irDispatch` 分派，生成的 MLIR 节点全部追加进 module body） | subNodes = 恰 2 个 `$IR/func`（subId 0/1） |
+| `$IR.func` | 由 `builtin/commonBlock` 转换规则按在 moduleRoot 子节点中的下标包装得到；创建一个实际函数，签名符合 `BIU_FN` 要求（`biu_ptr(runtime_ctx*, biu_ptr, biu_ptr)`，[runtime/runtime.h](runtime/runtime.h)）——function_type = `(ptr, ptr, ptr) -> ptr`；subId 0 = `biu_module$init$<名>` 入口、subId 1 = `biu_module$macro$<名>` 入口（[runtime/layout.md](runtime/layout.md) §6.2，名 = 模块名逐段 mangle：ASCII 段原样（段间 '.' 保留）、非 ASCII 段整体 base64（b64$ 前缀）） | subNodes[0] = 承载 block（原 commonBlock AST，rule 保留 `{builtin,commonBlock}`） |
+| `$IR.macro_block` | 运行期向编译器上下文注册新的 block 规则（经模块 macro 入口 `args` 的 `biu_native` 访问编译器上下文，见 §6.2）；本轮仅承载数据 | subNodes 保留原 macro 语句的 token 树 |
+| `$IR.macro_block_add` | 运行期向指定 block 规则添加指定 stmt 规则 | 同上 |
+| `$IR.macro_stmt` | 运行期向编译器上下文注册新的 stmt 规则 | 同上 |
 - **macro 定义的新语法条目**归属其声明时所在的规则集（由 `macro stmt` / `macro block` 声明指定）；新语法条目仅在别的 module 实际 `macro-import` 时才会被注入对应编译上下文（见 §6.2），未注入前不参与该上下文的解析与 transform。
 
 ---
@@ -115,7 +123,7 @@
 
 **语法转换顺序**：`SyntaxConvert` 阶段按照规则**添加的数据逆序**进行。受限于 module 不允许循环引用（§6.1），**先注册的语法不会使用后注册的语法规则**，因此可以在一遍遍历后转换到最底层规则集 `$IR`（论证：依赖图按注册序有向无环，逆序应用各条 `SyntaxConvert` 规则时，被引用规则集必已先完成降级，无需回溯或重遍历）。每条规则对整棵树做**后序递归转换**（`convertNode`，`compile.hpp`）：AST 子节点先转换、结果 **splice 进父节点**（可替换 / 增殖）、**非 AST 子节点（token）原样保留**；**仅对规则匹配的节点（`ast.rule == transformer.rule`）调用 `syntaxConvert` 回调**，不匹配节点直接恒等返回；根转换结果必须恰为 1 个节点，否则抛 `wrong rule.`。
 
-当前实现状态：五阶段定义与 `TransformRule` 结构已落地（`transform.hpp`）；**语义检查阶段已实现并注册进 transform 规则表**——`macro.hpp` 的 `initMacrosStmt` 为三条内置 macro 语句规则（`builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt`）各注册一条 `TransformRule`，语义检查阶段回调仅执行**文件根 block 归属检查**：macro 语句的直接 parent 必须是文件根 block（`commonBlock`），且其祖父节点的 rule 必须为 `builtin/moduleRoot`（即 macro 语句位于 `parseTopLevel` 包装出的文件根 block 之下），否则抛「macro 语句必须在文件根 block 下」。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，见 §6.2），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（§6.2）。macro-import 的模块名合法性**由编译器注释解析器覆盖**（`#biu:macro` 的 qualified_name 每段须全段匹配 `IdentifierRE`——关键字不构成限制，否则抛「编译器注释格式错误」，见 §6.4 与 [grammar/macro.md](grammar/macro.md) §2.8）。**语义检查阶段自 `runTransforms` 拆分为独立方法 `CompileContext::semanticCheck(AST&)`**（`compile.hpp`）：`linkParents(root)`（幂等，见下）→ 节点驱动执行语义检查阶段 → 返回**本 module 的 import 目标列表**（`std::vector<package::ModulePath>`——import 规则回调签名 `void(CompileContext&, AST&)` 无法直接返回值，故目标登记进 `CompileContext::imports` 成员，语义检查结束后整体返回；当前无 import 语句规则注册，列表恒为空，但机制本身已实现可测，见 §6.1）。`biu build` 在 `parseTopLevel` 成功后**先调用 `semanticCheck`**（其返回的 import 列表由 CompileManager 对每个目标执行环检测 + emit + 挂起等待，见 §6.1），再调用管线入口 `CompileContext::runTransforms(AST&)`：先对返回的最终树（根为 `builtin/moduleRoot` 节点，见 §2）`linkParents(root)` 建立 parent 链（幂等——独立调用 runTransforms 时仍安全；[grammar/parser.md](grammar/parser.md) §3.1），再**先遍历 transform 阶段、按阶段要求选遍历策略**——block-category / 变量名注册 / 变量分析为**节点驱动**（按源码顺序先序遍历 AST，逐节点按 `RuleKey` 分发到 `transforms` 表注册的该阶段回调）；语法转换（`SyntaxConvert`）为**规则驱动**（按注册逆序逐条规则、对整棵树后序递归转换——`convertNode`：AST 子节点先转换、结果 splice 进父节点、非 AST 子节点（token）原样保留，仅对规则匹配的节点调用 `syntaxConvert` 回调、不匹配节点恒等返回，根转换结果须恰为 1 个节点否则抛 `wrong rule.`，见上文「语法转换顺序」）。其余阶段（block-category / 变量名注册 / 变量分析）的具体行为仍留空（未注册任何规则），待语义层 / 代码生成阶段展开（登记 [roadmap.md](roadmap.md) §1，见 §10）。
+当前实现状态：五阶段定义与 `TransformRule` 结构已落地（`transform.hpp`）；**语义检查阶段已实现并注册进 transform 规则表**——`macro.hpp` 的 `initMacrosStmt` 为三条内置 macro 语句规则（`builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt`）各注册一条 `TransformRule`，语义检查阶段回调仅执行**文件根 block 归属检查**：macro 语句的直接 parent 必须是文件根 block（`commonBlock`），且其祖父节点的 rule 必须为 `builtin/moduleRoot`（即 macro 语句位于 `parseTopLevel` 包装出的文件根 block 之下），否则抛「macro 语句必须在文件根 block 下」。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，见 §6.2），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（§6.2）。macro-import 的模块名合法性**由编译器注释解析器覆盖**（`#biu:macro` 的 qualified_name 每段须全段匹配 `IdentifierRE`——关键字不构成限制，否则抛「编译器注释格式错误」，见 §6.4 与 [grammar/macro.md](grammar/macro.md) §2.8）。**语义检查阶段自 `runTransforms` 拆分为独立方法 `CompileContext::semanticCheck(AST&)`**（`compile.hpp`）：`linkParents(root)`（幂等，见下）→ 节点驱动执行语义检查阶段 → 返回**本 module 的 import 目标列表**（`std::vector<package::ModulePath>`——import 规则回调签名 `void(CompileContext&, AST&)` 无法直接返回值，故目标登记进 `CompileContext::imports` 成员，语义检查结束后整体返回；当前无 import 语句规则注册，列表恒为空，但机制本身已实现可测，见 §6.1）。`biu build` 在 `parseTopLevel` 成功后**先调用 `semanticCheck`**（其返回的 import 列表由 CompileManager 对每个目标执行环检测 + emit + 挂起等待，见 §6.1），再调用管线入口 `CompileContext::runTransforms(AST&)`：先对返回的最终树（根为 `builtin/moduleRoot` 节点，见 §2）`linkParents(root)` 建立 parent 链（幂等——独立调用 runTransforms 时仍安全；[grammar/parser.md](grammar/parser.md) §3.1），再**先遍历 transform 阶段、按阶段要求选遍历策略**——block-category / 变量名注册 / 变量分析为**节点驱动**（按源码顺序先序遍历 AST，逐节点按 `RuleKey` 分发到 `transforms` 表注册的该阶段回调）；语法转换（`SyntaxConvert`）为**规则驱动**（按注册逆序逐条规则、对整棵树后序递归转换——`convertNode`：AST 子节点先转换、结果 splice 进父节点、非 AST 子节点（token）原样保留，仅对规则匹配的节点调用 `syntaxConvert` 回调、不匹配节点恒等返回，根转换结果须恰为 1 个节点否则抛 `wrong rule.`，见上文「语法转换顺序」）。其余阶段（block-category / 变量名注册 / 变量分析）的具体行为仍留空（未注册任何规则），待语义层 / 代码生成阶段展开（登记 [roadmap.md](roadmap.md) §1，见 §10）。**SyntaxConvert 阶段已挂载三条路径**：`CompileContext` 构造时先注册 `builtin/moduleRoot` 转换规则（**最先注册** → 应用逆序最后执行，仅把根 rule 改为 `$IR/module`），再注册 `builtin/commonBlock` 转换规则（把 moduleRoot 子0/子1 两个顶层 commonBlock 按在 `parent.subNodes` 中的下标包装为两个 `$IR/func`；非顶层 commonBlock 原样返回）；`initMacrosStmt` 再为三条内置 macro 语句规则各挂载 syntaxConvert 回调（→ 对应 `$IR/macro_*` 节点追加到 moduleRoot 子1 并返回空数组，见 §3/§6.2）。**SyntaxConvert 每轮规则应用前对当前树重链 parent**（`linkParents`，幂等）——`result` 为调用方树的拷贝（parent 指针原指向调用方原树），且 `convertNode` 的后序递归会 move 各节点（结果 splice 进父节点）使上一轮建立的 parent 链失效；SyntaxConvert 回调（如内置 macro 规则经 `node.parent->parent` 追加）依赖有效的 parent 链（见 §2、[parser.md](grammar/parser.md) §3）。
 
 ---
 
@@ -134,8 +142,9 @@
 ### 6.2 macro-import（编译器注释触发）
 
 - 当出现 `#biu:macro <qualified_name>` 编译器注释（§6.4）时：**首先引用这个 module**（同 import 的编译依赖语义），之后使用**当前的编译上下文**调用该 module 的 **macro 入口**，实现 macro 的注入。
-- **macro 入口符号**：`biu_module$macro$<name>`（`name` = 完整 module 名点号转下划线；[runtime/layout.md](runtime/layout.md) §6.2 宏入口契约——`args` 为一个 `biu_tuple`，内含一个 `biu_native` 指向**编译器上下文**，宏入口运行期经此访问编译器上下文；与本节的「使用当前编译上下文调用」直接对应；builtin 模块的宏入口 `biu_module$macro$builtin` 当前为无操作，见 [builtin.md](builtin.md) §5）。
+- **macro 入口符号**：`biu_module$macro$<name>`（`name` = 模块名逐段 mangle：ASCII 段原样、非 ASCII 段整体 base64（b64$ 前缀）、段间 '.' 保留，见 [runtime/layout.md](runtime/layout.md) §6.2；宏入口契约——`args` 为一个 `biu_tuple`，内含一个 `biu_native` 指向**编译器上下文**，宏入口运行期经此访问编译器上下文；与本节的「使用当前编译上下文调用」直接对应；builtin 模块的宏入口 `biu_module$macro$builtin` 当前为无操作，见 [builtin.md](builtin.md) §5）。
 - **macro 入口的 AST 承载节点**：`parseTopLevel()`（§2）返回的 `builtin/moduleRoot` 节点的**子1** 为增补的空 `commonBlock` 节点——该节点用于承载本 module 的 macro 入口 `biu_module$macro$<name>`（init 入口承载于子0 文件根 block，见 §7）。
+- **SyntaxConvert 阶段的转换去向**：三条内置 macro 语句（`builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt`）在 `SyntaxConvert` 阶段各转换为对应 `$IR/macro_*` 节点（保留原语句的 token 树）**追加到 moduleRoot 子1（macro 入口 block）**，并返回**空数组**（stmt 从 init 入口 block 移除 = init 阶段无需要完成的操作）；随后 `builtin/commonBlock` 转换规则把子0/子1 两个顶层 commonBlock 包装为两个 `$IR/func`（subId 0 = `biu_module$init$`、subId 1 = `biu_module$macro$` 入口），`builtin/moduleRoot` 转换规则（最先注册于 `initMacrosStmt` 之前，应用逆序最后执行）把根 rule 改为 `$IR/module`（见 §3/§5）。
 - **macro 定义的新语法不会立即生效**：只有在其他 module 实际 macro-import 时，才会在**对应的编译上下文**中生效（注入该上下文的语法解释环境 ② 与 transform 规则表 ③）。
 - macro-import 并不会产生除了修改编译上下文之外的功能，即**它不会产生实际的 `$IR` 规则集的 AST**（对运行期无副作用）。
 - **触发格式**：文件开头编译器注释 `#biu:macro <qualified_name>`（指令解析见 §6.4；不再存在 `macro import` 语句语法——`import` 仅为保留关键字，为将来 import 语句预留，见 §6.1）。**依赖编译流程已实现**（CompileManager，§6.1 机制复用）：`compile` 协程在编译器注释解析后（`CompileContext::parseCompilerComments(current, resolver)`，§6.4）、parse 之前，先**将所有 macro-import 目标全部 emit**（模块名解析**内聚在 parseCompilerComments 内**——就地经 `ModuleResolver::resolveModule` 解析、支持首段 `ROOT`/`LIBS` 头、解析失败静默跳过，返回**目标 ModulePath 列表**；环检测与 dependents 传播在持锁下完成），再**逐个 `co_await` 等待完成**（挂起释放 worker 线程，多目标可并发编译；目标编译失败向导入方传播原错误文本），随后**依次执行各目标 module 的 macro 入口函数**修改当前编译上下文。**宏入口注入未实现**：运行期执行目标 module 的 macro 入口 `biu_module$macro$<name>`（经 §6.3 的 JIT 路径）修改当前编译上下文——当前为无操作 stub（登记 roadmap，见 §10）。
@@ -200,9 +209,9 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 | 编译上下文骨架（三组件 + 关键字 + 公开内容登记 + 顶层语法） | `compile.hpp`、§2 | **骨架（当前实现）** |
 | RuleKey（规则集 + 语法条目） | `parser.hpp`、§3 | 已实现（`builtin` / `$IR` 常量见 `transform.hpp`） |
 | 公开内容判定与登记条目 | `compile.hpp`（`isPublicName` / `PublicEntry`）、§4 | 骨架 |
-| transform 管线（五阶段） | `compile.hpp`（`TransformStage` / `TransformRule` / `semanticCheck` / `runTransforms`）、§5 | **骨架**（阶段定义已定；语义检查阶段已实现并**拆分为独立方法 `semanticCheck(AST&)`**——返回 import 目标列表（经 `ctx.imports` 收集，当前恒空），三条内置 macro 规则注册于 `transforms` 表，见 §5；`runTransforms` 不再含语义检查阶段，驱动节点驱动三阶段（block-category / 变量名注册 / 变量分析）+ SyntaxConvert 按注册逆序逐条规则整树后序递归转换——token 保留、按 rule 匹配才回调、根须恰 1 节点；其余阶段行为留空） |
-| macro 语句语义检查注册 | `transform.hpp` / `macro.hpp`（`initMacrosStmt` 注册）、§5 | 已实现（三条 macro 规则注册于 `transforms` 表，`semanticCheck(AST&)` 驱动：linkParents + 语义检查回调仅校验 macro 语句位于文件根 block 下（祖父 rule 须为 `builtin/moduleRoot`，见 §5）；宏注册运行期经模块 macro 入口进行，见 §6.2） |
-| AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 流程⑤ | 未实现 |
+| transform 管线（五阶段） | `compile.hpp`（`TransformStage` / `TransformRule` / `semanticCheck` / `runTransforms`）、§5 | **骨架**（阶段定义已定；语义检查阶段已实现并**拆分为独立方法 `semanticCheck(AST&)`**——返回 import 目标列表（经 `ctx.imports` 收集，当前恒空），见 §5；`runTransforms` 不再含语义检查阶段，驱动节点驱动三阶段（block-category / 变量名注册 / 变量分析）+ SyntaxConvert 按注册逆序逐条规则整树后序递归转换——token 保留、按 rule 匹配才回调、根须恰 1 节点、每轮应用前重链 parent；已注册 SyntaxConvert 的规则：`builtin/moduleRoot` 转换规则（ctor，最先注册 → 应用逆序最后执行，把根 rule 改为 `$IR/module`）+ `builtin/commonBlock` 转换规则（ctor，把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为 `$IR/func`）+ 三条内置 macro 规则（→ `$IR/macro_*` 追加到 moduleRoot 子1 并返回空数组，见 §3/§5/§6.2）；其余阶段行为留空） |
+| macro 语句语义检查注册 | `transform.hpp` / `macro.hpp`（`initMacrosStmt` 注册）、§5 | 已实现（三条 macro 规则注册于 `transforms` 表：语义检查回调仅校验 macro 语句位于文件根 block 下（祖父 rule 须为 `builtin/moduleRoot`，`semanticCheck(AST&)` 驱动：linkParents + 节点驱动语义检查阶段）；SyntaxConvert 回调把语句转换为对应 `$IR/macro_*` 追加到 moduleRoot 子1 并返回空数组，见 §3/§6.2；宏注册运行期经模块 macro 入口进行，见 §6.2） |
+| AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 流程⑤、`mlir_gen.hpp` | **部分实现**（`generateIR(mlir::MLIRContext&, const AST&, moduleName)` 已实现**未接线**——header-only，**MLIR C++ API**（`mlir::ModuleOp::create` / `mlir::func::FuncOp::create` / `mlir::LLVM::LLVMPointerType::get`，返回 `mlir::OwningOpRef<mlir::ModuleOp>`，实现位于 `libMLIR.so`）；**表驱动**：`$IR` 规则 → 生成回调表 `irGenTable`（`RuleKey` → `IrGenHandler`，当前 1 项：`$IR/func` → `irGenerateFunc`）+ 通用分派 `irDispatch`（子节点按表查回调生成并追加到目标 block；未注册规则抛「未实现的 $IR 节点（set/name）」、非 AST 子节点抛「子节点必须为 AST 节点」）——新增规则只需表加一行 + 实现 handler，`generateIR`/`irDispatch` 不再改动；`$IR/module` 子节点生成的 MLIR 节点全部追加进 module body、`$IR/func` 生成 `func.func`（sym_name = `biu_module$init$`/`biu_module$macro$` + 模块名逐段 mangle（ASCII 段原样保留点号、非 ASCII 段整体 base64（b64$ 前缀、'+'→'_'、'/'→'$'）、段间 '.' 保留）、function_type = `(ptr,ptr,ptr)->ptr`（BIU_FN）、空 body region）；func body 与 `$IR/macro_*` 运行期注册降级属后续轮次，见 §10；测试见下方「MLIR 生成测试」） |
 | import 语句格式 | §6.1 | 未定义（`import` 仅为保留关键字） |
 | macro-import 触发格式（编译器注释 `#biu:macro`） | §6.2/§6.4 | 已实现（注释段构成与指令解析：`CompileContext::parseCompilerComments(current, resolver)` 返回目标 `ModulePath` 列表——支持 `ROOT`/`LIBS` 头、段校验仅 `IdentifierRE` 全匹配（关键字不构成限制）、解析失败静默跳过、格式错误抛「编译器注释格式错误」；依赖编译流程已实现（§6.1 机制复用，见下），宏入口注入未实现） |
 | CompileManager（结果缓存 / 编译队列 / 单 worker / `emit` 返回可等待对象 / 环检测） | §6.1、`compile_manager.hpp/.cpp` | **骨架已实现**（协程 `compile`：上下文 → 编译器注释解析（§6.4，返回 macro-import 目标 ModulePath 列表）→ 目标 emit（环检测「import 循环依赖」，dependents 传递闭包）→ `co_await` 等待完成（挂起释放 worker 线程）→ parse → `semanticCheck`（返回 import 目标列表，当前恒空）→ import 目标 emit + `co_await` → 完整 transform → 结果缓存；MLIR 产物为 stub（mlir=nullopt）） |
@@ -213,6 +222,8 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 | 编译目标配置（MLIR → 二进制） | §1 流程⑥ | 未实现 |
 
 **MLIR 冒烟测试**：`test/mlir_smoke_test.cpp`（独立 ctest 用例 `mlir_smoke_test`）验证 `mlir-c/IR.h` 可用、`libMLIR.so` 可链接可加载；构建接线见 `CMakeLists.txt`（`MLIR_ROOT` 直接定位，原因见 §1）。
+
+**MLIR 生成测试**：`test/mlir_gen_test.cpp`（独立 ctest 用例 `mlir_gen_test`，非 Catch2，仿 `mlir_smoke_test`）手构 `$IR/module` AST 调 `generateIR`（**MLIR C++ API**：`DialectRegistry` 注册 func/llvm 方言 → `MLIRContext` → `getOrLoadDialect` 加载）：断言 module op 名 `builtin.module`、body 恰 2 个 `func.func`（`getOps<mlir::func::FuncOp>` 迭代）、sym_name = `biu_module$init$<名>` / `biu_module$macro$<名>`（`getSymName` 字符串相等；名 = 模块名逐段 mangle：ASCII 段原样——`test.mod` → `biu_module$init$test.mod`、非 ASCII 段整体 base64——`测试.模块` → `biu_module$init$b64$5rWL6K_V.b64$5qih5Z2X`）、function_type 为 FunctionType 且 3 入 1 出（`getFunctionType` + 全 `isa<LLVMPointerType>`）；并覆盖错误路径（根非 `$IR/module` 抛错、未知 `$IR` 子节点抛「未实现」、`$IR/module` 子节点非 AST（Token）抛「子节点必须为 AST 节点」、`$IR/func` subId 非法抛错）。链接 `libMLIR.so` + 系统 `libLLVM-20.so`（C++ API 实现全部位于 `libMLIR.so`），见 `CMakeLists.txt`。
 
 **参考索引**：词法 [grammar/tokenizer.md](grammar/tokenizer.md)；解析 [grammar/parser.md](grammar/parser.md)；宏 [grammar/macro.md](grammar/macro.md)；module/package 解析 [module.md](module.md)；CLI 接口 [cli.md](cli.md)；运行时总览 [runtime/runtime.md](runtime/runtime.md)；模块入口符号与 module 对象布局 [runtime/layout.md](runtime/layout.md) §6；调用协议 [runtime/call.md](runtime/call.md)；类型系统 [type_sys.md](type_sys.md)；builtin 内置模块 [builtin.md](builtin.md)；留空总表 [roadmap.md](roadmap.md)；项目总览 [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md)。
 
@@ -225,7 +236,7 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 | 事项 | 本文件位置 | roadmap 登记 |
 |---|---|---|
 | transform 各阶段行为（五阶段规则内容；语义检查阶段已实现——拆分独立方法 `semanticCheck(AST&)`、返回 import 目标列表（当前恒空），三条内置 macro 规则注册于 transforms 表，见 §5） | §5 | roadmap §1「transform 管线（五阶段）」 |
-| AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 / §9 | roadmap §1「AST→MLIR 降级」 |
+| AST→MLIR 降级（func body 降级 / `$IR/macro_*` 运行期注册等；`$IR/module`+`$IR/func` 的生成已实现未接线——`generateIR`（`mlir_gen.hpp`），见 §9） | §1 / §9 | roadmap §1「AST→MLIR 降级」 |
 | import 语句格式（**语义检查后触发机制已实现**：`semanticCheck` 返回 import 目标列表 → 环检测 + emit + 挂起等待，见 §6.1；语句**语法**未注册） | §6.1 | roadmap §1「import 语句格式」 |
 | macro-import 宏入口注入（依赖编译流程已实现：引用 module + 全部 emit + 挂起等待 + 错误传播；触发格式（编译器注释 `#biu:macro`）已实现，见 §6.4） | §6.2/§6.4 | roadmap §1「macro-import 语句格式」 |
 | 多 module 编译并发接线（单 worker + 协程挂起交错已实现，见 §9；入口点指定 / 线程级并行未接线） | §6.1 | roadmap §1「多 module 编译序列与并行（任务队列）」 |

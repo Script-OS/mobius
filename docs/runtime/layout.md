@@ -118,9 +118,9 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 
 ### 6.2 编译产物入口函数
 
-编译后的 module 产生**两个**标准 `BIU_FN`（见 [call.md](call.md) §2）入口函数。符号名由「完整 module 名点号转下划线」参与组成（如 `foo.bar` → `foo_bar`）。
+编译后的 module 产生**两个**标准 `BIU_FN`（见 [call.md](call.md) §2）入口函数。符号名 = `biu_module$init$`/`biu_module$macro$` + 模块名；模块名**逐段**转换、段间 `.` 保留：纯 ASCII 段原样（如 `foo.bar` → `biu_module$init$foo.bar`，`.` 为 MLIR/LLVM 裸标识符合法字符、不再转下划线），含非 ASCII 段该段整体 base64（RFC 4648 无填充、`+`→`_`、`/`→`$`、`b64$` 前缀，如 `测试` 段 → `b64$5rWL6K_V`；转换由代码生成阶段完成，见 §6.3 与 `mlir_gen.hpp` 的 `irMangleModuleName`）。
 
-**初始化入口**（宏 `BIU_MODULE_INIT_FN(name)` + `asm(BIU_MODULE_INIT_SYMBOL(name))` → 导出符号 `biu_module$init$foo_bar`）：
+**初始化入口**（宏 `BIU_MODULE_INIT_FN(name)` + `asm(BIU_MODULE_INIT_SYMBOL(name))` → 导出符号 `biu_module$init$foo.bar`）：
 
 | 参数 | 约定 |
 |---|---|
@@ -128,7 +128,7 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 | `args` | 保持为一个**空的 `biu_tuple`** 对象 |
 | 返回值 | **构造好的 module 对象**（即 callee 本身） |
 
-**宏入口**（宏 `BIU_MODULE_MACRO_FN(name)` + `asm(BIU_MODULE_MACRO_SYMBOL(name))` → 导出符号 `biu_module$macro$foo_bar`）：
+**宏入口**（宏 `BIU_MODULE_MACRO_FN(name)` + `asm(BIU_MODULE_MACRO_SYMBOL(name))` → 导出符号 `biu_module$macro$foo.bar`）：
 
 | 参数 | 约定 |
 |---|---|
@@ -153,13 +153,14 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 ```
 
 - 宏定义于 `layout.h`（布局层约定集中存放于布局头文件；`biu_runtime_create_module` 为运行时工厂 API，声明于 `runtime.h`，见 [runtime.md](runtime.md) §2）。
-- `BIU_MODULE_INIT_FN` / `BIU_MODULE_MACRO_FN` 的 `name` 参数须是**点号已转下划线后的段名**（如 `foo.bar` → `foo_bar`）；转换由代码生成阶段完成（C 预处理不做字符串处理）。
+- `BIU_MODULE_INIT_FN` / `BIU_MODULE_MACRO_FN` 的 `name` 参数须为 **C 标识符形态段名**（`##` 拼接需要，如 `builtin` / `foo_bar`；C 预处理不做字符串处理）——展开的 asm 符号为 `biu_module$init$foo_bar`；**codegen 侧符号名约定见 §6.2**（模块名逐段 mangle：ASCII 段原样保留点号 `foo.bar` → `biu_module$init$foo.bar`、非 ASCII 段整体 base64），C 侧手写模块如需与点号/非 ASCII 符号一致，须**自行书写 asm 字符串标签**（如下例），宏仅适用于单段标识符形态名（如 builtin）。
 - `BIU_MODULE_*_FN(name)` 展开为**普通 C 标识符**（`biu_module_init_fn_##name` / `biu_module_macro_fn_##name`），导出符号名由 **asm 标签**（GNU 扩展）`asm(BIU_MODULE_*_SYMBOL(name))` 强制命名为 `biu_module$init$name` / `biu_module$macro$name`——与 `runtime.h` 的 `biu_runtime$create_module` 同机制（见 [gc.md](gc.md) §6.4）；`$` 仅出现在汇编符号串中，不依赖 GNU 标识符扩展。asm 标签须置于**前置声明**的完整声明符/参数表之后；**定义不可携带**（GCC 禁止 asm 规格出现在函数定义上），符号绑定经前置声明完成（GCC 实测，C 与 C++ 一致）。C++ 翻译单元须以 `extern "C"` 声明/定义（无 C++ 名称修饰）：
 
 ```c
-// 使用示例（foo.bar → foo_bar）：前置声明携带 asm 标签，定义不可携带
+// 使用示例（C 侧实现模块 foo.bar）：C 标识符用下划线形态（foo_bar），
+// asm 标签手写点号符号以与 codegen 约定（§6.2）一致；定义不可携带
 biu_ptr BIU_MODULE_INIT_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
-    asm(BIU_MODULE_INIT_SYMBOL(foo_bar));   // 前置声明：导出符号 biu_module$init$foo_bar
+    asm("biu_module$init$foo.bar");   // 前置声明：导出符号 biu_module$init$foo.bar
 biu_ptr BIU_MODULE_INIT_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     return callee;                          // 定义：经前置声明绑定 asm 符号

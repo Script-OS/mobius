@@ -20,9 +20,12 @@ find_package(argparse CONFIG REQUIRED)  # CLI 接口解析（docs/cli.md §1；a
 # 本机 MLIR 20.1.8 装于 /usr/lib/llvm-20；该安装的 MLIRConfig.cmake 依赖
 # find_package(LLVM 20.1.8 EXACT REQUIRED CONFIG)，本机无 LLVM 20 cmake 配置，
 # find_package(MLIR) 不可用 → 按 MLIR_ROOT 直接定位头文件与库。
-# 注意：本安装中 mlir-c/ 的 C API 不在 libMLIR.so 内，而是拆分在静态库
-# libMLIRCAPIIR.a 等中（mlirContextCreate 等符号），故冒烟测试同时链接
-# MLIR_CAPI_LIBRARY（静态 C API）+ MLIR_LIBRARY（核心符号）+ 系统 libLLVM。
+# MLIR C++ API 头依赖 LLVM 头（llvm/Support 等，由 llvm-20-dev 提供，版本与 MLIR 同构建）。
+# 注意：C++ API（mlir/ 头，mlir_gen_test 用）实现全部位于 libMLIR.so
+# （FuncOp::create / LLVMPointerType::get / ModuleOp::create 等符号）；仅 mlir-c/ 的
+# C API 符号拆分在静态库 libMLIRCAPIIR.a 中（mlirContextCreate 等，冒烟测试用），
+# 故冒烟测试同时链接 MLIR_CAPI_LIBRARY（静态 C API）+ MLIR_LIBRARY（核心符号）+
+# 系统 libLLVM；生成测试（C++ API）仅需 MLIR_LIBRARY + 系统 libLLVM。
 set(MLIR_ROOT "/usr/lib/llvm-20" CACHE PATH "MLIR 安装根目录（含 include/mlir、lib/libMLIR.so）")
 find_path(MLIR_INCLUDE_DIR mlir/IR/MLIRContext.h PATHS "${MLIR_ROOT}/include" NO_DEFAULT_PATH)
 find_library(MLIR_LIBRARY MLIR PATHS "${MLIR_ROOT}/lib" NO_DEFAULT_PATH)
@@ -57,8 +60,9 @@ find_package(Catch2 3 REQUIRED)
 include(Catch)
 
 file(GLOB_RECURSE biuc_test_src "test/*.cpp")
-# mlir_smoke_test 为独立冒烟测试（非 Catch2，单独注册 ctest 用例），不并入 unit_test
+# mlir_smoke_test 与 mlir_gen_test 为独立测试（非 Catch2，各自注册 ctest 用例，需 MLIR 链接），不并入 unit_test
 list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_smoke_test.cpp")
+list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_gen_test.cpp")
 add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic)  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）
@@ -70,6 +74,15 @@ add_executable(mlir_smoke_test test/mlir_smoke_test.cpp)
 target_include_directories(mlir_smoke_test PRIVATE ${MLIR_INCLUDE_DIR})
 target_link_libraries(mlir_smoke_test PRIVATE ${MLIR_CAPI_LIBRARY} ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})
 add_test(NAME mlir_smoke_test COMMAND mlir_smoke_test)
+
+# --- MLIR 生成测试（docs/compile.md §3/§9）---
+# 纯 $IR 规则集 AST → MLIR（mlir_gen.hpp，header-only，biuc_core 不链接 MLIR）：
+# 本用例包含该头，使用 MLIR C++ API（实现全部位于 libMLIR.so，docs/compile.md §3/§9），
+# 与 unit_test 独立。
+add_executable(mlir_gen_test test/mlir_gen_test.cpp)
+target_include_directories(mlir_gen_test PRIVATE ${MLIR_INCLUDE_DIR})
+target_link_libraries(mlir_gen_test PRIVATE ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})
+add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 
 set(CPACK_PROJECT_NAME ${PROJECT_NAME})
 set(CPACK_PROJECT_VERSION ${PROJECT_VERSION})
