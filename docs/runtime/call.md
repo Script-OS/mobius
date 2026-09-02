@@ -62,12 +62,47 @@ struct runtime_ctx
                              // biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
                              // NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
                              // key = fromType+toType 指针拼接的 biu_bytes，值 = 对应 vTable
+    biu_object *moduleCache; // 模块实例缓存：已 import 的 module 实例（biu_hash_map，pin=true 保活，
+                             // 结构与契约见 §3.1）；biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 /
+                             // 初始化时 state 为 NULL / 分配失败 OOM → biu_module_cache_put/get 降级）；
+                             // 读写 helpers 见 src/biu_rt/module_cache.h（消费方 = 未来 import/模块加载机制）
 };
 ```
 
 - 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`ctx->builtins` = builtin module 对象，init 入口填充；锚点按名解析见 [type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）。
 - `error` 现阶段仅作「是否出错」标志（非 NULL 即出错，见 §4.3），未来替换为真实异常对象。
-- **`void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)`**：运行时上下文初始化——清零全部字段、设置 `state`；`state` 非 NULL 时**立即分配** `vtableCache`（pin=true 的 `biu_hash_map`，hash/eq 固定为 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`，无惰性创建）。分配失败 → `vtableCache` 保持 NULL（缓存为优化而非必需，`biu_vtable_get` 遇 NULL 降级不缓存）。`ctx == NULL` → no-op。
+- **`void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)`**：运行时上下文初始化——清零全部字段、设置 `state`；`state` 非 NULL 时**立即分配** `vtableCache` 与 `moduleCache`（pin=true 的 `biu_hash_map`，hash/eq 固定为 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`，无惰性创建）。分配失败 → 相应字段保持 NULL（缓存为优化而非必需：`biu_vtable_get` 遇 NULL 降级不缓存；`biu_module_cache_put/get` 遇 NULL 降级失败/未命中，见 §3.1）。`ctx == NULL` → no-op。
+
+## 3.1 moduleCache（模块实例缓存）
+
+`runtime_ctx.moduleCache` 为**已 import 的 module 实例缓存**——为将来运行时 import / 模块加载机制准备的存储层（本轮无消费方；import 语句的运行时语义尚未实现，见 [runtime.md](runtime.md) §3）。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
+
+**结构**：按模块名段（`.` 分隔）分层的**嵌套 `biu_hash_map` 树**（trie）。根表即 `ctx->moduleCache`；每层 key = 完整模块名的一段（`biu_bytes` 段名，GC 对象，hash/eq = `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`），路径拼接 = 完整模块名：
+
+```
+put "pkg.foo.bar" →
+  根表 { "pkg" → 条目 } → 子表 { "foo" → 条目 } → 子表 { "bar" → 条目（叶）}
+```
+
+**条目形状（全部条目统一）**：每条目值 = **长度 2 的 `biu_tuple`**：
+
+| 槽 | 含义 |
+|---|---|
+| `value[0]` | 该路径前缀的 **module 实例**（module 对象本身）；纯路径容器、该名尚未导入 → **NULL**（如只导入 `pkg.foo.bar` 时，`pkg` / `pkg.foo` 条目的 value[0] 为 NULL） |
+| `value[1]` | **子模块 hash 表**（`biu_hash_map`）；叶子条目 = **空表**（每条目均预建，形状恒一——可容纳「容器 module 已导入 + 更深子模块并存」） |
+
+**helpers**（契约详见 `module_cache.h` 注释）：
+
+- `bool biu_module_cache_put(runtime_ctx *ctx, biu_object *module)`——按 module 自身完整名（`body[0]` = `BIU_MODULE_NAME_FIELD`，`biu_bytes`；名取自对象本身，调用方无需传名）逐段插入。同名重复 put → `value[0]` **更新为最新实例**、既有子表 `value[1]` **保留**（不整体替换条目）。失败返回 false（表保持失败前状态）：`ctx` / `moduleCache` 为 NULL（未初始化 / 初始化时 state 为 NULL / OOM）、入参非法（非 module 对象、缺名槽、名非 bytes、名空或含空段如 `a..b` / `.a` / `a.`）、`ctx->callerFrame` 为 NULL、中途分配失败。
+- `biu_object *biu_module_cache_get(runtime_ctx *ctx, biu_bytes *name)`——按完整模块名逐段寻径，命中返回叶条目 `value[0]`（已导入实例）；该名本身未导入（纯路径容器 value[0] = NULL）/ 路径中断 / 名非法（空名 / 空段）/ `ctx` 或 `moduleCache` 为 NULL / `ctx->callerFrame` 为 NULL → **NULL**（=「该名尚无已导入实例」）。
+
+**ctx 契约**：put/get 内部调用 `biu_hash_map_*`（hash/eq 经 `BIU_FN` 挂载 `ctx->callerFrame->value[2]`）→ 与 hash_map 同契约：**要求 `ctx->callerFrame` 非 NULL**，否则 put false / get NULL。
+
+**GC 可达性与 pin 纪律**：根表 pin=true → 每轮 PREPARE 重灰，整树（条目 tuple → 子表 / module 实例）随标记遍历保活——**子表与 module 实例无需各自 pin**。helpers 内新建的每个对象（段名键、条目 tuple、子表）一律 **pin=true 创建**——被本 helper 持用期间任意时刻 GC 均不可回收；**用毕立即 `unpinGCItem`**，且仅发生在两种时刻之一：(a) 已挂接入 pin=true 根表可达链（unpin 后由标记遍历保活）；或 (b) 已不再被使用（查询键）。正确性不依赖 GC 收集时机（GC 可在任意点触发：对象存活期内恒 pin 或恒可达，**不存在「unpin 瞬态」窗口**）；中途失败对已创建未挂接的 pin 对象逐一 unpin 后返回（防 pin 泄漏——pin 对象永不回收），表保持失败前状态。调用方责任：put 的 module（含其 body[0] 名）/ get 的 name 在调用期间须保持可达（helpers 不 pin/恢复入参对象的 GC 状态，与全仓 C API 惯例一致）。
+
+**降级**：`moduleCache` 为 NULL（未 init / init(state=NULL) / 分配失败 OOM）→ put false、get NULL（消费方按「缓存不可用」处理，行为不变）。
+
+**测试基准**：`test/module_cache_test.cpp`（Catch2，12 用例，oracle 本节）覆盖：init 分配根表（含 state=NULL 降级）、单段 / 多段 put-get 恒等、`get(容器名)` = NULL、先深后容器与逆序两序、前缀共享树（白盒各层 key 与条目形状）、同名重 put（更新 value[0]、保留子表）、叶子条目 value[1] = 空表、非法入参拒绝（表不被污染）、未 init / state=NULL 降级、GC×2 后整树存活、**静止态 pin 纪律**（操作后遍历全树：仅根表 unpin==false，键/条目/子表/实例均 unpin==true——helpers 无 pin 泄漏、无 unpin 瞬态残留；GC×2 后仍存活，见 §3.1「GC 可达性与 pin 纪律」）。
 
 ## 4. 参数装配辅助函数 `biu_call`
 

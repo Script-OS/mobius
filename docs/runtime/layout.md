@@ -114,6 +114,7 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 | `body[1]`（`BIU_MODULE_VARS_FIELD`） | closure 对象（§3），存储模块的**实际变量** |
 
 - `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记（见 [gc.md](gc.md) §3.4）。
+- module 对象可被 `runtime_ctx.moduleCache`（模块实例缓存）引用：缓存键 = `body[0]` 的完整 module 名（逐段 trie），`value[0]` = module 实例本身（导入后），见 [call.md](call.md) §3.1。
 - **构造期不完全**：一般 module 的 init 入口构造 module 对象时 `body[1]` 尚未填充（init 契约见 §6.2，callee 传入不完全对象、返回构造好的对象）；**builtin module 例外**——其 init 入口（`biu_module$init$builtin`，见 [builtin.md](../builtin.md) §5）在构造期同时填充 `body[1]`（14 个模块变量 var_desc）与 `type`（= `builtin.Module`，随 builtin.Module 实体构造完成，「构造 builtin module 时 type 可能尚未填充」的旧约定已解除；`extendType != 0` 仍始终是区分 module 对象与普通对象的可靠标记）。
 
 ### 6.2 编译产物入口函数

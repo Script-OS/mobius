@@ -21,6 +21,15 @@ extern "C"
     //                biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
     //                NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
     //                key = fromType+toType 指针拼接的 biu_bytes，值 = 对应 vTable
+    //   moduleCache  模块实例缓存：已 import 的 module 实例（biu_hash_map，pin=true 保活，
+    //                结构/契约见 call.md §3.1）：按模块名段分层的树（每层 key = 完整名的一段、
+    //                路径拼接 = 完整模块名）；每条目值 = 长度 2 的 biu_tuple——
+    //                value[0] = 该路径 module 实例（纯路径容器未导入 → NULL）、
+    //                value[1] = 子模块 hash 表（叶子 = 空表，全部条目形状统一）；
+    //                key = biu_bytes 段名，hash/eq = biu_hash_map_hash_bytes/eq_bytes；
+    //                biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时
+    //                state 为 NULL / 分配失败 OOM → biu_module_cache_put/get 降级）；
+    //                读写 helpers 见 module_cache.h（消费方 = 未来 import/模块加载机制）
     struct runtime_ctx
     {
         GCState *state;
@@ -28,6 +37,7 @@ extern "C"
         biu_ptr builtins;
         biu_ptr error;
         biu_object *vtableCache;
+        biu_object *moduleCache;
     };
 
     // 运行时上下文初始化（docs/runtime/call.md §3）：清零全部字段、设置 state；

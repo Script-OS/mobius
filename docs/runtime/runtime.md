@@ -46,7 +46,7 @@
 **函数调用协议（call）组件已实现**（`src/biu_rt/call.h` / `call.c`）：
 
 - 标准函数接口 `BIU_FN`（三参：`runtime_ctx *ctx` / `biu_ptr callee` / `biu_ptr args`，定义于 `runtime.h`，同时作为 `biu_object.finalizer` 的类型；旧两参格式已移除）；
-- 运行时基础上下文 `runtime_ctx`（caller 虚拟栈帧、builtin module 对象锚点 `builtins`（biu_ptr）、错误标志）；
+- 运行时基础上下文 `runtime_ctx`（caller 虚拟栈帧、builtin module 对象锚点 `builtins`（biu_ptr）、错误标志、vTable 缓存 `vtableCache`、模块实例缓存 `moduleCache`（读写 helpers 见 [module_cache](call.md) §3.1 / `src/biu_rt/module_cache.h`））；
 - 参数装配辅助 `biu_call`（位置/命名填充、越界与覆盖报错、默认值工厂、类型检查经 `biu_obj_is_type` 按类型系统规则执行、args 经帧 `value[2]` 全程 GC 可达）；
 - 函数对象布局（见 [layout.md](layout.md) §5.1）；函数描述对象 / 参数描述对象（类型系统对象）见 [type_sys.md](../type_sys.md) §2 / §4。
 
@@ -63,7 +63,8 @@
 - 句柄即 GC 对象：map 主对象为 `biu_object`（`extendType = 9`），body 6 槽（keys / values 为 `biu_tuple`、hashIndex / meta 为 `biu_bytes`、hashFn / eqFn 为 `biu_native` 函数对象）；**全部数据存于 GC 对象**，句柄与实现均不持有 GCState、不含任何自定义 C 结构体或 C 侧元数据变量；
 - 哈希/判等算法不内嵌：经 body 中 hashFn / eqFn 函数对象（标准 `BIU_FN` 签名）计算，bytes 场景用 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes` 助手（murmur，`src/biu_rt/murmur/`，开源代码原样编入，不改动）；key 为格式无关 `biu_ptr`，**NULL 是有效 key**；
 - **严格保序**：条目按插入顺序线性追加，删除只置墓碑（keys 槽位 tag=2，高 32 位为跳过数量，不用 NULL）不搬移，遍历按物理序跳越墓碑段；
-- 对外 API：`biu_hash_map_create` / `set` / `get` / `contains` / `remove` / `clear` / `size` / `first` / `next` / `key_at` / `value_at`。
+- 对外 API：`biu_hash_map_create` / `set` / `get` / `contains` / `remove` / `clear` / `size` / `first` / `next` / `key_at` / `value_at`；
+- 消费方接线：`runtime_ctx.vtableCache`（type_sys.md §9.4）与 `runtime_ctx.moduleCache`（call.md §3.1）均为 pin=true 的 `biu_hash_map`（`biu_runtime_ctx_init` 立即分配）。
 
 > **hash 表设计规格（含墓碑语义、GC 交互、文章出处）详见 [hash_map.md](hash_map.md)**；其配套 GC 标记修改（tuple 槽位 tag=2 墓碑排除）见 [gc.md](gc.md) §3.4。
 
@@ -72,7 +73,7 @@
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_vtable_create、biu_obj_is_type、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_* 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_vtable_create、biu_obj_is_type、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 ```
 
@@ -84,7 +85,7 @@ ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 
 - 程序入口与启动初始化（运行时启动例程）；
 - 内建函数与内置库（语言级内建操作的运行时实现；**builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](../builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](../builtin.md) §3），`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；**函数调用协议与类型系统已落地**——函数对象布局见 [layout.md](layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](../type_sys.md) §2/§4、`biu_call` 装配见 [call.md](call.md) 已实现，内建函数实现可基于此展开）；
-- 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向；builtin 模块入口已提供，加载机制待后续）；
+- 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向；builtin 模块入口已提供，加载机制待后续；**moduleCache 存储层已就绪**——`runtime_ctx.moduleCache` 字段 + `biu_module_cache_put` / `biu_module_cache_get` helpers 已实现并测试，见 [call.md](call.md) §3.1，加载机制本身仍未实现）；
 - `biu_runtime_create_module`（模块对象创建，仅声明导出符号，见 [gc.md](gc.md) §2.6）；
 - 与编译器代码生成阶段的链接约定（符号命名）——module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`，见 [layout.md](layout.md) §6 与 layout.h 宏），其余符号约定待代码生成阶段展开；运行时导出 C ABI（纯 C 实现），编译产物 / 后端可直接链接 `libbiu_rt.so`。
 

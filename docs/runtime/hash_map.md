@@ -175,6 +175,7 @@ biu_ptr     biu_hash_map_eq_bytes(runtime_ctx *ctx, biu_ptr callee, biu_ptr args
 
 - **已实现**：§1-§8 全部功能；测试见 §10。
 - **vTable 缓存已接线**：`runtime_ctx.vtableCache` = 本工具类实例（pin=true，`biu_runtime_ctx_init` 初始化时立即分配），键 = fromType+toType 指针拼接的 `biu_bytes`，值 = 对应 vTable；消费方为 `biu_vtable_get` 与 `releaseGCItem` 的 IFACE 分支（引用计数 retain/release/条目移除，见 [type_sys.md](../type_sys.md) §9.4）。
+- **moduleCache 同机制接线**：`runtime_ctx.moduleCache` = 本工具类实例（pin=true，`biu_runtime_ctx_init` 同步分配），按模块名段分层的嵌套表（键 = `biu_bytes` 段名，值 = size-2 `biu_tuple` 条目）；消费方为 `biu_module_cache_put` / `biu_module_cache_get`（见 [call.md](call.md) §3.1）。
 - **范围边界**：不改 type_sys.c 的接口描述表填充路径（其 tag=1 约束 tag 掩码后正常标记、不受墓碑影响，见 §4.2）；GC 接线（GCLoop 进运行时）后按 §4.2 新边界（tuple 槽位 tag=2 活引用）评估。
 
 ## 10. 测试基准

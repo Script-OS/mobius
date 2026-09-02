@@ -12,9 +12,11 @@ static gc_head biu_call_error_sentinel = {0};
 
 // 运行时上下文初始化（docs/runtime/call.md §3）：清零全部字段并设置 state；
 // state 非 NULL 时立即分配全局 vTable 缓存（pin=true 的 biu_hash_map，key =
-// fromType+toType 指针拼接的 biu_bytes，值 = vTable，见 docs/type_sys.md §9.4）。
-// 缓存是优化而非必需：分配失败（OOM）→ vtableCache 保持 NULL，biu_vtable_get
-// 降级为不缓存直接创建（调用方行为不变）。
+// fromType+toType 指针拼接的 biu_bytes，值 = vTable，见 docs/type_sys.md §9.4）
+// 与模块实例缓存 moduleCache（pin=true 的 biu_hash_map，结构与契约见 call.md §3.1）。
+// 缓存是优化而非必需：分配失败（OOM）→ 相应字段保持 NULL，消费方降级
+//（biu_vtable_get 降级为不缓存直接创建；biu_module_cache_put/get 返回失败/未命中，
+// 调用方行为不变）。
 void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)
 {
     if (ctx == NULL)
@@ -24,6 +26,8 @@ void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)
     if (state != NULL)
     {
         ctx->vtableCache = (biu_object *)biu_hash_map_create(
+            ctx, /*pin=*/true, 0, biu_hash_map_hash_bytes, biu_hash_map_eq_bytes);
+        ctx->moduleCache = (biu_object *)biu_hash_map_create(
             ctx, /*pin=*/true, 0, biu_hash_map_hash_bytes, biu_hash_map_eq_bytes);
     }
 }
