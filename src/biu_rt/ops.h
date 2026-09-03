@@ -17,6 +17,16 @@
 //     set/set_fast 按「内部类型对象只读」拒绝；get_fast 的 index 仅指对象 body 槽序，
 //     不承诺上述内部语义。语言层对 hash 的读写经 hash_map API。
 //   * 非 OBJECT/IFACE（bytes / tuple / native / ref）→ error；NULL obj → error。
+// type_spec 对象目标（type_spec 对象本身作为 obj——如 List<Int> 这类特化类型对象，
+// type_sys.md §7）：**两条读路径（biu_get 与 biu_get_fast）同走目标替换**——raw
+// （body[1]）为 class → 视同原始 class 对象解析：by-name 与该 class 对象按名访问
+// 等价（元表核心槽 0..6 + 自身 body[6] 类级成员表 → 槽位 7+，读 raw 存储）；
+// by-index 的 index = raw body 槽序，与 fast(raw, index) 逐槽等价（越界按 raw->size）。
+// spec 无独立成员存储，__name 等返回 raw 类对象名，含实参的特化显示名如「List<Int>」
+// 无存储、不提供；**spec 自身内部槽（0 = 分层实参 layers、1 = raw）不经 ops 开放**
+// （type_sys 内部布局访问，type_sys.md §7.2）。raw 非 class（func_desc 等）→ error
+// （成员语义未定义 / 无可穿透的实际类）。写（biu_set / biu_set_fast）维持「内部类型
+// 对象只读」拒绝。
 // 读：CONST/REF 槽位可读（经 biu_slot_ptr 归一，type_sys.h §槽位取值）；失败返回
 // NULL 并置 ctx->error。
 // 写（biu_set / biu_set_fast）：一律要求目标成员可写——
@@ -37,8 +47,10 @@
 //     nTo = (vt->size − 2·sizeof(uintptr_t) − 4)/4（field_index 长度），
 //     index ≥ nTo → error。
 // vTable 只定义 fast 索引，不携带写性元数据——写校验一律按 impl 对象自身成员表执行
-// （穿透不绕过任何 impl 级校验）。vTable / data 为 NULL、vTable 非 biu_bytes、
-// 翻译结果槽位 ≥ data->size → error。
+// （穿透不绕过任何 impl 级校验）。get_fast 的 data 为 type_spec 时先解析到 raw class
+// （目标替换同 §0）——vTable 坐标域 = raw class 布局，翻译边界按 raw->size；set_fast
+// 不解析（写路径按 data 自身校验，type_spec data → 只读拒绝）。vTable / data 为
+// NULL、vTable 非 biu_bytes、翻译结果槽位 ≥ 有效目标 data->size → error。
 
 // ── 2. module 语义 ───────────────────────────────────────────────
 // module = biu_object：extendType = BIU_MODULE_EXTEND_TYPE（与 func_desc 同为 1，
@@ -65,6 +77,10 @@
 // 元表未命中时另查自身 body[6] 类成员索引表 → 命中槽位 = 7 + 序数
 // （BIU_CLASS_MEMBERS_BASE）。定位成功但槽位 ≥ obj->size → 成员缺失 error。
 // 类型约束校验用 biu_obj_is_type（docs/type_sys.md §16.1）。
+// type_spec 对象目标（obj 自身 extendType == BIU_TYPE_SPEC_EXTEND_TYPE）不落入上述
+// obj->type 链定位——读分派见 §0：raw（body[1]）为 class → 目标替换为 raw class
+// 对象后执行上述规则（by-name 含 class 对象双表；by-index 直读其 body 槽）；raw 非
+// class → error（两条读路径一致）。
 
 // ── 4. 错误与 GC 纪律 ────────────────────────────────────────────
 // 五函数入口将 ctx->error 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
@@ -109,16 +125,20 @@ extern "C"
     // 取成员（by-name）：返回 obj 名为 name 的成员（分派见上 §0/§1/§2/§3）——
     //   module → 子模块优先（已导入子模块实例）→ 模块变量（NULL = None 不置错）→
     //   未命中 error；biu_iface → 穿透 data 递归；其余 biu_object → §3 定位
-    //   （class 对象含元表 + 自身 body[6] 双表）；非 OBJECT/IFACE、NULL 入参、
-    //   空名/非 bytes 名 → error。命中返回成员值（CONST/REF 可读）；
-    //   失败返回 NULL 并置 ctx->error。
+    //   （class 对象含元表 + 自身 body[6] 双表）；type_spec 对象目标 → §0 分派
+    //   （raw 为 class → 视同原始 class 对象；raw 非 class → error）；非
+    //   OBJECT/IFACE、NULL 入参、空名/非 bytes 名 → error。命中返回成员值
+    //   （CONST/REF 可读）；失败返回 NULL 并置 ctx->error。
     biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name);
 
     // 取成员（by-index，fast）：已知对象布局下直取，避免字符串匹配/搜索——
     //   biu_object（含 module）：index < obj->size → biu_slot_ptr(obj->body[index])；
-    //   越界 → error。biu_iface：index = toType 成员序数 → §1 vTable 翻译 → 读
-    //   data 槽（data 非 OBJECT / vTable 缺失或畸形 / 越界 → error）。其余 / NULL
-    //   → error。不分配、无字符串比较。
+    //   越界 → error。type_spec 对象目标（§0）：与 by-name 同走目标替换——raw 为
+    //   class → 按 raw class 直读（fast(spec, i) ≡ fast(raw, i)，越界按 raw->size）；
+    //   raw 非 class → error；spec 内部槽（args/raw）不经 fast 开放。biu_iface：
+    //   index = toType 成员序数 → §1 vTable 翻译 → 读有效目标槽（data 为 type_spec
+    //   时先解析到 raw class；data 非 OBJECT / vTable 缺失或畸形 / 越界 → error）。
+    //   其余 / NULL → error。不分配、无字符串比较。
     biu_ptr biu_get_fast(runtime_ctx *ctx, biu_ptr obj, size_t index);
 
     // 写成员（by-name，返回 void，失败仅置 ctx->error）：

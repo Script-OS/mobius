@@ -73,12 +73,13 @@
 - 取成员 `biu_get(ctx, obj, name)` / 已知布局直取 `biu_get_fast(ctx, obj, index)`——by-name 定位统一规则：经 `biu_class_of(obj->type)` 的成员索引表（class `body[3]`，平铺 [名, 约束]×n，实例槽位 = 名序数；class 对象另查自身 `body[6]` 类成员表 → 槽位 7+）；目标支持 `biu_object`、`biu_iface` 与特殊对象（如 module）；
 - module 语义：`biu_get` 对 module **先做子模块探测**（`moduleCache` 按完整点分名查直接子模块，命中优先于模块变量），未命中回落到 closure 的 var_desc 按名解析（None = NULL 无错）；
 - `biu_iface` 目标统一寻址（ops.h §1）：`biu_get`/`biu_set` **穿透 data（impl）** 直接访问具体成员；`biu_get_fast`/`biu_set_fast` 的 index = toType（接口）成员序数，经 vTable `field_index` 翻译到 data 实际成员槽（vTable 缺失 / 越界 → error）；写校验一律按 **data 自身 class 成员表**；
+- type_spec 对象本身作为目标（如 `List<Int>` 这类特化类型对象，非实例；ops.h §0/§3）：**两条读路径同走目标替换**——raw（`body[1]`）为 class → 视同原始 class 对象解析：`biu_get` 按名定位（元表核心槽 / 自身 `body[6]` 类级成员表，读 raw 存储，与 `get(raw, name)` 等价）、`biu_get_fast` 按 index 直读 raw body 槽（`fast(spec, i)` ≡ `fast(raw, i)`，越界按 raw size）；spec 无独立成员存储，含实参的特化显示名不提供，自身内部槽（0 = 分层实参、1 = raw）不经 ops 开放；raw 非 class（func_desc 等）→ error；写（`biu_set`/`biu_set_fast`）维持内部类型对象只读；
 - 写成员 `biu_set(ctx, obj, name, value)` / `biu_set_fast(ctx, obj, index, value)`（**均返回 void**，失败仅经 `ctx->error`）——module：**已存在变量可覆盖**（含置 NULL）、不可新增、**子模块只读**；**内部类型对象只读**（extendType != 0 且非 module）；槽 tag CONST / REF 拒绝写；约束槽非 NULL 时经 `biu_obj_is_type` 校验（NULL / 全 F = 无约束）；
 - hash map（type == NULL、extendType == 9）为运行时内部结构，**四函数不开放**（type 不可解析 → 元表定位失败；写按内部类型只读拒绝），语言层读写经 hash_map API（ops.h §0.2）；
 - import 原语 `biu_import(ctx, base_mod, name, mod_init)`——**有缓存时优先返回缓存结果**（`moduleCache`，命中不重复执行 init）；`base_mod` NULL = 根模块；`mod_init` 提供 `biu_module$init` 入口（NULL = 目录型空白 module：空 closure + builtin.Module 锚点）；**逐级使用**（name 不含 `.`）；返回被 import 的 module（缓存不可用降级时返回对象保持 pin=true 防悬垂，ops.h §5）；
 - 五函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；GC 纪律与返回对象契约见 ops.h。
 
-> **ops 契约（分派表 / iface 寻址 / module 与 import 语义 / 错误与 GC 纪律）详见 `src/biu_rt/ops.h` 头注释**；测试基准 `test/ops_test.cpp`（16 用例）。
+> **ops 契约（分派表 / iface 寻址 / module 与 import 语义 / 错误与 GC 纪律）详见 `src/biu_rt/ops.h` 头注释**；测试基准 `test/ops_test.cpp`（20 用例）。
 
 验证方式：
 

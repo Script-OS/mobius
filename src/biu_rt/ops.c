@@ -7,6 +7,10 @@
 //   - 成员定位：by-name 经 biu_class_of(obj->type) 的 body[3] 成员索引表（class 对象
 //     另查自身 body[6] 类成员索引表 → 槽位 7+，ops.h §3）；by-index 直读 body 槽 /
 //     biu_iface 经 vTable field_index 翻译（ops.h §1）。
+//   - type_spec 对象目标（ops.h §0/§3）：by-name 与 by-index（get_fast）读同走目标
+//     替换——raw（body[1]）为 class → 视同原始 class 对象（get(spec, name) ≡
+//     get(raw, name)、get_fast(spec, i) ≡ get_fast(raw, i)，读 raw 存储；spec 内部
+//     槽不开放）；raw 非 class → error；写（set/set_fast）维持内部类型对象只读。
 //   - module（ops.h §2）：get 子模块探测（moduleCache）优先于模块变量；set 子模块
 //     只读、已存在变量可覆盖（含置 NULL）、不可新增。
 //   - biu_iface：get/set 穿透 data（按 data 自身规则递归）；get_fast/set_fast 经
@@ -223,12 +227,15 @@ static bool ops_locate_member(biu_object *obj, biu_ptr name, size_t *slot, biu_p
 
 // fast 索引翻译（ops.h §1）：index = toType（接口）成员序数；
 //   nTo = (vt->size − 2·sizeof(uintptr_t) − 4)/4（field_index 长度）；
-//   index < nTo 时 memcpy 读 field_index[index]（uint32）→ data 槽位 f。
+//   index < nTo 时 memcpy 读 field_index[index]（uint32）→ 槽位 f。
+// data = 有效目标对象（调用方传入——data 为 type_spec 时须先经
+// ops_resolve_spec_target 解析到 raw class，vTable 坐标域即 raw class 布局）。
 // vTable NULL / data NULL / vTable 非 BYTES / size 不足 / index 越界 / data 非
 // OBJECT / f ≥ data->size → 置 error 并 false。
-static bool ops_iface_translate(runtime_ctx *ctx, biu_iface *iv, size_t index, size_t *out)
+static bool ops_iface_translate(runtime_ctx *ctx, biu_iface *iv, biu_object *data,
+                                size_t index, size_t *out)
 {
-    if (iv->vTable == NULL || iv->data == NULL)
+    if (iv->vTable == NULL || data == NULL)
     {
         ops_error(ctx); // vTable / data 缺失
         return false;
@@ -251,19 +258,39 @@ static bool ops_iface_translate(runtime_ctx *ctx, biu_iface *iv, size_t index, s
         ops_error(ctx); // 成员序数越界
         return false;
     }
-    if (((biu_object *)iv->data)->head.type != GC_TYPE_OBJECT)
+    if (data->head.type != GC_TYPE_OBJECT)
     {
         ops_error(ctx); // data 契约为 biu_object（防御）
         return false;
     }
     uint32_t f;
     memcpy(&f, vt->value + header + index * 4, sizeof(uint32_t));
-    if ((size_t)f >= iv->data->size)
+    if ((size_t)f >= data->size)
     {
         ops_error(ctx); // 翻译槽位越界（防御：畸形 vTable / 布局不一致）
         return false;
     }
     *out = (size_t)f;
+    return true;
+}
+
+// type_spec 对象 → 读取宿主解析（ops.h §0/§3）：*o 为 type_spec（extendType ==
+// BIU_TYPE_SPEC_EXTEND_TYPE）时，raw（body[1]）为 class → 目标替换 *o = raw class
+// 对象（后续成员定位 / body 槽直读按 raw 执行，读 raw 存储；spec 无独立成员存储，
+// 内部槽 args/raw 不经 ops 开放）；raw 非 class / NULL → 置 error 返回 false。
+// 非 type_spec → 不动返回 true。零分配、不触碰入参 GC 状态。
+static bool ops_resolve_spec_target(runtime_ctx *ctx, biu_object **o)
+{
+    if ((*o)->extendType == BIU_TYPE_SPEC_EXTEND_TYPE)
+    {
+        biu_object *raw = biu_class_of((biu_ptr)*o); // spec → raw（仅 raw 为 class 非 NULL）
+        if (raw == NULL)
+        {
+            ops_error(ctx); // 特化原始类型非 class → 无可穿透的实际类
+            return false;
+        }
+        *o = raw;
+    }
     return true;
 }
 
@@ -296,6 +323,12 @@ biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
         return NULL;
     }
     biu_object *o = (biu_object *)obj;
+    // type_spec 对象目标（ops.h §0/§3）：raw（body[1]）为 class → 目标替换为 raw
+    // class 对象——按 class 对象既有规则（元表核心槽 + 自身 body[6] 类级成员表）
+    // 定位并读 raw 存储（spec 无独立成员存储，与 get(raw, name) 等价）；raw 非
+    // class（func_desc 等）→ error。逻辑见 ops_resolve_spec_target。
+    if (!ops_resolve_spec_target(ctx, &o))
+        return NULL; // error 已置
     if (ops_is_module((biu_ptr)o))
     {
         // 子模块优先（ops.h §2）：已导入子模块实例 → 返回（优先于同名变量）
@@ -330,12 +363,21 @@ biu_ptr biu_get_fast(runtime_ctx *ctx, biu_ptr obj, size_t index)
     }
     if (((biu_object *)obj)->head.type == GC_TYPE_IFACE)
     {
-        // fast 索引（ops.h §1）：index = toType 序数 → vTable 翻译 → 读 data 槽
+        // fast 索引（ops.h §1）：index = toType 序数 → vTable 翻译 → 读有效目标槽。
+        // data 为 type_spec 时先解析到 raw class（目标替换同 §0）——vTable 坐标域
+        // = raw class 布局（spec 自身 body 不经 fast 读）；解析后翻译边界按 raw。
         biu_iface *iv = (biu_iface *)obj;
+        biu_object *d = iv->data;
+        if (d != NULL && d->head.type == GC_TYPE_OBJECT &&
+            d->extendType == BIU_TYPE_SPEC_EXTEND_TYPE)
+        {
+            if (!ops_resolve_spec_target(ctx, &d))
+                return NULL; // error 已置（raw 非 class）
+        }
         size_t f;
-        if (!ops_iface_translate(ctx, iv, index, &f))
+        if (!ops_iface_translate(ctx, iv, d, index, &f))
             return NULL; // error 已置
-        return biu_slot_ptr(iv->data->body[f]);
+        return biu_slot_ptr(d->body[f]);
     }
     if (((biu_object *)obj)->head.type != GC_TYPE_OBJECT)
     {
@@ -343,9 +385,15 @@ biu_ptr biu_get_fast(runtime_ctx *ctx, biu_ptr obj, size_t index)
         return NULL;
     }
     biu_object *o = (biu_object *)obj;
+    // type_spec 对象目标（ops.h §0/§3）：与 by-name 同走目标替换——raw（body[1]）
+    // 为 class → 后续槽直读按 raw 执行（fast(spec, i) ≡ fast(raw, i)：i 为 raw
+    // body 槽序 0..6 核心 + 7+ 类成员，越界按 raw->size）；raw 非 class → error。
+    // spec 自身内部槽（0 = 分层实参、1 = raw）不经 fast 开放（type_sys 内部布局）。
+    if (!ops_resolve_spec_target(ctx, &o))
+        return NULL; // error 已置
     if (index >= o->size)
     {
-        ops_error(ctx); // 越界
+        ops_error(ctx); // 越界（按有效目标 size）
         return NULL;
     }
     return biu_slot_ptr(o->body[index]); // CONST/REF 可读
@@ -444,7 +492,9 @@ void biu_set_fast(runtime_ctx *ctx, biu_ptr obj, size_t index, biu_ptr value)
     if (((biu_object *)obj)->head.type == GC_TYPE_IFACE)
     {
         biu_iface *iv = (biu_iface *)obj;
-        if (!ops_iface_translate(ctx, iv, index, &slot))
+        // data 原样为翻译边界目标（不解析 type_spec）：写路径按 data 自身校验——
+        // type_spec data 经下方 extendType != 0 只读拒绝（与 by-name 穿透写一致）
+        if (!ops_iface_translate(ctx, iv, iv->data, index, &slot))
             return; // error 已置
         target = iv->data;
     }

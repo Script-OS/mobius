@@ -13,6 +13,11 @@
 //   - biu_import：根模块（builtin）/ 目录型逐级链 a.b.c / 缓存命中恒等 + init 不重跑 /
 //     非法名与降级（moduleCache 缺失 → 每次新建 pin=true）
 //   - hash map（type == NULL、extendType == 9）经四函数不开放（0.2 条款）
+//   - type_spec 对象本身作为目标：两条读路径（by-name / by-index fast）同走目标替换
+//     ——raw 为 class → 视同原始 class 对象（get(spec,n) ≡ get(raw,n)、
+//     get_fast(spec,i) ≡ get_fast(raw,i)，读 raw 存储，spec 无独立成员存储）；raw
+//     非 class → error；写（set/set_fast）与 iface 穿透写维持只读；spec 自身内部槽
+//     （0 = 分层实参、1 = raw）不经 ops fast 开放
 //
 // 测试框架：Catch2 v3（Catch2::Catch2WithMain）；链接 biu_rt（共享库，C ABI）。
 
@@ -168,6 +173,28 @@ namespace
                     object_set_field(c, BIU_CLASS_MEMBERS_BASE + j, classMembers[j].second, FIELD_TAG_COMMON);
             }
             return c;
+        }
+
+        // type_spec 对象（type_sys_test makeSpec 模式；type_sys.md §7.2）：type →
+        // builtin.TypeSpec、extendType = BIU_TYPE_SPEC_EXTEND_TYPE、body[0] = 分层
+        // 实参（biu_tuple of biu_tuple，最外层 → 最内层）、body[1] = 原始类型 raw。
+        // 直接构造（不经 biu_type_spec 的实参类型校验）。
+        biu_object *mkSpec(biu_object *raw, const std::vector<std::vector<biu_ptr>> &layerArgs)
+        {
+            biu_tuple *layers = createGCTuple(state, true, layerArgs.size());
+            for (size_t i = 0; i < layerArgs.size(); ++i)
+            {
+                biu_tuple *layer = createGCTuple(state, true, layerArgs[i].size());
+                for (size_t j = 0; j < layerArgs[i].size(); ++j)
+                    layer->value[j] = layerArgs[i][j];
+                layers->value[i] = (biu_ptr)layer;
+            }
+            biu_object *spec = createGCObject(state, true, (biu_ptr)closureVar(builtinMod, "TypeSpec"),
+                                              nullptr, 2);
+            spec->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
+            object_set_field(spec, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)layers, FIELD_TAG_COMMON);
+            object_set_field(spec, BIU_TYPE_SPEC_RAW_FIELD, (biu_ptr)raw, FIELD_TAG_COMMON);
+            return spec;
         }
 
         // 普通实例（type → cls，extendType 0；槽位 = cls body[3] 成员表序数）
@@ -912,4 +939,185 @@ TEST_CASE("Import.InvalidAndDegrade", "[ops]")
     GCCollect(f.state, nullptr);
     CHECK(((biu_ptr)d1)->gcInfo.unpin == false);
     CHECK(bytesEqCStr(biu_slot_ptr(d1->body[BIU_MODULE_NAME_FIELD]), "x"));
+}
+
+// ---------------------------------------------------------------------------
+// Get.TypeSpecClassRawByName：type_spec 对象本身作为 by-name 读目标——raw 为 class
+// → 目标替换视同原始 class 对象解析（核心槽 / 类级成员 / 实例成员不可见 / miss
+// error 与 get(raw, name) 逐项等价，读 raw 存储）；spec 无独立成员存储
+// ---------------------------------------------------------------------------
+TEST_CASE("Get.TypeSpecClassRawByName", "[ops]")
+{
+    OpsTestFixture f;
+
+    biu_object *boolObj = (biu_object *)f.closureVar(f.builtinMod, "Bool");
+    biu_bytes *stampVal = makeBytes(f.state, "class-level");
+    biu_object *r = f.mkTestClass("Test.Gen", {{"x", (biu_ptr)boolObj}},
+                                  {{"stamp", (biu_ptr)stampVal}});
+    biu_object *spec = f.mkSpec(r, {{(biu_ptr)boolObj}}); // List<Int>-式特化对象
+
+    // 元表核心槽 __name：目标替换读 raw 存储（与 get(r, __name) 同一指针）
+    biu_ptr nm = biu_get(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "__name"));
+    REQUIRE(nm != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(bytesEqCStr(nm, "Test.Gen"));
+    biu_ptr nmRaw = biu_get(&f.ctx, (biu_ptr)r, makeBytes(f.state, "__name"));
+    REQUIRE(nmRaw != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(nm == nmRaw);
+
+    // 类级成员 stamp：同样落 raw body[7+]
+    biu_ptr st = biu_get(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "stamp"));
+    REQUIRE(st != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(st == (biu_ptr)stampVal);
+    biu_ptr stRaw = biu_get(&f.ctx, (biu_ptr)r, makeBytes(f.state, "stamp"));
+    REQUIRE(stRaw != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(st == stRaw);
+
+    // 实例成员 x：spec 是类型对象非实例——class 目标定位不查实例表 → 两路均 error
+    CHECK(biu_get(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "x")) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)r, makeBytes(f.state, "x")) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // miss：两路 error 一致
+    CHECK(biu_get(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "nope")) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)r, makeBytes(f.state, "nope")) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Get.TypeSpecNonClassRaw：type_spec 的 raw 非 class（枚举 / 普通实例）→ by-name
+// 与 fast 两条读路径均 error（无可穿透的实际类，biu_class_of 返回 NULL）
+// ---------------------------------------------------------------------------
+TEST_CASE("Get.TypeSpecNonClassRaw", "[ops]")
+{
+    OpsTestFixture f;
+
+    biu_object *boolObj = (biu_object *)f.closureVar(f.builtinMod, "Bool");
+
+    // raw = Bool 枚举
+    biu_object *specE = f.mkSpec(boolObj, {{(biu_ptr)boolObj}});
+    CHECK(biu_get(&f.ctx, (biu_ptr)specE, makeBytes(f.state, "__name")) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_get_fast(&f.ctx, (biu_ptr)specE, 0) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_get_fast(&f.ctx, (biu_ptr)specE, 1) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // raw = 普通实例
+    biu_object *plain = f.mkTestClass("Test.Plain", {});
+    biu_object *inst = f.mkInstance(plain, 1);
+    biu_object *specI = f.mkSpec(inst, {{(biu_ptr)boolObj}});
+    CHECK(biu_get(&f.ctx, (biu_ptr)specI, makeBytes(f.state, "anything")) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_get_fast(&f.ctx, (biu_ptr)specI, 0) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// GetFast.TypeSpecClassRawPenetration：get_fast 对 type_spec 目标与 by-name 同走
+// 目标替换——raw 为 class → 后续槽直读按 raw 执行（fast(spec, i) ≡ fast(raw, i)：
+// i 为 raw body 槽序 0..6 核心 + 7+ 类成员，越界按 raw->size）；spec 自身内部槽
+// （args/raw）不经 fast 开放；iface data = spec 的 fast 读 vTable 坐标落 raw 布局
+// ---------------------------------------------------------------------------
+TEST_CASE("GetFast.TypeSpecClassRawPenetration", "[ops]")
+{
+    OpsTestFixture f;
+
+    biu_object *boolObj = (biu_object *)f.closureVar(f.builtinMod, "Bool");
+    biu_bytes *stampVal = makeBytes(f.state, "class-level");
+    biu_object *r = f.mkTestClass("Test.Gen", {}, {{"stamp", (biu_ptr)stampVal}});
+    biu_object *spec = f.mkSpec(r, {{(biu_ptr)boolObj}}); // List<Int>-式特化对象
+    REQUIRE(r->size == BIU_CLASS_MEMBERS_BASE + 1); // 7 核心 + 1 类级成员
+    REQUIRE(spec->size == 2); // spec 自身仅 args/raw 两槽
+
+    // fast(spec, i) 与 fast(raw, i) 逐槽等价（内容指针相等、错误状态一致，含空槽）
+    for (size_t i = 0; i < r->size; ++i)
+    {
+        biu_ptr sv = biu_get_fast(&f.ctx, (biu_ptr)spec, i);
+        bool sErr = f.ctx.error != nullptr;
+        biu_ptr rv = biu_get_fast(&f.ctx, (biu_ptr)r, i);
+        bool rErr = f.ctx.error != nullptr;
+        CHECK(sv == rv);
+        CHECK(sErr == rErr);
+    }
+
+    // 槽 0（核心 __name）：读 raw body[0] 存储（类名）
+    biu_ptr nm = biu_get_fast(&f.ctx, (biu_ptr)spec, BIU_CLASS_NAME_FIELD);
+    REQUIRE(nm != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(bytesEqCStr(nm, "Test.Gen"));
+
+    // 槽 7（类级成员 stamp）：读 raw body[7] 值
+    biu_ptr st = biu_get_fast(&f.ctx, (biu_ptr)spec, BIU_CLASS_MEMBERS_BASE);
+    REQUIRE(st != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(st == (biu_ptr)stampVal);
+
+    // 槽位映射与 by-name 一致：fast(spec, 7) == get(spec, "stamp")
+    biu_ptr stByName = biu_get(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "stamp"));
+    REQUIRE(stByName != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(st == stByName);
+
+    // 越界按 raw->size（非 spec size 2）：两路同 error
+    CHECK(biu_get_fast(&f.ctx, (biu_ptr)spec, r->size) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_get_fast(&f.ctx, (biu_ptr)r, r->size) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // iface data = spec：vTable 坐标 = raw class 布局——field_index[0] = 7 → 读 raw
+    // body[7]（不经 spec 自身 2 槽）；平行 by-name 穿透递归到 get(spec, "stamp")
+    biu_iface *iv = f.mkIface(spec, {7});
+    biu_ptr ivVal = biu_get_fast(&f.ctx, (biu_ptr)iv, 0);
+    REQUIRE(ivVal != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(ivVal == (biu_ptr)stampVal);
+    biu_ptr ivByName = biu_get(&f.ctx, (biu_ptr)iv, makeBytes(f.state, "stamp"));
+    REQUIRE(ivByName != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(ivByName == (biu_ptr)stampVal);
+}
+
+// ---------------------------------------------------------------------------
+// Set.TypeSpecReadonly：type_spec 对象本身写只读——biu_set（任意名）与 biu_set_fast
+// （槽 0/1）均拒绝且槽未变；iface 穿透（data = spec）写同样按 data 只读拒绝
+// ---------------------------------------------------------------------------
+TEST_CASE("Set.TypeSpecReadonly", "[ops]")
+{
+    OpsTestFixture f;
+
+    biu_object *boolObj = (biu_object *)f.closureVar(f.builtinMod, "Bool");
+    biu_bytes *v0 = makeBytes(f.state, "v0");
+    biu_object *r = f.mkTestClass("Test.Gen", {}, {{"stamp", (biu_ptr)v0}});
+    biu_object *spec = f.mkSpec(r, {{(biu_ptr)boolObj}});
+    biu_bytes *nv = makeBytes(f.state, "v1");
+
+    // by-name：内部类型对象只读（extendType != 0 且非 module）——名不必存在
+    biu_set(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "__name"), (biu_ptr)nv);
+    CHECK(f.ctx.error != nullptr);
+    biu_set(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "stamp"), (biu_ptr)nv);
+    CHECK(f.ctx.error != nullptr);
+
+    // fast：槽 0 / 1 拒绝
+    biu_set_fast(&f.ctx, (biu_ptr)spec, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)nv);
+    CHECK(f.ctx.error != nullptr);
+    biu_set_fast(&f.ctx, (biu_ptr)spec, BIU_TYPE_SPEC_RAW_FIELD, (biu_ptr)nv);
+    CHECK(f.ctx.error != nullptr);
+
+    // 槽未变：raw 指针与分层实参完好（直读 spec 内部槽——fast 已穿透到 raw class，
+    // 不复核 spec 内部布局）
+    CHECK(biu_slot_ptr(spec->body[BIU_TYPE_SPEC_RAW_FIELD]) == (biu_ptr)r);
+    CHECK(biu_slot_ptr(spec->body[BIU_TYPE_SPEC_ARGS_FIELD]) != nullptr);
+    CHECK(biu_slot_ptr(r->body[BIU_CLASS_MEMBERS_BASE]) == (biu_ptr)v0);
+
+    // iface 穿透（data = spec）：穿透写按 data 只读拒绝
+    biu_iface *iv = f.mkIface(spec, {0});
+    biu_set(&f.ctx, (biu_ptr)iv, makeBytes(f.state, "stamp"), (biu_ptr)nv);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_slot_ptr(r->body[BIU_CLASS_MEMBERS_BASE]) == (biu_ptr)v0); // 槽仍未变
 }

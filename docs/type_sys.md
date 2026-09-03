@@ -165,6 +165,8 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 
 > **成员名**：`builtin.TypeSpec` 的成员索引表为 NULL → 成员名**未定义**（[builtin.md](builtin.md) §3）。
 
+> **ops 层访问（type_spec 对象本身作为目标，非实例）**：builtin.TypeSpec 无成员名表且 type_spec 对象无独立成员存储。**两条读路径同走目标替换**——`raw`（`body[1]`）为 class 时视同原始 class 对象：`biu_get` 按名解析（与 `get(raw, name)` 等价、读 raw 存储）、`biu_get_fast` 的 index 为 raw body 槽序直读（`fast(spec, i)` ≡ `fast(raw, i)`，越界按 raw size）；`__name` 等返回 raw 类对象名，**含实参的特化显示名如「List<Int>」无存储、不提供**；**spec 自身内部槽（0 = 分层实参、1 = raw）不经 ops 开放**。raw 非 class（func_desc 等）→ error。`biu_set`/`biu_set_fast` 按内部类型对象只读拒绝（含 iface 穿透写）。契约详见 `src/biu_rt/ops.h` §0/§1/§3。
+
 分层语义：
 
 - 仅**嵌套的类**需要多层；在函数内定义时，由于函数上下文已被特化，函数内直接定义的可特化类在特化时仍然只有一层。

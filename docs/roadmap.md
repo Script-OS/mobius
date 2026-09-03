@@ -43,6 +43,7 @@
 | 接口描述表可读写性 tag 语义 | 语言层声明未定义；ops 层访问语义已定稿 | [type_sys.md](type_sys.md) §16.3、[gc.md](runtime/gc.md) §2.4、`src/biu_rt/ops.h` §1 | tag 字段定义见 gc.md；读写性语义（读/写/读写）由语言层后续定义；**ops 层 iface 成员访问语义已定稿**（ops.h §1）：biu_get / biu_set 穿透 data（impl）直接访问具体成员、biu_get_fast / biu_set_fast 经 vTable `field_index` 索引到 data 实际成员槽、写校验一律按 data 自身 class 成员表（CONST / REF / 类型约束）——**vTable 只定义 fast 索引、不携带写性元数据**，接口级可写性声明仍留未来 |
 | 成员预填充函数内容 | 留空 | [type_sys.md](type_sys.md) §16.3 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
 | `builtin.None` / `builtin.Any` 实体对象 | 部分完成 | [type_sys.md](type_sys.md) §14 / §16.3、[builtin.md](builtin.md) §3 | 除 None 外全部 builtin 内容对象已由 `biu_module$init$builtin` 构造并填充 module closure 变量环境（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3/§5）；None 仍为 C NULL 占位；Any 经 `ctx->builtins`（builtin module 对象，init 填充）按名解析 |
+| type_spec 对象自身的 ops 成员访问 | 读已定稿实现、写只读 | [type_sys.md](type_sys.md) §7.2、`src/biu_rt/ops.h` §0/§1/§3 | 两条读路径同走目标替换：`biu_get` 按名 = raw 为 class 时视同原始 class 对象（与 `get(raw, name)` 等价、读 raw 存储）；`biu_get_fast` 的 index = raw body 槽序直读（`fast(spec, i)` ≡ `fast(raw, i)`，越界按 raw size）；spec 无独立成员存储，含实参的特化显示名不提供，自身内部槽（0 = 分层实参、1 = raw）不经 ops 开放；raw 非 class → error；`biu_set`/`biu_set_fast` 维持内部类型对象只读；特化类实例侧工作（占位符约束消解等）另行跟进 |
 
 ## 4. 运行时-布局（layout）
 
