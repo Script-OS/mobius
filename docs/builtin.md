@@ -99,6 +99,8 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 - `type` = **builtin.Module** 类型对象（§3 变量表中的 Module；[runtime/layout.md](runtime/layout.md) §6.1 旧约定「构造 builtin module 时 `type` 可能尚未填充」已随 builtin.Module 实体构造完成而解除）；
 - `ctx->builtins` = 本 module 对象（`(biu_ptr)mod`；builtin 锚点迁移，§4——runtime_ctx 构造时清零（默认 NULL），由本入口填充）。
 
+> **运行期装配**：标准方式为经 `biu_import(ctx, NULL, "builtin", biu_module$init$builtin)` 根模块 import（`NULL` base = 根模块；`moduleCache` 缓存命中时返回既有实例、**不重复执行 init**），契约见 `src/biu_rt/ops.h` 与 [runtime/runtime.md](runtime/runtime.md) §2 ops 组件。
+
 ### 5.2 宏入口 `biu_module$macro$builtin`
 
 **无操作**（不需要做任何工作）：builtin 由 runtime 实现，不存在需经编译期宏机制处理的源码；按标准返回 callee（已初始化 module 对象）。宏入口为无操作（编译器经 `args` 的 `biu_native` 传入编译器上下文，见 [runtime/layout.md](runtime/layout.md) §6.2；当前不消费）。

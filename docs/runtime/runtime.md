@@ -68,12 +68,24 @@
 
 > **hash 表设计规格（含墓碑语义、GC 交互、文章出处）详见 [hash_map.md](hash_map.md)**；其配套 GC 标记修改（tuple 槽位 tag=2 墓碑排除）见 [gc.md](gc.md) §3.4。
 
+**通用对象操作（ops）组件已实现**（`src/biu_rt/ops.h` / `ops.c`；**`ops.h` 头注释为契约主文档**）：
+
+- 取成员 `biu_get(ctx, obj, name)` / 已知布局直取 `biu_get_fast(ctx, obj, index)`——by-name 定位统一规则：经 `biu_class_of(obj->type)` 的成员索引表（class `body[3]`，平铺 [名, 约束]×n，实例槽位 = 名序数；class 对象另查自身 `body[6]` 类成员表 → 槽位 7+）；目标支持 `biu_object`、`biu_iface` 与特殊对象（如 module）；
+- module 语义：`biu_get` 对 module **先做子模块探测**（`moduleCache` 按完整点分名查直接子模块，命中优先于模块变量），未命中回落到 closure 的 var_desc 按名解析（None = NULL 无错）；
+- `biu_iface` 目标统一寻址（ops.h §1）：`biu_get`/`biu_set` **穿透 data（impl）** 直接访问具体成员；`biu_get_fast`/`biu_set_fast` 的 index = toType（接口）成员序数，经 vTable `field_index` 翻译到 data 实际成员槽（vTable 缺失 / 越界 → error）；写校验一律按 **data 自身 class 成员表**；
+- 写成员 `biu_set(ctx, obj, name, value)` / `biu_set_fast(ctx, obj, index, value)`（**均返回 void**，失败仅经 `ctx->error`）——module：**已存在变量可覆盖**（含置 NULL）、不可新增、**子模块只读**；**内部类型对象只读**（extendType != 0 且非 module）；槽 tag CONST / REF 拒绝写；约束槽非 NULL 时经 `biu_obj_is_type` 校验（NULL / 全 F = 无约束）；
+- hash map（type == NULL、extendType == 9）为运行时内部结构，**四函数不开放**（type 不可解析 → 元表定位失败；写按内部类型只读拒绝），语言层读写经 hash_map API（ops.h §0.2）；
+- import 原语 `biu_import(ctx, base_mod, name, mod_init)`——**有缓存时优先返回缓存结果**（`moduleCache`，命中不重复执行 init）；`base_mod` NULL = 根模块；`mod_init` 提供 `biu_module$init` 入口（NULL = 目录型空白 module：空 closure + builtin.Module 锚点）；**逐级使用**（name 不含 `.`）；返回被 import 的 module（缓存不可用降级时返回对象保持 pin=true 防悬垂，ops.h §5）；
+- 五函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；GC 纪律与返回对象契约见 ops.h。
+
+> **ops 契约（分派表 / iface 寻址 / module 与 import 语义 / 错误与 GC 纪律）详见 `src/biu_rt/ops.h` 头注释**；测试基准 `test/ops_test.cpp`（16 用例）。
+
 验证方式：
 
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_vtable_create、biu_obj_is_type、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_vtable_create、biu_obj_is_type、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 ```
 
@@ -85,8 +97,8 @@ ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 
 - 程序入口与启动初始化（运行时启动例程）；
 - 内建函数与内置库（语言级内建操作的运行时实现；**builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](../builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](../builtin.md) §3），`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；**函数调用协议与类型系统已落地**——函数对象布局见 [layout.md](layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](../type_sys.md) §2/§4、`biu_call` 装配见 [call.md](call.md) 已实现，内建函数实现可基于此展开）；
-- 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向；builtin 模块入口已提供，加载机制待后续；**moduleCache 存储层已就绪**——`runtime_ctx.moduleCache` 字段 + `biu_module_cache_put` / `biu_module_cache_get` helpers 已实现并测试，见 [call.md](call.md) §3.1，加载机制本身仍未实现）；
-- `biu_runtime_create_module`（模块对象创建，仅声明导出符号，见 [gc.md](gc.md) §2.6）；
+- 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向；**运行时 import 原语已实现**——`biu_import`（模块对象构造 / `biu_module$init` 入口执行 / moduleCache 缓存优先 / 目录型空白 module）+ `biu_get` 子模块探测，契约与语义见 §2 ops 组件（`src/biu_rt/ops.h`）；package 资源访问（`ModuleResolver` / `Package` 解析）与语言层 import 语句接线仍未实现）；
+- `biu_runtime_create_module`（模块对象创建 API，仅声明导出符号，见 [gc.md](gc.md) §2.6；module 对象构造现由 `biu_import` 经标准 init 协议内部完成——`createGCObject` + `biu_module$init` 入口 / 目录型空白 module，见 §2 ops 组件；此独立 API 仍属未实现规划，与 biu_import 互不替代）；
 - 与编译器代码生成阶段的链接约定（符号命名）——module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`，见 [layout.md](layout.md) §6 与 layout.h 宏），其余符号约定待代码生成阶段展开；运行时导出 C ABI（纯 C 实现），编译产物 / 后端可直接链接 `libbiu_rt.so`。
 
 > 内存管理（对象表示、分配/回收）已由 GC 组件覆盖，不再列入规划；详见 [gc.md](gc.md)。

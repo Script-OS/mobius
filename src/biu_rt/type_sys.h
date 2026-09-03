@@ -148,6 +148,11 @@ extern "C"
     // 消去过程需要分配新对象（GCState）与错误上报（见 docs/type_sys.md §8.2）。
     biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr env, biu_ptr target);
 
+    // 类型对象 → 其 class（docs/type_sys.md §2）：输入为 class → 原样返回；
+    // 类型特化的 class（type_spec）→ 返回其原始 class（最内层）；其余（含 NULL /
+    // 非 OBJECT）→ NULL。消费方：ops（成员表定位需 class 的元组成员索引表）。
+    biu_object *biu_class_of(biu_ptr p);
+
     // vTable 生成（docs/type_sys.md §9.3）：按 toType 成员索引表逐名在 fromType 索引表
     // 定位 → 生成 biu_bytes 数据（头部 fromType/toType + 引用计数槽 0 + field_index[]）；
     // 缺失成员 → 返回 NULL。ctx 契约：仅需 ctx 非 NULL（state 经 ctx->state 用于分配）。

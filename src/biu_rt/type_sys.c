@@ -157,7 +157,7 @@ static biu_tuple *biu_spec_innermost_layer(biu_object *spec)
 }
 
 // class / 类型特化的 class → 原始 class 对象
-static biu_object *biu_class_of(biu_ptr p)
+biu_object *biu_class_of(biu_ptr p)
 {
     if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
         return NULL;

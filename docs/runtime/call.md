@@ -65,7 +65,8 @@ struct runtime_ctx
     biu_object *moduleCache; // 模块实例缓存：已 import 的 module 实例（biu_hash_map，pin=true 保活，
                              // 结构与契约见 §3.1）；biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 /
                              // 初始化时 state 为 NULL / 分配失败 OOM → biu_module_cache_put/get 降级）；
-                             // 读写 helpers 见 src/biu_rt/module_cache.h（消费方 = 未来 import/模块加载机制）
+                             // 读写 helpers 见 src/biu_rt/module_cache.h（消费方 = ops：biu_import 缓存 /
+                             // biu_get 子模块探测，见 src/biu_rt/ops.h 与 runtime.md §2）
 };
 ```
 
@@ -75,7 +76,7 @@ struct runtime_ctx
 
 ## 3.1 moduleCache（模块实例缓存）
 
-`runtime_ctx.moduleCache` 为**已 import 的 module 实例缓存**——为将来运行时 import / 模块加载机制准备的存储层（本轮无消费方；import 语句的运行时语义尚未实现，见 [runtime.md](runtime.md) §3）。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
+`runtime_ctx.moduleCache` 为**已 import 的 module 实例缓存**——**消费方 = ops 组件**：`biu_import`（import 缓存优先，命中不重复执行 init）与 `biu_get`（module 子模块探测，命中优先于模块变量），契约见 `src/biu_rt/ops.h`（§5 / §2，总览见 [runtime.md](runtime.md) §2 ops 组件）；语言层 import 语句的运行时语义与 package 解析（[module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接）仍未实现，见 [roadmap.md](../roadmap.md) §7。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
 
 **结构**：按模块名段（`.` 分隔）分层的**嵌套 `biu_hash_map` 树**（trie）。根表即 `ctx->moduleCache`；每层 key = 完整模块名的一段（`biu_bytes` 段名，GC 对象，hash/eq = `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`），路径拼接 = 完整模块名：
 

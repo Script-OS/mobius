@@ -40,7 +40,7 @@
 |---|---|---|---|
 | 可变参数表示 | 未定义 | [type_sys.md](type_sys.md) §3 / §16.3 | 可变参数在参数描述对象中的表示未定义；涉可变参数判定分支保守按「无可变参数」处理 |
 | 外层 scope 参数名表 | 不携带 | [type_sys.md](type_sys.md) §8.2 / §16.3 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（文档注明为后续工作） |
-| 接口描述表可读写性 tag 语义 | 未定义 | [type_sys.md](type_sys.md) §16.3、[gc.md](runtime/gc.md) §2.4 | tag 字段定义见 gc.md；读写性语义（读/写/读写）由语言层后续定义 |
+| 接口描述表可读写性 tag 语义 | 语言层声明未定义；ops 层访问语义已定稿 | [type_sys.md](type_sys.md) §16.3、[gc.md](runtime/gc.md) §2.4、`src/biu_rt/ops.h` §1 | tag 字段定义见 gc.md；读写性语义（读/写/读写）由语言层后续定义；**ops 层 iface 成员访问语义已定稿**（ops.h §1）：biu_get / biu_set 穿透 data（impl）直接访问具体成员、biu_get_fast / biu_set_fast 经 vTable `field_index` 索引到 data 实际成员槽、写校验一律按 data 自身 class 成员表（CONST / REF / 类型约束）——**vTable 只定义 fast 索引、不携带写性元数据**，接口级可写性声明仍留未来 |
 | 成员预填充函数内容 | 留空 | [type_sys.md](type_sys.md) §16.3 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
 | `builtin.None` / `builtin.Any` 实体对象 | 部分完成 | [type_sys.md](type_sys.md) §14 / §16.3、[builtin.md](builtin.md) §3 | 除 None 外全部 builtin 内容对象已由 `biu_module$init$builtin` 构造并填充 module closure 变量环境（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3/§5）；None 仍为 C NULL 占位；Any 经 `ctx->builtins`（builtin module 对象，init 填充）按名解析 |
 
@@ -59,7 +59,7 @@
 | GCLoop 独立线程化 | 未实现 | [gc.md](runtime/gc.md) §6.3 / §9 | 当前单线程直接调用 `GCCollect`；GCLoop 独立线程 + `releaseGCState` 负责 join 属多线程工作 |
 | 多 GCState 扩展 | 未实现 | [gc.md](runtime/gc.md) §1 / §9 | 跨线程共享对象暂不支持（单线程隔离模型）；未来按每线程 GCState 扩展 |
 | 扩展对象 `body[0]` 指针约束 | 设计约束 | [gc.md](runtime/gc.md) §3.4 / §9 | 统一遍历下 `body[0]` 会被当作 GC 指针遍历；若存原生扩展体指针，该对象在收集期间不得可达（或须存放 GC 指针）；扩展对象机制的后续设计须纳入此约束 |
-| `biu_runtime_create_module` | 未实现 | [gc.md](runtime/gc.md) §2.6、[runtime.md](runtime/runtime.md) §3 | 仅声明导出符号（模块创建 API 规划中） |
+| `biu_runtime_create_module` | 未实现 | [gc.md](runtime/gc.md) §2.6、[runtime.md](runtime/runtime.md) §3 | 仅声明导出符号（模块创建 API 规划中）；module 对象构造现由 `biu_import` 经标准 init 协议内部完成（`createGCObject` + `biu_module$init` 入口 / 目录型空白 module，见 [runtime.md](runtime/runtime.md) §2 ops 组件）——此独立 API 与 biu_import 互不替代、仍留待实现 |
 
 ## 6. module / package
 
@@ -76,7 +76,7 @@
 |---|---|---|---|
 | 程序入口与启动初始化 | 未实现 | [runtime.md](runtime/runtime.md) §3 | 运行时启动例程 |
 | 内建函数与内置库 | 部分实现 | [runtime.md](runtime/runtime.md) §3、[builtin.md](builtin.md) §5 | **builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3）；`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；函数调用协议与类型系统已落地，内建函数实现可基于此展开（函数对象布局见 [layout.md](runtime/layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](type_sys.md) §2/§4、`biu_call` 装配见 [call.md](runtime/call.md)） |
-| 模块加载与 package 资源访问 | 未实现 | [runtime.md](runtime/runtime.md) §3 | 与 [module.md](module.md) §6 的 `ModuleResolver` / `Package` 对接方向 |
+| 模块加载与 package 资源访问 | 部分实现（import 原语） | [runtime.md](runtime/runtime.md) §3、`src/biu_rt/ops.h` | **运行时 import 原语已实现**——`biu_import`（模块对象构造 / `biu_module$init` 入口执行 / `moduleCache` 缓存优先、命中不重复 init / `mod_init` NULL = 目录型空白 module）+ `biu_get` module 子模块探测（优先于模块变量），见 [runtime.md](runtime/runtime.md) §2 ops 组件与 [call.md](runtime/call.md) §3.1；package 资源访问（与 [module.md](module.md) §6 的 `ModuleResolver` / `Package` 对接）与语言层 import 语句接线仍未实现 |
 | 代码生成符号约定 | 待展开 | [runtime.md](runtime/runtime.md) §3、[layout.md](runtime/layout.md) §6.2 | module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`），其余符号约定待代码生成阶段展开 |
 
 > 以上为规划记录，**不构成承诺**；实施时以源码为准并同步本文档与对应规格文档。

@@ -1,0 +1,151 @@
+#pragma once
+
+// runtime 通用操作（取成员 / 写成员 / import）：biu_get・biu_get_fast・biu_set・
+// biu_set_fast・biu_import。实现见 ops.c；本文件头注释 = 契约主文档。
+//
+// 五函数以「对象自身布局 + 对象所属 class 的成员索引表（docs/type_sys.md §5.3）」
+// 执行成员定位与类型约束校验——定位统一规则见 §3；消费 type_sys.h 导出的
+// biu_class_of（类型对象 → 其 class）与 module_cache（docs/runtime/call.md §3.1，
+// 本轮首个消费方 = biu_import 缓存 + get/set 的子模块探测）。
+
+// ── 0. 支持的对象域 ─────────────────────────────────────────────
+// obj 支持 biu_object 与 biu_iface（含特殊对象，如 module 对象；module 语义见 §2）。
+// 不开放：
+//   * hash-table 对象（hash map = biu_object + BIU_HASH_MAP_EXTEND_TYPE、type = NULL，
+//     运行时内部结构、非语言层对象）——四个 get/set 函数不特判、不开放其内部布局
+//     （keys/values/index/meta）：type 不可解析 → by-name 成员定位失败（error）；
+//     set/set_fast 按「内部类型对象只读」拒绝；get_fast 的 index 仅指对象 body 槽序，
+//     不承诺上述内部语义。语言层对 hash 的读写经 hash_map API。
+//   * 非 OBJECT/IFACE（bytes / tuple / native / ref）→ error；NULL obj → error。
+// 读：CONST/REF 槽位可读（经 biu_slot_ptr 归一，type_sys.h §槽位取值）；失败返回
+// NULL 并置 ctx->error。
+// 写（biu_set / biu_set_fast）：一律要求目标成员可写——
+//   * field tag CONST → 拒绝；tag REF → 拒绝（ref 语义未实现，保守拒绝，roadmap 注明）；
+//   * 内部类型对象（extendType != 0 且非 module：class / enum / symbol / func_desc /
+//     type_spec / type_var / interface / type_exp / hash map）只读 → 拒绝；
+//   * module：子模块只读、变量仅可覆盖已存在（不可新增），见 §2；
+//   * 普通实例（extendType == 0）：写前校验类型约束（见 §3；约束 NULL/全 F = 无约束）。
+// set / set_fast 返回 void：失败仅经 ctx->error 标志。
+
+// ── 1. biu_iface 寻址（四函数一致）───────────────────────────────
+// biu_iface = {vTable, data}：语义上是对 data（impl 对象）的寻址——
+//   * get / set（by-name）：穿透——直接对 data 按名递归访问 impl 对象的具体成员
+//     （等价于对 data 的递归调用；写校验按 data 自身规则：module → 变量/只读规则、
+//     内部类型对象 → 只读、实例 → impl 自身 class 成员表的 tag 与约束）；
+//   * get_fast / set_fast（by-index）：index 为 toType（接口）成员序数，经 vTable
+//     field_index[index] 翻译到 impl 对象实际成员槽位后读写该槽；
+//     nTo = (vt->size − 2·sizeof(uintptr_t) − 4)/4（field_index 长度），
+//     index ≥ nTo → error。
+// vTable 只定义 fast 索引，不携带写性元数据——写校验一律按 impl 对象自身成员表执行
+// （穿透不绕过任何 impl 级校验）。vTable / data 为 NULL、vTable 非 biu_bytes、
+// 翻译结果槽位 ≥ data->size → error。
+
+// ── 2. module 语义 ───────────────────────────────────────────────
+// module = biu_object：extendType = BIU_MODULE_EXTEND_TYPE（与 func_desc 同为 1，
+//   区分靠固定 size == 2）、body[0] = 完整名 biu_bytes（BIU_MODULE_NAME_FIELD）、
+//   body[1] = closure（BIU_MODULE_VARS_FIELD：var_desc 数组，元素 size ≥ 2 的 tuple，
+//   value[0] = 变量名 bytes、value[1] = 变量值，NULL = builtin.None 无错）。
+//   * get：先子模块探测（body[0] 名 + "." + name 经 moduleCache 逐段寻径，命中已
+//     导入子模块实例 → 返回该 module）；未命中再按模块变量按名匹配 → 返回 value[1]
+//     （NULL = None 不置错）；均未命中 → error。
+//   * set：子模块探测命中 → error「子 module 只读」；已存在变量 → 覆盖 value[1]
+//     （可置 NULL = None）；未命中 → error「不可新增模块变量」。模块变量无
+//     const/类型约束元数据（var_desc 仅 [名, 值]），变量级 const/约束随 var_desc
+//     扩展收紧（roadmap 注明）。
+//   * 探测依赖 ctx->state / ctx->moduleCache / ctx->callerFrame 可用（module_cache.h
+//     降级契约：moduleCache 为 NULL → put false / get NULL）；不可用或分配失败 →
+//     跳过探测按模块变量处理。
+// module 识别谓词（ops_is_module）= OBJECT && extendType == 1 && size == 2。
+
+// ── 3. 成员定位统一规则（get/set by-name 共用；docs/type_sys.md §5.3）──
+// C = biu_class_of(obj->type)；C 的 body[3] 成员索引表（合法须为偶数长 biu_tuple）
+// 平铺 n*2：[名@2k, 约束@2k+1]；按名匹配得 k → 槽位 = k、约束 = 2k+1 槽（经
+// biu_slot_ptr 归一；NULL/全 F = 无约束——与参数描述表「NULL = strict None」两套
+// 语义，勿混淆）。class 对象（obj 自身 extendType == BIU_CLASS_EXTEND_TYPE）在
+// 元表未命中时另查自身 body[6] 类成员索引表 → 命中槽位 = 7 + 序数
+// （BIU_CLASS_MEMBERS_BASE）。定位成功但槽位 ≥ obj->size → 成员缺失 error。
+// 类型约束校验用 biu_obj_is_type（docs/type_sys.md §16.1）。
+
+// ── 4. 错误与 GC 纪律 ────────────────────────────────────────────
+// 五函数入口将 ctx->error 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
+// 不同；biu_import 对 mod_init 的失败判定依赖入口清零后的非 NULL）；失败置静态哨兵
+// 并返回 NULL（void 函数仅置错）。内部 helpers（module_cache / hash_map /
+// biu_obj_is_type）不触碰 ctx->error。
+// get / set / get_fast / set_fast 除 module 子模块探测键外零分配。
+// 新建对象一律 pin=true；unpin 仅发生在已挂接入 pin=true 根表可达链或已不再使用后；
+// 失败出口对已创建未挂接的 pin 对象逐一 unpin（防 pin 泄漏——pin 对象永不回收）。
+// 入参（obj / name / value / base_mod）调用期间须保持可达（本组函数不 pin/恢复
+// 入参对象的 GC 状态，与全仓 C API 惯例一致）。
+// biu_import 返回 module 的 GC 契约：缓存可用 → 静止 unpin（经 ctx->moduleCache
+// pin=true 根表可达链保活）；缓存不可用（降级）→ 保持 pin=true 返回（防悬垂、
+// 每次调用新建、无去重）；长期持用方自行 pin/挂接。
+
+// ── 5. import（biu_import）───────────────────────────────────────
+// 实现 import 操作（逐级使用约定：name 为单段、不含 '.'）：
+//   * 校验：ctx 非 NULL；name 为 biu_bytes、非空、不含 '.'；base_mod 为 NULL
+//     （根模块）或合法 module 对象；ctx->state 非 NULL；违者 error + NULL。
+//   * 完整名 = base_mod 的 body[0] 名 + "." + name（base_mod NULL → 即 name），
+//     新分配 biu_bytes（复制非引用；body[0] 长期持用）。
+//   * 缓存优先：moduleCache + callerFrame 可用时 module_cache_get 命中且叶条目
+//     value[0] 非 NULL → 返回缓存 module（不执行 mod_init）。纯路径容器
+//     （value[0] = NULL）视为未命中 → 继续构造，后续 put 补上 value[0]、子表保留。
+//   * 构造 createGCObject(pin=true, size 2) + extendType = BIU_MODULE_EXTEND_TYPE
+//     + body[0] = 完整名；body[1] / type 由 mod_init 填充。
+//   * mod_init 非 NULL：按 layout.md §6.2 init 协议直调
+//     mod_init(ctx, mod, state->emptyTuple)（body[1] / type 留空、body[0] 预填）；
+//     失败（返回值 != mod，或 ctx->error 非 NULL）→ 释放 → NULL。
+//   * mod_init == NULL：目录型空白 module——body[1] = 新建空 closure
+//     （createGCTuple pin=true size 0）、type = builtin.Module 锚点（经 ctx->builtins
+//     closure 变量环境扫 "Module" 变量；缺失 → type = NULL 防御容忍）。
+//   * biu_module_cache_put(ctx, mod)：成功 → unpin mod/full → 返回 mod；失败
+//     （缓存不可用 / OOM）→ mod 保持 pin=true 返回（降级保活，见 §4）。
+#include "call.h" // 完整 runtime_ctx 定义（含 biu_ptr / biu_bytes / BIU_FN / size_t）
+
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+
+    // 取成员（by-name）：返回 obj 名为 name 的成员（分派见上 §0/§1/§2/§3）——
+    //   module → 子模块优先（已导入子模块实例）→ 模块变量（NULL = None 不置错）→
+    //   未命中 error；biu_iface → 穿透 data 递归；其余 biu_object → §3 定位
+    //   （class 对象含元表 + 自身 body[6] 双表）；非 OBJECT/IFACE、NULL 入参、
+    //   空名/非 bytes 名 → error。命中返回成员值（CONST/REF 可读）；
+    //   失败返回 NULL 并置 ctx->error。
+    biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name);
+
+    // 取成员（by-index，fast）：已知对象布局下直取，避免字符串匹配/搜索——
+    //   biu_object（含 module）：index < obj->size → biu_slot_ptr(obj->body[index])；
+    //   越界 → error。biu_iface：index = toType 成员序数 → §1 vTable 翻译 → 读
+    //   data 槽（data 非 OBJECT / vTable 缺失或畸形 / 越界 → error）。其余 / NULL
+    //   → error。不分配、无字符串比较。
+    biu_ptr biu_get_fast(runtime_ctx *ctx, biu_ptr obj, size_t index);
+
+    // 写成员（by-name，返回 void，失败仅置 ctx->error）：
+    //   分派同 biu_get（§0/§1/§2/§3）——
+    //   biu_iface → 穿透写 data（§1）；module → 子模块只读 / 覆盖已存在变量 /
+    //   不可新增（§2）；内部类型对象 → 只读 error；普通实例 → 定位 → 槽 tag
+    //   CONST/REF → error → 约束校验（biu_obj_is_type）→ 通过则
+    //   object_set_field(FIELD_TAG_COMMON)。value 可 NULL（= None，约束为 NULL
+    //   或 Any 类时通过）。无分配；不 pin/不改 value 的 GC 状态。
+    void biu_set(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name, biu_ptr value);
+
+    // 写成员（by-index，返回 void，失败仅置 ctx->error）：
+    //   biu_object：module → error（body[0]/[1] 为内部布局）；extendType != 0
+    //   （内部类型对象，含 hash map）→ 只读 error；实例 → index < obj->size 否则
+    //   error → 槽 tag CONST/REF → error → 约束可选校验（所属 class body[3] 合法
+    //   且 2·index+1 在表内 → 非 NULL 约束经 biu_obj_is_type；表缺失/越界跳过）→
+    //   通过则 object_set_field(FIELD_TAG_COMMON)。
+    //   biu_iface：index = toType 序数 → §1 vTable 翻译得 data 槽 → 按 data 自身
+    //   校验写（module / 内部类型对象 → error）。其余 / NULL → error。
+    void biu_set_fast(runtime_ctx *ctx, biu_ptr obj, size_t index, biu_ptr value);
+
+    // import：import base_mod 的子模块（逐级使用：name 为单段、不含 '.'）；
+    // base_mod == NULL → 根模块（完整名即 name）。语义见上 §5。
+    // 成功返回被 import 的 module 对象（缓存命中 / mod_init 构造 / 目录型空白构造
+    // 三种形态；返回对象 GC 契约见 §4）；失败返回 NULL 并置 ctx->error。
+    biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN mod_init);
+
+#ifdef __cplusplus
+}
+#endif
