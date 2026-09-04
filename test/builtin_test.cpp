@@ -5,12 +5,13 @@
 //      经 layout.h 宏 + asm 标签绑定，导出符号可由测试链接（取址验证，
 //      同 layout_test.cpp Layout.ModuleMacros 模式）
 //   2. init 入口构造 builtin module 对象（layout.md §6.2）：body[0] = 「builtin」、
-//      body[1] = closure 变量环境（14 个 var_desc 模块变量）、type = builtin.Module；
+//      body[1] = closure 变量环境（15 个 var_desc 模块变量）、type = builtin.Module；
 //      返回 callee 本身；整图（module → closure → var_desc → 对象 → 成员索引/名）
 //      经 GC 标记在两周期收集后仍存活（gc.md §3.4/§3.5）
-//   3. closure 变量环境（builtin.md §3）：14 个变量（None/Any/Class/Func/TypeSpec/
-//      TypeVar/Enum/Symbol/Interface/TypeExp/Module/Bool/False/True）逐一存在；
-//      None 值为 NULL（C NULL 实现）；其余为对应种类（class/enum/symbol）对象
+//   3. closure 变量环境（builtin.md §3）：15 个变量（None/Any/Class/Func/TypeSpec/
+//      TypeVar/Enum/Symbol/Interface/TypeExp/Module/Bool/False/True/Operator）逐一
+//      存在；None 值为 NULL（C NULL 实现）；其余为对应种类（class/enum/symbol）
+//      对象
 //   4. 元类型对象细节（builtin.md §3）：Class 自指（type → 自身）、各 metatype
 //      type → Class、成员索引表逐名一致（Class 7 / Func 6 / Enum 2 / Symbol 2 /
 //      Interface 2，其余 NULL）、Bool 枚举符号表 [False, True]、False/True 的
@@ -20,6 +21,11 @@
 //      对真实 builtin 对象的 Any 规则（步骤 4/5）、
 //      5b 元类型规则、步骤 10 枚举符号判定正确；零锚点保守降级
 //   6. 宏入口无操作（返回 callee，不触碰任何状态）
+//   7. builtin.Operator 枚举（docs/grammar/exp.md §builtin.Operator + builtin.md §3）：
+//      枚举对象进 closure（type → Enum、extendType = BIU_ENUM_EXTEND_TYPE、符号表
+//      21 项按规格序）；21 个成员符号（type → Symbol、extendType =
+//      BIU_SYMBOL_EXTEND_TYPE、body[1] = Operator）仅经枚举符号表访问、不进 closure
+//      ——与 False/True（可作字面量引用的值、进 closure）不同
 //
 // 测试框架：Catch2 v3（Catch2::Catch2WithMain）；链接 biu_rt（共享库，C ABI）。
 
@@ -55,10 +61,11 @@ namespace
         return b->size == len && memcmp(b->value, s, len) == 0;
     }
 
-    // closure 变量环境的 14 个变量名（builtin.md §3 表序）
+    // closure 变量环境的 15 个变量名（builtin.md §3 表序）
     static const char *const kVarNames[] = {
         "None", "Any", "Class", "Func", "TypeSpec", "TypeVar", "Enum",
         "Symbol", "Interface", "TypeExp", "Module", "Bool", "False", "True",
+        "Operator",
     };
 
     // 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx
@@ -148,11 +155,11 @@ TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
     // body[0] = biu_bytes 完整 module 名「builtin」
     CHECK(bytesEqCStr(biu_slot_ptr(mod->body[BIU_MODULE_NAME_FIELD]), "builtin"));
 
-    // body[1] = closure 变量环境：14 个 var_desc 模块变量（builtin.md §3 / layout.md §3）
+    // body[1] = closure 变量环境：15 个 var_desc 模块变量（builtin.md §3 / layout.md §3）
     biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
     REQUIRE(varsPtr != nullptr);
     REQUIRE(varsPtr->type == GC_TYPE_TUPLE);
-    CHECK(((biu_tuple *)varsPtr)->size == 14);
+    CHECK(((biu_tuple *)varsPtr)->size == 15);
 
     // type = builtin.Module（layout.md §6.1）：与 closure 中 Module 变量是同一对象
     biu_ptr moduleType = f.closureVar(mod, "Module");
@@ -166,7 +173,7 @@ TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
     CHECK(bytesEqCStr(biu_slot_ptr(mod->body[BIU_MODULE_NAME_FIELD]), "builtin"));
     biu_ptr varsAfter = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
     CHECK(varsAfter == varsPtr);
-    CHECK(((biu_tuple *)varsAfter)->size == 14);
+    CHECK(((biu_tuple *)varsAfter)->size == 15);
     // 两周期后每个变量名仍可解析，type 与 Module 变量仍一致
     for (const char *name : kVarNames)
         REQUIRE(f.findVar(mod, name) != nullptr);
@@ -183,7 +190,7 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     biu_object *mod = f.makeModuleShell();
     BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
-    // 14 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 2：名 + 值）
+    // 15 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 2：名 + 值）
     for (const char *name : kVarNames)
         REQUIRE(f.findVar(mod, name) != nullptr);
     biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
@@ -229,6 +236,15 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     CHECK(trueSym->extendType == BIU_SYMBOL_EXTEND_TYPE);
     CHECK(bytesEqCStr(biu_slot_ptr(falseSym->body[BIU_SYMBOL_NAME_FIELD]), "builtin.Bool.False"));
     CHECK(bytesEqCStr(biu_slot_ptr(trueSym->body[BIU_SYMBOL_NAME_FIELD]), "builtin.Bool.True"));
+
+    // Operator：枚举对象（type → Enum 的实例；extendType = BIU_ENUM_EXTEND_TYPE；
+    // 符号表 21 项按序 [Index…Compare]，成员符号仅经枚举符号表访问、不进 closure——
+    // 与 False/True（可作字面量引用的值）不同，详见 Builtin.OperatorSymbols）
+    biu_object *operatorObj = (biu_object *)f.closureVar(mod, "Operator");
+    REQUIRE(operatorObj != nullptr);
+    CHECK(operatorObj->head.type == GC_TYPE_OBJECT);
+    CHECK(operatorObj->extendType == BIU_ENUM_EXTEND_TYPE);
+    CHECK(bytesEqCStr(biu_slot_ptr(operatorObj->body[BIU_ENUM_NAME_FIELD]), "builtin.Operator"));
 }
 
 TEST_CASE("Builtin.MetatypeDetails", "[builtin]")
@@ -256,6 +272,9 @@ TEST_CASE("Builtin.MetatypeDetails", "[builtin]")
     CHECK(((biu_object *)f.closureVar(mod, "Bool"))->type == f.closureVar(mod, "Enum"));
     CHECK(((biu_object *)f.closureVar(mod, "False"))->type == f.closureVar(mod, "Symbol"));
     CHECK(((biu_object *)f.closureVar(mod, "True"))->type == f.closureVar(mod, "Symbol"));
+
+    // Operator 枚举的 type → Enum（成员符号的 type → Symbol 见 Builtin.OperatorSymbols）
+    CHECK(((biu_object *)f.closureVar(mod, "Operator"))->type == f.closureVar(mod, "Enum"));
 
     // 成员索引表（type_sys.md §5.3）：(名, 约束) 2 倍数；约束槽均为 NULL
     auto checkIndex = [&](biu_object *cls, std::initializer_list<const char *> expected) {
@@ -355,4 +374,57 @@ TEST_CASE("Builtin.MacroEntryNoop", "[builtin]")
     CHECK(biu_slot_ptr(obj->body[0]) == (biu_ptr)f.state->emptyTuple);
     CHECK(obj->type == nullptr);
     CHECK(obj->extendType == 0);
+}
+
+TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
+{
+    BuiltinTestFixture f;
+
+    biu_object *mod = f.makeModuleShell();
+    BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+
+    // Operator 枚举对象进 closure：type → Enum、extendType = BIU_ENUM_EXTEND_TYPE、
+    // body[0] = 完整类型名「builtin.Operator」（builtin.md §3）
+    biu_object *operatorObj = (biu_object *)f.closureVar(mod, "Operator");
+    REQUIRE(operatorObj != nullptr);
+    CHECK(operatorObj->head.type == GC_TYPE_OBJECT);
+    CHECK(operatorObj->type == f.closureVar(mod, "Enum"));
+    CHECK(operatorObj->extendType == BIU_ENUM_EXTEND_TYPE);
+    CHECK(bytesEqCStr(biu_slot_ptr(operatorObj->body[BIU_ENUM_NAME_FIELD]), "builtin.Operator"));
+
+    // 21 个成员符号按规格序（docs/grammar/exp.md §builtin.Operator）：
+    // 14 个直接可重载运算符 + 六个比较运算符（语言内统一经 Compare 协议重载）+ Compare
+    const char *memberNames[] = {
+        "Index", "Neg", "LogicNot", "BitNot", "Mul", "Div", "Mod",
+        "Add", "Sub", "ShiftLeft", "ShiftRight", "BitAnd", "BitXor", "BitOr",
+        "LT", "LE", "GT", "GE", "EQ", "NEQ", "Compare",
+    };
+
+    // body[1] = 符号表：21 项 biu_tuple，按序与 memberNames 一致
+    biu_ptr symsPtr = biu_slot_ptr(operatorObj->body[BIU_ENUM_SYMBOLS_FIELD]);
+    REQUIRE(symsPtr != nullptr);
+    REQUIRE(symsPtr->type == GC_TYPE_TUPLE);
+    biu_tuple *syms = (biu_tuple *)symsPtr;
+    CHECK(syms->size == 21);
+    for (size_t i = 0; i < 21; ++i)
+    {
+        INFO("member #" << i << " = " << memberNames[i]);
+        biu_object *sym = (biu_object *)syms->value[i];
+        REQUIRE(sym != nullptr);
+        // 每个成员符号：type → Symbol、extendType = BIU_SYMBOL_EXTEND_TYPE、
+        // body[0] 完整类型名 builtin.Operator.<名>、body[1] enum backref → Operator
+        CHECK(sym->head.type == GC_TYPE_OBJECT);
+        CHECK(sym->type == f.closureVar(mod, "Symbol"));
+        CHECK(sym->extendType == BIU_SYMBOL_EXTEND_TYPE);
+        CHECK(bytesEqCStr(biu_slot_ptr(sym->body[BIU_SYMBOL_NAME_FIELD]),
+                          (std::string("builtin.Operator.") + memberNames[i]).c_str()));
+        CHECK(biu_slot_ptr(sym->body[BIU_SYMBOL_ENUM_FIELD]) == (biu_ptr)operatorObj);
+    }
+
+    // 成员符号不进 closure（Q2 裁定 / builtin.md §3）：与 False/True（可作字面量引用的
+    // 值、进 closure）不同，Operator 成员是运算符名，仅经枚举符号表访问
+    for (const char *name : memberNames)
+        CHECK(f.findVar(mod, (std::string("Operator.") + name).c_str()) == nullptr);
+    // 反向确认：closure 中「Operator」变量值正是符号表所在的枚举对象
+    CHECK(f.closureVar(mod, "Operator") == (biu_ptr)operatorObj);
 }

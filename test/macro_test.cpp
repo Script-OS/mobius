@@ -7,13 +7,19 @@
 //     §2.7  原子词形（Keyword("...") / Identifier() / Identifier("...")）
 //     §3.1  demo.biu 实测 token 流与 AST
 //     §3.2  已知问题与限制
-//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword = macro/pass/import 词表；
-//     block/stmt/None/inf 为 subtype-0 标识符）
+//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass/import +
+//     not/is/and/xor/or/await；block/stmt/None/inf 为 subtype-0 标识符）
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配 / §10.1）
 //
-// 本文件只测宏文法与顶层装配的集成行为（断言 builtin/* 规则键、MacroExpId、
-// 关键字/标识符子类型等）。parser 引擎本身（节点组合子、表达式、块/语句规则，
-// 自包含迷你文法）的单元测试见 test/parser_test.cpp。
+// 本文件测试宏文法与顶层装配的集成行为（断言 builtin/* 规则键、MacroExpId、
+// 关键字/标识符子类型等；Macro_Block.ExpressionStmt 亦断言表达式语句产生的
+// commonExp 节点 subId = CommonExpId）。commonExp 一般表达式文法的专项测试
+// （CommonExp.* 用例组，14 个用例）已拆分至 test/common_exp_test.cpp。
+// 共享装配/解析辅助 makeStream / makeTok / makeStandardBlock / parseAll /
+// parseError / collectTokenStream / subAst / subToken / ruleOf 见
+// test/grammar_test_util.hpp；本文件保留宏专用辅助 macroExpOf。
+// parser 引擎本身（节点组合子、表达式、块/语句规则，自包含迷你文法）的单元测试见
+// test/parser_test.cpp。
 //
 // 所有输入统一带尾随换行（与 tokenizer 测试同一约定）。
 // 装配 helper 复刻 CompileContext（compile.hpp）构造的内置环境装配（oracle: parser.md §8 / macro.md §3.3）。
@@ -24,126 +30,18 @@
 #include <catch2/catch_all.hpp>
 #include "catch2_u8string_maker.hpp"
 
-#include <any>
 #include <format>
 #include <memory>
-#include <optional>
 #include <set>
-#include <sstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
-#include "../src/biuc/tokenizer.hpp"
-#include "../src/biuc/parser.hpp"
-#include "../src/biuc/macro.hpp"
+#include "grammar_test_util.hpp"
 
 using namespace biuc;
 
 namespace
 {
-
-    std::unique_ptr<std::istream> makeStream(const std::string &text)
-    {
-        return std::make_unique<std::istringstream>(text);
-    }
-
-    Tokenizer makeTok(const std::string &text, const std::string &filename = "test.biu")
-    {
-        return Tokenizer(filename, makeStream(text), false);
-    }
-
-    // 复刻 CompileContext（compile.hpp）构造的内置环境装配：commonBlock
-    // （expression-stmt + pass + 宏规则；装配细节见 docs/grammar/parser.md §8 与
-    // docs/grammar/macro.md §3.3；关键词谓词按值捕获 keywords，故解析期间须保持
-    // 集合存活）
-    BlockRule::Ptr makeStandardBlock(std::shared_ptr<std::set<std::u8string>> &keywords)
-    {
-        auto commonExp = std::make_shared<Expression>();
-        auto expStmt = std::make_shared<StmtRule>(RuleKey{u8"builtin", u8"expression-stmt"}, 0, commonExp, nullptr);
-        auto commonBlock = std::make_shared<BlockRule>(BlockRule{expStmt});
-        commonBlock->rule = {u8"builtin", u8"commonBlock"};
-
-        keywords->insert(u8"pass");
-        commonBlock->subRules.push_back(std::make_shared<StmtRule>(
-            RuleKey{u8"builtin", u8"pass"},
-            0,
-            TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"pass"},
-            nullptr));
-
-        // initMacrosStmt 现同时注册四条宏语句规则的语义检查 TransformRule（见 macro.hpp）；
-        // 文法测试不消费 transforms，本地建空表传入即可。
-        std::vector<TransformRule> transforms;
-        initMacrosStmt(commonBlock, keywords, transforms);
-        return commonBlock;
-    }
-
-    // 完整解析：文本 → Tokenizer → TokenStream → 标准装配 → BlockRule::parse(0)
-    AST parseAll(const std::string &text, const std::string &filename = "test.biu")
-    {
-        auto tok = makeTok(text, filename);
-        TokenStream stream(std::move(tok));
-        auto keywords = std::make_shared<std::set<std::u8string>>();
-        initStandardTokenStream(stream, keywords);
-        auto block = makeStandardBlock(keywords);
-        return block->parse(stream, 0);
-    }
-
-    // 解析直至抛错，返回 what()；未抛错返回 "<no exception>"
-    std::string parseError(const std::string &text, const std::string &filename = "test.biu")
-    {
-        try
-        {
-            parseAll(text, filename);
-            return "<no exception>";
-        }
-        catch (const std::runtime_error &e)
-        {
-            return e.what();
-        }
-    }
-
-    // 完整 token 流（标准装配后逐个 next()，TokenStream::debug() 格式）
-    std::vector<std::string> collectTokenStream(const std::string &text, const std::string &filename = "test.biu")
-    {
-        auto tok = makeTok(text, filename);
-        TokenStream stream(std::move(tok));
-        auto keywords = std::make_shared<std::set<std::u8string>>();
-        initStandardTokenStream(stream, keywords);
-        // 复刻 CompileContext 装配：插入 pass/macro/import 关键字（影响词法分类 subtype），
-        // 否则 demo.biu 的 macro/pass 不会以 keyword（subtype 1）出现
-        makeStandardBlock(keywords);
-        std::vector<std::string> out;
-        for (;;)
-        {
-            auto tk = stream.next();
-            out.push_back(tk.debug());
-            if (tk.type == Tokenizer::TokenType::EndOfFile)
-                break;
-        }
-        return out;
-    }
-
-    // AST 子节点访问辅助（ASTSub = variant<monostate, Token, AST>）
-    const AST *subAst(const AST &ast, size_t i)
-    {
-        if (i >= ast.subNodes.size())
-            return nullptr;
-        return std::holds_alternative<AST>(ast.subNodes[i]) ? &std::get<AST>(ast.subNodes[i]) : nullptr;
-    }
-
-    const TokenStream::Token *subToken(const AST &ast, size_t i)
-    {
-        if (i >= ast.subNodes.size())
-            return nullptr;
-        return std::holds_alternative<TokenStream::Token>(ast.subNodes[i]) ? &std::get<TokenStream::Token>(ast.subNodes[i]) : nullptr;
-    }
-
-    std::string ruleOf(const AST &ast)
-    {
-        return std::format("{}/{}", std::string(std::get<0>(ast.rule).begin(), std::get<0>(ast.rule).end()),
-                           std::string(std::get<1>(ast.rule).begin(), std::get<1>(ast.rule).end()));
-    }
 
     // 解析 "macro stmt t None <exp>"，取根 SeqNode 的第 5 个子节点（macro_exp 节点）
     AST macroExpOf(const std::string &expText)
@@ -287,11 +185,45 @@ TEST_CASE("Macro_Block.ReverseOrderMatching", "[Macro_Block]")
 
 TEST_CASE("Macro_Block.BlockParseFailed", "[Macro_Block]")
 {
-    // expression-stmt 的空表达式永不匹配 → 裸词/裸数字报 block parse failed.（parser.md §8）
-    CHECK(parseError("foo\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("123\n") == "test.biu:1:1: block parse failed.");
-    // 根节点匹配后行尾必须是 EOL（macro_block 缺 EOL）
+    // commonExp 装配后（docs/grammar/exp.md），裸标识符/数字/字符串单行已可解析为
+    // expression-stmt（见 Macro_Block.ExpressionStmt），此处仅保留真正失败的句子：
+    // 根节点匹配后行尾必须是 EOL（macro_block 匹配后缺 EOL）
     CHECK(parseError("macro block demo foo\n") == "test.biu:1:1: block parse failed.");
+    // 词形运算符关键字不可作表达式原子
+    CHECK(parseError("not\n") == "test.biu:1:1: block parse failed.");
+    // 前缀缺操作数（fold 需要 ≥2 元素）
+    CHECK(parseError("-\n") == "test.biu:1:1: block parse failed.");
+}
+
+TEST_CASE("Macro_Block.ExpressionStmt", "[Macro_Block]")
+{
+    // expression-stmt 从「空表达式占位」（此前 foo/123 报 block parse failed.，
+    // parser.md §8）转为可用：commonExp 已装配（docs/grammar/exp.md、exp.hpp）
+    auto astFoo = parseAll("foo\n");
+    CHECK(ruleOf(astFoo) == "builtin/commonBlock");
+    REQUIRE(astFoo.subNodes.size() == 1);
+    const AST *stmtFoo = subAst(astFoo, 0);
+    REQUIRE(stmtFoo != nullptr);
+    CHECK(ruleOf(*stmtFoo) == "builtin/expression-stmt");
+    REQUIRE(stmtFoo->subNodes.size() == 1); // 表达式语句仅含表达式节点（无子块槽）
+    const AST *expFoo = subAst(*stmtFoo, 0);
+    REQUIRE(expFoo != nullptr);
+    CHECK(expFoo->subId == static_cast<size_t>(CommonExpId::Var));
+    REQUIRE(expFoo->subNodes.size() == 1);
+    CHECK(subToken(*expFoo, 0)->data == u8"foo");
+
+    auto astNum = parseAll("123\n");
+    const AST *stmtNum = subAst(astNum, 0);
+    REQUIRE(stmtNum != nullptr);
+    CHECK(ruleOf(*stmtNum) == "builtin/expression-stmt");
+    const AST *expNum = subAst(*stmtNum, 0);
+    REQUIRE(expNum != nullptr);
+    CHECK(expNum->subId == static_cast<size_t>(CommonExpId::Int));
+
+    auto astStr = parseAll("\"s\"\n");
+    const AST *expStr = subAst(*subAst(astStr, 0), 0);
+    REQUIRE(expStr != nullptr);
+    CHECK(expStr->subId == static_cast<size_t>(CommonExpId::Str));
 }
 
 // ---------------------------------------------------------------------------
@@ -562,3 +494,11 @@ TEST_CASE("Macro_Import.ImportIsKeyword", "[Macro_Import]")
     REQUIRE(toks2.size() == 3);
     CHECK(toks2[0] == "<Word,0@1:1> `block`");
 }
+
+// ---------------------------------------------------------------------------
+// commonExp 一般表达式文法（CommonExp.* 用例组，14 个用例）已拆分为独立文件
+// test/common_exp_test.cpp（连同 CommonExp 专用辅助 expAstOf / isExp 一并迁出）。
+// 共享装配/解析辅助 makeStream / makeTok / makeStandardBlock / parseAll /
+// parseError / collectTokenStream / subAst / subToken / ruleOf 见
+// test/grammar_test_util.hpp（宏用例与 CommonExp 用例共用）。
+// ---------------------------------------------------------------------------

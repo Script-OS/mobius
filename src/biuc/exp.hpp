@@ -1,0 +1,412 @@
+// 一般表达式语法 commonExp 的文法装配（docs/grammar/exp.md、docs/grammar/parser.md §8）
+//
+// 与 macro.hpp（宏文法，docs/grammar/macro.md §3.3）平行的配置头：把
+// builtin/expression-stmt 这条 Expression 从 compile.hpp ctor 中的「空占位」装配为
+// 完整 14 层运算符优先级表。装配入口 initCommonExp 被 compile.hpp（CompileContext
+// ctor）与 test/grammar_test_util.hpp（makeStandardBlock 复刻）两处调用，须保持同步。
+//
+// 语法层要点（用户规格 docs/grammar/exp.md，优先级 0 = opTable 下标 0 = 最高）：
+//   - 层 0 VarLike：SubExp（'(commonExp)' 括号）/ FuncType（'{' 参数列表 '->' 返回 '}'）；
+//   - 层 1 PostUnary：Member（.Identifier）/ FuncCall（含 namedValue = Identifier '='
+//     commonExp 与 plain 两分支，named 先试）/ Index（'[...]'，纯 plain）/ TypeSpec
+//     （'{...}'，同 FuncCall 的 named/plain 项）——`(`/`[`/`{` 后缀只在 latestValue 时命中，
+//     与层 0 的 `(`/`{` 前缀身份无歧义；
+//   - 层 2 PreUnary：Neg(-) / LogicNot(not) / BitNot(~)；
+//   - 层 3-11 与层 13 Binary（Mul..BitOr / LT..Or / Range(:)），层 12 PreUnary await；
+//     层内多运算符按 token.data 匹配（tokenizer 已保证 <=、<<、==、-> 等为单 token）；
+//   - 原子：标识符 Var / Int / Str（wordMap）。6 个词形运算符关键字
+//     not/is/and/xor/or/await 必须入 keywordSet（词法分类为 KeywordTokenId = subtype-1），
+//     否则会被 wordMap 的 (Word, IdentifierTokenId) 当 Var 原子吞掉、永不进入运算符扫描；
+//     保留后亦不可再作标识符/成员名。
+//
+// 列表规则忠实规格 (x (',' x)* ','?)?（FuncType/FuncCall/TypeSpec 可空；Index 取同一
+// 非空体 x (',' x)* ','?，下标列表至少 1 项、不允许为空——见 exp.md §5/§7.6）：项 =
+// 纯值（无逗号后缀）；项间分隔逗号必需且挂在「后一元素」上——(',' 项)* 重复单元的
+// 首 token 为逗号，缺分隔符时重复在下一元素前失败、外层闭合符对不上 → 整体解析失败
+// （f(a b) 等缺逗号输入不再被静默接受）；尾逗号仅列表末尾允许（独立的可选 ',' 节点）；
+// 空列表（f()/x{}/{ -> c}）经 SelectNode 空分支命中；Index 无空分支（a[] 解析失败）。
+// Index/FuncType 项为纯 commonExp（plainItems/plainList）；FuncCall/TypeSpec 项为
+// namedValue（namedList，named 先试）。
+//
+// 引擎限制（parser.cpp Expression::parse 的忠实后果，不改引擎、不改优先级表）：
+// 连续前缀无操作数介入（not not a / - -a / ~~a）与「低层挂起二元 + await」
+// （a + await b）均整体解析失败——await 只能出现在表达式首部或 : 右操作数等
+// 无更低层挂起处；and/xor/or 同层 11 → 同优先级左结合。详见 exp.md「已知限制」。
+
+#ifndef BIUC_EXP_HPP
+#define BIUC_EXP_HPP
+
+#include <set>
+#include <string>
+#include <vector>
+
+#include "parser.hpp"
+
+namespace biuc
+{
+    // commonExp 的 AST subId（docs/grammar/exp.md 优先级表逐行对应）。
+    // 命名规避 C++ 保留替代记号：not→LogicNot、and→And、xor→Xor、or→Or；
+    // 位运算非的枚举值名为 BitNot（用户规格对 ~ 的「运算符语言内枚举值名」）。
+    enum class CommonExpId : size_t
+    {
+        // 原子操作数（wordMap）
+        Var,
+        Int,
+        Str,
+
+        // 层 0：VarLike
+        SubExp,
+        FuncType,
+
+        // 层 1：PostUnary
+        Member,
+        FuncCall,
+        Index,
+        TypeSpec,
+
+        // 层 2：PreUnary
+        Neg,
+        LogicNot,
+        BitNot,
+
+        // 层 3-8：Binary（算术/移位/位）
+        Mul,
+        Div,
+        Mod,
+        Add,
+        Sub,
+        ShiftLeft,
+        ShiftRight,
+        BitAnd,
+        BitXor,
+        BitOr,
+
+        // 层 9-10：Binary（比较/类型判断）
+        LT,
+        LE,
+        GT,
+        GE,
+        EQ,
+        NEQ,
+        Is,
+
+        // 层 11：Binary（逻辑；同层左结合）
+        And,
+        Xor,
+        Or,
+
+        // 层 12：PreUnary（异步协议，未定义）
+        Await,
+
+        // 层 13：Binary（构造 builtin.Range，未定义）
+        Range,
+    };
+
+    // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字并填充
+    // wordTypes / wordMap / 14 层 opTable。commonExp->rule 由调用方（compile.hpp）
+    // 预先设为 builtin/expression-stmt；本函数不改动 rule。
+    inline void initCommonExp(const Expression::Ptr &commonExp,
+                              std::shared_ptr<std::set<std::u8string>> &keywordSet)
+    {
+        // 词形运算符关键字（词法分类为 subtype-1；保留字，不可作标识符/成员名，
+        // 见头注释与 docs/grammar/exp.md §终结符）
+        keywordSet->insert(u8"not");
+        keywordSet->insert(u8"is");
+        keywordSet->insert(u8"and");
+        keywordSet->insert(u8"xor");
+        keywordSet->insert(u8"or");
+        keywordSet->insert(u8"await");
+
+        // 原子操作数：标识符（subtype-0）/ 字符串 / 整数
+        commonExp->wordTypes.insert(Tokenizer::TokenType::Word);
+        commonExp->wordTypes.insert(Tokenizer::TokenType::Str);
+        commonExp->wordTypes.insert(Tokenizer::TokenType::Int);
+        commonExp->wordMap[std::make_pair(Tokenizer::TokenType::Word, IdentifierTokenId)] = static_cast<size_t>(CommonExpId::Var);
+        commonExp->wordMap[std::make_pair(Tokenizer::TokenType::Str, 0)] = static_cast<size_t>(CommonExpId::Str);
+        commonExp->wordMap[std::make_pair(Tokenizer::TokenType::Int, 0)] = static_cast<size_t>(CommonExpId::Int);
+
+        // namedValue（FuncCall / TypeSpec 列表项）：Identifier '=' commonExp / commonExp。
+        // named 分支必须先试——若 plain 先试，`a = 1` 会被 commonExp 在 `=`（非运算符）
+        // 处截断而整体失败。
+        auto namedValue = SelectNode{{
+            SeqNode{{
+                TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+                TokenNode{Tokenizer::TokenType::Symbol, 0, u8"="},
+                commonExp,
+            }},
+            commonExp,
+        }};
+
+        // 列表项序列（非空核心）：首项 + (',' 项)* + 可选尾逗号 ','?——即
+        // (x (',' x)* ','?)? 的非空体（docs/grammar/exp.md §5）：
+        //   - 项 = 纯值（无逗号后缀）；项间分隔逗号必需——挂在「后一元素」上：重复单元
+        //     SeqNode{',', 项} 的首 token 是逗号，缺分隔符时重复在下一元素前失败，外层
+        //     闭合符对不上 → 整体解析失败（不再静默接受 f(a b) 等缺分隔符输入）；
+        //   - 尾逗号仅允许在列表末尾：独立可选 ',' 节点，而非每项后的后缀。
+        // plainList（FuncType 参数，允许为空 { -> c }）= 非空核心 + SelectNode 空分支
+        // （空列表 f()/x{}/{ -> c} 经第二分支命中）；namedList 同构（项 = namedValue，
+        // FuncCall 实参 / TypeSpec 特化，named 先试）。Index 下标列表不允许为空（a[] 解析
+        // 失败）→ 直接装配非空核心 plainItems（无 SelectNode 空分支）。
+        auto plainItems = SeqNode{{
+            commonExp,
+            RepeatNode{
+                SeqNode{{
+                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
+                    commonExp,
+                }},
+                0, std::string::npos},
+            RepeatNode{
+                TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
+                0, 1},
+        }};
+        auto plainList = SelectNode{{
+            plainItems,
+            SeqNode{{}},
+        }};
+        auto namedList = SelectNode{{
+            SeqNode{{
+                namedValue,
+                RepeatNode{
+                    SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
+                        namedValue,
+                    }},
+                    0, std::string::npos},
+                RepeatNode{
+                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
+                    0, 1},
+            }},
+            SeqNode{{}},
+        }};
+
+        // 14 层优先级表（docs/grammar/exp.md；层内顺序无关——同一 token 至多命中一层，
+        // 运算符以 token.data 区分）
+        commonExp->opTable = {
+            // 层 0：VarLike（仅 !latestValue 尝试；`(` 与 `{` 的前缀身份）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::VarLike,
+                    .subId = static_cast<size_t>(CommonExpId::SubExp),
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"("},
+                        commonExp,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8")"},
+                    }},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::VarLike,
+                    .subId = static_cast<size_t>(CommonExpId::FuncType),
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"{"},
+                        plainList,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"->"},
+                        commonExp,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"}"},
+                    }},
+                },
+            },
+            // 层 1：PostUnary（需 latestValue；后缀解析整体消费）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::PostUnary,
+                    .subId = static_cast<size_t>(CommonExpId::Member),
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"."},
+                        TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+                    }},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::PostUnary,
+                    .subId = static_cast<size_t>(CommonExpId::FuncCall),
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"("},
+                        namedList,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8")"},
+                    }},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::PostUnary,
+                    .subId = static_cast<size_t>(CommonExpId::Index),
+                    // Index 下标列表不允许为空（a[]/a[ ] 解析失败）→ 非空核心 plainItems，
+                    // 无 SelectNode 空分支（FuncType 才经 plainList 允许空 { -> c }）。
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"["},
+                        plainItems,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"]"},
+                    }},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::PostUnary,
+                    .subId = static_cast<size_t>(CommonExpId::TypeSpec),
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"{"},
+                        namedList,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"}"},
+                    }},
+                },
+            },
+            // 层 2：PreUnary（需 !latestValue 且无挂起；~ 为 Symbol 单字符）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::PreUnary,
+                    .subId = static_cast<size_t>(CommonExpId::Neg),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"-"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::PreUnary,
+                    .subId = static_cast<size_t>(CommonExpId::LogicNot),
+                    .subRule = TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"not"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::PreUnary,
+                    .subId = static_cast<size_t>(CommonExpId::BitNot),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"~"},
+                },
+            },
+            // 层 3：Mul / Div / Mod
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Mul),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"*"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Div),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"/"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Mod),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"%"},
+                },
+            },
+            // 层 4：Add / Sub
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Add),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"+"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Sub),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"-"},
+                },
+            },
+            // 层 5：ShiftLeft（<<）/ ShiftRight（>>）——tokenizer 单 token（data 匹配）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::ShiftLeft),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"<<"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::ShiftRight),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8">>"},
+                },
+            },
+            // 层 6：BitAnd（&）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::BitAnd),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"&"},
+                },
+            },
+            // 层 7：BitXor（^）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::BitXor),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"^"},
+                },
+            },
+            // 层 8：BitOr（|）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::BitOr),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"|"},
+                },
+            },
+            // 层 9：LT / LE / GT / GE（比较运算符统一经 Compare 协议重载，见 exp.md）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::LT),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"<"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::LE),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"<="},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::GT),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8">"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::GE),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8">="},
+                },
+            },
+            // 层 10：EQ / NEQ / Is（==、!= 为单 token；is 判断左对象是否实现右类型）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::EQ),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"=="},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::NEQ),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8"!="},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Is),
+                    .subRule = TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"is"},
+                },
+            },
+            // 层 11：And / Xor / Or（逻辑；同层 → 同优先级左结合）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::And),
+                    .subRule = TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"and"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Xor),
+                    .subRule = TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"xor"},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Or),
+                    .subRule = TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"or"},
+                },
+            },
+            // 层 12：PreUnary await（异步协议未定义，仅文法占位）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::PreUnary,
+                    .subId = static_cast<size_t>(CommonExpId::Await),
+                    .subRule = TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"await"},
+                },
+            },
+            // 层 13：Range（: 构造 builtin.Range，类型定义未定）
+            {
+                Expression::OpDesc{
+                    .type = Expression::OpType::Binary,
+                    .subId = static_cast<size_t>(CommonExpId::Range),
+                    .subRule = TokenNode{Tokenizer::TokenType::Symbol, 0, u8":"},
+                },
+            },
+        };
+    }
+}
+#endif // BIUC_EXP_HPP

@@ -86,13 +86,13 @@ __foo
 | 终结符 | token 类型 / 子类型 | 说明 |
 |---|---|---|
 | `identifier` | `Word`，subtype `0` | 标识符（正则见 §4 `IdentifierRE`） |
-| `keyword` | `Word`，subtype `1` | 关键词词表成员（当前词表：`macro`、`pass`、`import`） |
+| `keyword` | `Word`，subtype `1` | 关键词词表成员（当前词表：`macro`、`pass`、`import`、`not`、`is`、`and`、`xor`、`or`、`await`——前三个由宏文法、后六个由 `commonExp` 装配插入，见 [macro.md](macro.md) §3.3 与 [exp.md](exp.md) §8） |
 | `str` | `Str`，subtype `0` | 单/双引号字符串字面量（正则见 §4 `StrRE`） |
 | `int` | `Int`，subtype `0` | 十进制整数（正则见 §4 `ConstantDecIntRE`） |
 
 派生规则 `qualified_name`（`identifier ( "." identifier )*`）不属于终结符，定义见 [macro.md](macro.md) §2.2。
 
-注意：关键词词表只有 `macro`、`pass`、`import`（subtype 1）；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。`import` 为**保留关键字**（为将来 import 语句预留；macro-import 现经编译器注释 `#biu:macro` 触发，见 [macro.md](macro.md) §2.8 与 [compile.md](../compile.md) §6.4）——tokenizer 层恒为关键字子类型（不会是标识符子类型 0）；**模块名解析不受关键字限制**：`ModuleResolver` 段校验仅 `IdentifierRE` 全匹配，`macro` / `pass` / `import` 等关键字名段与普通标识符同样可作为包名 / 模块名段（见 [module.md](../module.md) §1/§6）。文法对 `block` 等词的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
+注意：关键词词表成员为 `macro`、`pass`、`import`（`initMacrosStmt` 插入，宏文法）与 `not`、`is`、`and`、`xor`、`or`、`await`（`initCommonExp` 插入，`commonExp` 词形运算符，见 [exp.md](exp.md)），均 subtype 1；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。`import` 为**保留关键字**（为将来 import 语句预留；macro-import 现经编译器注释 `#biu:macro` 触发，见 [macro.md](macro.md) §2.8 与 [compile.md](../compile.md) §6.4）；`commonExp` 的 6 个词形运算符同样为保留字——tokenizer 层恒为关键字子类型（不会是标识符子类型 0），不可作标识符 / 成员名；**模块名解析不受关键字限制**：`ModuleResolver` 段校验仅 `IdentifierRE` 全匹配，`macro` / `pass` / `import` 等关键字名段与普通标识符同样可作为包名 / 模块名段（见 [module.md](../module.md) §1/§6）。文法对 `block` 等词的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
 
 ---
 

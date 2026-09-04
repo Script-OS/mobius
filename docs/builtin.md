@@ -14,7 +14,7 @@
 - **builtin 的实际实现是 runtime 的一部分**——它不是由 `.biu` 源码编译而来，而是 `biu_rt` 动态库中的 C 实现（`src/biu_rt/builtin.c` 提供模块入口；builtin 中的对象由运行时构造/识别）。
 - 作为**标准模块**，builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2）提供模块的两个接口：初始化入口 `biu_module$init$builtin` 与宏入口 `biu_module$macro$builtin`（§5）。
 
-builtin 中定义的对象（元类型对象：`None` / `Any` / `Class` / `Func` / `TypeSpec` / `TypeVar` / `Enum` / `Symbol` / `Interface` / `TypeExp` / `Module` / `Bool` 等）是类型系统的「类型的类型」——各类型对象的 `type` 字段指向它们（元类型规则见 §3 末尾与 [type_sys.md](type_sys.md) §16.1 步骤 5b）。这些 builtin 内容对象现由初始化入口 `biu_module$init$builtin` 构造（§5.1），并经 module 对象的 closure 变量环境（`body[1]`，§3 的变量表）访问。
+builtin 中定义的对象（元类型对象：`None` / `Any` / `Class` / `Func` / `TypeSpec` / `TypeVar` / `Enum` / `Symbol` / `Interface` / `TypeExp` / `Module` 等 + 枚举对象 `Bool` / `Operator`）是类型系统的「类型的类型」——各类型对象的 `type` 字段指向它们（元类型规则见 §3 末尾与 [type_sys.md](type_sys.md) §16.1 步骤 5b）。这些 builtin 内容对象现由初始化入口 `biu_module$init$builtin` 构造（§5.1），并经 module 对象的 closure 变量环境（`body[1]`，§3 的变量表）访问。
 
 ## 2. 一般对象布局
 
@@ -48,10 +48,11 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 | `builtin.TypeExp` | 类型表达式的元类型 | 类型表达式的 `type` 指向它（[type_sys.md](type_sys.md) §13） |
 | `builtin.Module` | module 对象的类型 | module 对象（`extendType != 0`）的 `type` 指向它（[runtime/layout.md](runtime/layout.md) §6.1）；成员名未定义（成员索引表 NULL，待后续定义，[roadmap.md](roadmap.md) §4） |
 | `builtin.Bool` | bool 类型 | 在 mobius 代码中表达为**枚举**：`false` / `true` 是 bool 枚举的符号，记作 `False` / `True` 或 `builtin.Bool.False` / `builtin.Bool.True` |
+| `builtin.Operator` | 可重载运算符枚举 | 表达「可重载运算符」的运算符名符号（`Index` / `Neg` / `LogicNot` / `BitNot` / `Mul` / `Div` / `Mod` / `Add` / `Sub` / `ShiftLeft` / `ShiftRight` / `BitAnd` / `BitXor` / `BitOr` / `LT` / `LE` / `GT` / `GE` / `EQ` / `NEQ` / `Compare`，共 21 个，序与符号全名见 [grammar/exp.md](grammar/exp.md) §5），供后续运算符重载机制引用（重载原理留空，见 [roadmap.md](roadmap.md) §1）；本阶段仅构造枚举与符号表 |
 
-**实体构造状态**：除 `builtin.None`（保持 C NULL，无独立实体）外，上表全部对象已由 `biu_module$init$builtin` 构造（§5.1）——Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象（`extendType == BIU_CLASS_EXTEND_TYPE`、`type` → builtin.Class、body 容量 7，成员索引表按上表逐名填充或 NULL）；Bool 为枚举对象（`extendType == BIU_ENUM_EXTEND_TYPE`、`type` → builtin.Enum、符号表 `[False, True]`）；False / True 为符号量对象（`extendType == BIU_SYMBOL_EXTEND_TYPE`、`type` → builtin.Symbol、`body[1]` = Bool）。
+**实体构造状态**：除 `builtin.None`（保持 C NULL，无独立实体）外，上表全部对象已由 `biu_module$init$builtin` 构造（§5.1）——Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象（`extendType == BIU_CLASS_EXTEND_TYPE`、`type` → builtin.Class、body 容量 7，成员索引表按上表逐名填充或 NULL）；Bool 与 Operator 为枚举对象（`extendType == BIU_ENUM_EXTEND_TYPE`、`type` → builtin.Enum——Bool 符号表 `[False, True]`、Operator 符号表 21 个运算符成员符号，见 [grammar/exp.md](grammar/exp.md) §5）；False / True 为符号量对象（`extendType == BIU_SYMBOL_EXTEND_TYPE`、`type` → builtin.Symbol、`body[1]` = Bool）。
 
-这些对象作为**模块变量**填充进 builtin module 对象的 closure 变量环境（`body[1]`，见 [runtime/layout.md](runtime/layout.md) §3/§4；模块变量按名访问的 var_desc 约定见该文档 §4）。closure 中的 14 个变量（按表序）：
+这些对象作为**模块变量**填充进 builtin module 对象的 closure 变量环境（`body[1]`，见 [runtime/layout.md](runtime/layout.md) §3/§4；模块变量按名访问的 var_desc 约定见该文档 §4）。closure 中的 15 个变量（按表序）：
 
 | 变量名 | 值 | 说明 |
 |---|---|---|
@@ -69,6 +70,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 | `Bool` | builtin.Bool | bool 枚举对象 |
 | `False` | builtin.Bool.False | bool 枚举符号 |
 | `True` | builtin.Bool.True | bool 枚举符号 |
+| `Operator` | builtin.Operator | 可重载运算符枚举对象（21 个成员符号仅存于枚举符号表 `body[1]`、**不进 closure**，见 [grammar/exp.md](grammar/exp.md) §5） |
 
 **元类型规则**：类型对象是其实例元类型（metatype）的实例——类对象 `type` 指向 `builtin.Class`，故 `biu_type_is_type(类对象, builtin.Class)` 为真；符号量对象 `type` 指向 `builtin.Symbol` 同理；函数描述对象 / type_spec / type_var / 枚举 / 接口 / type_exp 各自的 metatype 判定同理（[type_sys.md](type_sys.md) §16.1 步骤 5b）。
 
@@ -94,8 +96,8 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 构造内容（`src/biu_rt/builtin.c`，静态辅助 mkBytes / mkMemberIndex / mkClass / mkSymbol / mkVarDesc）：
 
 - `body[0]`（`BIU_MODULE_NAME_FIELD`）= `biu_bytes`，完整 module 名「builtin」；
-- **builtin 内容对象**（§3 实体构造状态）：Class 自指（`type` → 自身）后，Any / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 共 9 个 class 对象（`type` → builtin.Class，成员索引表逐名填充或 NULL）；Bool 枚举（`type` → builtin.Enum，符号表 `[False, True]`）与 False / True 符号（`type` → builtin.Symbol，`body[1]` = Bool）；None 无实体对象（C NULL）；
-- `body[1]`（`BIU_MODULE_VARS_FIELD`）= closure 对象（模块实际变量环境）：**14 个 var_desc 模块变量**（§3 变量表表序 None … True；var_desc 最小约定 `[name, value]` 见 [runtime/layout.md](runtime/layout.md) §4）；
+- **builtin 内容对象**（§3 实体构造状态）：Class 自指（`type` → 自身）后，Any / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 共 9 个 class 对象（`type` → builtin.Class，成员索引表逐名填充或 NULL）；Bool 与 Operator 枚举对象（`type` → builtin.Enum——Bool 符号表 `[False, True]`；Operator 符号表 21 个运算符成员符号，序见 [grammar/exp.md](grammar/exp.md) §5）+ False / True 符号（`type` → builtin.Symbol，`body[1]` = Bool）；None 无实体对象（C NULL）；
+- `body[1]`（`BIU_MODULE_VARS_FIELD`）= closure 对象（模块实际变量环境）：**15 个 var_desc 模块变量**（§3 变量表表序 None … Operator；var_desc 最小约定 `[name, value]` 见 [runtime/layout.md](runtime/layout.md) §4）；
 - `type` = **builtin.Module** 类型对象（§3 变量表中的 Module；[runtime/layout.md](runtime/layout.md) §6.1 旧约定「构造 builtin module 时 `type` 可能尚未填充」已随 builtin.Module 实体构造完成而解除）；
 - `ctx->builtins` = 本 module 对象（`(biu_ptr)mod`；builtin 锚点迁移，§4——runtime_ctx 构造时清零（默认 NULL），由本入口填充）。
 
@@ -112,7 +114,7 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 | `src/biu_rt/builtin.c` | 两个入口的实现（头部注释含 builtin 定位与一般对象布局说明） |
 | `src/biu_rt/layout.h` | module 对象布局与入口宏（`BIU_MODULE_*`）；builtin 入口引用注释 |
 | `CMakeLists.txt` | `biu_rt` 目标源列表含 `src/biu_rt/builtin.c` |
-| `test/builtin_test.cpp` | 6 用例：入口符号链接、init 构造（含 GC 两周期存活）、closure 14 变量、元类型对象细节、类型系统集成（init 自动填充 `ctx->builtins` 锚点）、宏入口无操作 |
+| `test/builtin_test.cpp` | 7 用例：入口符号链接、init 构造（含 GC 两周期存活）、closure 15 变量（含 Operator）、元类型对象细节、Operator 枚举符号表（21 符号、成员不进 closure）、类型系统集成（init 自动填充 `ctx->builtins` 锚点）、宏入口无操作 |
 | `src/biu_rt/type_sys.c` | 锚点解析辅助（静态 `biu_builtin_var`，§4：经 `ctx->builtins` 的 closure 变量环境按名解析） |
 
 ## 6. 状态与交叉引用

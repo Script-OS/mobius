@@ -8,7 +8,7 @@
 // 入口（符号经 layout.h 宏 + asm 标签绑定，见 layout.h §6）：
 //   biu_module$init$builtin  —— 初始化入口：构造 builtin module 对象
 //                                （body[0] = biu_bytes 完整 module 名「builtin」、
-//                                 body[1] = closure 变量环境（14 个模块变量，
+//                                 body[1] = closure 变量环境（15 个模块变量，
 //                                 builtin 内容对象见 docs/builtin.md §3）、
 //                                 type = builtin.Module 类型对象）
 //   biu_module$macro$builtin —— 宏入口：无操作（builtin 由 runtime 实现，
@@ -111,10 +111,13 @@ static biu_tuple *mkVarDesc(GCState *state, const char *name, biu_ptr value)
 //     Enum 2 名 / Symbol 2 名 / Interface 2 名，其余成员名未定义 → 不填）；
 //     Bool 为枚举（type → Enum），符号 False / True（type → Symbol，属于 Bool，
 //     完整类型名 builtin.Bool.False / builtin.Bool.True，type_sys.md §15）；
-//     None 无实体对象（C NULL，closure 中变量值为 NULL）。
-//   - body[0] = biu_bytes「builtin」；body[1] = closure（14 个 var_desc 模块变量，
+//     Operator 为枚举（type → Enum），符号表 21 项（docs/grammar/exp.md §builtin.Operator：
+//     14 个直接可重载运算符 + 六个比较运算符 + Compare；成员符号仅经枚举符号表访问，
+//     不进 closure 变量——与 Bool 的 False/True（可作字面量引用）不同，Operator 成员
+//     是运算符名）；None 无实体对象（C NULL，closure 中变量值为 NULL）。
+//   - body[0] = biu_bytes「builtin」；body[1] = closure（15 个 var_desc 模块变量，
 //     按 builtin.md §3 表序：None, Any, Class, Func, TypeSpec, TypeVar, Enum,
-//     Symbol, Interface, TypeExp, Module, Bool, False, True）；
+//     Symbol, Interface, TypeExp, Module, Bool, False, True, Operator）；
 //     type = builtin.Module（layout.md §6.1 旧约定「构造 builtin module 时 type
 //     可能尚未填充」随 builtin.Module 实体构造完成而解除）。
 //   - ctx->builtins = (biu_ptr)mod（builtin 锚点迁移，docs/builtin.md §4：runtime_ctx 中
@@ -182,9 +185,39 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     boolSyms->value[1] = (biu_ptr)trueSym;
     object_set_field(boolObj, BIU_ENUM_SYMBOLS_FIELD, (biu_ptr)boolSyms, FIELD_TAG_COMMON);
 
-    // --- closure 变量环境（layout.md §3/§4）：14 个 var_desc 模块变量 ---
+    // builtin.Operator：可重载运算符枚举（docs/grammar/exp.md §builtin.Operator、
+    // docs/builtin.md §3）。符号表 21 项 = 14 个直接可重载运算符（Index/Neg/LogicNot/
+    // BitNot/Mul/Div/Mod/Add/Sub/ShiftLeft/ShiftRight/BitAnd/BitXor/BitOr）+ 六个比较
+    // 运算符（LT/LE/GT/GE/EQ/NEQ，语言内统一经 Compare 协议重载）+ Compare（比较协议
+    // 符号：重载函数参数数不含 self = 1，返回值必须是 builtin.Int——负/零/正 = 左<右/
+    // 相等/左>右）。成员符号 type → builtin.Symbol、body[1] = Operator；完整类型名
+    // builtin.Operator.<名>。可重载运算符最终转换为一次成员方法调用，原理留空。
+    static const char *const operatorSymbols[] = {
+        "builtin.Operator.Index", "builtin.Operator.Neg", "builtin.Operator.LogicNot",
+        "builtin.Operator.BitNot", "builtin.Operator.Mul", "builtin.Operator.Div",
+        "builtin.Operator.Mod", "builtin.Operator.Add", "builtin.Operator.Sub",
+        "builtin.Operator.ShiftLeft", "builtin.Operator.ShiftRight", "builtin.Operator.BitAnd",
+        "builtin.Operator.BitXor", "builtin.Operator.BitOr",
+        "builtin.Operator.LT", "builtin.Operator.LE", "builtin.Operator.GT",
+        "builtin.Operator.GE", "builtin.Operator.EQ", "builtin.Operator.NEQ",
+        "builtin.Operator.Compare",
+    };
+    biu_object *operatorObj = createGCObject(state, false, (biu_ptr)enumType, NULL, 2);
+    operatorObj->extendType = BIU_ENUM_EXTEND_TYPE;
+    object_set_field(operatorObj, BIU_ENUM_NAME_FIELD,
+                     (biu_ptr)mkBytes(state, "builtin.Operator"), FIELD_TAG_COMMON);
+    biu_tuple *operatorSyms = createGCTuple(state, false, 21);
+    for (size_t i = 0; i < 21; ++i)
+    {
+        biu_object *opSym = mkSymbol(state, operatorSymbols[i], (biu_ptr)operatorObj);
+        opSym->type = (biu_ptr)symbolType;
+        operatorSyms->value[i] = (biu_ptr)opSym;
+    }
+    object_set_field(operatorObj, BIU_ENUM_SYMBOLS_FIELD, (biu_ptr)operatorSyms, FIELD_TAG_COMMON);
+
+    // --- closure 变量环境（layout.md §3/§4）：15 个 var_desc 模块变量 ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
-    biu_tuple *vars = biu_closure_create(state, false, 14);
+    biu_tuple *vars = biu_closure_create(state, false, 15);
     vars->value[0] = (biu_ptr)mkVarDesc(state, "None", NULL);
     vars->value[1] = (biu_ptr)mkVarDesc(state, "Any", (biu_ptr)anyObj);
     vars->value[2] = (biu_ptr)mkVarDesc(state, "Class", (biu_ptr)classObj);
@@ -199,6 +232,8 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     vars->value[11] = (biu_ptr)mkVarDesc(state, "Bool", (biu_ptr)boolObj);
     vars->value[12] = (biu_ptr)mkVarDesc(state, "False", (biu_ptr)falseSym);
     vars->value[13] = (biu_ptr)mkVarDesc(state, "True", (biu_ptr)trueSym);
+    // Operator：枚举对象本身进 closure（成员符号不进，见上 operatorObj 注释与 builtin.md §3）
+    vars->value[14] = (biu_ptr)mkVarDesc(state, "Operator", (biu_ptr)operatorObj);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
     // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为

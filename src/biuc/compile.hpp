@@ -7,11 +7,13 @@
 //     索引、五阶段回调，macro 可注入；类型定义见 transform.hpp）
 //   - 公开内容登记表（publics：非下划线开头名称，docs/compile.md §4）
 //
-// 构造时装配内置环境（docs/grammar/parser.md §8、docs/grammar/macro.md §3.3）：
-// commonBlock = expression-stmt + pass + 宏文法系列；initMacrosStmt 同时注册三条
-// 内置 macro 语句规则的 transform TransformRule（语义检查回调校验根 block 放置、
-// SyntaxConvert 回调把语句转换为 $IR/macro_* 追加到 macro 入口 block，见 macro.hpp；
-// test/macro_test.cpp 的 makeStandardBlock 为其复刻）。
+// 构造时装配内置环境（docs/grammar/parser.md §8、docs/grammar/exp.md、
+// docs/grammar/macro.md §3.3）：commonBlock = expression-stmt + pass + 宏文法系列；
+// expression-stmt 的 commonExp 一般表达式文法（14 层运算符优先级表 + Var/Int/Str
+// 原子 + not/is/and/xor/or/await 六个保留关键字）由 initCommonExp 装配（exp.hpp）；
+// initMacrosStmt 同时注册三条内置 macro 语句规则的 transform TransformRule（语义
+// 检查回调校验根 block 放置、SyntaxConvert 回调把语句转换为 $IR/macro_* 追加到
+// macro 入口 block，见 macro.hpp；test/grammar_test_util.hpp 的 makeStandardBlock 为其复刻）。
 //
 // transform 各阶段行为：语义检查阶段已拆分独立（semanticCheck，返回 import 列表；
 // import 目标由规则回调登记进 imports 成员，compile() 在语义检查后 emit+等待，
@@ -43,6 +45,7 @@
 #include "parser.hpp"
 #include "tokenizer.hpp"
 #include "macro.hpp"
+#include "exp.hpp"
 #include "transform.hpp"
 #include "package.hpp"
 
@@ -96,9 +99,13 @@ namespace biuc
         {
             initStandardTokenStream(this->lexer, keywords);
 
-            // 顶层语法装配（docs/grammar/parser.md §8）。
+            // 顶层语法装配（docs/grammar/parser.md §8、docs/grammar/exp.md）。
             auto commonExp = std::make_shared<Expression>();
             commonExp->rule = RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"};
+            // commonExp 一般表达式文法（docs/grammar/exp.md）：14 层运算符优先级表、
+            // Var/Int/Str 原子与 not/is/and/xor/or/await 保留关键字。与 macro.hpp
+            // 平行：装配函数在 test/grammar_test_util.hpp 的 makeStandardBlock 复刻处同样调用。
+            initCommonExp(commonExp, keywords);
             auto expStmt = std::make_shared<StmtRule>(RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"}, 0, commonExp, nullptr);
             commonBlock = std::make_shared<BlockRule>(BlockRule{expStmt});
             commonBlock->rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"};

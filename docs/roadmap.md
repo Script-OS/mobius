@@ -10,7 +10,7 @@
 | 语义层（名字解析 / 类别绑定） | 未实现 | [macro.md](grammar/macro.md) §2 / §2.4 | 宏语句规则由 C++ 硬编码注册（`initMacrosStmt`）；`+` 的「继承/扩展」含义与 None / qualified_name 的类别绑定当前仅做语法匹配，属未来语义层工作 |
 | 带子块语句语法 | 未实现 | [macro.md](grammar/macro.md) §3.2、[parser.md](grammar/parser.md) §8 | `StmtRule.subBlock` 机制已实现但当前无语句使用——宏语句均无子块；子块形式的语句语法属未来扩展 |
 | 嵌套宏 / 上下文相关文法 | 暂不支持 | [parser.md](grammar/parser.md) §9.1 | 表达式单遍匹配、无回退（设计功能），代价是上下文相关文法（如嵌套宏）暂不支持 |
-| 表达式语句文法 | 留空 | [parser.md](grammar/parser.md) §8 | `commonExp`（`expression-stmt` 的根节点）为未配置的空占位；当前唯一定义了文法的 `Expression` 是 `builtin/macro_exp`（仅用于宏语句） |
+| 表达式语句文法 | 已实现（一般表达式语法 `commonExp`） | [exp.md](grammar/exp.md)、[parser.md](grammar/parser.md) §8 | `commonExp`（`expression-stmt` 的根节点）已装配（`initCommonExp`，`src/biuc/exp.hpp`）：14 层运算符（层 0 VarLike `(...)` / 函数类型 `{... -> ...}`、层 1 成员访问 / 函数调用 / 下标 / 类型特化、层 2 前缀、层 3–11 与层 13 二元、层 12 `await`）+ 变量 / 整数 / 字符串原子；`foo`、`123` 等单行现可解析为 `expression-stmt`；运算符重载原理（可重载运算符 → 一次成员方法调用）、比较协议求值、await 异步协议均留空（见 [exp.md](grammar/exp.md) §6） |
 | 单块限制 | 现状 | [parser.md](grammar/parser.md) §8 | 当前仅有一个块 `commonBlock`；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作 |
 | LLVM/MLIR 集成 | 部分完成 | [compile.md](compile.md) §1 / §9、`CMakeLists.txt` | MLIR 构建接线完成（MLIR_ROOT 直接定位头文件与 `libMLIR.so`；`mlir_gen_test` 用 **MLIR C++ API**（实现全部位于 `libMLIR.so`），C API 静态库 `libMLIRCAPIIR.a` 仅冒烟测试 `mlir_smoke_test` 使用（`mlir-c/` 的 C API 符号拆分于其中）；本机缺 LLVM 20 cmake 配置故不走 `find_package(MLIR)`）；AST→MLIR 降级的纯 `$IR` 部分已实现（`generateIR`，mlir_gen.hpp，未接线，见下方「AST→MLIR 降级」行） |
 | 编译上下文骨架 | 当前实现 | [compile.md](compile.md) §2、`src/biuc/compile.hpp` | 单 module 独立编译上下文（词法读取器 + 语法解释环境 + transform 规则表 + 公开内容登记）骨架已落地，顶层解析可用 |
@@ -42,15 +42,15 @@
 | 外层 scope 参数名表 | 不携带 | [type_sys.md](type_sys.md) §8.2 / §16.3 | type_spec 不携带外层 scope 参数名表，`biu_fill_type_var` 外层仅按位置对应（文档注明为后续工作） |
 | 接口描述表可读写性 tag 语义 | 语言层声明未定义；ops 层访问语义已定稿 | [type_sys.md](type_sys.md) §16.3、[gc.md](runtime/gc.md) §2.4、`src/biu_rt/ops.h` §1 | tag 字段定义见 gc.md；读写性语义（读/写/读写）由语言层后续定义；**ops 层 iface 成员访问语义已定稿**（ops.h §1）：biu_get / biu_set 穿透 data（impl）直接访问具体成员、biu_get_fast / biu_set_fast 经 vTable `field_index` 索引到 data 实际成员槽、写校验一律按 data 自身 class 成员表（CONST / REF / 类型约束）——**vTable 只定义 fast 索引、不携带写性元数据**，接口级可写性声明仍留未来 |
 | 成员预填充函数内容 | 留空 | [type_sys.md](type_sys.md) §16.3 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
-| `builtin.None` / `builtin.Any` 实体对象 | 部分完成 | [type_sys.md](type_sys.md) §14 / §16.3、[builtin.md](builtin.md) §3 | 除 None 外全部 builtin 内容对象已由 `biu_module$init$builtin` 构造并填充 module closure 变量环境（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3/§5）；None 仍为 C NULL 占位；Any 经 `ctx->builtins`（builtin module 对象，init 填充）按名解析 |
+| `builtin.None` / `builtin.Any` 实体对象 | 部分完成 | [type_sys.md](type_sys.md) §14 / §16.3、[builtin.md](builtin.md) §3 | 除 None 外全部 builtin 内容对象已由 `biu_module$init$builtin` 构造并填充 module closure 变量环境（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 与 Operator 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3/§5；Operator 的 21 个成员符号仅存于枚举符号表、不进 closure，见 [exp.md](grammar/exp.md) §5）；None 仍为 C NULL 占位；Any 经 `ctx->builtins`（builtin module 对象，init 填充）按名解析 |
 | type_spec 对象自身的 ops 成员访问 | 读已定稿实现、写只读 | [type_sys.md](type_sys.md) §7.2、`src/biu_rt/ops.h` §0/§1/§3 | 两条读路径同走目标替换：`biu_get` 按名 = raw 为 class 时视同原始 class 对象（与 `get(raw, name)` 等价、读 raw 存储）；`biu_get_fast` 的 index = raw body 槽序直读（`fast(spec, i)` ≡ `fast(raw, i)`，越界按 raw size）；spec 无独立成员存储，含实参的特化显示名不提供，自身内部槽（0 = 分层实参、1 = raw）不经 ops 开放；raw 非 class → error；`biu_set`/`biu_set_fast` 维持内部类型对象只读；特化类实例侧工作（占位符约束消解等）另行跟进 |
 
 ## 4. 运行时-布局（layout）
 
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
-| var_desc 对象定义细节 | 部分定义 | [layout.md](runtime/layout.md) §3 / §4 | 变量名、类型、值、读写语义等一般定义留待类型系统/变量语义相关文档补全后另行实现；**模块变量环境专用部分定义已落地**——var_desc = `biu_tuple` size 2（`value[0]` = biu_bytes 变量名、`value[1]` = 变量值），builtin module 的 14 个模块变量即按此填充（[builtin.md](builtin.md) §3 变量表），**builtin 锚点按名解析即经此约定**（Any / TypeSpec / TypeExp / Interface / Union / Intersection，见 [builtin.md](builtin.md) §4）；本阶段仅提供创建原语（`biu_var_create`，槽位清零） |
-| module 对象构造期填充 | builtin 已完成 | [layout.md](runtime/layout.md) §6.1、[builtin.md](builtin.md) §5 | **builtin module 的 init 入口已完整填充**：`body[0]` = 「builtin」名称、`body[1]` = closure（14 个 var_desc 模块变量）、`type` = builtin.Module（旧约定「构造 builtin module 时 type 可能尚未填充」已解除）；一般模块的 init 填充属代码生成阶段工作（init 契约：callee 传入不完全对象、返回构造好的对象） |
+| var_desc 对象定义细节 | 部分定义 | [layout.md](runtime/layout.md) §3 / §4 | 变量名、类型、值、读写语义等一般定义留待类型系统/变量语义相关文档补全后另行实现；**模块变量环境专用部分定义已落地**——var_desc = `biu_tuple` size 2（`value[0]` = biu_bytes 变量名、`value[1]` = 变量值），builtin module 的 15 个模块变量即按此填充（[builtin.md](builtin.md) §3 变量表），**builtin 锚点按名解析即经此约定**（Any / TypeSpec / TypeExp / Interface / Union / Intersection，见 [builtin.md](builtin.md) §4）；本阶段仅提供创建原语（`biu_var_create`，槽位清零） |
+| module 对象构造期填充 | builtin 已完成 | [layout.md](runtime/layout.md) §6.1、[builtin.md](builtin.md) §5 | **builtin module 的 init 入口已完整填充**：`body[0]` = 「builtin」名称、`body[1]` = closure（15 个 var_desc 模块变量）、`type` = builtin.Module（旧约定「构造 builtin module 时 type 可能尚未填充」已解除）；一般模块的 init 填充属代码生成阶段工作（init 契约：callee 传入不完全对象、返回构造好的对象） |
 
 ## 5. 运行时-GC
 
@@ -76,7 +76,7 @@
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
 | 程序入口与启动初始化 | 未实现 | [runtime.md](runtime/runtime.md) §3 | 运行时启动例程 |
-| 内建函数与内置库 | 部分实现 | [runtime.md](runtime/runtime.md) §3、[builtin.md](builtin.md) §5 | **builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3）；`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；函数调用协议与类型系统已落地，内建函数实现可基于此展开（函数对象布局见 [layout.md](runtime/layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](type_sys.md) §2/§4、`biu_call` 装配见 [call.md](runtime/call.md)） |
+| 内建函数与内置库 | 部分实现 | [runtime.md](runtime/runtime.md) §3、[builtin.md](builtin.md) §5 | **builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号，见 [builtin.md](builtin.md) §3、[exp.md](grammar/exp.md) §5）；`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；函数调用协议与类型系统已落地，内建函数实现可基于此展开（函数对象布局见 [layout.md](runtime/layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](type_sys.md) §2/§4、`biu_call` 装配见 [call.md](runtime/call.md)） |
 | 模块加载与 package 资源访问 | 部分实现（import 原语） | [runtime.md](runtime/runtime.md) §3、`src/biu_rt/ops.h` | **运行时 import 原语已实现**——`biu_import`（模块对象构造 / `biu_module$init` 入口执行 / `moduleCache` 缓存优先、命中不重复 init / `mod_init` NULL = 目录型空白 module）+ `biu_get` module 子模块探测（优先于模块变量），见 [runtime.md](runtime/runtime.md) §2 ops 组件与 [call.md](runtime/call.md) §3.1；package 资源访问（与 [module.md](module.md) §6 的 `ModuleResolver` / `Package` 对接）与语言层 import 语句接线仍未实现 |
 | 代码生成符号约定 | 待展开 | [runtime.md](runtime/runtime.md) §3、[layout.md](runtime/layout.md) §6.2 | module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`），其余符号约定待代码生成阶段展开 |
 

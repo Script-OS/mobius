@@ -1,0 +1,149 @@
+// 文法类单元测试共享辅助（头文件实现，仅供 test/ 目录下的测试翻译单元包含）
+//
+// 自 test/macro_test.cpp 匿名命名空间迁出：makeStream / makeTok /
+// makeStandardBlock / parseAll / parseError / collectTokenStream / subAst /
+// subToken / ruleOf 为宏文法测试（test/macro_test.cpp）与 commonExp 一般表达式
+// 文法测试（test/common_exp_test.cpp）共用。宏专用 macroExpOf 留在 macro_test.cpp；
+// CommonExp 专用 expAstOf / isExp 迁往 test/common_exp_test.cpp——两者依赖 Catch2
+// REQUIRE 宏与各自文法语义，不入本头（故本头不依赖 Catch2）。
+//
+// 本头全部函数以 inline 定义于 biuc 命名空间：多个测试翻译单元包含同一函数定义
+// 不产生多重定义 / ODR 问题（头文件实现纪律同 test/catch2_u8string_maker.hpp）。
+//
+// makeStandardBlock 复刻 CompileContext（compile.hpp）构造的内置环境装配（oracle:
+// docs/grammar/parser.md §8、docs/grammar/macro.md §3.3、docs/grammar/exp.md §8）：
+// commonBlock = expression-stmt（commonExp 14 层运算符优先级表，initCommonExp 装配）
+// + pass + initMacrosStmt 注册的宏规则；与 compile.hpp ctor 同款调用——两处装配
+// 须同步（见 src/biuc/exp.hpp 头注释与 docs/grammar/exp.md §8）。
+
+#ifndef GRAMMAR_TEST_UTIL_HPP
+#define GRAMMAR_TEST_UTIL_HPP
+
+#include <format>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "../src/biuc/tokenizer.hpp"
+#include "../src/biuc/parser.hpp"
+#include "../src/biuc/macro.hpp"
+#include "../src/biuc/exp.hpp"
+
+namespace biuc
+{
+
+    inline std::unique_ptr<std::istream> makeStream(const std::string &text)
+    {
+        return std::make_unique<std::istringstream>(text);
+    }
+
+    inline Tokenizer makeTok(const std::string &text, const std::string &filename = "test.biu")
+    {
+        return Tokenizer(filename, makeStream(text), false);
+    }
+
+    // 复刻 CompileContext（compile.hpp）构造的内置环境装配：commonBlock
+    // （expression-stmt + pass + 宏规则；装配细节见 docs/grammar/parser.md §8 与
+    // docs/grammar/macro.md §3.3；关键词谓词按值捕获 keywords，故解析期间须保持
+    // 集合存活）
+    inline BlockRule::Ptr makeStandardBlock(std::shared_ptr<std::set<std::u8string>> &keywords)
+    {
+        auto commonExp = std::make_shared<Expression>();
+        // commonExp 一般表达式文法（docs/grammar/exp.md）：14 层运算符优先级表 +
+        // Var/Int/Str 原子 + not/is/and/xor/or/await 六个保留关键字。与 compile.hpp
+        // ctor 同款调用（两处装配须同步，见 exp.hpp 头注释与 exp.md §装配）。
+        initCommonExp(commonExp, keywords);
+        auto expStmt = std::make_shared<StmtRule>(RuleKey{u8"builtin", u8"expression-stmt"}, 0, commonExp, nullptr);
+        auto commonBlock = std::make_shared<BlockRule>(BlockRule{expStmt});
+        commonBlock->rule = {u8"builtin", u8"commonBlock"};
+
+        keywords->insert(u8"pass");
+        commonBlock->subRules.push_back(std::make_shared<StmtRule>(
+            RuleKey{u8"builtin", u8"pass"},
+            0,
+            TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"pass"},
+            nullptr));
+
+        // initMacrosStmt 现同时注册四条宏语句规则的语义检查 TransformRule（见 macro.hpp）；
+        // 文法测试不消费 transforms，本地建空表传入即可。
+        std::vector<TransformRule> transforms;
+        initMacrosStmt(commonBlock, keywords, transforms);
+        return commonBlock;
+    }
+
+    // 完整解析：文本 → Tokenizer → TokenStream → 标准装配 → BlockRule::parse(0)
+    inline AST parseAll(const std::string &text, const std::string &filename = "test.biu")
+    {
+        auto tok = makeTok(text, filename);
+        TokenStream stream(std::move(tok));
+        auto keywords = std::make_shared<std::set<std::u8string>>();
+        initStandardTokenStream(stream, keywords);
+        auto block = makeStandardBlock(keywords);
+        return block->parse(stream, 0);
+    }
+
+    // 解析直至抛错，返回 what()；未抛错返回 "<no exception>"
+    inline std::string parseError(const std::string &text, const std::string &filename = "test.biu")
+    {
+        try
+        {
+            parseAll(text, filename);
+            return "<no exception>";
+        }
+        catch (const std::runtime_error &e)
+        {
+            return e.what();
+        }
+    }
+
+    // 完整 token 流（标准装配后逐个 next()，TokenStream::debug() 格式）
+    inline std::vector<std::string> collectTokenStream(const std::string &text, const std::string &filename = "test.biu")
+    {
+        auto tok = makeTok(text, filename);
+        TokenStream stream(std::move(tok));
+        auto keywords = std::make_shared<std::set<std::u8string>>();
+        initStandardTokenStream(stream, keywords);
+        // 复刻 CompileContext 装配：makeStandardBlock 插入全部保留关键字
+        // （pass + initMacrosStmt 的 macro/import + initCommonExp 的 not/is/and/xor/or/await，
+        // 影响词法分类 subtype），否则 demo.biu 的 macro/pass 不会以 keyword（subtype 1）出现
+        makeStandardBlock(keywords);
+        std::vector<std::string> out;
+        for (;;)
+        {
+            auto tk = stream.next();
+            out.push_back(tk.debug());
+            if (tk.type == Tokenizer::TokenType::EndOfFile)
+                break;
+        }
+        return out;
+    }
+
+    // AST 子节点访问辅助（ASTSub = variant<monostate, Token, AST>）
+    inline const AST *subAst(const AST &ast, size_t i)
+    {
+        if (i >= ast.subNodes.size())
+            return nullptr;
+        return std::holds_alternative<AST>(ast.subNodes[i]) ? &std::get<AST>(ast.subNodes[i]) : nullptr;
+    }
+
+    inline const TokenStream::Token *subToken(const AST &ast, size_t i)
+    {
+        if (i >= ast.subNodes.size())
+            return nullptr;
+        return std::holds_alternative<TokenStream::Token>(ast.subNodes[i]) ? &std::get<TokenStream::Token>(ast.subNodes[i]) : nullptr;
+    }
+
+    inline std::string ruleOf(const AST &ast)
+    {
+        return std::format("{}/{}", std::string(std::get<0>(ast.rule).begin(), std::get<0>(ast.rule).end()),
+                           std::string(std::get<1>(ast.rule).begin(), std::get<1>(ast.rule).end()));
+    }
+
+} // namespace biuc
+
+#endif // GRAMMAR_TEST_UTIL_HPP

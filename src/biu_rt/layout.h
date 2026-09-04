@@ -58,8 +58,8 @@ extern "C"
     // 不再依赖 GNU 标识符扩展；C++ 翻译单元须 extern "C"。
     // builtin 内置模块的两个入口（biu_module$init$builtin / biu_module$macro$builtin）
     // 已由运行时实现于 src/biu_rt/builtin.c（标准模块接口参考实现，见 docs/builtin.md §5）；
-    // init 入口同时构造 builtin 内容对象（元类型实体 / Bool 枚举，见 docs/builtin.md §3）
-    // 并填充模块变量环境（body[1] closure：14 个 var_desc，见 docs/runtime/layout.md §3/§4）。
+    // init 入口同时构造 builtin 内容对象（元类型实体 / Bool 与 Operator 枚举，见 docs/builtin.md §3）
+    // 并填充模块变量环境（body[1] closure：15 个 var_desc，见 docs/runtime/layout.md §3/§4）。
 #define BIU_MODULE_INIT_SYMBOL(name)  "biu_module$init$" #name
 #define BIU_MODULE_INIT_FN(name)      biu_module_init_fn_##name
 #define BIU_MODULE_MACRO_SYMBOL(name) "biu_module$macro$" #name

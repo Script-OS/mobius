@@ -1,7 +1,7 @@
 # Mobius 编译管线（compile）参考
 
 > 状态：反映当前设计（Mobius v0.1.0，`biuc`）。**本文件为编译管线规格：单 module 编译流程、编译上下文、RuleKey、公开内容、transform 五阶段、多 module 编译、可执行文件入口点**。
-> 实现位置：`src/biuc/compile.hpp`（编译上下文与 transform 规则表骨架）；词法 / 语法 / 宏部分见 [grammar/tokenizer.md](grammar/tokenizer.md)、[grammar/parser.md](grammar/parser.md)、[grammar/macro.md](grammar/macro.md)。
+> 实现位置：`src/biuc/compile.hpp`（编译上下文与 transform 规则表骨架）；词法 / 语法 / 宏 / 一般表达式部分见 [grammar/tokenizer.md](grammar/tokenizer.md)、[grammar/parser.md](grammar/parser.md)、[grammar/macro.md](grammar/macro.md)、[grammar/exp.md](grammar/exp.md)。
 > 所有尚未实现 / 留空事项统一收录于 [roadmap.md](roadmap.md)（总表）并交叉引用本文件（见 §10）。
 
 ---
@@ -60,13 +60,14 @@
 - **顶层语法**（`commonBlock`）：当前唯一的顶层块规则。`parseTopLevel()`（`compile.hpp`）先以 `commonBlock->parse(lexer, 0)`（多行模式，跳过 EOL、逆序匹配子规则、EOF 结束）解析出**文件根 block**，再将其包装进 `builtin/moduleRoot` 节点返回——`parseTopLevel` 返回的最终树根即 `moduleRoot`：**子0 = 文件根 block**（承载 `biu_module$init` 入口，见 §7），**子1 = 增补的空 `commonBlock` 节点**（承载 `biu_module$macro` 入口，见 §6.2）。
 - **编译器注释解析**（`parseCompilerComments(current, resolver)`，`compile.hpp`）：文件开头的编译器注释段（见 §6.4）由编译流程在 `parseTopLevel()` **之前**调用本方法消费（§6.2）；每条 `#biu:macro` 指令的模块名就地经 `resolver.resolveModule` 解析（支持首段 `ROOT`/`LIBS` 头，见 §6.4），返回**目标 ModulePath 列表**（解析失败静默跳过）；解析完成后**将 tokenizer 重置到文件开始**（`lexer.reset(0)`，由解析函数完成），随后 `parseTopLevel()` 从头解析全部源码——`commonBlock->parse` 多行模式跳过 EOL，故注释行在正常解析中天然被忽略。
 
-`CompileContext` 构造时装配**内置环境**，装配逻辑即本构造函数所执行（`test/macro_test.cpp` 的 `makeStandardBlock` 为其复刻，[grammar/parser.md](grammar/parser.md) §8、[grammar/macro.md](grammar/macro.md) §3.3）：
+`CompileContext` 构造时装配**内置环境**，装配逻辑即本构造函数所执行（`test/grammar_test_util.hpp` 的 `makeStandardBlock` 为其复刻，[grammar/parser.md](grammar/parser.md) §8、[grammar/macro.md](grammar/macro.md) §3.3）：
 
 1. `initStandardTokenStream(lexer, keywords)` 注册标识符 / 关键字两个 Word 子类型；
 2. 建 `expression-stmt` 规则（`commonExp`，规则键 `{builtin, expression-stmt}`）、`commonBlock`（规则键 `{builtin, commonBlock}`）；
-3. 插入关键字 `pass` 并注册 `pass` 语句规则（`{builtin, pass}`）；
-4. 在 `initMacrosStmt` **之前**向 `transforms` 表注册两条 SyntaxConvert 转换规则：**先注册 `builtin/moduleRoot`**（最先注册 → SyntaxConvert 应用逆序**最后**执行，仅把根 rule 改为 `$IR/module`，见 §3/§5），再注册 `builtin/commonBlock`（把 moduleRoot 子0/子1 两个顶层 commonBlock 按在 `parent.subNodes` 中的下标包装为两个 `$IR/func`；非顶层 commonBlock 原样返回，见 §3/§5）；`initMacrosStmt(commonBlock, keywords, transforms)` 注册内置宏文法（`macro block` / `macro block A + B` / `macro stmt` 与宏表达式 `macro_exp`；并把 `macro`、`import` 注册为关键字——其中 `import` 为**保留关键字**，为将来 import 语句预留，当前无对应语法规则），并在 `transforms` 表注册三条内置 macro 语句的 transform 规则——为 `builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt` 各注册一条 `TransformRule`（语义检查阶段回调仅校验 macro 语句位于文件根 block 下——直接 parent 为文件根 block 且祖父 rule 为 `builtin/moduleRoot`，见 §5；SyntaxConvert 阶段回调把语句转换为对应 `$IR/macro_*` 节点追加到 moduleRoot 子1（macro 入口 block）并返回空数组，见 §3/§6.2；其余阶段未设置）；
-5. `blocks.push_back(commonBlock)`、`expressions.push_back(commonExp)` 登记语法解释环境。
+3. 调 `initCommonExp(commonExp, keywords)`（`src/biuc/exp.hpp`）装配**一般表达式文法** `commonExp`：优先级 0–13 共 14 层——层 0 VarLike（`SubExp` `(...)` / `FuncType` `{... -> ...}`）、层 1 后缀（`Member` / `FuncCall` / `Index` / `TypeSpec`）、层 2 前缀（`Neg` / `LogicNot` / `BitNot`）、层 3–11 与层 13 二元、层 12 `Await` 前缀——加变量 / 整数 / 字符串操作数原子，并把 commonExp 保留字 `not` / `is` / `and` / `xor` / `or` / `await` 注册进关键字词表（规格与实现见 [grammar/exp.md](grammar/exp.md)；装配基准与 `test/grammar_test_util.hpp` `makeStandardBlock` 同步）；
+4. 插入关键字 `pass` 并注册 `pass` 语句规则（`{builtin, pass}`）；
+5. 在 `initMacrosStmt` **之前**向 `transforms` 表注册两条 SyntaxConvert 转换规则：**先注册 `builtin/moduleRoot`**（最先注册 → SyntaxConvert 应用逆序**最后**执行，仅把根 rule 改为 `$IR/module`，见 §3/§5），再注册 `builtin/commonBlock`（把 moduleRoot 子0/子1 两个顶层 commonBlock 按在 `parent.subNodes` 中的下标包装为两个 `$IR/func`；非顶层 commonBlock 原样返回，见 §3/§5）；`initMacrosStmt(commonBlock, keywords, transforms)` 注册内置宏文法（`macro block` / `macro block A + B` / `macro stmt` 与宏表达式 `macro_exp`；并把 `macro`、`import` 注册为关键字——其中 `import` 为**保留关键字**，为将来 import 语句预留，当前无对应语法规则），并在 `transforms` 表注册三条内置 macro 语句的 transform 规则——为 `builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt` 各注册一条 `TransformRule`（语义检查阶段回调仅校验 macro 语句位于文件根 block 下——直接 parent 为文件根 block 且祖父 rule 为 `builtin/moduleRoot`，见 §5；SyntaxConvert 阶段回调把语句转换为对应 `$IR/macro_*` 节点追加到 moduleRoot 子1（macro 入口 block）并返回空数组，见 §3/§6.2；其余阶段未设置）；
+6. `blocks.push_back(commonBlock)`、`expressions.push_back(commonExp)` 登记语法解释环境。
 
 **独立原则**：编译上下文按 module 独立构造，**module 之间不共享任何组件**（词法读取器、语法解释环境、transform 规则表各自独立）。这与 module/package 解析侧现状一致——`resolveModule` 每次重新读 `package.yaml` 与目录、无解析缓存（[module.md](module.md) §6）。
 
