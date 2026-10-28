@@ -65,7 +65,7 @@ static biu_tuple *mkMemberIndex(GCState *state, const char *const *names, size_t
 }
 
 // class 对象（type_sys.md §5.2）：body 容量 = BIU_CLASS_MEMBERS_BASE（builtin
-// 元类型无代码定义成员，body[7+] 为 0）；type 由调用方赋值（builtin.Class 自指、
+// 元类型无代码定义成员，body[8+] 为 0）；type 由调用方赋值（builtin.Class 自指、
 // 其余 → builtin.Class）；members == NULL → 成员索引表不填（成员名未定义）。
 static biu_object *mkClass(GCState *state, const char *name,
                            const char *const *members, size_t nMembers)
@@ -107,7 +107,7 @@ static biu_tuple *mkVarDesc(GCState *state, const char *name, biu_ptr value)
 // 构造内容（docs/builtin.md §3/§5）：
 //   - builtin 内容对象：Class（自指：type → 自身）/ Any / Func / TypeSpec /
 //     TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象
-//     （type → Class，成员索引表按 builtin.md §3——Class 7 名 / Func 6 名 /
+//     （type → Class，成员索引表按 builtin.md §3——Class 8 名 / Func 6 名 /
 //     Enum 2 名 / Symbol 2 名 / Interface 2 名，其余成员名未定义 → 不填）；
 //     Bool 为枚举（type → Enum），符号 False / True（type → Symbol，属于 Bool，
 //     完整类型名 builtin.Bool.False / builtin.Bool.True，type_sys.md §15）；
@@ -136,7 +136,7 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // 成员索引表名称（与 builtin.md §3 一致；约束槽全部 NULL）
     static const char *const classMembers[] = {
         "__name", "__closure", "__spec_desc", "__member_index",
-        "__mixins", "__ast", "__class_member_index",
+        "__mixins", "__ast", "__op_table", "__class_member_index",
     };
     static const char *const funcMembers[] = {
         "__name", "__closure", "__spec_desc", "__ptr", "__ret", "__arg_desc",
@@ -145,8 +145,8 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     static const char *const symbolMembers[] = { "__name", "__enum" };
     static const char *const ifaceMembers[] = { "__name", "__desc" };
 
-    // builtin.Class：自指 class（type → 自身）
-    biu_object *classObj = mkClass(state, "builtin.Class", classMembers, 7);
+    // builtin.Class：自指 class（type → 自身）；核心槽 8 名（body[0..7]，含 __op_table）
+    biu_object *classObj = mkClass(state, "builtin.Class", classMembers, 8);
     classObj->type = (biu_ptr)classObj;
 
     // 其余 metatype class 对象（type → builtin.Class）：Any（顶类型，成员名未定义
@@ -191,7 +191,10 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // 运算符（LT/LE/GT/GE/EQ/NEQ，语言内统一经 Compare 协议重载）+ Compare（比较协议
     // 符号：重载函数参数数不含 self = 1，返回值必须是 builtin.Int——负/零/正 = 左<右/
     // 相等/左>右）。成员符号 type → builtin.Symbol、body[1] = Operator；完整类型名
-    // builtin.Operator.<名>。可重载运算符最终转换为一次成员方法调用，原理留空。
+    // builtin.Operator.<名>。其中 15 项（14 个直接可重载运算符 + Compare）映射到连续
+    // 0..BIU_OP_COUNT-1 的索引（type_sys.h biu_op_index_table），用于 class 的
+    // __op_table 槽定位（type_sys.md §5.2.1）；六个比较符号不占索引。可重载运算符最终
+    // 转换为一次成员方法调用，分派原理留空。
     static const char *const operatorSymbols[] = {
         "builtin.Operator.Index", "builtin.Operator.Neg", "builtin.Operator.LogicNot",
         "builtin.Operator.BitNot", "builtin.Operator.Mul", "builtin.Operator.Div",

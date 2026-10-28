@@ -98,10 +98,59 @@
 | `body[3]`（`BIU_CLASS_MEMBER_INDEX_FIELD`） | **成员索引表**（§5.3），对应成员名 `__member_index` |
 | `body[4]`（`BIU_CLASS_MIXINS_FIELD`） | **基类列表**：`biu_tuple`，每个元素按定义顺序指向特定 class——每个元素是类或类型特化的类，对应成员名 `__mixins` |
 | `body[5]`（`BIU_CLASS_AST_FIELD`） | **特殊函数对象：成员预填充函数**（§5.5），对应成员名 `__ast` |
-| `body[6]`（`BIU_CLASS_CLASS_MEMBER_INDEX_FIELD`） | **类成员索引表**：格式同成员索引表（§5.3），用于定义当前类成员的索引信息，对应成员名 `__class_member_index` |
-| `body[7+]`（`BIU_CLASS_MEMBERS_BASE` 起） | **代码实际定义的类成员**；注意类中定义的各种内部类型都应该作为类成员 |
+| `body[6]`（`BIU_CLASS_OP_TABLE_FIELD`） | **运算符重载表**（§5.2.1），对应成员名 `__op_table` |
+| `body[7]`（`BIU_CLASS_CLASS_MEMBER_INDEX_FIELD`） | **类成员索引表**：格式同成员索引表（§5.3），用于定义当前类成员的索引信息，对应成员名 `__class_member_index` |
+| `body[8+]`（`BIU_CLASS_MEMBERS_BASE` 起） | **代码实际定义的类成员**；注意类中定义的各种内部类型都应该作为类成员 |
 
-- `builtin.Class` 的成员索引表需要描述一般 class body 0-6 的名称（成员名表见 [builtin.md](builtin.md) §3）。
+- `builtin.Class` 的成员索引表需要描述一般 class body 0-7 的名称（成员名表见 [builtin.md](builtin.md) §3）。
+
+### 5.2.1 `__op_table` 与 `op_impl_list`
+
+`body[6]` 记录该 class 的**运算符重载**信息。这一节只定义**数据模型**；运算符的分派与求值尚未实现（见 §16.3）。
+
+**运算符索引**：可重载运算符按 [exp.md](grammar/exp.md) §5.1 的固定顺序映射到连续索引 `0 .. BIU_OP_COUNT-1`（`BIU_OP_COUNT = 15`）——
+
+| 索引 | 运算符 | `builtin.Operator` 枚举位置（`enumPos`） | 操作数个数（`arity`） |
+|---|---|---|---|
+| 0 | `Index` | 0 | 2 |
+| 1 | `Neg` | 1 | 1 |
+| 2 | `LogicNot` | 2 | 1 |
+| 3 | `BitNot` | 3 | 1 |
+| 4 | `Mul` | 4 | 2 |
+| 5 | `Div` | 5 | 2 |
+| 6 | `Mod` | 6 | 2 |
+| 7 | `Add` | 7 | 2 |
+| 8 | `Sub` | 8 | 2 |
+| 9 | `ShiftLeft` | 9 | 2 |
+| 10 | `ShiftRight` | 10 | 2 |
+| 11 | `BitAnd` | 11 | 2 |
+| 12 | `BitXor` | 12 | 2 |
+| 13 | `BitOr` | 13 | 2 |
+| 14 | `Compare` | 20 | 2 |
+
+- 六个比较运算符 `LT` / `LE` / `GT` / `GE` / `EQ` / `NEQ`（枚举位置 14..19）统一经 `Compare` 协议实现，**不占索引**：`biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` 对它们返回 `-1`。
+- 表本身为 `src/biu_rt/type_sys.c` 的 `biu_op_index_table`（`biu_op_desc { int enumPos; const char *name; int arity; }`），表项顺序即索引；`biu_op_index_of_name` 同时接受短名（`"Add"`）与完整类型名（`"builtin.Operator.Add"`）。
+
+**格式不变量**：
+
+1. `__op_table` 是一个 `biu_tuple`，长度**恰为** `BIU_OP_COUNT`（15）；第 `i` 项对应索引 `i` 的运算符。
+2. 每一项要么是 **NULL**（该运算符**完全没有**被重载），要么是一个 `op_impl_list`。
+3. `op_impl_list` 也是一个 `biu_tuple`，长度是 `BIU_OP_IMPL_STRIDE`（3）的**整数倍**；每 3 个元素为一组，描述一个重载实现：
+   - `+BIU_OP_IMPL_LEFT_OFF`（0）左操作数类型；
+   - `+BIU_OP_IMPL_RIGHT_OFF`（1）右操作数类型；
+   - `+BIU_OP_IMPL_FUNC_OFF`（2）实现该运算符的函数对象（或函数描述对象）。
+4. 每组中**至少有一个**操作数类型是 `Self`（不带名字的 `type_var`，§8）。
+5. `arity == 1` 的运算符（`Neg` / `LogicNot` / `BitNot`）右操作数类型**必须为 `None`**（NULL）；其余运算符的右操作数类型必须是非 `None` 类型。
+6. 一个 class 如果**完全没有重载任何运算符**，`__op_table` 可以为 **NULL**（整个槽留空）。
+
+**校验入口**：
+
+```c
+bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable);   // 表为 NULL → 合法（规则 6）
+biu_ptr biu_op_impl_list(biu_ptr cls, int index);             // 取某项的 op_impl_list；未重载/越界/非 class → NULL
+```
+
+`biu_op_table_check` 逐条检查上述不变量，任一不满足即置 `ctx->error` 并返回 `false`。
 
 ### 5.3 成员索引表格式
 
@@ -205,7 +254,16 @@ biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 |---|---|
 | `extendType` | `BIU_TYPE_VAR_EXTEND_TYPE`（非 0） |
 | `type` | 指向 `builtin.TypeVar` |
-| `body[0]`（`BIU_TYPE_VAR_NAME_FIELD`） | 一个 `biu_bytes`，存储对应的**参数名** |
+| `body[0]`（`BIU_TYPE_VAR_NAME_FIELD`） | 一个 `biu_bytes`，存储对应的**参数名**；**不带名字（槽为 NULL 或空 `biu_bytes`）= `Self`** |
+
+**`Self`（当前类型）**：不带名字的 `type_var` 不表示泛型参数，而表示**当前类型**。判定入口 `biu_is_self_type(biu_ptr type)`；`biu_self_type_of(biu_ptr source)` 给出某个对象/类型对应的「当前类型」——
+
+- class 对象 → 它自身；
+- 类型特化的类 → 原始 class（递归 `biu_spec_raw`）；
+- 普通实例 → 其 `type` 递归（因此实例的 `Self` = 其 class）；
+- 其余（NULL / 其他类型对象）→ NULL（无法确定当前类型）。
+
+解析结果统一是**当前类型对应的 class 对象**，从而 `biu_obj_is_type(实例, Self)` 可经 class 基类链正常判定。
 
 > **笔误修正说明**：用户原始规格中「bultin[0]」应为 `body[0]`。
 
@@ -228,8 +286,21 @@ biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr env, biu_ptr target);
 2. **从内层向外层查找参数名**：先消最内层，再逐层向外。
 3. **同层按位置对应为主**：`target` 第 i 层第 j 个实参为占位符 → 取 `env` 第 i 层第 j 个实参替换；`env` 对应实参仍为占位符 → 报错「无法完全消去」。
 4. **名字校验仅最内层可得**：占位符的名字与该层 scope 的参数名表比对——最内层 scope 的参数名表 = target 原始类型的 `spec_desc`（§4 格式）；**外层 scope 的参数名表不随类型特化对象携带，本阶段仅按位置对应**（文档注明为后续工作）。
-5. 复合实参（类型特化对象 / 类型表达式 / 接口）**递归消去**。
-6. 结果为**新建**类型特化对象（原始类型引用共享）；有占位符无法消去 → 报错。
+5. **不带名字的占位符 = `Self`（当前类型）**：跳过名字表查找，直接解析为当前类型对应的 class（§8.1 的 `biu_self_type_of(env)`）；无当前类型上下文（`env` 无法给出 class）→ 报错。
+6. 复合实参（类型特化对象 / 类型表达式 / 接口）**递归消去**（含其中的 `Self`）。
+7. 结果为**新建**类型特化对象（原始类型引用共享）；有占位符无法消去 → 报错。
+
+`Self` 的**已知限制**：`biu_resolve_param_constraint`（`env == NULL`，即非特化的普通调用）**不解析**复合约束中的 `Self`（约束原样返回）；需要 `Self` 上下文的路径应改用
+
+```c
+biu_ptr biu_resolve_param_constraint_self(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc,
+                                          biu_ptr constraint, biu_ptr selfSource);
+```
+
+- `constraint` 恰为裸 `Self` 且 `env == NULL` → 返回 `biu_self_type_of(selfSource)`；
+- `selfSource` 为 NULL（无当前类型）→ 裸 `Self` 原样返回，行为与调用原函数一致；
+- `env != NULL`（特化调用）→ 走上面 1–7 的消去流程，`selfSource` 用于解析复合约束中的 `Self`；
+- `biu_call` 以被调函数对象的 self 槽（`body[0]`）作为 `selfSource`（成员方法调用时有效）。
 
 > **签名说明（与计划的偏差）**：计划草案中为两参 `biu_fill_type_var(env, target)`；消去结果需要新分配（`createGCObject`），必须持有 `GCState`——故实际签名为 `biu_fill_type_var(runtime_ctx *ctx, biu_ptr env, biu_ptr target)`，`ctx` 提供 `state` 与错误标志。`biu_new` 对成员索引表的逐项消占位复用同一规则（type_sys.c 内部辅助函数）。
 
@@ -408,7 +479,11 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | extendType 分派识别 | `type_sys.h` | 8 个 `BIU_*_EXTEND_TYPE` 常量**互异**（FUNC=1 / CLASS=2 / TYPE_SPEC=3 / TYPE_VAR=4 / ENUM=5 / SYMBOL=6 / INTERFACE=7 / TYPE_EXP=8）；类型种类识别经 extendType 分派（`biu_is_class` 等 8 个辅助函数），与注册表无关 |
 | `biu_type_is_type(ctx, type, base)` | `type_sys.c` | type 是否为 base 的扩展（判定顺序见下）；`ctx` 提供 `ctx->builtins` 锚点（NULL = builtin.None；无约束用 Any） |
 | `biu_obj_is_type(ctx, obj, type)` | `type_sys.c` | obj 是否为 type 的实现（判定顺序见下）；`ctx` 提供 `ctx->builtins` 锚点 |
-| `biu_resolve_param_constraint(ctx, env, rawDesc, constraint)` | `type_sys.c` | 特化调用参数约束的**逐参数惰性消解**：type_var → 按名取 env 最内层实参（`biu_fill_named_var`）；复合 → 递归消去（`biu_fill_composite`）；其余 / 无占位 → 原样（见 [call.md](runtime/call.md) §4.2 与 [roadmap.md](roadmap.md)） |
+| `biu_resolve_param_constraint(ctx, env, rawDesc, constraint)` | `type_sys.c` | 特化调用参数约束的**逐参数惰性消解**：type_var → 按名取 env 最内层实参（`biu_fill_named_var`）；复合 → 递归消去（`biu_fill_composite`）；其余 / 无占位 → 原样（见 [call.md](runtime/call.md) §4.2 与 [roadmap.md](roadmap.md)）；等价于 `biu_resolve_param_constraint_self(..., selfSource = NULL)` |
+| `biu_resolve_param_constraint_self(ctx, env, rawDesc, constraint, selfSource)` | `type_sys.c` | 同上，另解析 `Self`（不带名字的 `type_var`）：`env == NULL` 时裸 `Self` → `biu_self_type_of(selfSource)`；`env != NULL` 时经 fill 流程递归解析复合约束中的 `Self`（§8.2） |
+| `biu_is_self_type(type)` / `biu_self_type_of(source)` | `type_sys.c` | `Self` 判定与「当前类型对应的 class」求解（§8.1） |
+| `biu_op_index_table` / `biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` / `biu_op_index_name` / `biu_op_arity_of_index` | `type_sys.c` | 可重载运算符 → 连续索引 `0..14` 的映射表与查询（§5.2.1；六个比较运算符无索引 → `-1`） |
+| `biu_op_table_check(ctx, opTable)` / `biu_op_impl_list(cls, index)` | `type_sys.c` | `__op_table` / `op_impl_list` 格式不变量校验与访问（§5.2.1） |
 | `biu_type_spec(ctx, callee, args)` | `type_sys.c` | 类型特化（§7.3） |
 | `biu_fill_type_var(ctx, env, target)` | `type_sys.c` | 占位符消去（§8.2；三参签名说明见 §8.2） |
 | `biu_new(ctx, callee, args, kwargs)` | `type_sys.c` | 类实例化（§5.4-§5.6） |
@@ -465,6 +540,8 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | 特化调用参数约束惰性消解 | `biu_resolve_param_constraint` 逐参数惰性消解（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存 |
 | 接口描述表可读写性 tag 语义 | tag 字段定义见 [gc.md](runtime/gc.md) §2.4；读写性语义（读/写/读写）由语言层后续定义 |
 | 成员预填充函数内容 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
+| 运算符重载分派与求值 | `__op_table` / `op_impl_list` 的**数据模型与校验已实现**（§5.2.1）；查表匹配左/右操作数类型 → 调用实现函数（成员方法调用）的链路由后续轮次实现；`op_impl_list` 的构造/写入属代码生成阶段；比较协议结果推导（`Compare` → 六个比较符）同样留空 |
+| `Self` 在无当前类型处无法解析 | 不带名字的 `type_var` = 当前类型（§8.1）；`biu_resolve_param_constraint_self` 在 `env == NULL` 且 `selfSource` 给不出 class 时无解（裸 `Self` → NULL，复合约束中 `Self` 保留原样）；`biu_call` 中被调函数对象 self 槽为空（非方法）时行为与实现前一致；语言层尚无 `Self` 的书写形式（前端未实现） |
 | `builtin.None` / `builtin.Any` 对象 | 除 None（保持 C NULL 占位）外，builtin 内容对象（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号）已由 `biu_module$init$builtin` 构造并经 module 对象 closure 变量环境访问（[builtin.md](builtin.md) §3/§5）；Any 经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析 |
 
 ### 16.4 交叉引用

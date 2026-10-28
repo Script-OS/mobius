@@ -54,17 +54,57 @@ extern "C"
     // type → builtin.Class（builtin.Class 自身也是 class）；body[0]=biu_bytes 完整类型名、
     // body[1]=定义时 closure、body[2]=特化参数描述、body[3]=成员索引表、
     // body[4]=基类列表（biu_tuple，元素为 class 或类型特化的 class）、
-    // body[5]=特殊函数对象：成员预填充函数、body[6]=类成员索引表、
-    // body[7+]=代码定义的类成员（内部类型亦为类成员）。
+    // body[5]=特殊函数对象：成员预填充函数、body[6]=运算符重载表（__op_table，§5.2.1）、
+    // body[7]=类成员索引表、body[8+]=代码定义的类成员（内部类型亦为类成员）。
 #define BIU_CLASS_NAME_FIELD              0
 #define BIU_CLASS_CLOSURE_FIELD           1
 #define BIU_CLASS_SPEC_DESC_FIELD         2
 #define BIU_CLASS_MEMBER_INDEX_FIELD      3
 #define BIU_CLASS_MIXINS_FIELD            4
 #define BIU_CLASS_AST_FIELD               5
-#define BIU_CLASS_CLASS_MEMBER_INDEX_FIELD 6
-#define BIU_CLASS_MEMBERS_BASE            7
+#define BIU_CLASS_OP_TABLE_FIELD          6
+#define BIU_CLASS_CLASS_MEMBER_INDEX_FIELD 7
+#define BIU_CLASS_MEMBERS_BASE            8
 #define BIU_CLASS_EXTEND_TYPE             2
+
+    // 运算符重载表（docs/type_sys.md §5.2.1）：class body[BIU_CLASS_OP_TABLE_FIELD]，
+    // biu_tuple 长度恰 BIU_OP_COUNT（可为 NULL = 该类完全未重载任何运算符）；
+    // value[i] 为 NULL（该运算符完全未重载）或 op_impl_list（biu_tuple，
+    // 长度 BIU_OP_IMPL_STRIDE 的整数倍，每 BIU_OP_IMPL_STRIDE 个元素一组：
+    //   [+BIU_OP_IMPL_LEFT_OFF]  = 左操作数类型，可为 Self（未命名 type_var，§8）
+    //   [+BIU_OP_IMPL_RIGHT_OFF] = 右操作数类型；单操作数运算符必须为 NULL（builtin.None）
+    //   [+BIU_OP_IMPL_FUNC_OFF]  = 实现该运算符的函数对象 / 函数描述对象
+    // 每组左、右操作数类型至少有一个是 Self）。
+#define BIU_OP_COUNT          15
+#define BIU_OP_IMPL_STRIDE    3
+#define BIU_OP_IMPL_LEFT_OFF  0
+#define BIU_OP_IMPL_RIGHT_OFF 1
+#define BIU_OP_IMPL_FUNC_OFF  2
+
+    // 可重载运算符索引表（docs/grammar/exp.md §5.1）：把 builtin.Operator 枚举中
+    // 「可被用户重载」的成员按序映射到连续 0..BIU_OP_COUNT-1 的索引。
+    // 表项顺序即索引；enumPos = 该运算符在 builtin.Operator 符号表中的位置（0..20）；
+    // arity = 语言内重载函数的操作数个数（1 = 单操作数，右操作数类型必须为 None；
+    // 2 = 双操作数）。六个比较运算符（LT/LE/GT/GE/EQ/NEQ）经 Compare 协议统一实现，
+    // 不占索引（biu_op_index_of_* 对它们返回 -1）。
+    typedef struct
+    {
+        int enumPos;
+        const char *name; // 枚举成员短名（如 "Add"；完整名为 "builtin.Operator.Add"）
+        int arity;
+    } biu_op_desc;
+
+    extern const biu_op_desc biu_op_index_table[BIU_OP_COUNT];
+
+    // 枚举位置（0..20）→ 索引；无索引（六个比较运算符）/ 越界 → -1。
+    int biu_op_index_of_enum_pos(int enumPos);
+    // 运算符名（接受 "Add" 与 "builtin.Operator.Add"）→ 索引；未知 → -1。
+    int biu_op_index_of_name(const char *name);
+    // 运算符符号量对象（builtin.Operator.<名> 的实例）→ 索引；非符号 / 无索引 → -1。
+    int biu_op_index_of_symbol(biu_ptr symbol);
+    // 索引 → 枚举成员短名（越界 → NULL）；索引 → 操作数个数（越界 → 0）。
+    const char *biu_op_index_name(int index);
+    int biu_op_arity_of_index(int index);
 
     // 类型特化对象 type_spec（docs/type_sys.md §7.2）：biu_object，
     // extendType = BIU_TYPE_SPEC_EXTEND_TYPE，type → builtin.TypeSpec；
@@ -148,6 +188,29 @@ extern "C"
     // 消去过程需要分配新对象（GCState）与错误上报（见 docs/type_sys.md §8.2）。
     biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr env, biu_ptr target);
 
+    // Self（当前类型，docs/type_sys.md §8）：不带名字的 type_var（body[0] 槽经
+    // biu_slot_ptr 后为 NULL 或长度 0 的 biu_bytes）即 Self 占位符——占位符消去时
+    // 解析为「当前类型」，而不是按名查参数名表。
+    bool biu_is_self_type(biu_ptr type);
+
+    // 求「当前类型」对应的 class（Self 的解析结果，docs/type_sys.md §8.2）：
+    //   class → 自身；type_spec → 其原始类型（递归，§7.2）；实例 → 其 type 递归；
+    //   其余（NULL / 非 OBJECT / 非类型）→ NULL。纯结构查询，不改 ctx。
+    biu_ptr biu_self_type_of(biu_ptr source);
+
+    // 运算符重载表查询（docs/type_sys.md §5.2.1）：cls 为 class 对象时返回
+    // body[BIU_CLASS_OP_TABLE_FIELD] 中第 index 项（NULL = 该类未重载该运算符）；
+    // cls 非 class / 槽位缺失 / index 越界 → NULL。
+    biu_ptr biu_op_impl_list(biu_ptr cls, int index);
+
+    // 运算符重载表校验（docs/type_sys.md §5.2.1 格式不变量）：opTable 为 NULL
+    // （该类完全未重载任何运算符）→ true；否则须为长度恰 BIU_OP_COUNT 的 biu_tuple，
+    // 每项为 NULL 或 op_impl_list——长度 BIU_OP_IMPL_STRIDE 的整数倍、每组的
+    // 左/右操作数类型至少一个为 Self（biu_is_self_type）、单操作数运算符右操作数
+    // 类型必须为 NULL（builtin.None）、双操作数运算符右操作数类型必须非 NULL、
+    // 实现槽须为函数对象或函数描述对象。任一不符 → 置 ctx->error 并返回 false。
+    bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable);
+
     // 类型对象 → 其 class（docs/type_sys.md §2）：输入为 class → 原样返回；
     // 类型特化的 class（type_spec）→ 返回其原始 class（最内层）；其余（含 NULL /
     // 非 OBJECT）→ NULL。消费方：ops（成员表定位需 class 的元组成员索引表）。
@@ -194,6 +257,15 @@ extern "C"
     //   复合含占位符 → biu_fill_composite 递归消去；其余 → 原样。
     // 出错返回 NULL 且置 ctx->error（与 biu_fill_type_var 的消去失败约定一致）。
     biu_ptr biu_resolve_param_constraint(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint);
+
+    // 同上，但额外把 Self（不带名字的 type_var）解析为 selfSource 对应的 class
+    // （docs/type_sys.md §8.2）：selfSource 为被调函数对象的 self 槽（函数对象
+    // body[BIU_FUNC_OBJ_SELF_FIELD]），经 biu_self_type_of 求当前类型。
+    //   selfSource == NULL / 无法求当前类型 → Self 保持原样（等价于无 Self 支持，
+    //   由后续 biu_obj_is_type 保守判定；不额外置错）。
+    // biu_resolve_param_constraint 是本函数 env 版本（selfSource == NULL）的包装。
+    biu_ptr biu_resolve_param_constraint_self(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc,
+                                              biu_ptr constraint, biu_ptr selfSource);
 
 #ifdef __cplusplus
 }

@@ -13,7 +13,7 @@
 //      存在；None 值为 NULL（C NULL 实现）；其余为对应种类（class/enum/symbol）
 //      对象
 //   4. 元类型对象细节（builtin.md §3）：Class 自指（type → 自身）、各 metatype
-//      type → Class、成员索引表逐名一致（Class 7 / Func 6 / Enum 2 / Symbol 2 /
+//      type → Class、成员索引表逐名一致（Class 8 / Func 6 / Enum 2 / Symbol 2 /
 //      Interface 2，其余 NULL）、Bool 枚举符号表 [False, True]、False/True 的
 //      enum backref → Bool
 //   5. 类型系统集成（builtin.md §4 锚点迁移）：init 入口自动填充 ctx->builtins =
@@ -292,7 +292,7 @@ TEST_CASE("Builtin.MetatypeDetails", "[builtin]")
         }
     };
     checkIndex(classObj, {"__name", "__closure", "__spec_desc", "__member_index",
-                          "__mixins", "__ast", "__class_member_index"});
+                          "__mixins", "__ast", "__op_table", "__class_member_index"});
     checkIndex((biu_object *)f.closureVar(mod, "Func"),
                {"__name", "__closure", "__spec_desc", "__ptr", "__ret", "__arg_desc"});
     checkIndex((biu_object *)f.closureVar(mod, "Enum"), {"__name", "__symbols"});
@@ -427,4 +427,23 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
         CHECK(f.findVar(mod, (std::string("Operator.") + name).c_str()) == nullptr);
     // 反向确认：closure 中「Operator」变量值正是符号表所在的枚举对象
     CHECK(f.closureVar(mod, "Operator") == (biu_ptr)operatorObj);
+
+    // 运算符索引表映射一致（type_sys.md §5.2.1 / docs/grammar/exp.md §5.1）：
+    // biu_op_index_table[i].enumPos 指向本枚举符号表的同一位置，短名一致
+    for (int i = 0; i < BIU_OP_COUNT; ++i)
+    {
+        int pos = biu_op_index_table[i].enumPos;
+        INFO("index #" << i << " → enumPos " << pos);
+        REQUIRE(pos >= 0);
+        REQUIRE(pos < 21);
+        CHECK(std::string(biu_op_index_table[i].name) == memberNames[pos]);
+        CHECK(biu_op_index_of_symbol(syms->value[pos]) == i);
+        CHECK(biu_op_index_of_name(memberNames[pos]) == i);
+    }
+    // 六个比较运算符（枚举位置 14..19）无索引槽位
+    for (size_t i = 14; i <= 19; ++i)
+    {
+        INFO("comparison symbol " << memberNames[i]);
+        CHECK(biu_op_index_of_symbol(syms->value[i]) == -1);
+    }
 }

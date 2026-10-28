@@ -844,3 +844,67 @@ TEST_CASE("Call.TypeCheckStubs", "[call]")
     // 恒等
     CHECK(biu_type_is_type(&f.ctx, (biu_ptr)obj, (biu_ptr)obj) == true);
 }
+
+// ---------------------------------------------------------------------------
+// Self 约束（docs/type_sys.md §8.2 / call.c 步骤 3.1）：参数约束为不带名字的
+// type_var（Self）时，按被调函数对象 self 槽的当前类型解析
+// ---------------------------------------------------------------------------
+TEST_CASE("Call.SelfConstraint", "[call]")
+{
+    CallTestFixture f;
+    biu_object *builtinFunc = createGCObject(f.state, true, nullptr, nullptr, 0);
+
+    // 两个互不相关的 class（type → builtin.Class，extendType = BIU_CLASS_EXTEND_TYPE）
+    biu_object *classX = createGCObject(f.state, true, nullptr, nullptr, 0);
+    classX->extendType = BIU_CLASS_EXTEND_TYPE;
+    classX->type = (biu_ptr)classX;
+    biu_object *classY = createGCObject(f.state, true, nullptr, nullptr, 0);
+    classY->extendType = BIU_CLASS_EXTEND_TYPE;
+    classY->type = (biu_ptr)classY;
+
+    // Self：不带名字的 type_var（名字槽留 NULL）
+    biu_object *selfVar = createGCObject(f.state, true, nullptr, nullptr, 1);
+    selfVar->extendType = BIU_TYPE_VAR_EXTEND_TYPE;
+
+    // 方法：参数 a 的约束 = Self；self 槽 = classX 的实例（方法属于 X）
+    biu_object *instX = createGCObject(f.state, true, (biu_ptr)classX, nullptr, 0);
+    biu_object *instY = createGCObject(f.state, true, (biu_ptr)classY, nullptr, 0);
+    biu_tuple *paramDesc = makeParamDesc(f.state, {"a"}, {(biu_ptr)selfVar}, {nullptr});
+    biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, paramDesc);
+
+    // 1. 同 class 实参 → 约束 Self 解析为 classX → 通过并调用实现
+    f.ctx.error = nullptr;
+    biu_object *method = makeFunction(f.state, desc, (biu_ptr)instX);
+    biu_tuple *argsX = createGCTuple(f.state, true, 1);
+    argsX->value[0] = (biu_ptr)instX;
+    biu_ptr r1 = biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)argsX, nullptr);
+    CHECK(r1 != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(f.record.calls == 1);
+    CHECK(f.record.callee == (biu_ptr)method);
+
+    // 2. 异 class 实参 → 装配失败（类型不匹配）
+    f.ctx.error = nullptr;
+    biu_tuple *argsY = createGCTuple(f.state, true, 1);
+    argsY->value[0] = (biu_ptr)instY;
+    CHECK(biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)argsY, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(f.record.calls == 1); // 未进入实现
+
+    // 3. 命名填充路径同样按 Self 解析（位置实参为空 tuple——biu_call 要求 args 非 NULL）
+    f.ctx.error = nullptr;
+    biu_tuple *noArgs = createGCTuple(f.state, true, 0);
+    biu_tuple *kw = createGCTuple(f.state, true, 2);
+    kw->value[0] = (biu_ptr)makeBytes(f.state, "a");
+    kw->value[1] = (biu_ptr)instX;
+    CHECK(biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)noArgs, (biu_ptr)kw) != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(f.record.calls == 2);
+
+    // 4. self 缺失（函数对象 self 槽为 NULL）→ 无法求当前类型，约束原样 → 仍失败
+    f.ctx.error = nullptr;
+    biu_object *plainFn = makeFunction(f.state, desc, nullptr);
+    CHECK(biu_call(&f.ctx, (biu_ptr)plainFn, (biu_ptr)argsX, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(f.record.calls == 2);
+}

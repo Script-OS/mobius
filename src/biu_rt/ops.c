@@ -5,7 +5,7 @@
 //
 // 设计要点：
 //   - 成员定位：by-name 经 biu_class_of(obj->type) 的 body[3] 成员索引表（class 对象
-//     另查自身 body[6] 类成员索引表 → 槽位 7+，ops.h §3）；by-index 直读 body 槽 /
+//     另查自身 body[7] 类成员索引表 → 槽位 8+，ops.h §3）；by-index 直读 body 槽 /
 //     biu_iface 经 vTable field_index 翻译（ops.h §1）。
 //   - type_spec 对象目标（ops.h §0/§3）：by-name 与 by-index（get_fast）读同走目标
 //     替换——raw（body[1]）为 class → 视同原始 class 对象（get(spec, name) ≡
@@ -169,8 +169,8 @@ static size_t ops_member_index_find(biu_tuple *table, biu_ptr name)
 // by-name 成员定位（ops.h §3，普通 biu_object 非 module）：
 //   元表 = biu_class_of(obj->type)；其 body[3] 成员索引表须为 size ≥ 4 的合法偶数
 //   长 biu_tuple，按名匹配 → 槽位 = 序数 k；class 对象（obj->extendType ==
-//   BIU_CLASS_EXTEND_TYPE 且自身含 body[6]）在元表未命中时另查 body[6] 类成员索引
-//   表 → 槽位 = 7 + 序数。命中且槽位 < obj->size → *slot 与 *constraint（约束经
+//   BIU_CLASS_EXTEND_TYPE 且自身含 body[7]）在元表未命中时另查 body[7] 类成员索引
+//   表 → 槽位 = 8 + 序数。命中且槽位 < obj->size → *slot 与 *constraint（约束经
 //   biu_slot_ptr 归一，NULL/全 F = 无约束）→ true。任何失败（无类型 / 元表缺失或
 //   畸形 / 空表 / 名未命中 / 槽位越界）→ false，调用方置 error。
 static bool ops_locate_member(biu_object *obj, biu_ptr name, size_t *slot, biu_ptr *constraint)
@@ -193,13 +193,13 @@ static bool ops_locate_member(biu_object *obj, biu_ptr name, size_t *slot, biu_p
     if (k != (size_t)-1)
     {
         if (k >= obj->size)
-            return false; // 成员缺失：表中声明但对象槽越界（不落入 body[6]）
+            return false; // 成员缺失：表中声明但对象槽越界（不落入 body[7]）
         if (constraint != NULL && 2 * k + 1 < mi->size)
             *constraint = biu_slot_ptr(mi->value[2 * k + 1]);
         *slot = k;
         return true;
     }
-    // class 对象：自身类成员索引表（body[6]）→ 类级成员存 body[7+]
+    // class 对象：自身类成员索引表（body[7]）→ 类级成员存 body[8+]
     if (obj->extendType == BIU_CLASS_EXTEND_TYPE && obj->size > BIU_CLASS_CLASS_MEMBER_INDEX_FIELD)
     {
         biu_ptr cmiPtr = biu_slot_ptr(obj->body[BIU_CLASS_CLASS_MEMBER_INDEX_FIELD]);
@@ -211,7 +211,7 @@ static bool ops_locate_member(biu_object *obj, biu_ptr name, size_t *slot, biu_p
                 size_t j = ops_member_index_find(cmi, name);
                 if (j != (size_t)-1)
                 {
-                    size_t s = BIU_CLASS_MEMBERS_BASE + j; // 槽位 = 7 + 序数
+                    size_t s = BIU_CLASS_MEMBERS_BASE + j; // 槽位 = 8 + 序数
                     if (s >= obj->size)
                         return false; // 成员缺失：表长超出对象容量
                     if (constraint != NULL && 2 * j + 1 < cmi->size)
@@ -324,7 +324,7 @@ biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
     }
     biu_object *o = (biu_object *)obj;
     // type_spec 对象目标（ops.h §0/§3）：raw（body[1]）为 class → 目标替换为 raw
-    // class 对象——按 class 对象既有规则（元表核心槽 + 自身 body[6] 类级成员表）
+    // class 对象——按 class 对象既有规则（元表核心槽 + 自身 body[7] 类级成员表）
     // 定位并读 raw 存储（spec 无独立成员存储，与 get(raw, name) 等价）；raw 非
     // class（func_desc 等）→ error。逻辑见 ops_resolve_spec_target。
     if (!ops_resolve_spec_target(ctx, &o))
@@ -387,7 +387,7 @@ biu_ptr biu_get_fast(runtime_ctx *ctx, biu_ptr obj, size_t index)
     biu_object *o = (biu_object *)obj;
     // type_spec 对象目标（ops.h §0/§3）：与 by-name 同走目标替换——raw（body[1]）
     // 为 class → 后续槽直读按 raw 执行（fast(spec, i) ≡ fast(raw, i)：i 为 raw
-    // body 槽序 0..6 核心 + 7+ 类成员，越界按 raw->size）；raw 非 class → error。
+    // body 槽序 0..7 核心 + 8+ 类成员，越界按 raw->size）；raw 非 class → error。
     // spec 自身内部槽（0 = 分层实参、1 = raw）不经 fast 开放（type_sys 内部布局）。
     if (!ops_resolve_spec_target(ctx, &o))
         return NULL; // error 已置

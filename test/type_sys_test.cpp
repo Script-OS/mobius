@@ -21,6 +21,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <string>
 #include <vector>
 
 #include "../src/biu_rt/call.h"    // 完整 runtime_ctx 定义（type_sys.h 经 call.h 引入）
@@ -288,12 +290,13 @@ namespace
             return spec;
         }
 
-        // type_var（§8）：body[0] = 参数名
+        // type_var（§8）：body[0] = 参数名；name == nullptr → 不带名字 = Self
         biu_object *makeTypeVar(GCState *s, const char *name)
         {
             biu_object *tv = createGCObject(s, true, (biu_ptr)typeVarType, nullptr, 1);
             tv->extendType = BIU_TYPE_VAR_EXTEND_TYPE;
-            object_set_field(tv, BIU_TYPE_VAR_NAME_FIELD, (biu_ptr)makeBytes(s, name), FIELD_TAG_COMMON);
+            if (name != nullptr)
+                object_set_field(tv, BIU_TYPE_VAR_NAME_FIELD, (biu_ptr)makeBytes(s, name), FIELD_TAG_COMMON);
             return tv;
         }
 
@@ -390,9 +393,16 @@ TEST_CASE("TypeSys.LayoutConstants", "[type_sys]")
     CHECK(BIU_CLASS_MEMBER_INDEX_FIELD == 3);
     CHECK(BIU_CLASS_MIXINS_FIELD == 4);
     CHECK(BIU_CLASS_AST_FIELD == 5);
-    CHECK(BIU_CLASS_CLASS_MEMBER_INDEX_FIELD == 6);
-    CHECK(BIU_CLASS_MEMBERS_BASE == 7);
+    CHECK(BIU_CLASS_OP_TABLE_FIELD == 6);
+    CHECK(BIU_CLASS_CLASS_MEMBER_INDEX_FIELD == 7);
+    CHECK(BIU_CLASS_MEMBERS_BASE == 8);
     CHECK(BIU_CLASS_EXTEND_TYPE == 2);
+    // 运算符重载表（§5.2.1）
+    CHECK(BIU_OP_COUNT == 15);
+    CHECK(BIU_OP_IMPL_STRIDE == 3);
+    CHECK(BIU_OP_IMPL_LEFT_OFF == 0);
+    CHECK(BIU_OP_IMPL_RIGHT_OFF == 1);
+    CHECK(BIU_OP_IMPL_FUNC_OFF == 2);
     // type_spec（§7.2）
     CHECK(BIU_TYPE_SPEC_ARGS_FIELD == 0);
     CHECK(BIU_TYPE_SPEC_RAW_FIELD == 1);
@@ -1357,4 +1367,422 @@ TEST_CASE("TypeSys.ResolveParamConstraint", "[type_sys]")
 
     // 8. ctx == NULL → 原样返回（保守，无法消解）
     CHECK(biu_resolve_param_constraint(nullptr, env, gen, (biu_ptr)tvT) == (biu_ptr)tvT);
+}
+
+// ---------------------------------------------------------------------------
+// 10. 可重载运算符索引表（§5.2.1 / docs/grammar/exp.md §5.1）：
+//     builtin.Operator 枚举 → 连续 0..BIU_OP_COUNT-1 的索引
+// ---------------------------------------------------------------------------
+TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
+{
+    // 15 项顺序即索引：14 个直接可重载运算符 + Compare（enumPos 为 Operator 符号表位置）
+    struct Row
+    {
+        int enumPos;
+        const char *name;
+        int arity;
+    };
+    static const Row expected[BIU_OP_COUNT] = {
+        {0, "Index", 2},       {1, "Neg", 1},        {2, "LogicNot", 1},  {3, "BitNot", 1},
+        {4, "Mul", 2},         {5, "Div", 2},        {6, "Mod", 2},       {7, "Add", 2},
+        {8, "Sub", 2},         {9, "ShiftLeft", 2},  {10, "ShiftRight", 2}, {11, "BitAnd", 2},
+        {12, "BitXor", 2},     {13, "BitOr", 2},     {20, "Compare", 2},
+    };
+    for (int i = 0; i < BIU_OP_COUNT; ++i)
+    {
+        CHECK(biu_op_index_table[i].enumPos == expected[i].enumPos);
+        CHECK(std::string(biu_op_index_table[i].name) == expected[i].name);
+        CHECK(biu_op_index_table[i].arity == expected[i].arity);
+        // 双向查询一致
+        CHECK(biu_op_index_of_enum_pos(expected[i].enumPos) == i);
+        CHECK(biu_op_index_of_name(expected[i].name) == i);
+        CHECK(std::string(biu_op_index_name(i)) == expected[i].name);
+        CHECK(biu_op_arity_of_index(i) == expected[i].arity);
+        // 完整名同样接受
+        CHECK(biu_op_index_of_name((std::string("builtin.Operator.") + expected[i].name).c_str()) == i);
+    }
+    // 六个比较运算符经 Compare 协议统一实现 → 不占索引（enumPos 14..19）
+    for (int pos = 14; pos <= 19; ++pos)
+        CHECK(biu_op_index_of_enum_pos(pos) == -1);
+    CHECK(biu_op_index_of_enum_pos(20) == 14); // Compare
+    CHECK(biu_op_index_of_enum_pos(21) == -1);
+    CHECK(biu_op_index_of_enum_pos(-1) == -1);
+    // 比较运算符名无索引
+    CHECK(biu_op_index_of_name("LT") == -1);
+    CHECK(biu_op_index_of_name("builtin.Operator.NEQ") == -1);
+    // 未知名 / 空名 / 越界
+    CHECK(biu_op_index_of_name("Nope") == -1);
+    CHECK(biu_op_index_of_name(nullptr) == -1);
+    CHECK(biu_op_index_name(-1) == nullptr);
+    CHECK(biu_op_index_name(BIU_OP_COUNT) == nullptr);
+    CHECK(biu_op_arity_of_index(-1) == 0);
+    CHECK(biu_op_arity_of_index(BIU_OP_COUNT) == 0);
+}
+
+TEST_CASE("TypeSys.OperatorIndexSymbol", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    // 运算符符号量（builtin.Operator.<名> 的实例）：body[0] = 完整名
+    biu_object *symAdd = f.makeSymbol(f.state, "builtin.Operator.Add", nullptr);
+    biu_object *symNeg = f.makeSymbol(f.state, "builtin.Operator.Neg", nullptr);
+    biu_object *symCmp = f.makeSymbol(f.state, "builtin.Operator.Compare", nullptr);
+    CHECK(biu_op_index_of_symbol((biu_ptr)symAdd) == 7);
+    CHECK(biu_op_index_of_symbol((biu_ptr)symNeg) == 1);
+    CHECK(biu_op_index_of_symbol((biu_ptr)symCmp) == 14);
+
+    // 比较运算符符号量无索引
+    biu_object *symLT = f.makeSymbol(f.state, "builtin.Operator.LT", nullptr);
+    biu_object *symEQ = f.makeSymbol(f.state, "builtin.Operator.EQ", nullptr);
+    CHECK(biu_op_index_of_symbol((biu_ptr)symLT) == -1);
+    CHECK(biu_op_index_of_symbol((biu_ptr)symEQ) == -1);
+
+    // 非符号量 / 前缀不符 / 非运算符枚举成员 / NULL
+    biu_object *cls = f.makeClass(f.state, "builtin.Operator.Add", nullptr, nullptr);
+    biu_object *shortSym = f.makeSymbol(f.state, "Add", nullptr);
+    biu_object *otherSym = f.makeSymbol(f.state, "builtin.Bool.True", nullptr);
+    CHECK(biu_op_index_of_symbol((biu_ptr)cls) == -1);
+    CHECK(biu_op_index_of_symbol((biu_ptr)shortSym) == -1);
+    CHECK(biu_op_index_of_symbol((biu_ptr)otherSym) == -1);
+    CHECK(biu_op_index_of_symbol(nullptr) == -1);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Self（当前类型，§8）：不带名字的 type_var
+// ---------------------------------------------------------------------------
+TEST_CASE("TypeSys.SelfType", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    // biu_is_self_type：不带名字的 type_var（名字槽 NULL 或空 bytes）
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);
+    biu_object *emptyName = f.makeTypeVar(f.state, "");
+    biu_object *namedVar = f.makeTypeVar(f.state, "T");
+    CHECK(biu_is_self_type((biu_ptr)selfVar));
+    CHECK(biu_is_self_type((biu_ptr)emptyName));
+    CHECK(!biu_is_self_type((biu_ptr)namedVar));
+    // 非 type_var / NULL
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    CHECK(!biu_is_self_type((biu_ptr)classX));
+    CHECK(!biu_is_self_type((biu_ptr)f.any));
+    CHECK(!biu_is_self_type(nullptr));
+
+    // biu_self_type_of：class → 自身
+    CHECK(biu_self_type_of((biu_ptr)classX) == (biu_ptr)classX);
+    // type_spec → 原始 class（穿透到 raw）
+    biu_object *spec = f.makeSpec(f.state, classX, {{(biu_ptr)f.any}});
+    CHECK(biu_self_type_of((biu_ptr)spec) == (biu_ptr)classX);
+    // 普通实例 → 其 type 递归 → class
+    biu_object *inst = createGCObject(f.state, true, (biu_ptr)classX, nullptr, 0);
+    CHECK(biu_self_type_of((biu_ptr)inst) == (biu_ptr)classX);
+    // 实例 type 为类型特化 → raw class
+    biu_object *specInst = createGCObject(f.state, true, (biu_ptr)spec, nullptr, 0);
+    CHECK(biu_self_type_of((biu_ptr)specInst) == (biu_ptr)classX);
+    // 其余类型对象 / NULL → NULL
+    CHECK(biu_self_type_of((biu_ptr)selfVar) == nullptr);
+    CHECK(biu_self_type_of((biu_ptr)f.makeEnum(f.state, "E", {})) == nullptr);
+    CHECK(biu_self_type_of((biu_ptr)f.makeSymbol(f.state, "S", nullptr)) == nullptr);
+    CHECK(biu_self_type_of(nullptr) == nullptr);
+}
+
+TEST_CASE("TypeSys.SelfResolveParamConstraint", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);        // Self
+    biu_object *tvT = f.makeTypeVar(f.state, "T");                // 命名占位符
+    biu_object *gen = f.makeFuncDesc(f.state, nullptr, nullptr, nullptr,
+                                     (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *env = f.makeSpec(f.state, gen, {{(biu_ptr)classY}});
+
+    // 1. Self + 当前类型 → 当前类型对应的 class
+    f.ctx.error = nullptr;
+    CHECK(biu_resolve_param_constraint_self(&f.ctx, env, gen, (biu_ptr)selfVar, (biu_ptr)classX) == (biu_ptr)classX);
+    CHECK(f.ctx.error == nullptr);
+    // 当前类型为类型特化 → 原始 class
+    biu_object *specX = f.makeSpec(f.state, classX, {{(biu_ptr)f.any}});
+    CHECK(biu_resolve_param_constraint_self(&f.ctx, env, gen, (biu_ptr)selfVar, (biu_ptr)specX) == (biu_ptr)classX);
+    // 当前类型为实例 → 其 class
+    biu_object *instX = createGCObject(f.state, true, (biu_ptr)classX, nullptr, 0);
+    CHECK(biu_resolve_param_constraint_self(&f.ctx, env, gen, (biu_ptr)selfVar, (biu_ptr)instX) == (biu_ptr)classX);
+
+    // 2. 命名占位符不受 Self 影响 → 仍按名解析 env 最内层实参
+    f.ctx.error = nullptr;
+    CHECK(biu_resolve_param_constraint_self(&f.ctx, env, gen, (biu_ptr)tvT, (biu_ptr)classX) == (biu_ptr)classY);
+    CHECK(f.ctx.error == nullptr);
+
+    // 3. env == NULL（非特化调用）+ 裸 Self → 当前类型
+    f.ctx.error = nullptr;
+    CHECK(biu_resolve_param_constraint_self(&f.ctx, nullptr, gen, (biu_ptr)selfVar, (biu_ptr)classX) == (biu_ptr)classX);
+    CHECK(f.ctx.error == nullptr);
+
+    // 4. 无当前类型上下文（selfSource 为 NULL）：裸 Self 原样返回（不置错，保守）
+    f.ctx.error = nullptr;
+    CHECK(biu_resolve_param_constraint_self(&f.ctx, nullptr, gen, (biu_ptr)selfVar, nullptr) == (biu_ptr)selfVar);
+    CHECK(f.ctx.error == nullptr);
+
+    // 5. 无当前类型上下文 + 特化调用 → 无法消解，置错
+    f.ctx.error = nullptr;
+    CHECK(biu_resolve_param_constraint_self(&f.ctx, env, gen, (biu_ptr)selfVar, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 6. 复合含 Self（type_exp union(Self|T)）→ 递归消去为 union(X|Y)
+    biu_object *expU = f.makeTypeExp(f.state, (biu_ptr)f.unionSym, {(biu_ptr)selfVar, (biu_ptr)tvT});
+    f.ctx.error = nullptr;
+    biu_ptr r6 = biu_resolve_param_constraint_self(&f.ctx, env, gen, (biu_ptr)expU, (biu_ptr)classX);
+    REQUIRE(r6 != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    biu_object *filled = (biu_object *)r6;
+    CHECK((biu_ptr)biu_field_get_ptr(filled->body[BIU_TYPE_EXP_MEMBERS_BASE + 0]) == (biu_ptr)classX);
+    CHECK((biu_ptr)biu_field_get_ptr(filled->body[BIU_TYPE_EXP_MEMBERS_BASE + 1]) == (biu_ptr)classY);
+
+    // 7. env == NULL + 复合含 Self → 原样（§8.2 已知限制）
+    f.ctx.error = nullptr;
+    CHECK(biu_resolve_param_constraint_self(&f.ctx, nullptr, gen, (biu_ptr)expU, (biu_ptr)classX) == (biu_ptr)expU);
+    CHECK(f.ctx.error == nullptr);
+
+    // 8. biu_resolve_param_constraint（无 Self 上下文包装）→ Self 原样
+    f.ctx.error = nullptr;
+    CHECK(biu_resolve_param_constraint(&f.ctx, nullptr, gen, (biu_ptr)selfVar) == (biu_ptr)selfVar);
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("TypeSys.SelfInMemberFill", "[type_sys]")
+{
+    TypeSysTestFixture f;
+
+    biu_object *astDesc = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockPrefill), nullptr, nullptr);
+    biu_object *astG = f.makeFunction(f.state, astDesc, nullptr);
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr); // Self
+
+    // 泛型类 G<T>：成员 v 的约束为 Self（不带名字的 type_var）
+    biu_object *gen = f.makeClass(f.state, "G",
+                                  makeMemberIndex(f.state, {{"v", (biu_ptr)selfVar}}), nullptr,
+                                  (biu_ptr)astG,
+                                  (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+
+    // spec'd callee：G<T=X>
+    biu_tuple *argX = createGCTuple(f.state, true, 1);
+    argX->value[0] = (biu_ptr)classX;
+    biu_ptr spec = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)argX);
+    REQUIRE(spec != nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    biu_ptr instPtr = biu_new(&f.ctx, spec, nullptr, nullptr);
+    REQUIRE(instPtr != nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // 预填充收到消占位后的索引表：v 约束 Self → 当前类型对应的 class（G 的原始 class）
+    REQUIRE(f.record.prefillOrder.size() == 1);
+    CHECK(f.record.prefillOrder[0] == (biu_ptr)astG);
+    biu_tuple *filledIndex = (biu_tuple *)f.record.prefillIndex[0];
+    REQUIRE(filledIndex != nullptr);
+    CHECK(filledIndex->value[BIU_MEMBER_INDEX_TYPE_OFF] == (biu_ptr)gen);
+}
+
+TEST_CASE("TypeSys.SelfInFillTypeVar", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+    biu_object *classZ = f.makeClass(f.state, "Z", nullptr, nullptr);
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);
+
+    // 当前类型上下文（env 原始类型为 class）：G<T> 的特化对象
+    biu_object *genCls = f.makeClass(f.state, "G", nullptr, nullptr, nullptr,
+                                     (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *env = f.makeSpec(f.state, genCls, {{(biu_ptr)classY}});
+
+    // target 最内层实参为复合类型表达式 union(Self|Z) → 递归消去：Self → 当前类型（G）
+    biu_object *expU = f.makeTypeExp(f.state, (biu_ptr)f.unionSym, {(biu_ptr)selfVar, (biu_ptr)classZ});
+    biu_object *target = f.makeSpec(f.state, genCls, {{(biu_ptr)expU}});
+    f.ctx.error = nullptr;
+    biu_ptr result = biu_fill_type_var(&f.ctx, (biu_ptr)env, (biu_ptr)target);
+    REQUIRE(result != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    biu_tuple *layers = TypeSysTestFixture::specLayers((biu_object *)result);
+    REQUIRE(layers != nullptr);
+    REQUIRE(layers->size == 1);
+    biu_object *inner = (biu_object *)layers->value[0];
+    REQUIRE(inner != nullptr);
+    REQUIRE(inner->head.type == GC_TYPE_TUPLE);
+    biu_tuple *layer = (biu_tuple *)inner;
+    REQUIRE(layer->size == 1);
+    biu_object *filled = (biu_object *)biu_slot_ptr(layer->value[0]);
+    REQUIRE(filled != nullptr);
+    CHECK(filled->extendType == BIU_TYPE_EXP_EXTEND_TYPE);
+    CHECK((biu_ptr)biu_field_get_ptr(filled->body[BIU_TYPE_EXP_MEMBERS_BASE + 0]) == (biu_ptr)genCls);
+    CHECK((biu_ptr)biu_field_get_ptr(filled->body[BIU_TYPE_EXP_MEMBERS_BASE + 1]) == (biu_ptr)classZ);
+
+    // 无处取当前类型（env 原始类型是函数描述对象，非 class）→ Self 无法解析，消去失败并置错
+    biu_object *gen = f.makeFuncDesc(f.state, nullptr, nullptr, nullptr,
+                                     (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *genSpec = f.makeSpec(f.state, gen, {{(biu_ptr)classY}});
+    biu_object *targetFn = f.makeSpec(f.state, gen, {{(biu_ptr)expU}});
+    f.ctx.error = nullptr;
+    CHECK(biu_fill_type_var(&f.ctx, (biu_ptr)genSpec, (biu_ptr)targetFn) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 12. __op_table / op_impl_list（§5.2.1）：格式不变量与访问器
+// ---------------------------------------------------------------------------
+TEST_CASE("TypeSys.OpTableCheck", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);
+    biu_object *namedVar = f.makeTypeVar(f.state, "T");
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+    biu_object *desc = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockInit), nullptr, nullptr);
+    biu_object *fnObj = f.makeFunction(f.state, desc, nullptr);
+
+    auto implList = [&](std::initializer_list<biu_ptr> items) {
+        biu_tuple *t = createGCTuple(f.state, true, items.size());
+        size_t i = 0;
+        for (biu_ptr v : items)
+            t->value[i++] = v;
+        return t;
+    };
+    auto fullTable = [&]() {
+        biu_tuple *t = createGCTuple(f.state, true, BIU_OP_COUNT);
+        for (int i = 0; i < BIU_OP_COUNT; ++i)
+            t->value[i] = nullptr;
+        return t;
+    };
+
+    // 1. NULL 表合法（该类完全未重载任何运算符，规则 8）
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, nullptr));
+    CHECK(f.ctx.error == nullptr);
+
+    // 2. 全 None 表合法（每项可为 NULL，规则 7）
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, (biu_ptr)fullTable()));
+    CHECK(f.ctx.error == nullptr);
+
+    // 3. 合法：Add（双操作数，左 Self + 右 class）；Neg（单操作数，右 None）
+    biu_tuple *ok = fullTable();
+    ok->value[7] = (biu_ptr)implList({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)fnObj}); // Add
+    ok->value[1] = (biu_ptr)implList({(biu_ptr)selfVar, nullptr, (biu_ptr)fnObj});        // Neg
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, (biu_ptr)ok));
+    CHECK(f.ctx.error == nullptr);
+
+    // 4. 合法：Self 在右操作数；实现槽为函数描述对象（直接引用）
+    biu_tuple *okRight = fullTable();
+    okRight->value[4] = (biu_ptr)implList({(biu_ptr)classY, (biu_ptr)selfVar, (biu_ptr)desc}); // Mul
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, (biu_ptr)okRight));
+    CHECK(f.ctx.error == nullptr);
+
+    // 5. 合法：多组实现（3 的倍数长度）
+    biu_tuple *okMulti = fullTable();
+    okMulti->value[7] = (biu_ptr)implList({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)fnObj,
+                                           (biu_ptr)classX, (biu_ptr)selfVar, (biu_ptr)fnObj});
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, (biu_ptr)okMulti));
+    CHECK(f.ctx.error == nullptr);
+
+    // 6. 表非 biu_tuple → 失败
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)makeBytes(f.state, "x")));
+    CHECK(f.ctx.error != nullptr);
+
+    // 7. 长度 ≠ BIU_OP_COUNT → 失败
+    biu_tuple *shortTable = createGCTuple(f.state, true, BIU_OP_COUNT - 1);
+    for (int i = 0; i < BIU_OP_COUNT - 1; ++i)
+        shortTable->value[i] = nullptr;
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)shortTable));
+    CHECK(f.ctx.error != nullptr);
+
+    // 8. 单项非 biu_tuple → 失败
+    biu_tuple *badItem = fullTable();
+    badItem->value[7] = (biu_ptr)classX;
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)badItem));
+    CHECK(f.ctx.error != nullptr);
+
+    // 9. op_impl_list 长度非 3 的倍数 → 失败
+    biu_tuple *badLen = fullTable();
+    badLen->value[7] = (biu_ptr)implList({(biu_ptr)selfVar, (biu_ptr)classY});
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)badLen));
+    CHECK(f.ctx.error != nullptr);
+
+    // 10. 双操作数两组均无 Self → 失败（规则 5）
+    biu_tuple *noSelf = fullTable();
+    noSelf->value[7] = (biu_ptr)implList({(biu_ptr)classX, (biu_ptr)classY, (biu_ptr)fnObj});
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)noSelf));
+    CHECK(f.ctx.error != nullptr);
+    // 命名 type_var 不是 Self → 同样失败
+    biu_tuple *namedNotSelf = fullTable();
+    namedNotSelf->value[7] = (biu_ptr)implList({(biu_ptr)namedVar, (biu_ptr)classY, (biu_ptr)fnObj});
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)namedNotSelf));
+    CHECK(f.ctx.error != nullptr);
+
+    // 11. 单操作数运算符右操作数非 None → 失败（规则 6）
+    biu_tuple *unaryRight = fullTable();
+    unaryRight->value[2] = (biu_ptr)implList({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)fnObj}); // LogicNot
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)unaryRight));
+    CHECK(f.ctx.error != nullptr);
+
+    // 12. 单操作数运算符左操作数非 Self → 失败（规则 5，右已为 None）
+    biu_tuple *unaryLeft = fullTable();
+    unaryLeft->value[3] = (biu_ptr)implList({(biu_ptr)classX, nullptr, (biu_ptr)fnObj}); // BitNot
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)unaryLeft));
+    CHECK(f.ctx.error != nullptr);
+
+    // 13. 实现槽非函数对象 / 缺失 → 失败
+    biu_tuple *badFn = fullTable();
+    badFn->value[7] = (biu_ptr)implList({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)classX});
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)badFn));
+    CHECK(f.ctx.error != nullptr);
+    biu_tuple *missingFn = fullTable();
+    missingFn->value[7] = (biu_ptr)implList({(biu_ptr)selfVar, (biu_ptr)classY, nullptr});
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)missingFn));
+    CHECK(f.ctx.error != nullptr);
+
+    // 14. ctx == NULL 且表非 NULL → 无法置错，返回 false
+    CHECK(!biu_op_table_check(nullptr, (biu_ptr)ok));
+}
+
+TEST_CASE("TypeSys.OpImplList", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_object *desc = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockInit), nullptr, nullptr);
+    biu_object *fnObj = f.makeFunction(f.state, desc, nullptr);
+    biu_tuple *impl = createGCTuple(f.state, true, BIU_OP_IMPL_STRIDE);
+    impl->value[BIU_OP_IMPL_LEFT_OFF] = (biu_ptr)selfVar;
+    impl->value[BIU_OP_IMPL_RIGHT_OFF] = nullptr;
+    impl->value[BIU_OP_IMPL_FUNC_OFF] = (biu_ptr)fnObj;
+
+    // 未设置 __op_table → NULL
+    biu_object *cls = f.makeClass(f.state, "C", nullptr, nullptr);
+    CHECK(biu_op_impl_list((biu_ptr)cls, 0) == nullptr);
+
+    // 设置 __op_table：仅 Neg（索引 1）有实现
+    biu_tuple *table = createGCTuple(f.state, true, BIU_OP_COUNT);
+    for (int i = 0; i < BIU_OP_COUNT; ++i)
+        table->value[i] = nullptr;
+    table->value[1] = (biu_ptr)impl;
+    object_set_field(cls, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)table, FIELD_TAG_COMMON);
+    CHECK(biu_op_impl_list((biu_ptr)cls, 1) == (biu_ptr)impl);
+    CHECK(biu_op_impl_list((biu_ptr)cls, 0) == nullptr); // 未重载
+    CHECK(biu_op_impl_list((biu_ptr)cls, -1) == nullptr);
+    CHECK(biu_op_impl_list((biu_ptr)cls, BIU_OP_COUNT) == nullptr);
+
+    // 非 class / 类型特化对象 → NULL
+    biu_object *spec = f.makeSpec(f.state, cls, {{(biu_ptr)f.any}});
+    CHECK(biu_op_impl_list((biu_ptr)spec, 1) == nullptr);
+    CHECK(biu_op_impl_list((biu_ptr)classX, 1) == nullptr);
+    CHECK(biu_op_impl_list(nullptr, 1) == nullptr);
 }

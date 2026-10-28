@@ -20,7 +20,7 @@
 // type_spec 对象目标（type_spec 对象本身作为 obj——如 List<Int> 这类特化类型对象，
 // type_sys.md §7）：**两条读路径（biu_get 与 biu_get_fast）同走目标替换**——raw
 // （body[1]）为 class → 视同原始 class 对象解析：by-name 与该 class 对象按名访问
-// 等价（元表核心槽 0..6 + 自身 body[6] 类级成员表 → 槽位 7+，读 raw 存储）；
+// 等价（元表核心槽 0..7 + 自身 body[7] 类级成员表 → 槽位 8+，读 raw 存储）；
 // by-index 的 index = raw body 槽序，与 fast(raw, index) 逐槽等价（越界按 raw->size）。
 // spec 无独立成员存储，__name 等返回 raw 类对象名，含实参的特化显示名如「List<Int>」
 // 无存储、不提供；**spec 自身内部槽（0 = 分层实参 layers、1 = raw）不经 ops 开放**
@@ -74,7 +74,7 @@
 // 平铺 n*2：[名@2k, 约束@2k+1]；按名匹配得 k → 槽位 = k、约束 = 2k+1 槽（经
 // biu_slot_ptr 归一；NULL/全 F = 无约束——与参数描述表「NULL = strict None」两套
 // 语义，勿混淆）。class 对象（obj 自身 extendType == BIU_CLASS_EXTEND_TYPE）在
-// 元表未命中时另查自身 body[6] 类成员索引表 → 命中槽位 = 7 + 序数
+// 元表未命中时另查自身 body[7] 类成员索引表 → 命中槽位 = 8 + 序数
 // （BIU_CLASS_MEMBERS_BASE）。定位成功但槽位 ≥ obj->size → 成员缺失 error。
 // 类型约束校验用 biu_obj_is_type（docs/type_sys.md §16.1）。
 // type_spec 对象目标（obj 自身 extendType == BIU_TYPE_SPEC_EXTEND_TYPE）不落入上述
@@ -125,7 +125,7 @@ extern "C"
     // 取成员（by-name）：返回 obj 名为 name 的成员（分派见上 §0/§1/§2/§3）——
     //   module → 子模块优先（已导入子模块实例）→ 模块变量（NULL = None 不置错）→
     //   未命中 error；biu_iface → 穿透 data 递归；其余 biu_object → §3 定位
-    //   （class 对象含元表 + 自身 body[6] 双表）；type_spec 对象目标 → §0 分派
+    //   （class 对象含元表 + 自身 body[7] 双表）；type_spec 对象目标 → §0 分派
     //   （raw 为 class → 视同原始 class 对象；raw 非 class → error）；非
     //   OBJECT/IFACE、NULL 入参、空名/非 bytes 名 → error。命中返回成员值
     //   （CONST/REF 可读）；失败返回 NULL 并置 ctx->error。

@@ -2,7 +2,9 @@
 // 内容：builtin 锚点（经 runtime_ctx.builtins = builtin module 对象按名解析，无全局注册表）、
 // biu_type_is_type / biu_obj_is_type（判定顺序见 type_sys.md §16.1；
 // NULL = builtin.None 底类型，无约束用 builtin.Any 表达）、
-// biu_resolve_param_constraint（§16.2 特化调用参数约束惰性消解）、
+// biu_resolve_param_constraint（§16.2 特化调用参数约束惰性消解；_self 变体额外解析
+// Self = 不带名字的 type_var，§8.2）、
+// 可重载运算符索引表与 __op_table / op_impl_list 查询校验（§5.2.1，供运算符重载分派）、
 // biu_type_spec（§7.3）、biu_fill_type_var（§8.2）、biu_new（§5.4-§5.6）、
 // biu_vtable_create / biu_vtable_get 与引用计数访问器（§9.3/§9.4）。
 // 类型种类识别经 biu_object.extendType（各 BIU_*_EXTEND_TYPE 互异）分派，与注册表无关。
@@ -185,6 +187,255 @@ static size_t biu_param_lookup(biu_tuple *specDesc, biu_ptr name)
     return (size_t)-1;
 }
 
+// ---- Self（当前类型，§8） ----
+
+// 不带名字的 type_var 即 Self 占位符（body[0] 槽为 NULL 或长度 0 的 biu_bytes）
+bool biu_is_self_type(biu_ptr type)
+{
+    if (type == NULL || ((biu_object *)type)->head.type != GC_TYPE_OBJECT)
+        return false;
+    biu_object *tv = (biu_object *)type;
+    if (tv->extendType != BIU_TYPE_VAR_EXTEND_TYPE)
+        return false;
+    if (tv->size <= BIU_TYPE_VAR_NAME_FIELD)
+        return true; // 无名字槽 → Self
+    biu_ptr name = biu_slot_ptr(tv->body[BIU_TYPE_VAR_NAME_FIELD]);
+    if (name == NULL)
+        return true; // 名字槽为空 → Self
+    if (((biu_object *)name)->head.type != GC_TYPE_BYTES)
+        return false; // 非 bytes → 畸形，不视为 Self
+    return ((biu_bytes *)name)->size == 0;
+}
+
+// 「当前类型」对应的 class（Self 的解析结果）：class → 自身；type_spec → 原始类型
+// 递归；普通实例 → 其 type 递归；其余 → NULL。纯结构查询（不改 ctx、不分配）。
+biu_ptr biu_self_type_of(biu_ptr source)
+{
+    if (source == NULL || ((biu_object *)source)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    biu_object *o = (biu_object *)source;
+    if (biu_is_type_spec(source))
+        return biu_self_type_of(biu_spec_raw(o));
+    if (biu_is_class(source))
+        return source;
+    if (o->extendType != 0)
+        return NULL; // 其余类型对象（函数描述 / 枚举 / 符号 / 接口 / 类型表达式 / 占位符）
+    if (o->type == source)
+        return NULL; // 畸形自指实例 → 防御性终止
+    return biu_self_type_of(o->type);
+}
+
+// ---- 运算符索引表与 op_impl_list（§5.2.1 / docs/grammar/exp.md §5.1） ----
+
+// 表项顺序即索引（0..BIU_OP_COUNT-1）；enumPos = builtin.Operator 符号表位置；
+// arity = 三元素组的操作数个数：1 = 仅左操作数（右操作数必须为 None，即 Neg/LogicNot/
+// BitNot 三个单操作数运算符）；2 = 左操作数 + 另一个操作数（含 Index 的下标操作数与
+// 全部二元运算符）。六个比较运算符经 Compare 协议实现，不在表内。
+const biu_op_desc biu_op_index_table[BIU_OP_COUNT] = {
+    {0, "Index", 2},        // 0
+    {1, "Neg", 1},          // 1
+    {2, "LogicNot", 1},     // 2
+    {3, "BitNot", 1},       // 3
+    {4, "Mul", 2},          // 4
+    {5, "Div", 2},          // 5
+    {6, "Mod", 2},          // 6
+    {7, "Add", 2},          // 7
+    {8, "Sub", 2},          // 8
+    {9, "ShiftLeft", 2},    // 9
+    {10, "ShiftRight", 2},  // 10
+    {11, "BitAnd", 2},      // 11
+    {12, "BitXor", 2},      // 12
+    {13, "BitOr", 2},       // 13
+    {20, "Compare", 2},     // 14
+};
+
+int biu_op_index_of_enum_pos(int enumPos)
+{
+    for (int i = 0; i < BIU_OP_COUNT; i++)
+    {
+        if (biu_op_index_table[i].enumPos == enumPos)
+            return i;
+    }
+    return -1;
+}
+
+// 运算符名匹配：接受短名（"Add"）与完整名（"builtin.Operator.Add"）
+static bool biu_op_name_matches(const char *candidate, const char *shortName)
+{
+    static const char prefix[] = "builtin.Operator.";
+    const size_t plen = sizeof(prefix) - 1;
+    if (candidate == NULL || shortName == NULL)
+        return false;
+    if (strcmp(candidate, shortName) == 0)
+        return true;
+    return strncmp(candidate, prefix, plen) == 0 && strcmp(candidate + plen, shortName) == 0;
+}
+
+// 符号量的完整名（biu_bytes）是否等于 "builtin.Operator.<shortName>"
+static bool biu_bytes_eq_op_full_name(biu_ptr p, const char *shortName)
+{
+    static const char prefix[] = "builtin.Operator.";
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_BYTES)
+        return false;
+    biu_bytes *b = (biu_bytes *)p;
+    size_t plen = sizeof(prefix) - 1;
+    size_t slen = strlen(shortName);
+    return b->size == plen + slen && memcmp(b->value, prefix, plen) == 0 &&
+           memcmp(b->value + plen, shortName, slen) == 0;
+}
+
+int biu_op_index_of_name(const char *name)
+{
+    for (int i = 0; i < BIU_OP_COUNT; i++)
+    {
+        if (biu_op_name_matches(name, biu_op_index_table[i].name))
+            return i;
+    }
+    return -1;
+}
+
+int biu_op_index_of_symbol(biu_ptr symbol)
+{
+    if (!biu_is_symbol(symbol))
+        return -1;
+    biu_ptr name = biu_slot_ptr(((biu_object *)symbol)->body[BIU_SYMBOL_NAME_FIELD]);
+    if (name == NULL)
+        return -1;
+    for (int i = 0; i < BIU_OP_COUNT; i++)
+    {
+        if (biu_bytes_eq_op_full_name(name, biu_op_index_table[i].name))
+            return i;
+    }
+    return -1;
+}
+
+const char *biu_op_index_name(int index)
+{
+    if (index < 0 || index >= BIU_OP_COUNT)
+        return NULL;
+    return biu_op_index_table[index].name;
+}
+
+int biu_op_arity_of_index(int index)
+{
+    if (index < 0 || index >= BIU_OP_COUNT)
+        return 0;
+    return biu_op_index_table[index].arity;
+}
+
+// 实现槽对象：函数对象（type → 函数描述对象，普通或类型特化）或函数描述对象本身
+static bool biu_is_op_impl_func(biu_ptr fn)
+{
+    if (fn == NULL || ((biu_object *)fn)->head.type != GC_TYPE_OBJECT)
+        return false;
+    if (biu_is_func_desc(fn))
+        return true;
+    biu_object *o = (biu_object *)fn;
+    if (biu_is_type_spec(fn))
+    {
+        biu_ptr raw = biu_spec_raw(o);
+        return raw != NULL && biu_is_func_desc(raw);
+    }
+    biu_ptr descPtr = o->type;
+    if (descPtr == NULL || ((biu_object *)descPtr)->head.type != GC_TYPE_OBJECT)
+        return false;
+    if (biu_is_func_desc(descPtr))
+        return true;
+    if (biu_is_type_spec(descPtr))
+    {
+        biu_ptr raw = biu_spec_raw((biu_object *)descPtr);
+        return raw != NULL && biu_is_func_desc(raw);
+    }
+    return false;
+}
+
+biu_ptr biu_op_impl_list(biu_ptr cls, int index)
+{
+    if (index < 0 || index >= BIU_OP_COUNT)
+        return NULL;
+    if (!biu_is_class(cls))
+        return NULL;
+    biu_object *c = (biu_object *)cls;
+    if (c->size <= BIU_CLASS_OP_TABLE_FIELD)
+        return NULL;
+    biu_ptr tablePtr = biu_slot_ptr(c->body[BIU_CLASS_OP_TABLE_FIELD]);
+    if (tablePtr == NULL || ((biu_object *)tablePtr)->head.type != GC_TYPE_TUPLE)
+        return NULL;
+    biu_tuple *table = (biu_tuple *)tablePtr;
+    if ((size_t)index >= table->size)
+        return NULL;
+    return biu_slot_ptr(table->value[index]);
+}
+
+bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable)
+{
+    if (opTable == NULL)
+        return true; // 该类完全未重载任何运算符（§5.2.1 规则 8）
+    if (ctx == NULL)
+        return false;
+    if (((biu_object *)opTable)->head.type != GC_TYPE_TUPLE)
+    {
+        biu_type_sys_error(ctx); // 运算符重载表须为 biu_tuple
+        return false;
+    }
+    biu_tuple *table = (biu_tuple *)opTable;
+    if (table->size != BIU_OP_COUNT)
+    {
+        biu_type_sys_error(ctx); // 长度须恰为可重载运算符数量
+        return false;
+    }
+    for (int i = 0; i < BIU_OP_COUNT; i++)
+    {
+        biu_ptr listPtr = biu_slot_ptr(table->value[i]);
+        if (listPtr == NULL)
+            continue; // 该运算符完全未重载（规则 7）
+        if (((biu_object *)listPtr)->head.type != GC_TYPE_TUPLE)
+        {
+            biu_type_sys_error(ctx); // op_impl_list 须为 biu_tuple
+            return false;
+        }
+        biu_tuple *list = (biu_tuple *)listPtr;
+        if (list->size % BIU_OP_IMPL_STRIDE != 0)
+        {
+            biu_type_sys_error(ctx); // 长度须为 3 的整数倍（规则 4）
+            return false;
+        }
+        int arity = biu_op_arity_of_index(i);
+        for (size_t g = 0; g < list->size; g += BIU_OP_IMPL_STRIDE)
+        {
+            biu_ptr left = biu_slot_ptr(list->value[g + BIU_OP_IMPL_LEFT_OFF]);
+            biu_ptr right = biu_slot_ptr(list->value[g + BIU_OP_IMPL_RIGHT_OFF]);
+            biu_ptr fn = biu_slot_ptr(list->value[g + BIU_OP_IMPL_FUNC_OFF]);
+            if (arity == 1)
+            {
+                // 单操作数运算符：右操作数类型必须为 None（NULL）（规则 6）
+                if (right != NULL)
+                {
+                    biu_type_sys_error(ctx);
+                    return false;
+                }
+                // 右为 None → Self 只能出现在左操作数（规则 5）
+                if (!biu_is_self_type(left))
+                {
+                    biu_type_sys_error(ctx);
+                    return false;
+                }
+            }
+            else if (!biu_is_self_type(left) && !biu_is_self_type(right))
+            {
+                biu_type_sys_error(ctx); // 左/右操作数类型至少一个为 Self（规则 5）
+                return false;
+            }
+            if (!biu_is_op_impl_func(fn))
+            {
+                biu_type_sys_error(ctx); // 实现槽须指向函数对象
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ---- 占位符消去辅助（§8.2 规则 5 复合实参递归） ----
 
 // 值（或其内部）是否含占位符 type_var
@@ -239,9 +490,20 @@ static bool biu_contains_placeholder(biu_ptr value)
     return false;
 }
 
-// 占位符按名解析：名字 → nameTable 位置 → env 最内层实参（§8.2 名字校验 / biu_new 消占位）
-static biu_ptr biu_fill_named_var(runtime_ctx *ctx, biu_object *env, biu_ptr typeVar, biu_tuple *nameTable)
+// 占位符按名解析：名字 → nameTable 位置 → env 最内层实参（§8.2 名字校验 / biu_new 消占位）；
+// 不带名字的 type_var（Self）→ 直接取 selfType（当前类型，§8），不经名字表。
+static biu_ptr biu_fill_named_var(runtime_ctx *ctx, biu_object *env, biu_ptr typeVar, biu_tuple *nameTable,
+                                  biu_ptr selfType)
 {
+    if (biu_is_self_type(typeVar))
+    {
+        if (selfType == NULL)
+        {
+            biu_type_sys_error(ctx); // 无当前类型上下文 → 无法解析 Self
+            return NULL;
+        }
+        return selfType;
+    }
     if (nameTable == NULL)
     {
         biu_type_sys_error(ctx); // 无参数名表 → 无法按名解析
@@ -270,13 +532,14 @@ static biu_ptr biu_fill_named_var(runtime_ctx *ctx, biu_object *env, biu_ptr typ
 }
 
 // 复合实参递归消去（§8.2 规则 5）：type_spec / type_exp / interface 含占位符时重建；
-// 无占位符 → 原样返回。type_var → 按名解析。其余 → 原样。
-static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr value, biu_tuple *nameTable)
+// 无占位符 → 原样返回。type_var → 按名解析（Self → 当前类型 selfType）。其余 → 原样。
+static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr value, biu_tuple *nameTable,
+                                  biu_ptr selfType)
 {
     if (value == NULL || ((biu_object *)value)->head.type != GC_TYPE_OBJECT)
         return value;
     if (biu_is_type_var(value))
-        return biu_fill_named_var(ctx, env, value, nameTable);
+        return biu_fill_named_var(ctx, env, value, nameTable, selfType);
     if (!biu_contains_placeholder(value))
         return value; // 无占位符 → 原样（含具体类型特化对象，避免无谓重建与层数误检）
     biu_object *o = (biu_object *)value;
@@ -300,7 +563,7 @@ static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr val
         for (uint32_t m = 0; m + BIU_TYPE_EXP_MEMBERS_BASE < o->size; m++)
         {
             biu_ptr member = biu_slot_ptr(o->body[BIU_TYPE_EXP_MEMBERS_BASE + m]);
-            biu_ptr filled = biu_fill_composite(ctx, env, member, nameTable);
+            biu_ptr filled = biu_fill_composite(ctx, env, member, nameTable, selfType);
             if (filled == NULL && ctx->error != NULL)
                 return NULL;
             object_set_field(result, BIU_TYPE_EXP_MEMBERS_BASE + m, filled, FIELD_TAG_COMMON);
@@ -332,7 +595,7 @@ static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr val
                 biu_ptr filled = constraint;
                 if (constraint != NULL)
                 {
-                    filled = biu_fill_composite(ctx, env, constraint, nameTable);
+                    filled = biu_fill_composite(ctx, env, constraint, nameTable, selfType);
                     if (filled == NULL && ctx->error != NULL)
                         return NULL;
                 }
@@ -350,18 +613,26 @@ static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr val
 // 将参数描述对象的类型约束中的占位符按 env（type_spec 分层实参）消解为具体类型；
 // nameTable = rawDesc（原始函数描述对象）的特化参数名表（body[BIU_FUNC_SPEC_DESC_FIELD]）。
 //   constraint == NULL → 返回 NULL（= builtin.None 约束，不置错）；
-//   env == NULL → 约束即最终形态，原样返回；
-//   type_var → biu_fill_named_var（按名 → env 最内层实参）；
+//   env == NULL 且无 Self 上下文 → 约束即最终形态，原样返回；
+//   type_var → Self（不带名字）→ selfType；其余 biu_fill_named_var（按名 → env 最内层实参）；
 //   复合含占位符 → biu_fill_composite 递归消去；其余 → 原样。
 // 出错返回 NULL 且置 ctx->error（与 biu_fill_type_var 的消去失败约定一致）。
-biu_ptr biu_resolve_param_constraint(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint)
+biu_ptr biu_resolve_param_constraint_self(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc,
+                                          biu_ptr constraint, biu_ptr selfSource)
 {
     if (ctx == NULL)
         return constraint; // 无 ctx → 无法消解，原样返回（保守）
     if (constraint == NULL)
         return NULL; // builtin.None 约束：严格，仅 NULL 实参通过
+    biu_ptr selfType = biu_self_type_of(selfSource);
     if (env == NULL)
-        return constraint; // 非特化调用 → 约束即最终形态
+    {
+        // 非特化调用：约束本即最终形态；仅裸 Self 可解析为当前类型（复合 Self 保留原样，
+        // 见 docs/type_sys.md §8.2 已知限制）
+        if (selfType != NULL && biu_is_self_type(constraint))
+            return selfType;
+        return constraint;
+    }
     biu_tuple *nameTable = NULL;
     if (rawDesc != NULL && ((biu_object *)rawDesc)->head.type == GC_TYPE_OBJECT)
     {
@@ -370,10 +641,17 @@ biu_ptr biu_resolve_param_constraint(runtime_ctx *ctx, biu_object *env, biu_obje
             nameTable = (biu_tuple *)specDescPtr;
     }
     if (biu_is_type_var(constraint))
-        return biu_fill_named_var(ctx, env, constraint, nameTable);
+        return biu_fill_named_var(ctx, env, constraint, nameTable, selfType);
     if (biu_contains_placeholder(constraint))
-        return biu_fill_composite(ctx, env, constraint, nameTable);
+        return biu_fill_composite(ctx, env, constraint, nameTable, selfType);
     return constraint;
+}
+
+// 不携带 Self 上下文（selfSource == NULL）的版本：Self 占位符无法解析，
+// 复合 Self 原样保留（docs/type_sys.md §8.2 已知限制）。
+biu_ptr biu_resolve_param_constraint(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint)
+{
+    return biu_resolve_param_constraint_self(ctx, env, rawDesc, constraint, NULL);
 }
 
 // ---- biu_type_is_type（§16.1 判定顺序） ----
@@ -858,6 +1136,7 @@ biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr envPtr, biu_ptr targetPtr)
     biu_tuple *nameTable = (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)specDescPtr : NULL;
 
     size_t nLayers = envLayers->size;
+    biu_ptr selfType = biu_self_type_of(envPtr); // Self 解析结果 = env（当前类型对应 class）
     biu_tuple *newLayers = createGCTuple(ctx->state, false, nLayers);
     for (size_t li = 0; li < nLayers; li++)
     {
@@ -908,7 +1187,7 @@ biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr envPtr, biu_ptr targetPtr)
             else
             {
                 // 非占位符：复合实参递归消去，否则原样
-                newLayer->value[ji] = biu_fill_composite(ctx, env, targetArg, nameTable);
+                newLayer->value[ji] = biu_fill_composite(ctx, env, targetArg, nameTable, selfType);
                 if (newLayer->value[ji] == NULL && ctx->error != NULL)
                     return NULL;
             }
@@ -979,11 +1258,12 @@ static bool biu_run_prefill(runtime_ctx *ctx, biu_ptr clsObj, biu_object *inst, 
 }
 
 // 成员索引表消占位（§8.2 规则经 biu_new 复用）：名字槽原样复制；
-// 约束槽为占位符 → 按名在原始 class 的 spec_desc 中定位 → env 最内层实参
+// 约束槽为占位符 → Self 取当前类型；其余按名在原始 class 的 spec_desc 中定位 → env 最内层实参
 static biu_tuple *biu_fill_member_index(runtime_ctx *ctx, biu_object *env, biu_object *cls, biu_tuple *memberIndex)
 {
     biu_ptr specDescPtr = biu_slot_ptr(cls->body[BIU_CLASS_SPEC_DESC_FIELD]);
     biu_tuple *nameTable = (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)specDescPtr : NULL;
+    biu_ptr selfType = biu_self_type_of((biu_ptr)env); // Self 解析结果 = 当前类型对应 class
     biu_tuple *result = createGCTuple(ctx->state, false, memberIndex->size);
     for (size_t j = 0; j + 1 < memberIndex->size; j += BIU_MEMBER_INDEX_STRIDE)
     {
@@ -991,14 +1271,14 @@ static biu_tuple *biu_fill_member_index(runtime_ctx *ctx, biu_object *env, biu_o
         biu_ptr constraint = biu_slot_ptr(memberIndex->value[j + 1]);
         if (constraint != NULL && biu_is_type_var(constraint))
         {
-            biu_ptr filled = biu_fill_named_var(ctx, env, constraint, nameTable);
+            biu_ptr filled = biu_fill_named_var(ctx, env, constraint, nameTable, selfType);
             if (filled == NULL)
                 return NULL; // ctx->error 已置
             result->value[j + 1] = filled;
         }
         else if (constraint != NULL)
         {
-            biu_ptr filled = biu_fill_composite(ctx, env, constraint, nameTable);
+            biu_ptr filled = biu_fill_composite(ctx, env, constraint, nameTable, selfType);
             if (filled == NULL && ctx->error != NULL)
                 return NULL;
             result->value[j + 1] = filled;
@@ -1098,7 +1378,7 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
             biu_ptr resolved = baseEntry;
             if (isSpec && baseEntry != NULL)
             {
-                resolved = biu_fill_composite(ctx, calleeObj, baseEntry, nameTable);
+                resolved = biu_fill_composite(ctx, calleeObj, baseEntry, nameTable, biu_self_type_of(callee));
                 if (resolved == NULL && ctx->error != NULL)
                 {
                     if (fillIndex != memberIndex)

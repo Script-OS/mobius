@@ -38,7 +38,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 |---|---|---|
 | `builtin.None` | 底类型 | **实际实现为 C NULL**：判定函数参数中的 NULL 即语言层 `builtin.None`——NULL 是所有类型的扩展（[type_sys.md](type_sys.md) §16.1 步骤 1/2）；本阶段无独立实体对象（[roadmap.md](roadmap.md) §3） |
 | `builtin.Any` | 顶类型 | 表示**任意类型都满足的约束**：所有类型都是 Any 的扩展，只有 Any 是 Any 的扩展；经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析的 Any 锚点识别（§4）；无约束不用 NULL 表达，显式写 `builtin.Any` |
-| `builtin.Class` | class 的元类型 | 是一个 class 对象，且**自指**：`type` 指向它自身；成员索引表需要描述一般 class body 0-6 的名称：`'__name', '__closure', '__spec_desc', '__member_index', '__mixins', '__ast', '__class_member_index'`（对应 [type_sys.md](type_sys.md) §5.2 的 class 布局） |
+| `builtin.Class` | class 的元类型 | 是一个 class 对象，且**自指**：`type` 指向它自身；成员索引表需要描述一般 class body 0-7 的名称：`'__name', '__closure', '__spec_desc', '__member_index', '__mixins', '__ast', '__op_table', '__class_member_index'`（共 8 名，对应 [type_sys.md](type_sys.md) §5.2 的 class 布局；`__op_table` 为运算符重载表，见该文档 §5.2.1） |
 | `builtin.Func` | 函数描述对象的元类型 | 是一个 class 对象，所有函数描述对象的 `type` 指向它；成员名：`'__name', '__closure', '__spec_desc', '__ptr', '__ret', '__arg_desc'`（对应函数描述对象 body 0-5，见 [type_sys.md](type_sys.md) §2） |
 | `builtin.TypeSpec` | type_spec 的元类型 | 类型特化对象的 `type` 指向它（[type_sys.md](type_sys.md) §7.2） |
 | `builtin.TypeVar` | type_var 的元类型 | 类型占位符的 `type` 指向它（[type_sys.md](type_sys.md) §8.1） |
@@ -48,9 +48,9 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 | `builtin.TypeExp` | 类型表达式的元类型 | 类型表达式的 `type` 指向它（[type_sys.md](type_sys.md) §13） |
 | `builtin.Module` | module 对象的类型 | module 对象（`extendType != 0`）的 `type` 指向它（[runtime/layout.md](runtime/layout.md) §6.1）；成员名未定义（成员索引表 NULL，待后续定义，[roadmap.md](roadmap.md) §4） |
 | `builtin.Bool` | bool 类型 | 在 mobius 代码中表达为**枚举**：`false` / `true` 是 bool 枚举的符号，记作 `False` / `True` 或 `builtin.Bool.False` / `builtin.Bool.True` |
-| `builtin.Operator` | 可重载运算符枚举 | 表达「可重载运算符」的运算符名符号（`Index` / `Neg` / `LogicNot` / `BitNot` / `Mul` / `Div` / `Mod` / `Add` / `Sub` / `ShiftLeft` / `ShiftRight` / `BitAnd` / `BitXor` / `BitOr` / `LT` / `LE` / `GT` / `GE` / `EQ` / `NEQ` / `Compare`，共 21 个，序与符号全名见 [grammar/exp.md](grammar/exp.md) §5），供后续运算符重载机制引用（重载原理留空，见 [roadmap.md](roadmap.md) §1）；本阶段仅构造枚举与符号表 |
+| `builtin.Operator` | 可重载运算符枚举 | 表达「可重载运算符」的运算符名符号（`Index` / `Neg` / `LogicNot` / `BitNot` / `Mul` / `Div` / `Mod` / `Add` / `Sub` / `ShiftLeft` / `ShiftRight` / `BitAnd` / `BitXor` / `BitOr` / `LT` / `LE` / `GT` / `GE` / `EQ` / `NEQ` / `Compare`，共 21 个，序与符号全名见 [grammar/exp.md](grammar/exp.md) §5）；其中 **15 项映射到连续重载索引 `0..14`**（`Index`..`BitOr` → 0..13、`Compare` → 14，表见 `src/biu_rt/type_sys.c` 的 `biu_op_index_table`，[type_sys.md](type_sys.md) §5.2.1）；六个比较符号 `LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ` 无索引（统一经 `Compare` 协议，映射返回 `-1`）。分派与求值仍留空，见 [roadmap.md](roadmap.md) §3；本阶段仅构造枚举与符号表 |
 
-**实体构造状态**：除 `builtin.None`（保持 C NULL，无独立实体）外，上表全部对象已由 `biu_module$init$builtin` 构造（§5.1）——Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象（`extendType == BIU_CLASS_EXTEND_TYPE`、`type` → builtin.Class、body 容量 7，成员索引表按上表逐名填充或 NULL）；Bool 与 Operator 为枚举对象（`extendType == BIU_ENUM_EXTEND_TYPE`、`type` → builtin.Enum——Bool 符号表 `[False, True]`、Operator 符号表 21 个运算符成员符号，见 [grammar/exp.md](grammar/exp.md) §5）；False / True 为符号量对象（`extendType == BIU_SYMBOL_EXTEND_TYPE`、`type` → builtin.Symbol、`body[1]` = Bool）。
+**实体构造状态**：除 `builtin.None`（保持 C NULL，无独立实体）外，上表全部对象已由 `biu_module$init$builtin` 构造（§5.1）——Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象（`extendType == BIU_CLASS_EXTEND_TYPE`、`type` → builtin.Class、body 容量 8，成员索引表按上表逐名填充或 NULL）；Bool 与 Operator 为枚举对象（`extendType == BIU_ENUM_EXTEND_TYPE`、`type` → builtin.Enum——Bool 符号表 `[False, True]`、Operator 符号表 21 个运算符成员符号，见 [grammar/exp.md](grammar/exp.md) §5）；False / True 为符号量对象（`extendType == BIU_SYMBOL_EXTEND_TYPE`、`type` → builtin.Symbol、`body[1]` = Bool）。
 
 这些对象作为**模块变量**填充进 builtin module 对象的 closure 变量环境（`body[1]`，见 [runtime/layout.md](runtime/layout.md) §3/§4；模块变量按名访问的 var_desc 约定见该文档 §4）。closure 中的 15 个变量（按表序）：
 

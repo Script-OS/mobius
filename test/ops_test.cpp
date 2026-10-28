@@ -3,7 +3,7 @@
 // 覆盖（oracle：ops.h 头注释契约 = 主文档，docs/type_sys.md §5.3/§9/§16.1、
 // docs/runtime/call.md §3.1 moduleCache、layout.md §6 module 布局）：
 //   - biu_get：module 子模块优先 / 模块变量（None = NULL 无错）/ 普通对象元表定位 /
-//     class 对象双表（元表 + 自身 body[6]）/ biu_iface 穿透 / 非法目标与空名
+//     class 对象双表（元表 + 自身 body[7]）/ biu_iface 穿透 / 非法目标与空名
 //   - biu_get_fast：对象 body 槽直读、iface 经 vTable field_index 翻译、越界防御
 //   - biu_set：实例成员覆盖 + 类型约束 accept/reject + CONST/REF 拒绝 + 成员缺失；
 //     module 变量覆盖（含置 NULL）/ 不可新增 / 子模块只读；内部类型对象只读；
@@ -139,7 +139,7 @@ namespace
 
         // 合成 class 对象（type_sys_test makeClass 模式）：extendType = CLASS、
         // type → builtin.Class、body[3] = 实例成员索引表（名 + 约束）、
-        // body[6] = 类成员索引表（名 + NULL 约束，值存 body[7+]）；空表不填（槽留零）
+        // body[7] = 类成员索引表（名 + NULL 约束，值存 body[8+]）；空表不填（槽留零）
         biu_object *mkTestClass(const std::string &name,
                                 const std::vector<std::pair<std::string, biu_ptr>> &members = {},
                                 const std::vector<std::pair<std::string, biu_ptr>> &classMembers = {})
@@ -313,16 +313,16 @@ TEST_CASE("Get.MetaMembers", "[ops]")
 }
 
 // ---------------------------------------------------------------------------
-// Get.ClassObjectDualTable：class 对象元表未命中 → 自身 body[6] 类成员表（槽 7+）
+// Get.ClassObjectDualTable：class 对象元表未命中 → 自身 body[7] 类成员表（槽 8+）
 // ---------------------------------------------------------------------------
 TEST_CASE("Get.ClassObjectDualTable", "[ops]")
 {
     OpsTestFixture f;
 
-    // 合成 class（type → builtin.Class，元表 = Class 的 7 名核心槽）+ 类级成员表 body[6]
+    // 合成 class（type → builtin.Class，元表 = Class 的 8 名核心槽）+ 类级成员表 body[7]
     biu_bytes *shared = makeBytes(f.state, "shared-value");
     biu_object *cls = f.mkTestClass("Pt", {}, {{"cls_x", (biu_ptr)shared}});
-    CHECK(cls->size == BIU_CLASS_MEMBERS_BASE + 1); // 7 核心槽 + 1 类成员
+    CHECK(cls->size == BIU_CLASS_MEMBERS_BASE + 1); // 8 核心槽 + 1 类成员
 
     // 元表命中：__name → 核心槽 0（与 Class 元表第 0 序数同名同序）
     biu_ptr nm = biu_get(&f.ctx, (biu_ptr)cls, makeBytes(f.state, "__name"));
@@ -330,7 +330,7 @@ TEST_CASE("Get.ClassObjectDualTable", "[ops]")
     CHECK(bytesEqCStr(nm, "Pt"));
     CHECK(f.ctx.error == nullptr);
 
-    // 元表未命中 → body[6] 类成员表：cls_x → 槽 7
+    // 元表未命中 → body[7] 类成员表：cls_x → 槽 8
     biu_ptr clsMem = biu_get(&f.ctx, (biu_ptr)cls, makeBytes(f.state, "cls_x"));
     REQUIRE(clsMem != nullptr);
     CHECK(bytesEqCStr(clsMem, "shared-value"));
@@ -340,6 +340,55 @@ TEST_CASE("Get.ClassObjectDualTable", "[ops]")
     biu_ptr miss = biu_get(&f.ctx, (biu_ptr)cls, makeBytes(f.state, "nope"));
     CHECK(miss == nullptr);
     CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Get.ClassOpTable：class 对象按名 "__op_table" 命中元表（builtin.Class）核心槽 6，
+// 与 biu_get_fast(cls, BIU_CLASS_OP_TABLE_FIELD) 一致（type_sys.md §5.2.1）
+// ---------------------------------------------------------------------------
+TEST_CASE("Get.ClassOpTable", "[ops]")
+{
+    OpsTestFixture f;
+
+    biu_bytes *stampVal = makeBytes(f.state, "class-level");
+    biu_object *cls = f.mkTestClass("Pt", {}, {{"stamp", (biu_ptr)stampVal}});
+
+    // 未设置 __op_table（规则 8：完全未重载运算符 → 槽为 NULL）
+    biu_ptr none = biu_get(&f.ctx, (biu_ptr)cls, makeBytes(f.state, "__op_table"));
+    CHECK(none == nullptr);
+    CHECK(f.ctx.error == nullptr); // 成员存在、值为 None → 不置错
+    CHECK(biu_get_fast(&f.ctx, (biu_ptr)cls, BIU_CLASS_OP_TABLE_FIELD) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // 设置 __op_table 后两路一致（核心槽 6，非类级成员槽 8+）
+    biu_tuple *table = createGCTuple(f.state, true, BIU_OP_COUNT);
+    for (int i = 0; i < BIU_OP_COUNT; ++i)
+        table->value[i] = nullptr;
+    object_set_field(cls, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)table, FIELD_TAG_COMMON);
+
+    biu_ptr byName = biu_get(&f.ctx, (biu_ptr)cls, makeBytes(f.state, "__op_table"));
+    REQUIRE(byName != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(byName == (biu_ptr)table);
+    biu_ptr bySlot = biu_get_fast(&f.ctx, (biu_ptr)cls, BIU_CLASS_OP_TABLE_FIELD);
+    REQUIRE(bySlot != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(bySlot == (biu_ptr)table);
+
+    // 类级成员仍落 body[8+]（两表互不遮蔽）
+    biu_ptr st = biu_get(&f.ctx, (biu_ptr)cls, makeBytes(f.state, "stamp"));
+    REQUIRE(st != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(st == (biu_ptr)stampVal);
+    CHECK(biu_get_fast(&f.ctx, (biu_ptr)cls, BIU_CLASS_MEMBERS_BASE) == (biu_ptr)stampVal);
+
+    // 类型特化对象的 __op_table：目标替换为 raw class → 同一张表
+    biu_object *boolObj = (biu_object *)f.closureVar(f.builtinMod, "Bool");
+    biu_object *spec = f.mkSpec(cls, {{(biu_ptr)boolObj}});
+    CHECK(biu_get(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "__op_table")) == (biu_ptr)table);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_get_fast(&f.ctx, (biu_ptr)spec, BIU_CLASS_OP_TABLE_FIELD) == (biu_ptr)table);
+    CHECK(f.ctx.error == nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -966,7 +1015,7 @@ TEST_CASE("Get.TypeSpecClassRawByName", "[ops]")
     CHECK(f.ctx.error == nullptr);
     CHECK(nm == nmRaw);
 
-    // 类级成员 stamp：同样落 raw body[7+]
+    // 类级成员 stamp：同样落 raw body[8+]
     biu_ptr st = biu_get(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "stamp"));
     REQUIRE(st != nullptr);
     CHECK(f.ctx.error == nullptr);
@@ -1021,7 +1070,7 @@ TEST_CASE("Get.TypeSpecNonClassRaw", "[ops]")
 // ---------------------------------------------------------------------------
 // GetFast.TypeSpecClassRawPenetration：get_fast 对 type_spec 目标与 by-name 同走
 // 目标替换——raw 为 class → 后续槽直读按 raw 执行（fast(spec, i) ≡ fast(raw, i)：
-// i 为 raw body 槽序 0..6 核心 + 7+ 类成员，越界按 raw->size）；spec 自身内部槽
+// i 为 raw body 槽序 0..7 核心 + 8+ 类成员，越界按 raw->size）；spec 自身内部槽
 // （args/raw）不经 fast 开放；iface data = spec 的 fast 读 vTable 坐标落 raw 布局
 // ---------------------------------------------------------------------------
 TEST_CASE("GetFast.TypeSpecClassRawPenetration", "[ops]")
@@ -1052,13 +1101,13 @@ TEST_CASE("GetFast.TypeSpecClassRawPenetration", "[ops]")
     CHECK(f.ctx.error == nullptr);
     CHECK(bytesEqCStr(nm, "Test.Gen"));
 
-    // 槽 7（类级成员 stamp）：读 raw body[7] 值
+    // 槽 8（类级成员 stamp）：读 raw body[8] 值
     biu_ptr st = biu_get_fast(&f.ctx, (biu_ptr)spec, BIU_CLASS_MEMBERS_BASE);
     REQUIRE(st != nullptr);
     CHECK(f.ctx.error == nullptr);
     CHECK(st == (biu_ptr)stampVal);
 
-    // 槽位映射与 by-name 一致：fast(spec, 7) == get(spec, "stamp")
+    // 槽位映射与 by-name 一致：fast(spec, 8) == get(spec, "stamp")
     biu_ptr stByName = biu_get(&f.ctx, (biu_ptr)spec, makeBytes(f.state, "stamp"));
     REQUIRE(stByName != nullptr);
     CHECK(f.ctx.error == nullptr);
@@ -1070,9 +1119,9 @@ TEST_CASE("GetFast.TypeSpecClassRawPenetration", "[ops]")
     CHECK(biu_get_fast(&f.ctx, (biu_ptr)r, r->size) == nullptr);
     CHECK(f.ctx.error != nullptr);
 
-    // iface data = spec：vTable 坐标 = raw class 布局——field_index[0] = 7 → 读 raw
-    // body[7]（不经 spec 自身 2 槽）；平行 by-name 穿透递归到 get(spec, "stamp")
-    biu_iface *iv = f.mkIface(spec, {7});
+    // iface data = spec：vTable 坐标 = raw class 布局——field_index[0] = 8 → 读 raw
+    // body[8]（不经 spec 自身 2 槽）；平行 by-name 穿透递归到 get(spec, "stamp")
+    biu_iface *iv = f.mkIface(spec, {BIU_CLASS_MEMBERS_BASE});
     biu_ptr ivVal = biu_get_fast(&f.ctx, (biu_ptr)iv, 0);
     REQUIRE(ivVal != nullptr);
     CHECK(f.ctx.error == nullptr);

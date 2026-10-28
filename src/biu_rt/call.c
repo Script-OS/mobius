@@ -183,6 +183,14 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
         return NULL;
     }
 
+    // ---- 3.1 当前类型（Self）：函数对象 self 槽（成员方法时有效，layout.h §5.1） ----
+    // 参数约束中的 Self（不带名字的 type_var，type_sys.md §8.2）按当前类型解析；
+    // self 缺失 / 无法求当前类型 → selfType = NULL（约束原样，行为与本轮前一致）。
+    biu_ptr selfObj = NULL;
+    if (fnObj->size > BIU_FUNC_OBJ_SELF_FIELD)
+        selfObj = biu_slot_ptr(fnObj->body[BIU_FUNC_OBJ_SELF_FIELD]);
+    biu_ptr selfType = biu_self_type_of(selfObj);
+
     // ---- 4. 构造最终参数对象 final（N 槽） ----
     // 无命名参数且位置参数恰为 N 个 → 直接复用 args（免分配，全部槽位将在步骤 5
     // 填满，无需哨兵初始化）；否则新建临时 tuple 并以全 F 哨兵标记「未填」
@@ -215,10 +223,11 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
         {
             // 约束槽经 biu_slot_ptr 读取（防全 F）；NULL = builtin.None（严格，仅 NULL
             // 实参通过）；无约束显式写 Any。特化调用（env 非空）先经
-            // biu_resolve_param_constraint 逐参数惰性消解约束中的占位符。
+            // biu_resolve_param_constraint 逐参数惰性消解约束中的占位符；
+            // 有当前类型（selfType 非空）时 Self 一并解析为当前类型（§3.1）。
             biu_ptr typeDesc = biu_slot_ptr(paramDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
-            if (env != NULL)
-                typeDesc = biu_resolve_param_constraint(ctx, env, rawDesc, typeDesc);
+            if (env != NULL || selfType != NULL)
+                typeDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfObj);
             if (typeDesc == NULL && ctx->error != NULL)
                 BIU_CALL_ASSEMBLY_FAIL(ctx); // 约束消解失败
             if (!biu_obj_is_type(ctx, final->value[i], typeDesc))
@@ -255,8 +264,8 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
             if (paramDesc != NULL)
             {
                 biu_ptr typeDesc = biu_slot_ptr(paramDesc->value[j * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
-                if (env != NULL)
-                    typeDesc = biu_resolve_param_constraint(ctx, env, rawDesc, typeDesc);
+                if (env != NULL || selfType != NULL)
+                    typeDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfObj);
                 if (typeDesc == NULL && ctx->error != NULL)
                     BIU_CALL_ASSEMBLY_FAIL(ctx); // 约束消解失败
                 if (!biu_obj_is_type(ctx, final->value[j], typeDesc))
