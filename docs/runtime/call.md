@@ -155,6 +155,7 @@ bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是
 
 - 声明已自 call.h **迁入** `src/biu_rt/type_sys.h`（call.h 包含 type_sys.h 保持可见），实现位于 `src/biu_rt/type_sys.c`——完整判定规则（`ctx->builtins` 锚点 + extendType 分派、基类链、接口 duck-type、type_exp、函数描述对象逆变协变等）见 [type_sys.md](../type_sys.md) §16.1。`ctx->builtins` = builtin module 对象（NULL = 未注册 → 保守降级）；**NULL = `builtin.None`（严格），无约束用 Any**（不再用 NULL 描述无约束）。
 - `biu_call` 的参数类型检查即经 `biu_obj_is_type(ctx, ...)` 完成（§4.2）；类型槽 NULL = `builtin.None`（严格），无约束显式用 Any。
+- **`biu_call` 的运算符分派消费方**：`biu_call_op(ctx, op, left, right)`（[type_sys.md](../type_sys.md) §5.2.2）是运算符重载的分派入口——它查 `__op_table` 逆序匹配 `op_impl_list` 后，**按类方法调用的格式调用 `biu_call`**：**不改写任何 self 槽**（实现按类方法存放，self 就是承载实现的类本身），全部操作数作位置实参（二元 2 个：左、右；一元 1 个：左）；条目为函数描述对象时先包一层函数对象作 callee。因此 §4.1 步骤 3.1 的 `selfType` 求取与 `Self` 消解（取自条目自身的 self 槽）正是运算符重载约束校验所依赖的环节。
 
 ## 6. 已知限制与待办
 
@@ -167,6 +168,7 @@ bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是
 5. **特化调用参数约束惰性消解**：特化函数调用逐参数经 `biu_resolve_param_constraint` 惰性消解约束（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存。
 6. **`ctx->builtins` = builtin module 对象**：`runtime_ctx.builtins` 为 biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；锚点按名解析（[type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）；NULL = 未注册 → 保守降级。
 7. **`error` 为哨兵**：现阶段仅作非 NULL 标志，未来替换为真实异常对象。
+8. **运算符重载分派已实现、生成未实现**：`biu_call_op`（[type_sys.md](../type_sys.md) §5.2.2）承接「查 `__op_table` → 逆序匹配 → 类方法调用」整条链路；`__op_table` / `op_impl_list` 的**构造与写入**属代码生成阶段（`src/biuc` 尚未产出），六个比较符号的结果推导仍留空（缺 `builtin.Int`）。
 
 ## 7. 交叉引用与测试基准
 

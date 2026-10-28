@@ -194,7 +194,7 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // builtin.Operator.<名>。其中 15 项（14 个直接可重载运算符 + Compare）映射到连续
     // 0..BIU_OP_COUNT-1 的索引（type_sys.h biu_op_index_table），用于 class 的
     // __op_table 槽定位（type_sys.md §5.2.1）；六个比较符号不占索引。可重载运算符最终
-    // 转换为一次成员方法调用，分派原理留空。
+    // 转换为一次类方法调用（操作数作位置实参，见 type_sys.md §5.2.2）。
     static const char *const operatorSymbols[] = {
         "builtin.Operator.Index", "builtin.Operator.Neg", "builtin.Operator.LogicNot",
         "builtin.Operator.BitNot", "builtin.Operator.Mul", "builtin.Operator.Div",

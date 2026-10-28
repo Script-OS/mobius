@@ -211,6 +211,22 @@ extern "C"
     // 实现槽须为函数对象或函数描述对象。任一不符 → 置 ctx->error 并返回 false。
     bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable);
 
+    // 运算符重载分派与求值（docs/type_sys.md §5.2.2）：按运算符枚举符号查
+    // __op_table → 逆序匹配 op_impl_list → 以「类方法调用」执行实现并返回结果。
+    //   op     builtin.Operator.<名> 符号量（biu_op_index_of_symbol 可识别者）；
+    //          六个比较符号（LT/LE/GT/GE/EQ/NEQ）不占索引 → 不可直接分派（置错）
+    //   left   左操作数（一元的被操作对象 / 二元的左操作数）；须非 NULL
+    //   right  右操作数；一元运算符必须为 NULL
+    // 检索顺序（规则 1）：先左操作数的 __op_table，无匹配再反射到右操作数的；
+    // 单侧检索要求承载侧的左/右约束为 Self（规则 3），另一侧按类型约束校验（规则 4）。
+    // 调用形态（规则 6/7/8）：实现按类方法执行——self 就是承载实现的类本身，不指向
+    // 操作数实例，故本函数**不改写任何 self 槽**；全部操作数作位置实参（二元 2 个：
+    // 左、右；一元 1 个：左）。参数描述中的 Self 由 biu_call 步骤 3.1 从 callee 的
+    // self 槽消解（类方法 → 所属 class）；条目 self 槽为空 → Self 不消解（既有失败路径）。
+    // 返回实现结果；失败（含两侧均无匹配）返回 NULL 并置 ctx->error——不清除既有
+    // 错误标志（与 biu_call 一致；入口清零的约定属 ops.*）。
+    biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
+
     // 类型对象 → 其 class（docs/type_sys.md §2）：输入为 class → 原样返回；
     // 类型特化的 class（type_spec）→ 返回其原始 class（最内层）；其余（含 NULL /
     // 非 OBJECT）→ NULL。消费方：ops（成员表定位需 class 的元组成员索引表）。

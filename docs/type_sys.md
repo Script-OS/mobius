@@ -106,7 +106,7 @@
 
 ### 5.2.1 `__op_table` 与 `op_impl_list`
 
-`body[6]` 记录该 class 的**运算符重载**信息。这一节只定义**数据模型**；运算符的分派与求值尚未实现（见 §16.3）。
+`body[6]` 记录该 class 的**运算符重载**信息。这一节定义**数据模型**；检索与调用链路见 §5.2.2（`biu_call_op`）。
 
 **运算符索引**：可重载运算符按 [exp.md](grammar/exp.md) §5.1 的固定顺序映射到连续索引 `0 .. BIU_OP_COUNT-1`（`BIU_OP_COUNT = 15`）——
 
@@ -151,6 +151,55 @@ biu_ptr biu_op_impl_list(biu_ptr cls, int index);             // 取某项的 op
 ```
 
 `biu_op_table_check` 逐条检查上述不变量，任一不满足即置 `ctx->error` 并返回 `false`。
+
+### 5.2.2 运算符重载分派与求值（`biu_call_op`）
+
+```c
+biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
+```
+
+`op` 为 `builtin.Operator.<名>` 符号量（`biu_op_index_of_symbol` 可识别者），`left` / `right` 为左 / 右操作数。返回实现结果；失败返回 NULL 并置 `ctx->error`。
+
+**匹配规则**（与 §5.2.1 的数据模型一一对应）：
+
+1. **优先左表**：先在左操作数的 `__op_table` 中检索；无匹配且运算符为二元时，**反射**到右操作数的 `__op_table` 再检索。
+2. **逆序匹配**：单个 `op_impl_list` 内按组**从后往前**扫描——后写入的组优先，可用作后续覆盖前面的同签名实现。
+3. **承载侧约束须为 `Self`**：检索左表时组内左操作数类型必须是 `Self`；反射检索右表时组内**右**操作数类型必须是 `Self`。承载侧不是 class（原生值、元类型等）或该运算符项为 NULL → 该侧无候选（不置错）。
+4. **另一侧按类型约束校验**：另一操作数须满足组内对应位置的类型约束（`biu_obj_is_type`，§16.1）；组内另一侧为 `Self` 时先解析为**承载侧操作数的当前类型**（`biu_self_type_of`，§8.2）再校验。
+5. **`TypeVar` 消解**：实现作为**类方法**被调用——self 就是承载实现的类本身，不指向操作数实例；参数描述对象里的 `Self` 由 `biu_call` 步骤 3.1 从**条目自身的 self 槽**完成消解（[call.md](runtime/call.md) §4.1）。因此条目按类方法存放（self 槽 = 所属 class，由代码生成写入）；条目 self 槽为空时 `Self` 不消解，沿用「约束原样 → 类型检查失败」的既有路径（见下「已知限制」）。
+
+**调用形态**（重载实现本质是类方法，按 `biu_call` 的成员方法格式调用，**分派不改写 self 槽**）：
+
+| 情形 | self 槽 | 位置实参 |
+|---|---|---|
+| 二元，命中左表 | 条目自身（类方法 → 所属 class） | 2 个：左操作数、右操作数 |
+| 二元，反射命中右表 | 条目自身（同上） | 2 个：左操作数、右操作数 |
+| 一元（`arity == 1`） | 条目自身（同上） | 1 个：左操作数 |
+
+即「把 self 槽计入参数表」时，二元运算符的 Mobius 函数签名为 3 个参数（self + 左、右操作数），一元为 2 个参数（self + 左操作数），与 [exp.md](grammar/exp.md) §5.1 的「不含 self：二元 2 / 一元 1」等价。反射只影响「在哪张表里检索」，不影响实参顺序。
+
+**不改写 self（无绑定副本）**：`op_impl_list` 中存的是**类级共享**条目，分派时**不做任何 self 槽改写**：
+
+- 条目本身是**函数对象** → 直接以该共享条目作 callee 调用（零分配、零改写）；嵌套 / 递归分派互不干扰，也不需要为每次分派分配副本；
+- 条目是**函数描述对象 / 其类型特化**（无 self 槽，且按 `biu_call` 的 callee 约定不能直接调用）→ 新分配一个函数对象（`type` = 该描述对象，self 槽留空）包一层后调用，调用结束即解除 pin 交 GC。这不是「绑定」，只补足 callee 形态。
+
+（`biu_new` 直接改共享 `__init__` 函数对象的 self 槽属另一路径，见 §5.6。）
+
+**输入与错误语义**：
+
+- `ctx` / `ctx->state` / `ctx->callerFrame` 任一为 NULL → 返回 NULL（无法装配调用，`ctx == NULL` 时也无法置错）。
+- `op` 不可识别（含**六个比较符号**——它们不占索引，§5.2.1）→ 置错返回 NULL。
+- 操作数个数与 `arity` 不符（一元传了右操作数、二元缺右操作数）、`left == NULL` → 置错返回 NULL。
+- 两侧均无匹配 → **置错返回 NULL**（不静默返回 `None`）。
+- `op_impl_list` 长度非 3 的整数倍、命中的实现槽为 NULL 或非函数对象 / 函数描述对象 → 置错返回 NULL（属构建期缺陷，不静默跳过）。
+- 本函数**不清除**既有 `ctx->error`（与 `biu_call` / 本文件其余函数一致；入口清零的约定属 `ops.*`）。
+
+**已知限制**：
+
+- 命名 `type_var` 作约束时落到 §16.1 步骤 12「仅恒等」，分派不会命中；类型特化对象作约束时同样只按同一性命中。
+- 实现参数描述里的 `Self` 依赖条目自身的 self 槽（类方法 → 所属 class）：条目 self 槽为空时不消解，字面写 `Self` 的约束按原样参与判定（即实例不通过）。
+- `Compare` 可分派，但「`Compare` 结果 → 六个比较运算符」的推导仍留空（缺 `builtin.Int`，[exp.md](grammar/exp.md) §6.4）。
+- `op_impl_list` 的构造 / 写入属代码生成阶段（`src/biuc` 尚未生成 `__op_table`）。
 
 ### 5.3 成员索引表格式
 
@@ -484,6 +533,7 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | `biu_is_self_type(type)` / `biu_self_type_of(source)` | `type_sys.c` | `Self` 判定与「当前类型对应的 class」求解（§8.1） |
 | `biu_op_index_table` / `biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` / `biu_op_index_name` / `biu_op_arity_of_index` | `type_sys.c` | 可重载运算符 → 连续索引 `0..14` 的映射表与查询（§5.2.1；六个比较运算符无索引 → `-1`） |
 | `biu_op_table_check(ctx, opTable)` / `biu_op_impl_list(cls, index)` | `type_sys.c` | `__op_table` / `op_impl_list` 格式不变量校验与访问（§5.2.1） |
+| `biu_call_op(ctx, op, left, right)` | `type_sys.c` | 运算符重载分派与求值（§5.2.2）：查 `__op_table` → 逆序匹配 `op_impl_list` → 以类方法调用执行实现（操作数作位置实参、不改写 self 槽）；失败置错返回 NULL |
 | `biu_type_spec(ctx, callee, args)` | `type_sys.c` | 类型特化（§7.3） |
 | `biu_fill_type_var(ctx, env, target)` | `type_sys.c` | 占位符消去（§8.2；三参签名说明见 §8.2） |
 | `biu_new(ctx, callee, args, kwargs)` | `type_sys.c` | 类实例化（§5.4-§5.6） |
@@ -540,7 +590,9 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | 特化调用参数约束惰性消解 | `biu_resolve_param_constraint` 逐参数惰性消解（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存 |
 | 接口描述表可读写性 tag 语义 | tag 字段定义见 [gc.md](runtime/gc.md) §2.4；读写性语义（读/写/读写）由语言层后续定义 |
 | 成员预填充函数内容 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
-| 运算符重载分派与求值 | `__op_table` / `op_impl_list` 的**数据模型与校验已实现**（§5.2.1）；查表匹配左/右操作数类型 → 调用实现函数（成员方法调用）的链路由后续轮次实现；`op_impl_list` 的构造/写入属代码生成阶段；比较协议结果推导（`Compare` → 六个比较符）同样留空 |
+| 运算符重载分派与求值 | **已实现**（§5.2.2 `biu_call_op`）：查 `__op_table` → 逆序匹配 `op_impl_list` → 类方法调用（self 槽 = 条目自身，不改写；全部操作数作位置实参——二元 2 个、一元 1 个）。剩余留空项见下两行 |
+| `op_impl_list` 的构造 / 写入 | 属代码生成阶段（`src/biuc` 尚未生成 `__op_table`）；runtime 侧只做读取与校验 |
+| 比较协议结果推导 | `Compare` 可分派（索引 14），但「`Compare` 结果 → 六个比较运算符」的推导依赖 `builtin.Int`（[exp.md](grammar/exp.md) §6.4）；六个比较符号本身不占索引，`biu_call_op` 对其置错 |
 | `Self` 在无当前类型处无法解析 | 不带名字的 `type_var` = 当前类型（§8.1）；`biu_resolve_param_constraint_self` 在 `env == NULL` 且 `selfSource` 给不出 class 时无解（裸 `Self` → NULL，复合约束中 `Self` 保留原样）；`biu_call` 中被调函数对象 self 槽为空（非方法）时行为与实现前一致；语言层尚无 `Self` 的书写形式（前端未实现） |
 | `builtin.None` / `builtin.Any` 对象 | 除 None（保持 C NULL 占位）外，builtin 内容对象（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号）已由 `biu_module$init$builtin` 构造并经 module 对象 closure 变量环境访问（[builtin.md](builtin.md) §3/§5）；Any 经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析 |
 

@@ -1786,3 +1786,487 @@ TEST_CASE("TypeSys.OpImplList", "[type_sys]")
     CHECK(biu_op_impl_list((biu_ptr)classX, 1) == nullptr);
     CHECK(biu_op_impl_list(nullptr, 1) == nullptr);
 }
+
+// ---------------------------------------------------------------------------
+// 13. biu_call_op（§5.2.2）：运算符重载分派与求值
+// ---------------------------------------------------------------------------
+namespace
+{
+    // 运算符重载实现 mock 的调用记录：实现按类方法调用（self = 条目自身 / 所属 class，
+    // 不由分派改写），位置实参 = 全部操作数（二元 2 个：左、右；一元 1 个：左）
+    struct OpCallRecord
+    {
+        int calls = 0;
+        biu_ptr callee = nullptr;   // 收到的 callee（函数对象形态时即 op_impl_list 内的共享条目）
+        biu_ptr selfSlot = nullptr; // 其 body[BIU_FUNC_OBJ_SELF_FIELD]
+        size_t argCount = 0;        // 位置实参个数
+        biu_ptr arg0 = nullptr;     // 首个位置实参
+        biu_ptr arg1 = nullptr;     // 第二个位置实参（二元时 = 右操作数）
+    };
+    OpCallRecord g_opA; // mockOpImplA（返回 native 11）
+    OpCallRecord g_opB; // mockOpImplB（返回 native 22）
+
+    void opRecord(OpCallRecord &rec, biu_ptr callee, biu_ptr args)
+    {
+        biu_object *fn = (biu_object *)callee;
+        biu_tuple *a = (biu_tuple *)args;
+        rec.calls++;
+        rec.callee = callee;
+        rec.selfSlot = fn != nullptr ? biu_slot_ptr(fn->body[BIU_FUNC_OBJ_SELF_FIELD]) : nullptr;
+        rec.argCount = a != nullptr ? a->size : 0;
+        rec.arg0 = (a != nullptr && a->size > 0) ? a->value[0] : nullptr;
+        rec.arg1 = (a != nullptr && a->size > 1) ? a->value[1] : nullptr;
+    }
+
+    biu_ptr mockOpImplA(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        opRecord(g_opA, callee, args);
+        return (biu_ptr)createGCNative(ctx->state, true, 11);
+    }
+
+    biu_ptr mockOpImplB(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        opRecord(g_opB, callee, args);
+        return (biu_ptr)createGCNative(ctx->state, true, 22);
+    }
+
+    // 运算符符号量：body[0] = 全名 builtin.Operator.<短名>（§5.1，
+    // biu_op_index_of_symbol 的匹配形式；symbol 类型仅由 extendType 识别）
+    biu_object *makeOpSymbol(GCState *state, const char *fullName)
+    {
+        biu_object *sym = createGCObject(state, true, nullptr, nullptr, 2);
+        sym->extendType = BIU_SYMBOL_EXTEND_TYPE;
+        object_set_field(sym, BIU_SYMBOL_NAME_FIELD, (biu_ptr)makeBytes(state, fullName), FIELD_TAG_COMMON);
+        return sym;
+    }
+
+    // 返回值的 native 数值
+    uintptr_t nativeValue(biu_ptr p)
+    {
+        if (p == nullptr || p->type != GC_TYPE_NATIVE)
+            return 0;
+        return ((biu_native *)p)->value;
+    }
+} // namespace
+
+TEST_CASE("TypeSys.CallOpMatch", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr); // 不带名字 = Self
+
+    // 实例（成员方法接收者 / 操作数）：type → class，extendType = 0
+    auto inst = [&](biu_object *cls) {
+        return createGCObject(f.state, true, (biu_ptr)cls, nullptr, 0);
+    };
+    // __op_table：长度 BIU_OP_COUNT，默认全 None
+    auto newTable = [&]() {
+        biu_tuple *t = createGCTuple(f.state, true, BIU_OP_COUNT);
+        for (int i = 0; i < BIU_OP_COUNT; ++i)
+            t->value[i] = nullptr;
+        return t;
+    };
+    // op_impl_list：3 的倍数长度，(左类型, 右类型, 实现) 逐组
+    auto group = [&](std::initializer_list<biu_ptr> items) {
+        biu_tuple *t = createGCTuple(f.state, true, items.size());
+        size_t i = 0;
+        for (biu_ptr v : items)
+            t->value[i++] = v;
+        return t;
+    };
+    // 参数描述对象：二元实现收 2 个位置参数（left, right）、一元实现收 1 个（left）
+    biu_tuple *paramsAny =
+        makeParamDesc(f.state, {"left", "right"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr});
+    biu_tuple *paramsOneAny = makeParamDesc(f.state, {"left"}, {(biu_ptr)f.any}, {nullptr});
+    // 二元实现的参数约束字面写 Self（§8.2）：由 biu_call 步骤 3.1 从条目 self 槽消解
+    biu_tuple *paramsSelf =
+        makeParamDesc(f.state, {"left", "right"}, {(biu_ptr)selfVar, (biu_ptr)selfVar}, {nullptr, nullptr});
+    // 实现（函数对象形态）：二元 A/B、一元 A
+    biu_object *fnBinA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                                                nullptr, paramsAny), nullptr);
+    biu_object *fnBinB = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplB),
+                                                                nullptr, paramsAny), nullptr);
+    biu_object *fnUnA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                                               nullptr, paramsOneAny), nullptr);
+    biu_ptr opAdd = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Add");
+    biu_ptr opNeg = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Neg");
+    biu_ptr opIndex = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Index");
+
+    auto reset = [&]() {
+        g_opA = OpCallRecord{};
+        g_opB = OpCallRecord{};
+        f.ctx.error = nullptr;
+    };
+
+    // 1. 二元命中左操作数的表 (Self, Y)：位置实参 = (左, 右)，self 槽不改写
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)fnBinA}); // Add
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        biu_ptr r = biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y);
+        REQUIRE(r != nullptr);
+        CHECK(f.ctx.error == nullptr);
+        CHECK(nativeValue(r) == 11);
+        CHECK(g_opA.calls == 1);
+        CHECK(g_opA.callee == (biu_ptr)fnBinA);   // 直接调用共享条目（无副本）
+        CHECK(g_opA.selfSlot == nullptr);         // self 槽 = 条目自身（未设置，未被改写）
+        CHECK(g_opA.argCount == 2);               // 全部操作数作位置实参
+        CHECK(g_opA.arg0 == (biu_ptr)x);
+        CHECK(g_opA.arg1 == (biu_ptr)y);
+        CHECK(g_opB.calls == 0);
+    }
+
+    // 2. 逆序匹配（规则 2）：同一 list 内后写入的组优先
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)fnBinA,  // 先前
+                                      (biu_ptr)selfVar, (biu_ptr)f.any, (biu_ptr)fnBinB}); // 后写入 → 优先
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        biu_ptr r = biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y);
+        REQUIRE(r != nullptr);
+        CHECK(nativeValue(r) == 22);
+        CHECK(g_opA.calls == 0); // 前一组的实现未命中
+        CHECK(g_opB.calls == 1);
+    }
+
+    // 3. 承载侧约束须为 Self（规则 3）：(X, Y) 写在 X 的表里 → 跳过该组 → 无匹配
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)classX, (biu_ptr)classY, (biu_ptr)fnBinA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 4. 规则 1 反射：左表无匹配 → 检索右操作数的表；实参顺序仍为 (左, 右)
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)classX, (biu_ptr)selfVar, (biu_ptr)fnBinA}); // (X, Self)
+        object_set_field(classY, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        biu_ptr r = biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y);
+        REQUIRE(r != nullptr);
+        CHECK(f.ctx.error == nullptr);
+        CHECK(g_opA.calls == 1);
+        CHECK(g_opA.selfSlot == nullptr);    // self 槽保持条目自身（未改写）
+        CHECK(g_opA.argCount == 2);
+        CHECK(g_opA.arg0 == (biu_ptr)x);     // 位置实参仍是 (左, 右)，与承载侧无关
+        CHECK(g_opA.arg1 == (biu_ptr)y);
+    }
+
+    // 5. 一元运算符（arity 1）：1 个位置实参 = 被操作对象（右操作数须为 None）
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_tuple *t = newTable();
+        t->value[1] = (biu_ptr)group({(biu_ptr)selfVar, nullptr, (biu_ptr)fnUnA}); // Neg
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        biu_ptr r = biu_call_op(&f.ctx, opNeg, (biu_ptr)x, nullptr);
+        REQUIRE(r != nullptr);
+        CHECK(nativeValue(r) == 11);
+        CHECK(g_opA.calls == 1);
+        CHECK(g_opA.selfSlot == nullptr);
+        CHECK(g_opA.argCount == 1);
+        CHECK(g_opA.arg0 == (biu_ptr)x);
+    }
+
+    // 6. Index（arity 2）：位置实参 = (被访问对象, 下标)
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *idx = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[0] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)fnBinA}); // Index
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        biu_ptr r = biu_call_op(&f.ctx, opIndex, (biu_ptr)x, (biu_ptr)idx);
+        REQUIRE(r != nullptr);
+        CHECK(g_opA.calls == 1);
+        CHECK(g_opA.arg0 == (biu_ptr)x);
+        CHECK(g_opA.arg1 == (biu_ptr)idx);
+    }
+
+    // 7. 组内 (Self, Self)（规则 5）+ 实现参数表字面写 Self：条目按类方法存放（self 槽 =
+    //    所属 class），经 biu_call 步骤 3.1 从该 self 槽消解为 X → 两个 X 实例均通过
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *x1 = inst(classX);
+        biu_object *x2 = inst(classX);
+        // 类方法：self 槽 = 所属 class（由代码生成写入，运行时只读）
+        biu_object *fnSelfA = f.makeFunction(
+            f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA), nullptr, paramsSelf),
+            (biu_ptr)classX);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)selfVar, (biu_ptr)fnSelfA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        biu_ptr r = biu_call_op(&f.ctx, opAdd, (biu_ptr)x1, (biu_ptr)x2);
+        REQUIRE(r != nullptr);
+        CHECK(f.ctx.error == nullptr); // 参数约束 Self → X，同 class 实例通过
+        CHECK(g_opA.calls == 1);
+        CHECK(g_opA.callee == (biu_ptr)fnSelfA);
+        CHECK(g_opA.selfSlot == (biu_ptr)classX); // 条目自身 self（类方法），未被改写
+        CHECK(g_opA.argCount == 2);
+        CHECK(g_opA.arg0 == (biu_ptr)x1);
+        CHECK(g_opA.arg1 == (biu_ptr)x2);
+    }
+
+    // 8. 别名约束（Any）命中；两侧都提供实现时左表优先（规则 1 的先后）
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *tx = newTable();
+        tx->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)f.any, (biu_ptr)fnBinA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)tx, FIELD_TAG_COMMON);
+        biu_tuple *ty = newTable();
+        ty->value[7] = (biu_ptr)group({(biu_ptr)f.any, (biu_ptr)selfVar, (biu_ptr)fnBinB});
+        object_set_field(classY, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)ty, FIELD_TAG_COMMON);
+        reset();
+        biu_ptr r = biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y);
+        REQUIRE(r != nullptr);
+        CHECK(nativeValue(r) == 11); // 左表实现胜出
+        CHECK(g_opA.calls == 1);
+        CHECK(g_opB.calls == 0);
+    }
+}
+
+TEST_CASE("TypeSys.CallOpErrors", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);
+    auto inst = [&](biu_object *cls) {
+        return createGCObject(f.state, true, (biu_ptr)cls, nullptr, 0);
+    };
+    auto newTable = [&]() {
+        biu_tuple *t = createGCTuple(f.state, true, BIU_OP_COUNT);
+        for (int i = 0; i < BIU_OP_COUNT; ++i)
+            t->value[i] = nullptr;
+        return t;
+    };
+    auto group = [&](std::initializer_list<biu_ptr> items) {
+        biu_tuple *t = createGCTuple(f.state, true, items.size());
+        size_t i = 0;
+        for (biu_ptr v : items)
+            t->value[i++] = v;
+        return t;
+    };
+    biu_tuple *paramsAny =
+        makeParamDesc(f.state, {"left", "right"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr});
+    biu_tuple *paramsOneAny = makeParamDesc(f.state, {"left"}, {(biu_ptr)f.any}, {nullptr});
+    biu_object *fnBinA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                                                nullptr, paramsAny), nullptr);
+    biu_object *fnUnA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                                               nullptr, paramsOneAny), nullptr);
+    biu_ptr opAdd = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Add");
+    biu_ptr opNeg = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Neg");
+    auto reset = [&]() {
+        g_opA = OpCallRecord{};
+        g_opB = OpCallRecord{};
+        f.ctx.error = nullptr;
+    };
+
+    // 6. 不可直接分派的符号：六个比较符号（不占索引）与非 Operator 符号 → 错误
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        reset();
+        CHECK(biu_call_op(&f.ctx, (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.LT"), (biu_ptr)x,
+                          (biu_ptr)y) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        f.ctx.error = nullptr;
+        // 短名（无 builtin.Operator. 前缀）不是符号量的完整名 → 同样不可识别
+        CHECK(biu_call_op(&f.ctx, (biu_ptr)makeOpSymbol(f.state, "Add"), (biu_ptr)x, (biu_ptr)y) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 7. 操作数个数与 arity 不符 / 左操作数缺失 → 错误
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        reset();
+        CHECK(biu_call_op(&f.ctx, opAdd, nullptr, (biu_ptr)x) == nullptr); // 左缺失
+        CHECK(f.ctx.error != nullptr);
+        f.ctx.error = nullptr;
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, nullptr) == nullptr); // 二元缺右
+        CHECK(f.ctx.error != nullptr);
+        f.ctx.error = nullptr;
+        CHECK(biu_call_op(&f.ctx, opNeg, (biu_ptr)x, (biu_ptr)x) == nullptr); // 一元多传右
+        CHECK(f.ctx.error != nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 8. 两侧均无匹配 → 分派失败（不静默返回 None，不调用任何实现）
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        reset();
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y) == nullptr); // 两表皆空
+        CHECK(f.ctx.error != nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 9. 另一操作数不满足约束（异 class）→ 该组不命中 → 反射后仍无匹配 → 错误
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *classZ = f.makeClass(f.state, "Z", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *z = inst(classZ);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)fnBinA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)z) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 10. 表结构非法：长度非 3 的倍数 / 实现槽缺失 / 实现槽非函数 → 错误
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classY}); // 长度 2
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+
+        // 实现槽为 NULL（约束满足）→ 命中但实现非法
+        biu_tuple *t2 = newTable();
+        t2->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classY, nullptr});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t2, FIELD_TAG_COMMON);
+        f.ctx.error = nullptr;
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+
+        // 实现槽为 class（非函数对象 / 函数描述对象）
+        biu_tuple *t3 = newTable();
+        t3->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)classX});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t3, FIELD_TAG_COMMON);
+        f.ctx.error = nullptr;
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 11. 不改写共享条目：分派后 op_impl_list 内函数对象的 self 槽保持原值，且无副本分配
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)f.any, (biu_ptr)fnBinA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        // createGCObject 将 body 清零：共享条目的 self 槽初始为 NULL
+        REQUIRE(biu_slot_ptr(fnBinA->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+        biu_ptr r = biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y);
+        REQUIRE(r != nullptr);
+        // 共享条目未被改写，且被直接调用（不分配副本）
+        CHECK(biu_slot_ptr(fnBinA->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+        CHECK(g_opA.callee == (biu_ptr)fnBinA);
+        CHECK(g_opA.selfSlot == nullptr);
+        CHECK(g_opA.argCount == 2);
+        CHECK(g_opA.arg0 == (biu_ptr)x);
+        CHECK(g_opA.arg1 == (biu_ptr)y);
+    }
+
+    // 12. 错误标志语义：失败后清零可再次成功；ctx == NULL 安全返回 NULL
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        reset();
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y) == nullptr); // 无实现 → 失败
+        CHECK(f.ctx.error != nullptr);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)f.any, (biu_ptr)fnBinA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        f.ctx.error = nullptr; // 清零后重新分派
+        reset();
+        CHECK(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y) != nullptr);
+        CHECK(f.ctx.error == nullptr);
+        // ctx == NULL：无法置错，安全返回 NULL
+        CHECK(biu_call_op(nullptr, opAdd, (biu_ptr)x, (biu_ptr)y) == nullptr);
+    }
+
+    // 13. GC 健壮性：临时实参元组解除 pin 后不可达 → 回收后再次分派仍成功
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)f.any, (biu_ptr)fnBinA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        REQUIRE(biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y) != nullptr);
+        // 两个周期：新创建未 pin 对象第一轮只被标黑（gc.c PREPARE/sweep 注释）
+        GCCollect(f.state, &f.ctx);
+        GCCollect(f.state, &f.ctx);
+        biu_ptr r = biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y);
+        REQUIRE(r != nullptr);
+        CHECK(f.ctx.error == nullptr);
+        CHECK(g_opA.calls == 2);
+        CHECK(g_opA.selfSlot == nullptr); // 共享条目仍未改写
+    }
+
+    // 14. 实现槽为函数描述对象（无 self 槽、不能直接作 callee）→ 包一层新函数对象：
+    //     callee ≠ 条目、self 槽留空、实参仍为 (左, 右)、结果正确
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_object *desc = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA), nullptr,
+                                         paramsAny);
+        biu_tuple *t = newTable();
+        t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)f.any, (biu_ptr)desc});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        biu_ptr r = biu_call_op(&f.ctx, opAdd, (biu_ptr)x, (biu_ptr)y);
+        REQUIRE(r != nullptr);
+        CHECK(f.ctx.error == nullptr);
+        CHECK(nativeValue(r) == 11);
+        CHECK(g_opA.calls == 1);
+        CHECK(g_opA.callee != (biu_ptr)desc);         // 包装函数对象，不是描述对象本身
+        CHECK(((biu_object *)g_opA.callee)->type == (biu_ptr)desc); // type → 该描述对象
+        CHECK(g_opA.selfSlot == nullptr);             // 包装对象的 self 槽留空（无绑定）
+        CHECK(g_opA.argCount == 2);
+        CHECK(g_opA.arg0 == (biu_ptr)x);
+        CHECK(g_opA.arg1 == (biu_ptr)y);
+    }
+}

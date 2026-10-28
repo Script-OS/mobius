@@ -4,7 +4,9 @@
 // NULL = builtin.None 底类型，无约束用 builtin.Any 表达）、
 // biu_resolve_param_constraint（§16.2 特化调用参数约束惰性消解；_self 变体额外解析
 // Self = 不带名字的 type_var，§8.2）、
-// 可重载运算符索引表与 __op_table / op_impl_list 查询校验（§5.2.1，供运算符重载分派）、
+// 可重载运算符索引表与 __op_table / op_impl_list 查询校验（§5.2.1）、
+// 运算符重载分派与求值 biu_call_op（§5.2.2：查表 → 逆序匹配 → 按类方法调用，操作数作
+// 位置实参、不改写 self 槽）、
 // biu_type_spec（§7.3）、biu_fill_type_var（§8.2）、biu_new（§5.4-§5.6）、
 // biu_vtable_create / biu_vtable_get 与引用计数访问器（§9.3/§9.4）。
 // 类型种类识别经 biu_object.extendType（各 BIU_*_EXTEND_TYPE 互异）分派，与注册表无关。
@@ -434,6 +436,147 @@ bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable)
         }
     }
     return true;
+}
+
+// ---- 运算符重载分派与求值（§5.2.2） ----
+
+// 单侧检索（规则 1/2/3/4）：在承载侧操作数 owner 所属 class 的 __op_table[index] 中
+// 逆序匹配 op_impl_list 组。ownerPos / otherPos 是承载侧 / 另一侧在组内的槽偏移
+// （BIU_OP_IMPL_LEFT_OFF / BIU_OP_IMPL_RIGHT_OFF）。返回命中的实现槽；NULL = 该侧无匹配。
+// 仅在表结构非法时置错并把 *ok 置 false（结构错误不静默跳过）。
+static biu_ptr biu_op_match_side(runtime_ctx *ctx, biu_ptr owner, biu_ptr other, int index,
+                                 int ownerPos, int otherPos, int arity, bool *ok)
+{
+    *ok = true;
+    // 承载侧的「当前类型」：实例 → 其 class、class → 自身、type_spec → 原始类型（§8.2）；
+    // 再取原始 class 定位 __op_table（biu_op_impl_list 只接受 class）
+    biu_object *ownerClass = biu_class_of(biu_self_type_of(owner));
+    if (ownerClass == NULL)
+        return NULL; // 承载侧不是 class → 该侧无表（如原生值、元类型）
+    biu_ptr listPtr = biu_op_impl_list((biu_ptr)ownerClass, index);
+    if (listPtr == NULL)
+        return NULL; // 该类未重载该运算符（§5.2.1 规则 7/8）
+    if (((biu_object *)listPtr)->head.type != GC_TYPE_TUPLE)
+    {
+        biu_type_sys_error(ctx); // op_impl_list 须为 biu_tuple
+        *ok = false;
+        return NULL;
+    }
+    biu_tuple *list = (biu_tuple *)listPtr;
+    if (list->size % BIU_OP_IMPL_STRIDE != 0)
+    {
+        biu_type_sys_error(ctx); // 长度须为 3 的整数倍（§5.2.1 规则 4）
+        *ok = false;
+        return NULL;
+    }
+    // 逆序匹配（规则 2）：同一运算符多组实现时后写入者优先
+    for (size_t g = list->size; g >= BIU_OP_IMPL_STRIDE; g -= BIU_OP_IMPL_STRIDE)
+    {
+        size_t base = g - BIU_OP_IMPL_STRIDE;
+        biu_ptr cOwner = biu_slot_ptr(list->value[base + ownerPos]);
+        if (!biu_is_self_type(cOwner))
+            continue; // 承载侧约束须为 Self（规则 3）
+        biu_ptr cOther = biu_slot_ptr(list->value[base + otherPos]);
+        if (arity == 1)
+        {
+            if (cOther != NULL)
+                continue; // 单操作数运算符右操作数类型须为 None（§5.2.1 规则 6）
+        }
+        else
+        {
+            if (biu_is_self_type(cOther))
+                cOther = (biu_ptr)biu_self_type_of(owner); // 组内 Self = 承载侧当前类型（规则 5）
+            if (!biu_obj_is_type(ctx, other, cOther))
+                continue; // 另一操作数不满足该侧类型约束（规则 4）
+        }
+        biu_ptr fn = biu_slot_ptr(list->value[base + BIU_OP_IMPL_FUNC_OFF]);
+        if (fn == NULL || !biu_is_op_impl_func(fn))
+        {
+            biu_type_sys_error(ctx); // 命中但实现槽非法（构建期缺陷，不静默跳过）
+            *ok = false;
+            return NULL;
+        }
+        return fn;
+    }
+    return NULL;
+}
+
+biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
+{
+    if (ctx == NULL || ctx->state == NULL || ctx->callerFrame == NULL)
+        return NULL; // 无法装配调用（ctx == NULL 亦无法置错，与既有函数一致）
+    int index = biu_op_index_of_symbol(op);
+    if (index < 0)
+    {
+        biu_type_sys_error(ctx); // 非 Operator 符号量 / 六个比较符号（不占索引，§5.1）
+        return NULL;
+    }
+    int arity = biu_op_arity_of_index(index);
+    if (left == NULL)
+    {
+        biu_type_sys_error(ctx); // 左操作数缺失
+        return NULL;
+    }
+    if (arity == 1 ? (right != NULL) : (right == NULL))
+    {
+        biu_type_sys_error(ctx); // 操作数个数与运算符 arity 不符
+        return NULL;
+    }
+    // 规则 1：先检索左操作数的 __op_table，无法正确匹配时再检索右操作数的
+    bool ok = true;
+    biu_ptr impl = biu_op_match_side(ctx, left, right, index, BIU_OP_IMPL_LEFT_OFF,
+                                     BIU_OP_IMPL_RIGHT_OFF, arity, &ok);
+    if (impl == NULL && ok && arity == 2)
+    {
+        // 反射：承载侧换成右操作数（组内 Self 随之解析为右操作数的当前类型）
+        impl = biu_op_match_side(ctx, right, left, index, BIU_OP_IMPL_RIGHT_OFF,
+                                 BIU_OP_IMPL_LEFT_OFF, arity, &ok);
+    }
+    if (!ok)
+        return NULL;
+    if (impl == NULL)
+    {
+        biu_type_sys_error(ctx); // 分派失败：两侧操作数均无匹配实现
+        return NULL;
+    }
+    // 规则 6：重载实现按「类方法」执行——self 就是承载实现的类本身，不指向操作数实例，
+    // 因此这里不改写任何 self 槽；操作数一律作位置实参（二元 2 个：左、右；一元 1 个：左）：
+    //   * 条目本身是函数对象 → 直接使用共享条目（零分配、零改写）；
+    //   * 条目是函数描述对象 / 其类型特化（无 self 槽，且不能直接作 callee）→ 包一层新函数
+    //     对象（type = 该描述对象，self 槽留空）后调用。
+    // 实现参数描述里的 Self 由 biu_call 步骤 3.1 从 callee 的 self 槽消解（类方法 → 所属
+    // class）；条目 self 槽为空 → Self 不消解（沿用既有「约束原样」失败路径）。
+    bool descLike = biu_is_func_desc(impl) || biu_is_type_spec(impl);
+    biu_object *callee = (biu_object *)impl;
+    if (descLike)
+    {
+        callee = createGCObject(ctx->state, /*pin=*/true, impl, NULL, 1);
+        if (callee == NULL)
+        {
+            biu_type_sys_error(ctx);
+            return NULL;
+        }
+    }
+    biu_tuple *args = createGCTuple(ctx->state, /*pin=*/true, arity == 2 ? 2 : 1);
+    if (args == NULL)
+    {
+        if (descLike)
+            unpinGCItem(callee);
+        biu_type_sys_error(ctx);
+        return NULL;
+    }
+    args->value[0] = left; // 一元 = 被操作对象；二元 = 左操作数
+    if (arity == 2)
+        args->value[1] = right;
+    biu_ptr result = biu_call(ctx, (biu_ptr)callee, (biu_ptr)args, NULL);
+    // 实参元组与（描述对象形态的）包装函数对象均为本函数私有：调用结束即解除 pin
+    //（不可达 → 交 GC 回收）
+    unpinGCItem(args);
+    if (descLike)
+        unpinGCItem(callee);
+    if (ctx->error != NULL)
+        return NULL; // 装配/执行失败（错误标志由 biu_call 置，本函数不清除）
+    return result;
 }
 
 // ---- 占位符消去辅助（§8.2 规则 5 复合实参递归） ----
