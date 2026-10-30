@@ -17,7 +17,8 @@
 //           initMacrosStmt 之前，应用逆序最后执行，收齐追加））
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配；§3 linkParents）
 //   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass/import
-//     + commonExp 保留字 not/is/and/xor/or/await（initCommonExp，见 docs/grammar/exp.md））
+//     + commonExp 保留字 not/is/and/xor/or/await 与关键字原子 Self（initCommonExp，
+//     见 docs/grammar/exp.md））
 //   docs/grammar/macro.md（§2 宏语句文法）
 //   docs/compile.md（§6.4 编译器注释：文件开头注释段、#biu:macro 指令、ROOT/LIBS 头、
 //     返回 ModulePath 列表、重置 tokenizer；§6.1 语义检查后 import 触发机制）

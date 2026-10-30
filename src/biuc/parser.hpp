@@ -97,6 +97,16 @@ namespace biuc
 
     std::optional<ASTSub> parseNode(const std::any &node, TokenStream &stream);
 
+    // 原子词表键：{token 类型, 子类型, 词形}——与 TokenNode 的匹配维度一致。
+    //   - 词形留空 = 通配：同一 {类型, 子类型} 的任意词形均命中（标识符 / 整数 / 字符串原子）；
+    //   - 给出词形 = 精确匹配 token 原文：关键字共用 subtype 1（KeywordTokenId），
+    //     无法只靠 {类型, 子类型} 区分单个关键字，故关键字原子（如 commonExp 的 Self）经此登记。
+    // 查表时精确词形优先、其次通配（见 Expression::parseWord）。
+    inline std::tuple<Tokenizer::TokenType, uint64_t, std::u8string> wordKey(Tokenizer::TokenType type, uint64_t subtype, std::u8string word = {})
+    {
+        return {type, subtype, std::move(word)};
+    }
+
     struct Expression
     {
         using Ptr = std::shared_ptr<Expression>;
@@ -126,21 +136,28 @@ namespace biuc
 
         RuleKey rule;
         std::vector<std::vector<OpDesc>> opTable;
-        std::map<std::pair<Tokenizer::TokenType, uint64_t>, size_t> wordMap;
+        // 原子词表：{token 类型, 子类型, 词形} → subId（键构造见 wordKey）。空词形为通配，
+        // 非空词形要求 token 原文精确相等；解析时精确词形优先、其次通配。
+        std::map<std::tuple<Tokenizer::TokenType, uint64_t, std::u8string>, size_t> wordMap;
         std::set<Tokenizer::TokenType> wordTypes;
 
         std::optional<AST> parse(TokenStream &stream);
 
         std::optional<AST> parseWord(const TokenStream::Token &token, const TokenStream &stream)
         {
-            auto key = std::make_pair(token.type, token.subtype);
-            if (wordMap.count(key) == 0)
+            // 精确词形优先（关键字原子），其次通配（标识符 / 整数 / 字符串原子）
+            auto found = wordMap.find(wordKey(token.type, token.subtype, token.data));
+            if (found == wordMap.end())
+            {
+                found = wordMap.find(wordKey(token.type, token.subtype));
+            }
+            if (found == wordMap.end())
             {
                 return std::nullopt;
             }
             return AST{
                 .rule = rule,
-                .subId = wordMap.at(key),
+                .subId = found->second,
                 .filename = stream.filename,
                 .position = token.position,
                 .subNodes = {token},

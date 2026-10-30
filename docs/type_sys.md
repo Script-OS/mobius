@@ -593,7 +593,7 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | 运算符重载分派与求值 | **已实现**（§5.2.2 `biu_call_op`）：查 `__op_table` → 逆序匹配 `op_impl_list` → 类方法调用（self 槽 = 条目自身，不改写；全部操作数作位置实参——二元 2 个、一元 1 个）。剩余留空项见下两行 |
 | `op_impl_list` 的构造 / 写入 | 属代码生成阶段（`src/biuc` 尚未生成 `__op_table`）；runtime 侧只做读取与校验 |
 | 比较协议结果推导 | `Compare` 可分派（索引 14），但「`Compare` 结果 → 六个比较运算符」的推导依赖 `builtin.Int`（[exp.md](grammar/exp.md) §6.4）；六个比较符号本身不占索引，`biu_call_op` 对其置错 |
-| `Self` 在无当前类型处无法解析 | 不带名字的 `type_var` = 当前类型（§8.1）；`biu_resolve_param_constraint_self` 在 `env == NULL` 且 `selfSource` 给不出 class 时无解（裸 `Self` → NULL，复合约束中 `Self` 保留原样）；`biu_call` 中被调函数对象 self 槽为空（非方法）时行为与实现前一致；语言层尚无 `Self` 的书写形式（前端未实现） |
+| `Self` 在无当前类型处无法解析 | 不带名字的 `type_var` = 当前类型（§8.1）；`biu_resolve_param_constraint_self` 在 `env == NULL` 且 `selfSource` 给不出 class 时无解（裸 `Self` → NULL，复合约束中 `Self` 保留原样）；`biu_call` 中被调函数对象 self 槽为空（非方法）时行为与实现前一致；文法层已提供 `Self` 关键字原子（[grammar/exp.md](grammar/exp.md) §4，AST `subId = CommonExpId::Self`），语义层的 `TypeVar` 构造与消解对接仍待实现 |
 | `builtin.None` / `builtin.Any` 对象 | 除 None（保持 C NULL 占位）外，builtin 内容对象（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号）已由 `biu_module$init$builtin` 构造并经 module 对象 closure 变量环境访问（[builtin.md](builtin.md) §3/§5）；Any 经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析 |
 
 ### 16.4 交叉引用

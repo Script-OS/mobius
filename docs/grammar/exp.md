@@ -10,20 +10,20 @@
 
 1. **部分运算符允许用户定义实现**（运算符重载）：文法层把这些运算符标为「可用户定义」并登记进 `builtin.Operator` 枚举（§5）；可重载运算符的最终实现会在语言内转换为**一次类方法调用**——runtime 侧的数据模型与分派链路已实现（`__op_table` + `biu_call_op`，见 §5.2.2），剩余留空项见 §6.1。
 2. **比较运算符统一经比较协议重载**：`<`/`<=`/`>`/`>=`/`==`/`!=` 六个比较运算符本身不逐一重载，而是重载符号 `Compare` 同时实现全部比较（§5.2）。
-3. **文法可配置**：`commonExp` 由 `src/biuc/exp.hpp` 的 `initCommonExp` 装配（wordMap + 词形关键字 + 14 层 opTable），与 `builtin/macro_exp`（`macro.hpp`）共享 [parser.md](parser.md) 所述的解析引擎，**引擎本身不改动**。
+3. **文法可配置**：`commonExp` 由 `src/biuc/exp.hpp` 的 `initCommonExp` 装配（wordMap + 词形关键字 + 14 层 opTable），与 `builtin/macro_exp`（`macro.hpp`）共享 [parser.md](parser.md) 所述的解析引擎，**优先级表与折叠算法不改动**。唯一的引擎扩展是原子词表的键：由 `{类型, 子类型}` 泛化为 `{类型, 子类型, 词形}`（空词形 = 通配），以支持「词形相同即同一原子」的关键字原子 `Self`（§4）——关键字共用同一 subtype，只按 subtype 登记无法把 `Self` 与 `not` 等词形运算符区分开。
 
 ## 2. 文法记号
 
 规格中的终结符记号含义（词法层，见 [tokenizer.md](tokenizer.md)）：
 
 - `Symbol('…')`：一个符号 token，data 恰为括号内的词形（`(`、`)`、`{`、`}`、`[`、`]`、`.`、`,`、`=`、`->`、`-`、`~`、`*`、`/`、`%`、`+`、`<<`、`>>`、`&`、`^`、`|`、`<`、`<=`、`>`、`>=`、`==`、`!=`、`:`…）。
-- `Keyword('…')`：一个关键字 token（词法 Word subtype = 关键字），词形为 `not` / `is` / `and` / `xor` / `or` / `await`。
+- `Keyword('…')`：一个关键字 token（词法 Word subtype = 关键字），词形为 `not` / `is` / `and` / `xor` / `or` / `await` / `Self`。
 - `Identifier()`：标识符 token（词法 Word subtype = 标识符）。关键字入保留词表后**不可再作标识符**。
 - `Int()` / `Str()`：整数 / 字符串字面量 token。
 - `(x)*`：x 重复 0 次或多次；`x?`：x 出现 0 或 1 次；`x / y`：x 与 y 二选一（交替）；`+`（中缀）：顺序连接。
 - 文法记号中的 `commonExp` 递归引用自身。
 
-**词法依赖**：`->`、`<<`、`>>`、`<=`、`>=`、`==`、`!=` 均由 tokenizer 的符号正则保证为**单个符号 token**（data 唯一匹配，无多字符歧义）；`~` 是单字符符号 token。词形运算符 `not` / `is` / `and` / `xor` / `or` / `await` 必须入 keywordSet（词法分类为关键字 subtype），否则会被 `commonExp` 的标识符原子规则当作变量名吞掉、永不进入运算符扫描——这 6 个词因此是语言保留字。
+**词法依赖**：`->`、`<<`、`>>`、`<=`、`>=`、`==`、`!=` 均由 tokenizer 的符号正则保证为**单个符号 token**（data 唯一匹配，无多字符歧义）；`~` 是单字符符号 token。词形运算符 `not` / `is` / `and` / `xor` / `or` / `await` 必须入 keywordSet（词法分类为关键字 subtype），否则会被 `commonExp` 的标识符原子规则当作变量名吞掉、永不进入运算符扫描——这 6 个词因此是语言保留字。关键字原子 `Self`（§4）同样必须入 keywordSet：入表后它才以关键字 subtype 出现，从而只能命中 `wordMap` 中按词形精确登记的那一条原子，而不是标识符原子；它因此也是保留字（不可作标识符 / 成员名 / 具名实参名）。
 
 ## 3. 运算符总表（优先级 0–13）
 
@@ -98,15 +98,18 @@
 
 ## 4. 操作数原子（wordMap）
 
-表达式中允许作为操作数的原子（按 token 类型 + subtype 直接入栈，不再经运算符层）：
+表达式中允许作为操作数的原子（按 token 类型 + subtype + 词形直接入栈，不再经运算符层）：
 
 | 名称 | 规则 | 含义 |
 |---|---|---|
 | 变量 | `Identifier()` | 从当前上下文获取对应名称的变量（subId = `Var`） |
 | 整数 | `Int()` | 构造一个 `builtin.Int` 类型对象；`builtin.Int` 具体类型定义暂时留空（§6.3） |
 | 字符串 | `Str()` | 构造一个 `builtin.Str` 类型对象；`builtin.Str` 具体类型定义暂时留空（§6.3） |
+| 当前类型 | `Keyword('Self')` | 构造一个**表示「当前类型」的无名 `TypeVar`**（即 [type_sys.md](../type_sys.md) §8.1 的 `Self`：`type` → `builtin.TypeVar`、名称槽为 NULL）；对象构造与消解属语义层，本轮仅文法占位（§6.5） |
 
-> 关键词（`not` / `is` / `and` / `xor` / `or` / `await` 等）词法分类为关键字，不匹配标识符原子，也不可作成员名（`.` 后要求标识符）。
+原子词表 `Expression::wordMap` 的键为 `{token 类型, 子类型, 词形}`：词形留空 = 通配（变量 / 整数 / 字符串），给出词形 = 精确匹配（关键字原子 `Self`）。之所以需要词形这一维：全部关键字共享同一 subtype（`KeywordTokenId`），只按 `{类型, 子类型}` 登记会把 `not` / `is` / `and` / `xor` / `or` / `await` / `macro` / `pass` / `import` 一并当作 `Self` 原子，并吞掉它们本应进入的运算符扫描。查表时**精确词形优先、其次通配**（见 [parser.md](parser.md) §7）。
+
+> 关键词（`not` / `is` / `and` / `xor` / `or` / `await` / `Self`）词法分类为关键字，不匹配标识符原子，也不可作成员名（`.` 后要求标识符）或具名实参名（`namedValue` 的 named 分支要求标识符）。
 
 ## 5. builtin.Operator 枚举（runtime 实体）
 
@@ -142,7 +145,7 @@
 
 **重载索引槽位**：runtime 的 `biu_op_index_table`（`src/biu_rt/type_sys.c`，[type_sys.md](../type_sys.md) §5.2.1）把上表 **15 项**（14 个直接可重载运算符 + `Compare`）映射到连续索引 `0..14`，该索引即 class `__op_table`（`body[6]`）的下标；六个比较符号**不占槽位**（`biu_op_index_of_symbol` 返回 `-1`），因为它们的重载统一表达为 `Compare`。`arity` = 操作数个数：`1` 表示单操作数运算符（`Neg`/`LogicNot`/`BitNot`，其 `op_impl_list` 中右操作数类型必须为 `None`），`2` 为双操作数。
 
-> **签名即操作数表**：重载实现的参数表就是操作数表——二元运算符 2 个参数（左、右操作数），一元 1 个参数（被操作对象），与 `arity` 相同，**不额外占一个 self 参数**。runtime 侧的 `biu_call_op` 即按此形态装配实参，并把实现当作**类方法**调用（self 就是承载实现的类本身，不指向操作数实例、分派也不改写 self 槽），见 [type_sys.md](../type_sys.md) §5.2.2。
+> **签名即操作数表**：重载实现的参数表就是操作数表——二元运算符 2 个参数（左、右操作数），一元 1 个参数（被操作对象），与 `arity` 相同，**不额外占一个 self 参数**。runtime 侧的 `biu_call_op` 即按此形态装配实参，并把实现当作**类方法**调用（self 就是承载实现的类本身，不指向操作数实例、分派也不改写 self 槽），见 [type_sys.md](../type_sys.md) §5.2.2。参数描述 / 类型特化实参中的「当前类型」约束以关键字原子 `Self` 书写（§4）：runtime 侧即不带名字的 `type_var`，由 `biu_call` 从被调条目的 self 槽消解。
 
 ### 5.2 比较协议 Compare
 
@@ -157,6 +160,7 @@
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
 3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象；具体类型定义暂时留空。
 4. **语义求值**：运算符求值、比较协议推导、`is`（类型实现判断）、`:`（Range 构造）、赋值语句（`=` 非 commonExp 运算符，属于语句层，未定义）一律未实现。
+5. **`Self` 原子的语义化**：文法层已可书写 `Self`（§4，AST `subId = CommonExpId::Self`）。留空的是语义层——构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL）、在参数描述 / 类型特化实参中作为 `Self` 约束存放，以及在 `biu_call` / `biu_resolve_param_constraint_self` 侧的消解对接（[type_sys.md](../type_sys.md) §8）。
 
 ## 7. 已知解析限制（引擎忠实后果）
 
@@ -168,13 +172,14 @@
 4. **`{` 的双重身份由上下文消歧**：无左操作数（表达式首部）→ 层 0 `FuncType`（`{… -> …}`）；有左操作数 → 层 1 `TypeSpec` 后缀。`x{1 -> 2}` 整体失败（FuncType 不能作后缀，`{…}` 内出现 `->` 时 TypeSpec 解析失败并整体复位）。
 5. **namedValue 的 named 分支先试**：`a = 1` 类写法只有在 named 槽位（FuncCall / TypeSpec 的列表项）合法；`=` 不是 `commonExp` 运算符，普通表达式在 `=` 处截断失败——如 `a[x = 1]`（Index 列表是纯普通表达式）、`f((x) = 1)` 整体失败。赋值语句属留空项（§6.4）。
 6. **列表分隔符必需与尾逗号**：`(x (',' x)* ','?)?` 形式的列表（FuncType / FuncCall / TypeSpec；**Index 取同一非空体 `x (',' x)* ','?`**，见 §5）中，**项间分隔逗号是必需的**、只有列表末尾允许一个可选尾逗号——装配为「首项 + `(',' 项)*` 重复 + 可选 `','`」，分隔符挂在**后一**元素上（`(',' 项)` 重复单元的首 token 是逗号），而非前一项的可选后缀。因此缺分隔符输入（`f(a b)`、`f(a, b c)`、`a[1 2]`、`x{a b}`、`{a b -> c}`、`f(a,, b)`）整体解析失败，不再被静默接受为多元素列表；尾逗号合法示例 `f(a, b,)`、`{a, -> b}`、`a[1, 2,]`。**空列表仅 FuncType / FuncCall / TypeSpec 允许**（`f()`、`x{}`、`{ -> c}` 经 SelectNode 空分支命中）；**Index 下标列表至少 1 项、不允许为空**——`a[]` / `a[ ]` 无首项，非空核心失败、外层 `]` 落空 → 整体解析失败。项 AST 为纯值，分隔逗号与尾逗号 token 均保留在 AST 中（分别位于 `(',' 项)*` 重复与末尾可选 `','` 节点），不丢失。
-7. **关键字保留**：`not`/`is`/`and`/`xor`/`or`/`await` 入保留词表后不可作标识符 / 成员名。
+7. **关键字保留**：`not`/`is`/`and`/`xor`/`or`/`await` 六个词形运算符与关键字原子 `Self` 入保留词表后不可作标识符 / 成员名 / 具名实参名（`Self` 只能作为独立原子出现；`a.Self`、`f(Self = 1)` 整体解析失败）。
 
 ## 8. 实现与测试基准
 
 | 项 | 参考 |
 |---|---|
-| 文法装配 `initCommonExp`（`CommonExpId` 枚举 + 词形关键字 + wordMap + 14 层 opTable） | `src/biuc/exp.hpp` |
+| 文法装配 `initCommonExp`（`CommonExpId` 枚举 + 6 个词形运算符关键字 + 关键字原子 `Self` + wordMap（键含词形，`wordKey`）+ 14 层 opTable） | `src/biuc/exp.hpp` |
+| 原子词表键 `{类型, 子类型, 词形}`（空词形 = 通配、精确优先）与 `Expression::parseWord` 查表 | `src/biuc/parser.hpp`（`wordKey` / `Expression`） |
 | 装配入口：`CompileContext` ctor（`commonExp->rule` = `builtin/expression-stmt` 赋值后调用） | `src/biuc/compile.hpp` |
 | 装配复刻（测试夹具，与 compile.hpp 同步纪律；宏/CommonExp 两测试文件共用） | `test/grammar_test_util.hpp` `makeStandardBlock` |
 | 文法测试组（原子 / SubExp / 优先级与结合性 / Member / FuncCall / Index / TypeSpec / FuncType / PreUnary / await 与 Range / 比较与 is / 链式后缀 / 失败锁定 / 关键字词法） | `test/common_exp_test.cpp` `TEST_CASE("CommonExp.*", "[CommonExp]")`（14 个用例，自 macro_test.cpp 拆分迁出） |

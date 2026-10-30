@@ -116,12 +116,12 @@ add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 │   └── biuc/
 │       ├── cli.cpp            # CLI 实现（argparse 解析 + 子命令分派，见 docs/cli.md）
 │       ├── cli.hpp            # CLI 接口（runArgs / run）
-│       ├── compile.hpp        # 编译上下文（词法读取器 + 语法解释环境（ctor 装配 commonExp 一般表达式文法——initCommonExp 14 层 opTable + Var/Int/Str 原子，见 docs/grammar/exp.md）+ transform 规则表 + 公开内容登记 + import 目标收集（imports 成员）+ 编译器注释解析 parseCompilerComments（返回 ModulePath 列表）+ semanticCheck / runTransforms 管线，见 docs/compile.md §2/§5/§6.4）
+│       ├── compile.hpp        # 编译上下文（词法读取器 + 语法解释环境（ctor 装配 commonExp 一般表达式文法——initCommonExp 14 层 opTable + Var/Int/Str/Self 原子，见 docs/grammar/exp.md）+ transform 规则表 + 公开内容登记 + import 目标收集（imports 成员）+ 编译器注释解析 parseCompilerComments（返回 ModulePath 列表）+ semanticCheck / runTransforms 管线，见 docs/compile.md §2/§5/§6.4）
 │       ├── compile_manager.hpp # CompileManager 编译管理（结果缓存 / 编译队列 / 单 worker / emit 返回可等待对象（co_await / wait）/ 环检测 / link 校验，见 docs/compile.md §6/§8）
 │       ├── compile_manager.cpp # CompileManager 实现（cpp20 协程 compile：上下文 → 编译器注释解析（返回 macro-import 目标 ModulePath 列表）→ 目标 emit + co_await 等待 → parse → semanticCheck（返回 import 目标列表）→ import 目标 emit + co_await → transform → 结果缓存）
 │       ├── constants.cpp     # token 正则常量定义（PCRE2 UTF-8 模式串）
 │       ├── macro.hpp         # 内置宏文法（macro block / macro block_add / macro stmt + 宏表达式文法；import 为保留关键字）
-│       ├── exp.hpp            # 一般表达式文法 commonExp（header-only inline：CommonExpId 枚举 / initCommonExp 装配 14 层 opTable + Var/Int/Str 操作数原子 + not/is/and/xor/or/await 六个保留关键字；compile.hpp 与测试夹具共用（test/grammar_test_util.hpp makeStandardBlock），见 docs/grammar/exp.md）
+│       ├── exp.hpp            # 一般表达式文法 commonExp（header-only inline：CommonExpId 枚举 / initCommonExp 装配 14 层 opTable + Var/Int/Str 操作数原子 + 关键字原子 Self（表示当前类型的 TypeVar）+ not/is/and/xor/or/await 六个保留关键字；compile.hpp 与测试夹具共用（test/grammar_test_util.hpp makeStandardBlock），见 docs/grammar/exp.md）
 │       ├── main.cpp          # CLI 入口（argparse，程序 biu；仅保留 biuc::cli::run 薄包装，见 docs/cli.md）
 │       ├── mlir_gen.hpp      # 纯 $IR AST → MLIR 生成（header-only inline，MLIR C++ API：generateIR(mlir::MLIRContext&, const AST&, moduleName) 返回 mlir::OwningOpRef<mlir::ModuleOp>，**表驱动**——$IR 规则 → 生成回调表 irGenTable（RuleKey → IrGenHandler）+ 通用分派 irDispatch，新增规则只需表加一行；$IR/module → builtin.module、$IR/func → func.func（BIU_FN 签名 (ptr,ptr,ptr)->ptr、sym_name = biu_module$init$/macro$ + 模块名逐段 mangle（ASCII 段原样保留点号、非 ASCII 段整体 base64（b64$ 前缀、'+'→'_'、'/'→'$'））、空 body region）；仅 test/mlir_gen_test.cpp 包含，biuc_core 不链 MLIR，见 docs/compile.md §3/§9）
 │       ├── package.cpp       # module/package 解析实现（ModuleResolver，见 module.md §6）
@@ -235,7 +235,7 @@ AST（RuleKey = {模块名, 规则名} + subId + 位置 + 子节点，debug() �
 - **节点组合子**（`parseNode` 按 `std::any` 的 `typeid` 分派，全部失败复位 token 流）：`TokenNode`（精确 token）、`SeqNode`（序列）、`SelectNode`（选择）、`RepeatNode`（min/max 循环）、`Expression::Ptr`（嵌入表达式规则）。
 - **`StmtRule`**：语句规则 = 规则键 + 根节点（组合子树）+ 可选子块；有子块要求 `:` + `EOL` 后递归解析。
 - **`BlockRule`**：语法块 = 由**指定的 `StmtRule` 集合**组成；多行/单行两种形态，子规则逆序匹配（后注册者优先，设计决策）。
-- **`Expression`**：可定义的表达式规则（优先级表 `opTable` + 词表 `wordMap`/`wordTypes`，Pratt 风格折叠；单遍匹配、无回退，设计决策）。
+- **`Expression`**：可定义的表达式规则（优先级表 `opTable` + 词表 `wordMap`/`wordTypes`，Pratt 风格折叠；单遍匹配、无回退，设计决策）；`wordMap` 键 = `{token 类型, 子类型, 词形}`（`wordKey`，空词形通配、给出词形则精确匹配且精确优先）——关键字共用同一 subtype，关键字原子（如 `Self`）只能按词形登记。
 - **设计原则**：同一文件可配置多条 `Expression` 规则（各自独立词表 / 优先级，语句按需引用）；不同场景可用不同的 `BlockRule`（主要限制允许的 stmt 规则）。
 
 ### 5.5 `src/biuc/macro.hpp` — 内置宏文法
@@ -264,7 +264,7 @@ AST（RuleKey = {模块名, 规则名} + subId + 位置 + 子节点，debug() �
 
 完整文法见 [macro.md](grammar/macro.md)；解析机制基于 §5.4 所述的语法框架（见 [parser.md](grammar/parser.md)）。
 
-一般表达式文法 `commonExp`（`src/biuc/exp.hpp`）属另一条表达式规则（非宏文法，`expression-stmt` 语句引用）：compile.hpp 构造上下文时经 `initCommonExp` 装配——14 层运算符优先级表（层 0 SubExp/FuncType、层 1 Member/FuncCall/Index/TypeSpec、层 2 Neg/LogicNot/BitNot、层 3–11 与层 13 二元、层 12 await）+ Var/Int/Str 操作数原子 + `not`/`is`/`and`/`xor`/`or`/`await` 六个保留关键字；`builtin.Operator` 枚举（21 个可重载运算符名）与比较协议 Compare（重载返回 builtin.Int 的符号，统一实现六比较符）规格见 [exp.md](grammar/exp.md)；**运算符重载的 runtime 分派链路已实现**（`biu_call_op`，见 [type_sys.md](type_sys.md) §5.2.2），求值语义其余部分留空（`__op_table` 生成 / 比较协议求值 / await 异步协议 / builtin.Int·Str·Range 定义，见 [roadmap.md](roadmap.md)）。
+一般表达式文法 `commonExp`（`src/biuc/exp.hpp`）属另一条表达式规则（非宏文法，`expression-stmt` 语句引用）：compile.hpp 构造上下文时经 `initCommonExp` 装配——14 层运算符优先级表（层 0 SubExp/FuncType、层 1 Member/FuncCall/Index/TypeSpec、层 2 Neg/LogicNot/BitNot、层 3–11 与层 13 二元、层 12 await）+ Var/Int/Str 操作数原子与关键字原子 `Self`（表示「当前类型」的无名 `TypeVar`，语义化留空）+ `not`/`is`/`and`/`xor`/`or`/`await` 六个词形运算符保留关键字；`builtin.Operator` 枚举（21 个可重载运算符名）与比较协议 Compare（重载返回 builtin.Int 的符号，统一实现六比较符）规格见 [exp.md](grammar/exp.md)；**运算符重载的 runtime 分派链路已实现**（`biu_call_op`，见 [type_sys.md](type_sys.md) §5.2.2），求值语义其余部分留空（`__op_table` 生成 / 比较协议求值 / await 异步协议 / builtin.Int·Str·Range 定义，见 [roadmap.md](roadmap.md)）。
 
 ### 5.6 `src/biuc/main.cpp` — CLI 入口（程序 `biu`）
 
@@ -312,7 +312,7 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 - ✅ Tokenizer：缩进/去缩进、注释、字符串/符号/词/数字正则、REPL 模式、位置报错——实现完整（头文件内联）。
 - ✅ Parser 框架：AST、组合子、块/语句规则、按优先级表表达式解析——实现完整。
 - ✅ 宏文法：`macro block` / `macro block A + B` / `macro stmt` 三条语句规则已注册（词表 `macro`/`pass`/`import`，`import` 为保留关键字），可在 `demo.biu` 上走通 token 打印与 AST 解析流程；宏引入操作不再是语句，改为文件开头编译器注释 `#biu:macro <qualified_name>` 触发（[compile.md](compile.md) §6.4）。
-- ✅ 一般表达式文法 `commonExp`：`expression-stmt` 语句已装配可用（compile.hpp ctor 经 `initCommonExp` 配置，`src/biuc/exp.hpp`）——14 层运算符优先级表（SubExp/FuncType、Member/FuncCall/Index/TypeSpec、Neg/LogicNot/BitNot、Mul…Range）+ Var/Int/Str 操作数原子，并注册 `not`/`is`/`and`/`xor`/`or`/`await` 六个保留关键字（关键字词表全前端共享，见 [macro.md](grammar/macro.md)）；`foo` / `123` / 字符串字面量现可解析为表达式语句（原 `BlockParseFailed` 断言相应翻转）；运算符重载**数据模型与分派链路**已在 runtime 实现（运算符索引表 + class `__op_table` + `biu_call_op`，见 [type_sys.md](type_sys.md) §5.2.1 / §5.2.2），但**重载声明语法（前端）与 `__op_table` 生成、运算符求值 lowering 留空**；`builtin.Operator` 枚举 21 值（其中 15 项映射到连续索引 0..14）、比较协议 Compare（六比较符统一重载）与已知解析限制见 [exp.md](grammar/exp.md)；求值语义留空（[roadmap.md](roadmap.md)）。
+- ✅ 一般表达式文法 `commonExp`：`expression-stmt` 语句已装配可用（compile.hpp ctor 经 `initCommonExp` 配置，`src/biuc/exp.hpp`）——14 层运算符优先级表（SubExp/FuncType、Member/FuncCall/Index/TypeSpec、Neg/LogicNot/BitNot、Mul…Range）+ Var/Int/Str 操作数原子与关键字原子 `Self`（表示「当前类型」的无名 `TypeVar`；原子词表键含词形，故关键字可与 `not` 等同 subtype 关键字区分），并注册 `not`/`is`/`and`/`xor`/`or`/`await` 六个词形运算符与 `Self` 共七个保留关键字（关键字词表全前端共享，见 [macro.md](grammar/macro.md)）；`foo` / `123` / 字符串字面量现可解析为表达式语句（原 `BlockParseFailed` 断言相应翻转）；运算符重载**数据模型与分派链路**已在 runtime 实现（运算符索引表 + class `__op_table` + `biu_call_op`，见 [type_sys.md](type_sys.md) §5.2.1 / §5.2.2），但**重载声明语法（前端）与 `__op_table` 生成、运算符求值 lowering 留空**；`builtin.Operator` 枚举 21 值（其中 15 项映射到连续索引 0..14）、比较协议 Compare（六比较符统一重载）与已知解析限制见 [exp.md](grammar/exp.md)；求值语义留空（[roadmap.md](roadmap.md)）。
 - ✅ 单元测试框架：十七个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 306 个，全部通过；另有独立 MLIR 冒烟测试与 `$IR`→MLIR 生成测试，ctest 合计 308）。
 - ✅ 单元测试（tokenizer）：`test/tokenizer_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 20 个用例，ctest 全绿。覆盖：文档 4 行示例完整 token 流、多字符符号、字符串与转义、整数负向前瞻、注释（行尾/整行）、缩进矩阵（同级/Indent/Dedent 缓存/wrong indent/多级跳变/文件结束补发 Dedent）、REPL（EOF/缩进回退）、空文件、末行无换行、I/O 错误、TokenStream（子类型/illegal token/缓存回溯/debug 格式）。
 - ✅ 单元测试（parser 引擎）：`test/parser_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 27 个用例，ctest 全绿。覆盖：组合子各 Node 的 parse 直接用例（TokenNode 类型/子类型/specValue/通配值、SeqNode 顺序与中途失败复位、SelectNode 分支优先与全失败复位、RepeatNode min/max/npos/min=0 零次匹配）、表达式引擎（优先级/左结合/前后缀/子表达式/失败复位）、块（多行/单行/逆序匹配/`block parse failed.`/`unexplained dedent.`/空子块）、语句（行尾 EOL、`:`+EOL 消费不入 AST）。全部用自包含迷你文法驱动，不依赖宏文法（oracle: parser.md §4-§7/§9/§10.1）。

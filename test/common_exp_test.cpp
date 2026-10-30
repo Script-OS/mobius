@@ -3,7 +3,7 @@
 // 测试基准（oracle）：
 //   docs/grammar/exp.md（commonExp 一般表达式文法全文：14 层运算符优先级表、
 //     原子、词形保留字、列表文法与已知解析限制；§8 实现与测试基准）
-//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表含 not/is/and/xor/or/await）
+//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表含 not/is/and/xor/or/await 与 Self）
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配）
 //
 // 本组用例原为 test/macro_test.cpp 文末的 CommonExp.* 用例组，本轮拆分独立成
@@ -67,18 +67,21 @@ namespace
 
 TEST_CASE("CommonExp_Keywords", "[CommonExp]")
 {
-    // not/is/and/xor/or/await 由 initCommonExp 插入 keywordSet → 词法分类 subtype 1
-    //（保留字，不可作标识符/成员名；oracle: exp.md §终结符）
-    auto toks = collectTokenStream("not is and xor or await\n");
-    REQUIRE(toks.size() == 8);
+    // not/is/and/xor/or/await 与 Self 由 initCommonExp 插入 keywordSet → 词法分类
+    // subtype 1（保留字，不可作标识符/成员名；oracle: exp.md §终结符/§4）
+    auto toks = collectTokenStream("not is and xor or await Self\n");
+    REQUIRE(toks.size() == 9);
     CHECK(toks[0] == "<Word,1@1:1> `not`");
     CHECK(toks[1] == "<Word,1@1:5> `is`");
     CHECK(toks[2] == "<Word,1@1:8> `and`");
     CHECK(toks[3] == "<Word,1@1:12> `xor`");
     CHECK(toks[4] == "<Word,1@1:16> `or`");
     CHECK(toks[5] == "<Word,1@1:19> `await`");
-    CHECK(toks[6] == "<EOL,0@1:24> ``");
-    CHECK(toks[7] == "<EndOfFile,0@1:24> ``");
+    // Self 与六个词形运算符同为关键字（subtype 1）：只能靠词形区分，故 wordMap 用
+    // 精确词形键登记为独立原子（CommonExpId::Self），见 CommonExp_Atoms
+    CHECK(toks[6] == "<Word,1@1:25> `Self`");
+    CHECK(toks[7] == "<EOL,0@1:29> ``");
+    CHECK(toks[8] == "<EndOfFile,0@1:29> ``");
 }
 
 TEST_CASE("CommonExp_Atoms", "[CommonExp]")
@@ -100,6 +103,21 @@ TEST_CASE("CommonExp_Atoms", "[CommonExp]")
     auto str2 = expAstOf("'s'");
     CHECK(isExp(str2, CommonExpId::Str));
     CHECK(subToken(str2, 0)->data == u8"'s'");
+
+    // Self：关键字原子（wordMap 用精确词形键登记，token 子类型为 KeywordTokenId）→
+    // CommonExpId::Self；含义 = 构造表示「当前类型」的无名 TypeVar（exp.md §4，
+    // 语义化属后续轮次）
+    auto self = expAstOf("Self");
+    CHECK(isExp(self, CommonExpId::Self));
+    REQUIRE(self.subNodes.size() == 1);
+    CHECK(subToken(self, 0)->data == u8"Self");
+    CHECK(subToken(self, 0)->subtype == KeywordTokenId);
+
+    // 原子可作任意操作数：1 + Self → Add(Int, Self)（与 Var/Int/Str 同层同级）
+    auto selfAdd = expAstOf("1 + Self");
+    CHECK(isExp(selfAdd, CommonExpId::Add));
+    CHECK(isExp(*subAst(selfAdd, 0), CommonExpId::Int));
+    CHECK(isExp(*subAst(selfAdd, 1), CommonExpId::Self));
 }
 
 TEST_CASE("CommonExp_SubExp", "[CommonExp]")
@@ -536,10 +554,13 @@ TEST_CASE("CommonExp_InvalidForms", "[CommonExp]")
     // 6) FuncType 不能作后缀：x{1 -> 2} 的 `{` 在 latestValue 走层1 TypeSpec（无
     //    `->` 槽）→ 特化列表在 `->` 处落空
     CHECK(parseError("x{1 -> 2}\n") == "test.biu:1:1: block parse failed.");
-    // 7) 词形运算符是保留字（subtype 1）：不可作标识符原子 / 成员名
+    // 7) 词形运算符与关键字原子 Self 是保留字（subtype 1）：不可作标识符 / 成员名 /
+    //    具名实参名（Self 只能作为独立原子出现）
     CHECK(parseError("not\n") == "test.biu:1:1: block parse failed.");
     CHECK(parseError("a.not\n") == "test.biu:1:1: block parse failed.");
     CHECK(parseError("a.is\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("a.Self\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("f(Self = 1)\n") == "test.biu:1:1: block parse failed.");
     // 8) 列表项间分隔逗号必需、尾逗号仅限列表末尾（exp.md §已知限制 列表分隔符）：
     //    分隔符挂「后一元素」，缺分隔符时外层闭合符落空 → 整体失败（不再被静默
     //    接受为多元素列表）；`f(a, b,)`/`{a, -> b}` 等合法尾逗号不受影响

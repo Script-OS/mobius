@@ -55,8 +55,9 @@ namespace biuc
     {
         auto commonExp = std::make_shared<Expression>();
         // commonExp 一般表达式文法（docs/grammar/exp.md）：14 层运算符优先级表 +
-        // Var/Int/Str 原子 + not/is/and/xor/or/await 六个保留关键字。与 compile.hpp
-        // ctor 同款调用（两处装配须同步，见 exp.hpp 头注释与 exp.md §装配）。
+        // Var/Int/Str/Self 原子 + not/is/and/xor/or/await 六个词形运算符关键字（Self
+        // 为关键字原子、亦保留）。与 compile.hpp ctor 同款调用（两处装配须同步，见
+        // exp.hpp 头注释与 exp.md §装配）。
         initCommonExp(commonExp, keywords);
         auto expStmt = std::make_shared<StmtRule>(RuleKey{u8"builtin", u8"expression-stmt"}, 0, commonExp, nullptr);
         auto commonBlock = std::make_shared<BlockRule>(BlockRule{expStmt});
@@ -109,8 +110,9 @@ namespace biuc
         auto keywords = std::make_shared<std::set<std::u8string>>();
         initStandardTokenStream(stream, keywords);
         // 复刻 CompileContext 装配：makeStandardBlock 插入全部保留关键字
-        // （pass + initMacrosStmt 的 macro/import + initCommonExp 的 not/is/and/xor/or/await，
-        // 影响词法分类 subtype），否则 demo.biu 的 macro/pass 不会以 keyword（subtype 1）出现
+        // （pass + initMacrosStmt 的 macro/import + initCommonExp 的 not/is/and/xor/or/await
+        // 六词形运算符与关键字原子 Self，影响词法分类 subtype），否则 demo.biu 的
+        // macro/pass 不会以 keyword（subtype 1）出现
         makeStandardBlock(keywords);
         std::vector<std::string> out;
         for (;;)

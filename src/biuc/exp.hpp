@@ -14,10 +14,13 @@
 //   - 层 2 PreUnary：Neg(-) / LogicNot(not) / BitNot(~)；
 //   - 层 3-11 与层 13 Binary（Mul..BitOr / LT..Or / Range(:)），层 12 PreUnary await；
 //     层内多运算符按 token.data 匹配（tokenizer 已保证 <=、<<、==、-> 等为单 token）；
-//   - 原子：标识符 Var / Int / Str（wordMap）。6 个词形运算符关键字
+//   - 原子：标识符 Var / Int / Str（wordMap 通配词形）+ 关键字 Self（含义 = 表示「当前
+//     类型」的无名 TypeVar，wordMap 按词形精确登记）。6 个词形运算符关键字
 //     not/is/and/xor/or/await 必须入 keywordSet（词法分类为 KeywordTokenId = subtype-1），
-//     否则会被 wordMap 的 (Word, IdentifierTokenId) 当 Var 原子吞掉、永不进入运算符扫描；
-//     保留后亦不可再作标识符/成员名。
+//     否则会被 wordMap 的 {Word, IdentifierTokenId, 通配} 当 Var 原子吞掉、永不进入运算符扫描；
+//     关键字共用 subtype-1 无法区分彼此，故 Self 只能按词形登记为独立原子
+//     （Expression::wordMap 的键含词形，见 parser.hpp wordKey）——入 keywordSet 后
+//     保留后亦不可再作标识符 / 成员名 / 具名实参名（共 7 个保留字）。
 //
 // 列表规则忠实规格 (x (',' x)* ','?)?（FuncType/FuncCall/TypeSpec 可空；Index 取同一
 // 非空体 x (',' x)* ','?，下标列表至少 1 项、不允许为空——见 exp.md §5/§7.6）：项 =
@@ -49,10 +52,11 @@ namespace biuc
     // 位运算非的枚举值名为 BitNot（用户规格对 ~ 的「运算符语言内枚举值名」）。
     enum class CommonExpId : size_t
     {
-        // 原子操作数（wordMap）
+        // 原子操作数（wordMap；Self 为关键字原子，按词形精确登记）
         Var,
         Int,
         Str,
+        Self,
 
         // 层 0：VarLike
         SubExp,
@@ -102,8 +106,8 @@ namespace biuc
         Range,
     };
 
-    // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字并填充
-    // wordTypes / wordMap / 14 层 opTable。commonExp->rule 由调用方（compile.hpp）
+    // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字与 Self 关键字，
+    // 并填充 wordTypes / wordMap / 14 层 opTable。commonExp->rule 由调用方（compile.hpp）
     // 预先设为 builtin/expression-stmt；本函数不改动 rule。
     inline void initCommonExp(const Expression::Ptr &commonExp,
                               std::shared_ptr<std::set<std::u8string>> &keywordSet)
@@ -116,14 +120,19 @@ namespace biuc
         keywordSet->insert(u8"xor");
         keywordSet->insert(u8"or");
         keywordSet->insert(u8"await");
+        // 关键字原子 Self（表示「当前类型」的 TypeVar，docs/grammar/exp.md §4）：
+        // 同样是保留字，词法分类为 subtype-1
+        keywordSet->insert(u8"Self");
 
-        // 原子操作数：标识符（subtype-0）/ 字符串 / 整数
+        // 原子操作数：标识符（subtype-0）/ 字符串 / 整数（通配词形），以及关键字
+        // `Self`（关键字共用 subtype-1，只能按词形精确登记）
         commonExp->wordTypes.insert(Tokenizer::TokenType::Word);
         commonExp->wordTypes.insert(Tokenizer::TokenType::Str);
         commonExp->wordTypes.insert(Tokenizer::TokenType::Int);
-        commonExp->wordMap[std::make_pair(Tokenizer::TokenType::Word, IdentifierTokenId)] = static_cast<size_t>(CommonExpId::Var);
-        commonExp->wordMap[std::make_pair(Tokenizer::TokenType::Str, 0)] = static_cast<size_t>(CommonExpId::Str);
-        commonExp->wordMap[std::make_pair(Tokenizer::TokenType::Int, 0)] = static_cast<size_t>(CommonExpId::Int);
+        commonExp->wordMap[wordKey(Tokenizer::TokenType::Word, IdentifierTokenId)] = static_cast<size_t>(CommonExpId::Var);
+        commonExp->wordMap[wordKey(Tokenizer::TokenType::Str, 0)] = static_cast<size_t>(CommonExpId::Str);
+        commonExp->wordMap[wordKey(Tokenizer::TokenType::Int, 0)] = static_cast<size_t>(CommonExpId::Int);
+        commonExp->wordMap[wordKey(Tokenizer::TokenType::Word, KeywordTokenId, u8"Self")] = static_cast<size_t>(CommonExpId::Self);
 
         // namedValue（FuncCall / TypeSpec 列表项）：Identifier '=' commonExp / commonExp。
         // named 分支必须先试——若 plain 先试，`a = 1` 会被 commonExp 在 `=`（非运算符）

@@ -183,7 +183,7 @@ postfix     := "(" str? ")"                                    -- Def：定义/�
 语义要点：
 
 - **匹配 = 类型 + 子类型 +（可选）具体值**：三要素全部命中才算匹配。`Identifier()` 缺省值位 = 通配，匹配任何 `<Word,0>`；`Identifier("block")` 只匹配值为 `block` 的 `<Word,0>`。
-- **`Keyword("someText")` 的注册要求**：一个词必须已注册为 keyword（在前端装配时 `keywordSet->insert`），才会被 tokenizer 判为 `<Word,1>`；否则它永远是 `<Word,0>`，`Keyword("someText")` 永不匹配。keyword 集合是**全前端共享**的：内置宏文法在 `initMacrosStmt`（`src/biuc/macro.hpp`）注册 `macro` / `import` / `pass`；一般表达式文法在 `initCommonExp`（`src/biuc/exp.hpp`）注册 `not` / `is` / `and` / `xor` / `or` / `await`（commonExp 保留字，见 [exp.md](exp.md) §2）。因此 `not` 等词同样不以 `<Word,0>` 形态出现，`Identifier("not")` 永不匹配。`block` / `stmt` / `None` / `inf` 等是普通标识符，用 `Identifier("...")` 表达。
+- **`Keyword("someText")` 的注册要求**：一个词必须已注册为 keyword（在前端装配时 `keywordSet->insert`），才会被 tokenizer 判为 `<Word,1>`；否则它永远是 `<Word,0>`，`Keyword("someText")` 永不匹配。keyword 集合是**全前端共享**的：内置宏文法在 `initMacrosStmt`（`src/biuc/macro.hpp`）注册 `macro` / `import` / `pass`；一般表达式文法在 `initCommonExp`（`src/biuc/exp.hpp`）注册 `not` / `is` / `and` / `xor` / `or` / `await`（commonExp 词形运算符）与 `Self`（commonExp 关键字原子），均为 commonExp 保留字，见 [exp.md](exp.md) §2/§4。因此 `not` 等词同样不以 `<Word,0>` 形态出现，`Identifier("not")` 永不匹配。`block` / `stmt` / `None` / `inf` 等是普通标识符，用 `Identifier("...")` 表达。
 - **标识符与关键字互斥**：判定规则为 IdentifierRE 整段匹配 && 词在 keywordSet 中（见 [tokenizer.md](tokenizer.md) §3.1 / §4）——同一词不能既是关键字又是标识符。
 - **派生记法**：`Symbol("...")` = `TokenNode{Symbol, 0, u8"..."}`（如 `Symbol(".")` / `Symbol("+")`，符号无子类型概念，恒为 0）。
 
@@ -294,7 +294,7 @@ macro-import 由编译器注释 `#biu:macro <qualified_name>` 触发（§2.8、[
 | 组合子与表达式引擎（`TokenNode` / `SeqNode` / `SelectNode` / `RepeatNode` / `Expression` / `StmtRule` / `BlockRule`；框架说明见 [parser.md](parser.md)） | `src/biuc/parser.hpp`、`src/biuc/parser.cpp` |
 | 终结符定义（`identifier` / `keyword` / `str` / `int`） | [tokenizer.md](tokenizer.md) §3.1 |
 | 派生规则 `qualified_name`（macro_exp 格式定义） | 本文 §2.2 |
-| 文法装配（词表 `macro`/`pass`/`import` + commonExp 保留字 `not`/`is`/`and`/`xor`/`or`/`await`、`commonBlock`、表达式语句与一般表达式 `commonExp`（`initCommonExp`，见 [exp.md](exp.md)）） | `src/biuc/compile.hpp`（`CompileContext` 构造注册） |
+| 文法装配（词表 `macro`/`pass`/`import` + commonExp 保留字 `not`/`is`/`and`/`xor`/`or`/`await` 与关键字原子 `Self`、`commonBlock`、表达式语句与一般表达式 `commonExp`（`initCommonExp`，见 [exp.md](exp.md)）） | `src/biuc/compile.hpp`（`CompileContext` 构造注册） |
 | 语义检查（注册于 `transforms` 表：`macro.hpp` `initMacrosStmt` 为三条 macro 规则注册语义检查回调——仅校验 macro 语句位于文件根 block 下（祖父 rule 须为 `builtin/moduleRoot`），不再登记；`compile.hpp` `semanticCheck`（独立方法，返回 import 目标列表）驱动） | `src/biuc/transform.hpp` / `src/biuc/macro.hpp` |
 | SyntaxConvert 挂载（`initMacrosStmt` 为三条 macro 规则注册 SyntaxConvert 回调：把语句转换为对应 `$IR/macro_*` 节点（rule 改 `{IR_RULE_SET, 同名}`、保留 token 树）按源码顺序追加到 moduleRoot 子1（macro 入口 block）并返回空数组；构造时先注册 `builtin/moduleRoot` 转换规则（最先注册、应用逆序最后执行，把根 rule 改为 `$IR/module`）、再注册 `builtin/commonBlock` 转换规则（把 moduleRoot 子0/子1 两个顶层 commonBlock 按在 `parent.subNodes` 中的下标包装为两个 `$IR/func`）；`$IR/macro_*` 运行期注册语义属 AST→MLIR 降级后续轮次） | `src/biuc/macro.hpp`、`src/biuc/compile.hpp`（`CompileContext` 构造）、`src/biuc/mlir_gen.hpp`（纯 `$IR` → MLIR，见 [compile.md](../compile.md) §3/§5/§6.2） |
 | macro-import 依赖编译流程（编译器注释 `#biu:macro` 解析（`compile.hpp` `parseCompilerComments(current, resolver)`，返回目标 ModulePath 列表：ROOT/LIBS 头、失败静默跳过）→ 环检测 → 全部 emit + 挂起等待 → 错误传播；宏规则注入未实现） | `src/biuc/compile_manager.hpp` / `src/biuc/compile_manager.cpp` |

@@ -112,7 +112,7 @@ namespace
         auto exp = std::make_shared<Expression>();
         exp->rule = {u8"test", u8"mini_exp"};
         exp->wordTypes.insert(Tokenizer::TokenType::Word);
-        exp->wordMap[std::make_pair(Tokenizer::TokenType::Word, IdentifierTokenId)] = 10;
+        exp->wordMap[wordKey(Tokenizer::TokenType::Word, IdentifierTokenId)] = 10;
         exp->opTable = {
             {
                 Expression::OpDesc{

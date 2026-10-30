@@ -8,7 +8,7 @@
 //     §3.1  demo.biu 实测 token 流与 AST
 //     §3.2  已知问题与限制
 //   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass/import +
-//     not/is/and/xor/or/await；block/stmt/None/inf 为 subtype-0 标识符）
+//     not/is/and/xor/or/await + Self；block/stmt/None/inf 为 subtype-0 标识符）
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配 / §10.1）
 //
 // 本文件测试宏文法与顶层装配的集成行为（断言 builtin/* 规则键、MacroExpId、

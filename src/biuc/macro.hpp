@@ -27,9 +27,9 @@ namespace biuc
         ruleExp->wordTypes.insert(Tokenizer::TokenType::Word);
         ruleExp->wordTypes.insert(Tokenizer::TokenType::Str);
         ruleExp->wordTypes.insert(Tokenizer::TokenType::Int);
-        ruleExp->wordMap[std::make_pair(Tokenizer::TokenType::Word, IdentifierTokenId)] = static_cast<size_t>(MacroExpId::Identifier);
-        ruleExp->wordMap[std::make_pair(Tokenizer::TokenType::Str, 0)] = static_cast<size_t>(MacroExpId::Str);
-        ruleExp->wordMap[std::make_pair(Tokenizer::TokenType::Int, 0)] = static_cast<size_t>(MacroExpId::Int);
+        ruleExp->wordMap[wordKey(Tokenizer::TokenType::Word, IdentifierTokenId)] = static_cast<size_t>(MacroExpId::Identifier);
+        ruleExp->wordMap[wordKey(Tokenizer::TokenType::Str, 0)] = static_cast<size_t>(MacroExpId::Str);
+        ruleExp->wordMap[wordKey(Tokenizer::TokenType::Int, 0)] = static_cast<size_t>(MacroExpId::Int);
         ruleExp->opTable = {
             {
                 Expression::OpDesc{
