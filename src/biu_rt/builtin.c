@@ -8,7 +8,7 @@
 // 入口（符号经 layout.h 宏 + asm 标签绑定，见 layout.h §6）：
 //   biu_module$init$builtin  —— 初始化入口：构造 builtin module 对象
 //                                （body[0] = biu_bytes 完整 module 名「builtin」、
-//                                 body[1] = closure 变量环境（15 个模块变量，
+//                                 body[1] = closure 变量环境（16 个模块变量，
 //                                 builtin 内容对象见 docs/builtin.md §3）、
 //                                 type = builtin.Module 类型对象）
 //   biu_module$macro$builtin —— 宏入口：无操作（builtin 由 runtime 实现，
@@ -23,6 +23,7 @@
 // type + body[0..size)，见 gc.md §3.4）。
 
 #include "call.h" // runtime_ctx / BIU_FN（含 type_sys.h / layout.h / gc.h 依赖）
+#include "bigint.h" // builtin.Int（载荷定义 / 构造 / biu_new 零值预填充，docs/runtime/bigint.md）
 #include "layout.h"
 #include "runtime.h"
 #include <string.h>
@@ -114,10 +115,12 @@ static biu_tuple *mkVarDesc(GCState *state, const char *name, biu_ptr value)
 //     Operator 为枚举（type → Enum），符号表 21 项（docs/grammar/exp.md §builtin.Operator：
 //     14 个直接可重载运算符 + 六个比较运算符 + Compare；成员符号仅经枚举符号表访问，
 //     不进 closure 变量——与 Bool 的 False/True（可作字面量引用）不同，Operator 成员
-//     是运算符名）；None 无实体对象（C NULL，closure 中变量值为 NULL）。
-//   - body[0] = biu_bytes「builtin」；body[1] = closure（15 个 var_desc 模块变量，
+//     是运算符名）；Int 为普通 class（唯一成员 $impl，承载大整数，
+//     docs/runtime/bigint.md；class body[5] 装成员预填充函数，使 biu_new 的实例
+//     $impl 恒为零值）；None 无实体对象（C NULL，closure 中变量值为 NULL）。
+//   - body[0] = biu_bytes「builtin」；body[1] = closure（16 个 var_desc 模块变量，
 //     按 builtin.md §3 表序：None, Any, Class, Func, TypeSpec, TypeVar, Enum,
-//     Symbol, Interface, TypeExp, Module, Bool, False, True, Operator）；
+//     Symbol, Interface, TypeExp, Module, Bool, False, True, Operator, Int）；
 //     type = builtin.Module（layout.md §6.1 旧约定「构造 builtin module 时 type
 //     可能尚未填充」随 builtin.Module 实体构造完成而解除）。
 //   - ctx->builtins = (biu_ptr)mod（builtin 锚点迁移，docs/builtin.md §4：runtime_ctx 中
@@ -144,6 +147,8 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     static const char *const enumMembers[] = { "__name", "__symbols" };
     static const char *const symbolMembers[] = { "__name", "__enum" };
     static const char *const ifaceMembers[] = { "__name", "__desc" };
+    // builtin.Int：唯一成员 $impl（biu_bytes 承载大整数实现数值，docs/runtime/bigint.md）
+    static const char *const intMembers[] = { "$impl" };
 
     // builtin.Class：自指 class（type → 自身）；核心槽 8 名（body[0..7]，含 __op_table）
     biu_object *classObj = mkClass(state, "builtin.Class", classMembers, 8);
@@ -161,6 +166,9 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     biu_object *interfaceType = mkClass(state, "builtin.Interface", ifaceMembers, 2);
     biu_object *typeExpType = mkClass(state, "builtin.TypeExp", NULL, 0);
     biu_object *moduleType = mkClass(state, "builtin.Module", NULL, 0);
+    // builtin.Int：普通 class（唯一成员 $impl）；成员索引表恰 1 项，__op_table 留空
+    //（运算符与算术均属下一轮，docs/runtime/bigint.md）
+    biu_object *intType = mkClass(state, "builtin.Int", intMembers, 1);
     anyObj->type = (biu_ptr)classObj;
     funcType->type = (biu_ptr)classObj;
     typeSpecType->type = (biu_ptr)classObj;
@@ -170,6 +178,11 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     interfaceType->type = (biu_ptr)classObj;
     typeExpType->type = (biu_ptr)classObj;
     moduleType->type = (biu_ptr)classObj;
+    intType->type = (biu_ptr)classObj;
+
+    // builtin.Int 的成员预填充函数（class body[5]）：biu_new(builtin.Int) 时把实例
+    // 的 $impl 写成零值载荷，即 Int() = 0（docs/runtime/bigint.md §biu_new 预填充）
+    biu_int_install_prefill(state, intType, funcType);
 
     // builtin.Bool：枚举（type → builtin.Enum，extendType = BIU_ENUM_EXTEND_TYPE）；
     // 符号 False / True（type → builtin.Symbol，body[1] = Bool）；符号表按序 [False, True]
@@ -218,9 +231,9 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     }
     object_set_field(operatorObj, BIU_ENUM_SYMBOLS_FIELD, (biu_ptr)operatorSyms, FIELD_TAG_COMMON);
 
-    // --- closure 变量环境（layout.md §3/§4）：15 个 var_desc 模块变量 ---
+    // --- closure 变量环境（layout.md §3/§4）：16 个 var_desc 模块变量 ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
-    biu_tuple *vars = biu_closure_create(state, false, 15);
+    biu_tuple *vars = biu_closure_create(state, false, 16);
     vars->value[0] = (biu_ptr)mkVarDesc(state, "None", NULL);
     vars->value[1] = (biu_ptr)mkVarDesc(state, "Any", (biu_ptr)anyObj);
     vars->value[2] = (biu_ptr)mkVarDesc(state, "Class", (biu_ptr)classObj);
@@ -237,6 +250,8 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     vars->value[13] = (biu_ptr)mkVarDesc(state, "True", (biu_ptr)trueSym);
     // Operator：枚举对象本身进 closure（成员符号不进，见上 operatorObj 注释与 builtin.md §3）
     vars->value[14] = (biu_ptr)mkVarDesc(state, "Operator", (biu_ptr)operatorObj);
+    // Int：大整数 class 对象（docs/runtime/bigint.md；追加于末尾，既有变量下标不变）
+    vars->value[15] = (biu_ptr)mkVarDesc(state, "Int", (biu_ptr)intType);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
     // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为

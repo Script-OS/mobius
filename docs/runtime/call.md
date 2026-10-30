@@ -168,7 +168,7 @@ bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是
 5. **特化调用参数约束惰性消解**：特化函数调用逐参数经 `biu_resolve_param_constraint` 惰性消解约束（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存。
 6. **`ctx->builtins` = builtin module 对象**：`runtime_ctx.builtins` 为 biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；锚点按名解析（[type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）；NULL = 未注册 → 保守降级。
 7. **`error` 为哨兵**：现阶段仅作非 NULL 标志，未来替换为真实异常对象。
-8. **运算符重载分派已实现、生成未实现**：`biu_call_op`（[type_sys.md](../type_sys.md) §5.2.2）承接「查 `__op_table` → 逆序匹配 → 类方法调用」整条链路；`__op_table` / `op_impl_list` 的**构造与写入**属代码生成阶段（`src/biuc` 尚未产出），六个比较符号的结果推导仍留空（缺 `builtin.Int`）。
+8. **运算符重载分派已实现、生成未实现**：`biu_call_op`（[type_sys.md](../type_sys.md) §5.2.2）承接「查 `__op_table` → 逆序匹配 → 类方法调用」整条链路；`__op_table` / `op_impl_list` 的**构造与写入**属代码生成阶段（`src/biuc` 尚未产出），六个比较符号的结果推导仍未实现（`builtin.Int` 的表示与构造已落地，算术待下一轮，见 [bigint.md](bigint.md)）。
 
 ## 7. 交叉引用与测试基准
 

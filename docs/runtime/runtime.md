@@ -56,8 +56,15 @@
 **builtin 内置模块（builtin）组件已实现**（`src/biu_rt/builtin.c`）：
 
 - builtin 是 mobius 语言的内置模块（所有其他模块都会引入；实际实现是 runtime 的一部分，非 `.biu` 源码编译）；
-- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 21 个成员符号仅存于枚举符号表，见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**15 个 var_desc 模块变量**，按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
+- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号 + `builtin.Int` class，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 21 个成员符号仅存于枚举符号表，见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**16 个 var_desc 模块变量**，按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
 - 一般对象布局（`biu_object`：`type` 指向具体类型、`extendType == 0`、`body` 按顺序存储成员）与 builtin 中的对象细节见 [builtin.md](../builtin.md)；入口标准见 [layout.md](layout.md) §6.2/§6.3。
+
+**大整数（bigint）组件已实现（表示与构造）**（`src/biu_rt/bigint.h` / `bigint.c`；规格见 [bigint.md](bigint.md)）：
+
+- `builtin.Int` 是**普通 class**（唯一成员 `$impl`），`$impl` 为 `biu_bytes`，载荷 = `int32_t size`（带符号 limb 数，同 `mpz_t._mp_size`）+ 内联 `mp_limb_t` 数组（小端，符号 + 幅值）；容量由 `biu_bytes.size` 推导；
+- 已实现：`biu_int_class` / `biu_int_is` / `biu_int_impl_of`（载荷校验视图）、`biu_int_new` / `biu_int_from_u64` / `biu_int_from_i64`（规范化构造）、`biu_int_install_prefill`（class `body[5]` 成员预填充 → `biu_new(builtin.Int)` 得到零值实例，`Int()` = 0）；
+- **已接入 libgmp**（`gmp.h` + 链接 `gmp`，`libbiu_rt.so` 的 `NEEDED` 含 `libgmp.so.10`），本轮仅用 `mpn_copyi` / `mpn_zero` 做表示层操作；**算术 / 比较 / 十进制转换未实现**，下一轮基于 `mpn_cmp` / `mpn_add` / `mpn_sub` / `mpn_mul` / `mpn_set_str` / `mpn_get_str`；
+- 边界：载荷仅作本运行期内表示（无序列化契约）；`$impl` 以 `$` 开头，语言源码不可书写；`__op_table` 为空（无运算符重载）。
 
 **保序 hash 表（hash_map）工具组件已实现**（`src/biu_rt/hash_map.h` / `hash_map.c`）：
 
@@ -87,8 +94,8 @@
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import 等符号
-ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import 等符号
+ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / gmp（libgmp.so.10）/ pthread
 ```
 
 ## 3. 规划功能范围（未实现，仅作规划记录）
@@ -99,7 +106,7 @@ ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / pthread
 
 - 程序入口与启动初始化（运行时启动例程）；
 - 内建函数与内置库（语言级内建操作的运行时实现；**builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](../builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](../builtin.md) §3），`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；**函数调用协议与类型系统已落地**——函数对象布局见 [layout.md](layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](../type_sys.md) §2/§4、`biu_call` 装配见 [call.md](call.md) 已实现，内建函数实现可基于此展开）；
-- 运算符重载的**代码生成侧**（`__op_table` / `op_impl_list` 的构造与写入，属 `src/biuc` 阶段；runtime 侧的分派链路 `biu_call_op` 已实现，见 [type_sys.md](../type_sys.md) §5.2.2）与**比较协议结果推导**（`Compare` 返回值 → 六个比较运算符，依赖 `builtin.Int`，见 [exp.md](../grammar/exp.md) §6.4）；
+- 运算符重载的**代码生成侧**（`__op_table` / `op_impl_list` 的构造与写入，属 `src/biuc` 阶段；runtime 侧的分派链路 `biu_call_op` 已实现，见 [type_sys.md](../type_sys.md) §5.2.2）与**比较协议结果推导**（`Compare` 返回值 → 六个比较运算符——依赖 `builtin.Int` 的算术与比较，见 [exp.md](../grammar/exp.md) §6.4；`builtin.Int` 的表示与构造已落地，算术待下一轮，见 [bigint.md](bigint.md)）；
 - 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向；**运行时 import 原语已实现**——`biu_import`（模块对象构造 / `biu_module$init` 入口执行 / moduleCache 缓存优先 / 目录型空白 module）+ `biu_get` 子模块探测，契约与语义见 §2 ops 组件（`src/biu_rt/ops.h`）；package 资源访问（`ModuleResolver` / `Package` 解析）与语言层 import 语句接线仍未实现）；
 - `biu_runtime_create_module`（模块对象创建 API，仅声明导出符号，见 [gc.md](gc.md) §2.6；module 对象构造现由 `biu_import` 经标准 init 协议内部完成——`createGCObject` + `biu_module$init` 入口 / 目录型空白 module，见 §2 ops 组件；此独立 API 仍属未实现规划，与 biu_import 互不替代）；
 - 与编译器代码生成阶段的链接约定（符号命名）——module 的 init / 宏入口符号已定（`biu_module$init$*` / `biu_module$macro$*`，见 [layout.md](layout.md) §6 与 layout.h 宏），其余符号约定待代码生成阶段展开；运行时导出 C ABI（纯 C 实现），编译产物 / 后端可直接链接 `libbiu_rt.so`。

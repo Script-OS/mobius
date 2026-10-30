@@ -16,6 +16,15 @@ list(REMOVE_ITEM biuc_src "${CMAKE_CURRENT_SOURCE_DIR}/src/biuc/main.cpp")
 find_package(yaml-cpp 0.7 REQUIRED)
 find_package(argparse CONFIG REQUIRED)  # CLI 接口解析（docs/cli.md §1；argparse v3.1，header-only，C++17）
 
+# --- GMP（builtin.Int 大整数底层；docs/runtime/bigint.md）---
+# 载荷 limb 直接使用 GMP 的 mp_limb_t，后续算术经 mpn（low-level）实现。
+# Debian/Ubuntu 的 gmp.h 位于 /usr/include/<arch>（多架构 include 目录），故显式给出提示路径。
+find_path(GMP_INCLUDE_DIR gmp.h HINTS /usr/include/${CMAKE_LIBRARY_ARCHITECTURE})
+find_library(GMP_LIBRARY NAMES gmp)
+if(NOT GMP_INCLUDE_DIR OR NOT GMP_LIBRARY)
+  message(FATAL_ERROR "未找到 libgmp（builtin.Int 依赖，docs/runtime/bigint.md）")
+endif()
+
 # --- MLIR（编译器中间语言，docs/compile.md §1）---
 # 本机 MLIR 20.1.8 装于 /usr/lib/llvm-20；该安装的 MLIRConfig.cmake 依赖
 # find_package(LLVM 20.1.8 EXACT REQUIRED CONFIG)，本机无 LLVM 20 cmake 配置，
@@ -49,10 +58,10 @@ set_target_properties(compiler PROPERTIES OUTPUT_NAME "biu")  # 程序名 biu（
 # 保序 hash 表工具类见 docs/runtime/hash_map.md；murmur 为开源代码，原样编入不改动——
 # 其 rotl32/rotl64 为 C99 语义的 inline（非 static），无优化编译下 GCC 不内联也不导出符号，
 # 故对该文件单独加 -O2（仅编译选项，源码零改动）
-add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c src/biu_rt/builtin.c src/biu_rt/hash_map.c src/biu_rt/module_cache.c src/biu_rt/ops.c src/biu_rt/murmur/MurmurHash3.c)
+add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c src/biu_rt/builtin.c src/biu_rt/bigint.c src/biu_rt/hash_map.c src/biu_rt/module_cache.c src/biu_rt/ops.c src/biu_rt/murmur/MurmurHash3.c)
 set_source_files_properties(src/biu_rt/murmur/MurmurHash3.c PROPERTIES COMPILE_OPTIONS "-O2")
-target_include_directories(biu_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
-target_link_libraries(biu_rt PRIVATE mimalloc atomic)
+target_include_directories(biu_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})
+target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 set_target_properties(biu_rt PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
 
 # --- tests ---
@@ -64,7 +73,7 @@ file(GLOB_RECURSE biuc_test_src "test/*.cpp")
 list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_smoke_test.cpp")
 list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_gen_test.cpp")
 add_executable(unit_test ${biuc_test_src})
-target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
+target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic)  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）
 catch_discover_tests(unit_test)
 

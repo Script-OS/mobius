@@ -171,6 +171,12 @@ extern "C"
     // Interface / Union / Intersection）。builtins 为 NULL（未注册）或变量不存在 →
     // 对应锚点缺失 → 类型检查对相应分支保守降级。
 
+    // builtin 锚点按名解析（docs/builtin.md §4）：经 ctx->builtins（指向 builtin
+    // module 对象）的 closure 变量环境（layout.md §4 var_desc [name, value]）查规范
+    // 变量名。ctx == NULL / builtins == NULL / 非 module 对象 / 变量不存在 → NULL
+    // （锚点未注册 → 消费点保守降级；纯查询，不置错）。
+    biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name);
+
     // 类实例化（docs/type_sys.md §5.6）：签名同 biu_call（call.md §4）；
     // callee = 类或类型特化的类；args / kwargs 透传给 __init__。
     biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);

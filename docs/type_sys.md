@@ -198,7 +198,7 @@ biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
 
 - 命名 `type_var` 作约束时落到 §16.1 步骤 12「仅恒等」，分派不会命中；类型特化对象作约束时同样只按同一性命中。
 - 实现参数描述里的 `Self` 依赖条目自身的 self 槽（类方法 → 所属 class）：条目 self 槽为空时不消解，字面写 `Self` 的约束按原样参与判定（即实例不通过）。
-- `Compare` 可分派，但「`Compare` 结果 → 六个比较运算符」的推导仍留空（缺 `builtin.Int`，[exp.md](grammar/exp.md) §6.4）。
+- `Compare` 可分派，但「`Compare` 结果 → 六个比较运算符」的推导仍未实现：`builtin.Int` 的**表示与构造**已落地（[runtime/bigint.md](runtime/bigint.md)），其**算术 / 比较尚未实现**（下一轮基于 libgmp `mpn`），见 [exp.md](grammar/exp.md) §6.4。
 - `op_impl_list` 的构造 / 写入属代码生成阶段（`src/biuc` 尚未生成 `__op_table`）。
 
 ### 5.3 成员索引表格式
@@ -592,9 +592,9 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | 成员预填充函数内容 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
 | 运算符重载分派与求值 | **已实现**（§5.2.2 `biu_call_op`）：查 `__op_table` → 逆序匹配 `op_impl_list` → 类方法调用（self 槽 = 条目自身，不改写；全部操作数作位置实参——二元 2 个、一元 1 个）。剩余留空项见下两行 |
 | `op_impl_list` 的构造 / 写入 | 属代码生成阶段（`src/biuc` 尚未生成 `__op_table`）；runtime 侧只做读取与校验 |
-| 比较协议结果推导 | `Compare` 可分派（索引 14），但「`Compare` 结果 → 六个比较运算符」的推导依赖 `builtin.Int`（[exp.md](grammar/exp.md) §6.4）；六个比较符号本身不占索引，`biu_call_op` 对其置错 |
+| 比较协议结果推导 | `Compare` 可分派（索引 14），但「`Compare` 结果 → 六个比较运算符」的推导依赖 `builtin.Int` 的算术与比较——`builtin.Int` 的表示与构造已落地（[runtime/bigint.md](runtime/bigint.md)），算术待下一轮（[exp.md](grammar/exp.md) §6.4）；六个比较符号本身不占索引，`biu_call_op` 对其置错 |
 | `Self` 在无当前类型处无法解析 | 不带名字的 `type_var` = 当前类型（§8.1）；`biu_resolve_param_constraint_self` 在 `env == NULL` 且 `selfSource` 给不出 class 时无解（裸 `Self` → NULL，复合约束中 `Self` 保留原样）；`biu_call` 中被调函数对象 self 槽为空（非方法）时行为与实现前一致；文法层已提供 `Self` 关键字原子（[grammar/exp.md](grammar/exp.md) §4，AST `subId = CommonExpId::Self`），语义层的 `TypeVar` 构造与消解对接仍待实现 |
-| `builtin.None` / `builtin.Any` 对象 | 除 None（保持 C NULL 占位）外，builtin 内容对象（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号）已由 `biu_module$init$builtin` 构造并经 module 对象 closure 变量环境访问（[builtin.md](builtin.md) §3/§5）；Any 经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析 |
+| `builtin.None` / `builtin.Any` 对象 | 除 None（保持 C NULL 占位）外，builtin 内容对象（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号 + `builtin.Int` class）已由 `biu_module$init$builtin` 构造并经 module 对象 closure 变量环境访问（[builtin.md](builtin.md) §3/§5；`builtin.Int` 见 [runtime/bigint.md](runtime/bigint.md)）；Any 经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析 |
 
 ### 16.4 交叉引用
 

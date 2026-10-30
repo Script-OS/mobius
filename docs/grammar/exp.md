@@ -4,7 +4,7 @@
 
 `commonExp` 是语言的一般表达式语法：**语句层面的表达式**（`builtin/expression-stmt` 语句的根节点，见 [parser.md](parser.md) §8），与宏文法内的 `<macro_exp>`（[macro.md](macro.md) §2.6，仅用于宏语句）相对——后者是宏专用表达式，前者覆盖语言常规运算（算术 / 位 / 移位 / 比较 / 逻辑 / 访问 / 调用 / 类型特化 / 函数类型描述 / 范围等）。
 
-本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**语义层留空**（见 §6）：比较协议求值、await 异步协议、`is` / `:` 的求值、赋值语句、`builtin.Int` / `builtin.Str` / `builtin.Range` 类型定义；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），剩余为 `__op_table` 生成（前端 / 代码生成阶段）与比较结果推导。
+本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**语义层留空**（见 §6）：比较协议求值、await 异步协议、`is` / `:` 的求值、赋值语句、`builtin.Str` / `builtin.Range` 类型定义（`builtin.Int` 的表示与构造已定义，见 [runtime/bigint.md](../runtime/bigint.md)，算术仍留空）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），剩余为 `__op_table` 生成（前端 / 代码生成阶段）与比较结果推导。
 
 设计要点：
 
@@ -103,7 +103,7 @@
 | 名称 | 规则 | 含义 |
 |---|---|---|
 | 变量 | `Identifier()` | 从当前上下文获取对应名称的变量（subId = `Var`） |
-| 整数 | `Int()` | 构造一个 `builtin.Int` 类型对象；`builtin.Int` 具体类型定义暂时留空（§6.3） |
+| 整数 | `Int()` | 构造一个 `builtin.Int` 类型对象；`builtin.Int` 的**表示与构造**已定义（普通 class，唯一成员 `$impl`；载荷 = 带符号 limb 数 + 内联 `mp_limb_t` 数组，见 [runtime/bigint.md](../runtime/bigint.md)），**算术 / 比较 / 十进制转换仍留空**（§6.3） |
 | 字符串 | `Str()` | 构造一个 `builtin.Str` 类型对象；`builtin.Str` 具体类型定义暂时留空（§6.3） |
 | 当前类型 | `Keyword('Self')` | 构造一个**表示「当前类型」的无名 `TypeVar`**（即 [type_sys.md](../type_sys.md) §8.1 的 `Self`：`type` → `builtin.TypeVar`、名称槽为 NULL）；对象构造与消解属语义层，本轮仅文法占位（§6.5） |
 
@@ -156,9 +156,9 @@
 
 ## 6. 留空项（待后续轮次）
 
-1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，15 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 §5.2.2）均已实现。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、六个比较符号的结果推导（§6.4，依赖 `builtin.Int`）。
+1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，15 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 §5.2.2）均已实现。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、六个比较符号的结果推导（§6.4，依赖 `builtin.Int` 的算术与比较——表示与构造已定义，算术待下一轮）。
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
-3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象；具体类型定义暂时留空。
+3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示与构造已定义**（普通 class + `$impl` 载荷 + 构造原语，见 [runtime/bigint.md](../runtime/bigint.md)），但**算术 / 比较 / 十进制转换**与 `builtin.Str` / `builtin.Range` 的类型定义仍留空。
 4. **语义求值**：运算符求值、比较协议推导、`is`（类型实现判断）、`:`（Range 构造）、赋值语句（`=` 非 commonExp 运算符，属于语句层，未定义）一律未实现。
 5. **`Self` 原子的语义化**：文法层已可书写 `Self`（§4，AST `subId = CommonExpId::Self`）。留空的是语义层——构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL）、在参数描述 / 类型特化实参中作为 `Self` 约束存放，以及在 `biu_call` / `biu_resolve_param_constraint_self` 侧的消解对接（[type_sys.md](../type_sys.md) §8）。
 

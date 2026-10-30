@@ -48,11 +48,13 @@ static bool biu_bytes_eq_cstr(biu_ptr p, const char *s)
     return b->size == len && memcmp(b->value, s, len) == 0;
 }
 
-// builtin 锚点解析（docs/builtin.md §4）：经 ctx->builtins（指向 builtin module 对象）
-// 的 closure 变量环境按名解析模块变量（layout.md §4 var_desc 约定 [name, value]）。
+// builtin 锚点解析（docs/builtin.md §4；type_sys.h 公开声明）：经 ctx->builtins
+//（指向 builtin module 对象）的 closure 变量环境按名解析模块变量
+//（layout.md §4 var_desc 约定 [name, value]）。
 // ctx == NULL / builtins == NULL / 非 module 对象 / 变量不存在 → NULL（锚点未注册 →
-// 对应分支保守降级）。规范变量名：Any / TypeSpec / TypeExp / Interface / Union / Intersection。
-static biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name)
+// 对应分支保守降级）。规范变量名：Any / TypeSpec / TypeExp / Interface / Union /
+// Intersection；另供 bigint.c 解析类型对象 Int（docs/runtime/bigint.md）。
+biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name)
 {
     if (ctx == NULL || ctx->builtins == NULL)
         return NULL;

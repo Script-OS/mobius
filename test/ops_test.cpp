@@ -864,9 +864,9 @@ TEST_CASE("Import.BuiltinRoot", "[ops]")
     CHECK(g_importBuiltinCalls == 1);
     CHECK(f.ctx.builtins == (biu_ptr)m1); // init 装配后锚点 = 被 import 的 module
 
-    // module 布局：body[0] = 名、15 个变量、type = builtin.Module
+    // module 布局：body[0] = 名、16 个变量、type = builtin.Module
     CHECK(bytesEqCStr(biu_slot_ptr(m1->body[BIU_MODULE_NAME_FIELD]), "builtin"));
-    CHECK(f.moduleVarCount(m1) == 15);
+    CHECK(f.moduleVarCount(m1) == 16);
     biu_ptr moduleType = f.closureVar(m1, "Module");
     CHECK(m1->type == moduleType);
     CHECK(((biu_ptr)m1)->gcInfo.unpin == true); // 缓存可用 → 静止 unpin（经根表可达）
