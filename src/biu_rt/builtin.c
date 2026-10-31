@@ -112,8 +112,9 @@ static biu_tuple *mkVarDesc(GCState *state, const char *name, biu_ptr value)
 //     Enum 2 名 / Symbol 2 名 / Interface 2 名，其余成员名未定义 → 不填）；
 //     Bool 为枚举（type → Enum），符号 False / True（type → Symbol，属于 Bool，
 //     完整类型名 builtin.Bool.False / builtin.Bool.True，type_sys.md §15）；
-//     Operator 为枚举（type → Enum），符号表 21 项（docs/grammar/exp.md §builtin.Operator：
-//     14 个直接可重载运算符 + 六个比较运算符 + Compare；成员符号仅经枚举符号表访问，
+//     Operator 为枚举（type → Enum），符号表 22 项（docs/grammar/exp.md §builtin.Operator：
+//     14 个直接可重载运算符 + 六个比较运算符 + Compare + Hash（仅重载、无 commonExp
+//     语法）；成员符号仅经枚举符号表访问，
 //     不进 closure 变量——与 Bool 的 False/True（可作字面量引用）不同，Operator 成员
 //     是运算符名）；Int 为普通 class（唯一成员 $impl，承载大整数，
 //     docs/runtime/bigint.md；class body[5] 装成员预填充函数，使 biu_new 的实例
@@ -199,15 +200,17 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     object_set_field(boolObj, BIU_ENUM_SYMBOLS_FIELD, (biu_ptr)boolSyms, FIELD_TAG_COMMON);
 
     // builtin.Operator：可重载运算符枚举（docs/grammar/exp.md §builtin.Operator、
-    // docs/builtin.md §3）。符号表 21 项 = 14 个直接可重载运算符（Index/Neg/LogicNot/
+    // docs/builtin.md §3）。符号表 22 项 = 14 个直接可重载运算符（Index/Neg/LogicNot/
     // BitNot/Mul/Div/Mod/Add/Sub/ShiftLeft/ShiftRight/BitAnd/BitXor/BitOr）+ 六个比较
     // 运算符（LT/LE/GT/GE/EQ/NEQ，语言内统一经 Compare 协议重载）+ Compare（比较协议
     // 符号：重载函数参数数不含 self = 1，返回值必须是 builtin.Int——负/零/正 = 左<右/
-    // 相等/左>右）。成员符号 type → builtin.Symbol、body[1] = Operator；完整类型名
-    // builtin.Operator.<名>。其中 15 项（14 个直接可重载运算符 + Compare）映射到连续
-    // 0..BIU_OP_COUNT-1 的索引（type_sys.h biu_op_index_table），用于 class 的
-    // __op_table 槽定位（type_sys.md §5.2.1）；六个比较符号不占索引。可重载运算符最终
-    // 转换为一次类方法调用（操作数作位置实参，见 type_sys.md §5.2.2）。
+    // 相等/左>右）+ Hash（**仅用于运算符重载**：commonExp 中没有对应语法、不参与运算
+    // 优先级排序，只能经 biu_call_op 以重载方式分派）。成员符号 type → builtin.Symbol、
+    // body[1] = Operator；完整类型名 builtin.Operator.<名>。其中 16 项（14 个直接可重载
+    // 运算符 + Compare + Hash）映射到连续 0..BIU_OP_COUNT-1 的索引（type_sys.h
+    // biu_op_index_table），用于 class 的 __op_table 槽定位（type_sys.md §5.2.1）；
+    // 六个比较符号不占索引。可重载运算符最终转换为一次类方法调用（操作数作位置实参，
+    // 见 type_sys.md §5.2.2）。
     static const char *const operatorSymbols[] = {
         "builtin.Operator.Index", "builtin.Operator.Neg", "builtin.Operator.LogicNot",
         "builtin.Operator.BitNot", "builtin.Operator.Mul", "builtin.Operator.Div",
@@ -217,13 +220,14 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
         "builtin.Operator.LT", "builtin.Operator.LE", "builtin.Operator.GT",
         "builtin.Operator.GE", "builtin.Operator.EQ", "builtin.Operator.NEQ",
         "builtin.Operator.Compare",
+        "builtin.Operator.Hash", // 22 项：仅重载用（无 commonExp 语法），索引 15
     };
     biu_object *operatorObj = createGCObject(state, false, (biu_ptr)enumType, NULL, 2);
     operatorObj->extendType = BIU_ENUM_EXTEND_TYPE;
     object_set_field(operatorObj, BIU_ENUM_NAME_FIELD,
                      (biu_ptr)mkBytes(state, "builtin.Operator"), FIELD_TAG_COMMON);
-    biu_tuple *operatorSyms = createGCTuple(state, false, 21);
-    for (size_t i = 0; i < 21; ++i)
+    biu_tuple *operatorSyms = createGCTuple(state, false, 22);
+    for (size_t i = 0; i < 22; ++i)
     {
         biu_object *opSym = mkSymbol(state, operatorSymbols[i], (biu_ptr)operatorObj);
         opSym->type = (biu_ptr)symbolType;

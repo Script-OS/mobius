@@ -48,10 +48,10 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 | `builtin.TypeExp` | 类型表达式的元类型 | 类型表达式的 `type` 指向它（[type_sys.md](type_sys.md) §13） |
 | `builtin.Module` | module 对象的类型 | module 对象（`extendType != 0`）的 `type` 指向它（[runtime/layout.md](runtime/layout.md) §6.1）；成员名未定义（成员索引表 NULL，待后续定义，[roadmap.md](roadmap.md) §4） |
 | `builtin.Bool` | bool 类型 | 在 mobius 代码中表达为**枚举**：`false` / `true` 是 bool 枚举的符号，记作 `False` / `True` 或 `builtin.Bool.False` / `builtin.Bool.True` |
-| `builtin.Operator` | 可重载运算符枚举 | 表达「可重载运算符」的运算符名符号（`Index` / `Neg` / `LogicNot` / `BitNot` / `Mul` / `Div` / `Mod` / `Add` / `Sub` / `ShiftLeft` / `ShiftRight` / `BitAnd` / `BitXor` / `BitOr` / `LT` / `LE` / `GT` / `GE` / `EQ` / `NEQ` / `Compare`，共 21 个，序与符号全名见 [grammar/exp.md](grammar/exp.md) §5）；其中 **15 项映射到连续重载索引 `0..14`**（`Index`..`BitOr` → 0..13、`Compare` → 14，表见 `src/biu_rt/type_sys.c` 的 `biu_op_index_table`，[type_sys.md](type_sys.md) §5.2.1）；六个比较符号 `LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ` 无索引（统一经 `Compare` 协议，映射返回 `-1`；其求值入口是 ops 的 `biu_compare`——分派 `Compare` 后由 `builtin.Int` 结果的符号推导 `True`/`False`，见 [runtime.md](runtime/runtime.md) §2）。**分派与求值已实现**（`biu_call_op`，[type_sys.md](type_sys.md) §5.2.2）：成员符号量作为其 `op` 实参查 `__op_table` → 逆序匹配 → 类方法调用（操作数作位置实参）；六个比较符号不可直接分派（置错），其协议求值由 `biu_compare` 承接（`builtin.Int` 自身的 `Compare` 实现 / `__op_table` 填充仍留后续，[roadmap.md](roadmap.md) §3） |
+| `builtin.Operator` | 可重载运算符枚举 | 表达「可重载运算符」的运算符名符号（`Index` / `Neg` / `LogicNot` / `BitNot` / `Mul` / `Div` / `Mod` / `Add` / `Sub` / `ShiftLeft` / `ShiftRight` / `BitAnd` / `BitXor` / `BitOr` / `LT` / `LE` / `GT` / `GE` / `EQ` / `NEQ` / `Compare` / `Hash`，共 22 个，序与符号全名见 [grammar/exp.md](grammar/exp.md) §5）；其中 **16 项映射到连续重载索引 `0..15`**（`Index`..`BitOr` → 0..13、`Compare` → 14、`Hash` → 15，表见 `src/biu_rt/type_sys.c` 的 `biu_op_index_table`，[type_sys.md](type_sys.md) §5.2.1）；六个比较符号 `LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ` 无索引（统一经 `Compare` 协议，映射返回 `-1`；其求值入口是 ops 的 `biu_compare`——分派 `Compare` 后由 `builtin.Int` 结果的符号推导 `True`/`False`，见 [runtime.md](runtime/runtime.md) §2）。**`Hash`（位置 21、索引 15、`arity = 1`）仅用于运算符重载**：没有 `commonExp` 语法形式、不参与运算优先级排序，只能经 `biu_call_op` 显式分派（[exp.md](grammar/exp.md) §5）。**分派与求值已实现**（`biu_call_op`，[type_sys.md](type_sys.md) §5.2.2）：成员符号量作为其 `op` 实参查 `__op_table` → 逆序匹配 → 类方法调用（操作数作位置实参）；六个比较符号不可直接分派（置错），其协议求值由 `biu_compare` 承接（`builtin.Int` 自身的 `Compare` 实现 / `__op_table` 填充、`Hash` 的返回值协议与 `hash_map` 消费方仍留后续，[roadmap.md](roadmap.md) §3） |
 | `builtin.Int` | 基础大整数类型 | **普通 class 对象**（`extendType == BIU_CLASS_EXTEND_TYPE`、`type` → builtin.Class），唯一成员 `$impl`：其值为 `biu_bytes`，内容为「带符号 limb 数 + 内联 `mp_limb_t` 数组」（符号 + 幅值，与 `mpz_t` 布局对齐）。`$` 前缀使其在语言源码中不可书写（`IdentifierRE` 要求字母/下划线开头）。class `body[5]` 装有成员预填充函数，`biu_new(builtin.Int)` 产出零值实例（`Int()` = 0）。**本轮只含表示与构造**：算术 / 比较 / 十进制转换尚未实现（下一轮基于 libgmp `mpn`），`__op_table` 为 NULL。规格见 [runtime/bigint.md](runtime/bigint.md) |
 
-**实体构造状态**：除 `builtin.None`（保持 C NULL，无独立实体）外，上表全部对象已由 `biu_module$init$builtin` 构造（§5.1）——Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象（`extendType == BIU_CLASS_EXTEND_TYPE`、`type` → builtin.Class、body 容量 8，成员索引表按上表逐名填充或 NULL）；`builtin.Int` 同为 class 对象（成员索引表恰 1 项 `$impl`，见 [runtime/bigint.md](runtime/bigint.md)）；Bool 与 Operator 为枚举对象（`extendType == BIU_ENUM_EXTEND_TYPE`、`type` → builtin.Enum——Bool 符号表 `[False, True]`、Operator 符号表 21 个运算符成员符号，见 [grammar/exp.md](grammar/exp.md) §5）；False / True 为符号量对象（`extendType == BIU_SYMBOL_EXTEND_TYPE`、`type` → builtin.Symbol、`body[1]` = Bool）。
+**实体构造状态**：除 `builtin.None`（保持 C NULL，无独立实体）外，上表全部对象已由 `biu_module$init$builtin` 构造（§5.1）——Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象（`extendType == BIU_CLASS_EXTEND_TYPE`、`type` → builtin.Class、body 容量 8，成员索引表按上表逐名填充或 NULL）；`builtin.Int` 同为 class 对象（成员索引表恰 1 项 `$impl`，见 [runtime/bigint.md](runtime/bigint.md)）；Bool 与 Operator 为枚举对象（`extendType == BIU_ENUM_EXTEND_TYPE`、`type` → builtin.Enum——Bool 符号表 `[False, True]`、Operator 符号表 22 个运算符成员符号，见 [grammar/exp.md](grammar/exp.md) §5）；False / True 为符号量对象（`extendType == BIU_SYMBOL_EXTEND_TYPE`、`type` → builtin.Symbol、`body[1]` = Bool）。
 
 这些对象作为**模块变量**填充进 builtin module 对象的 closure 变量环境（`body[1]`，见 [runtime/layout.md](runtime/layout.md) §3/§4；模块变量按名访问的 var_desc 约定见该文档 §4）。closure 中的 16 个变量（按表序）：
 
@@ -71,7 +71,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 | `Bool` | builtin.Bool | bool 枚举对象 |
 | `False` | builtin.Bool.False | bool 枚举符号 |
 | `True` | builtin.Bool.True | bool 枚举符号 |
-| `Operator` | builtin.Operator | 可重载运算符枚举对象（21 个成员符号仅存于枚举符号表 `body[1]`、**不进 closure**，见 [grammar/exp.md](grammar/exp.md) §5） |
+| `Operator` | builtin.Operator | 可重载运算符枚举对象（22 个成员符号仅存于枚举符号表 `body[1]`、**不进 closure**，见 [grammar/exp.md](grammar/exp.md) §5；末尾 `Hash` 仅重载用） |
 | `Int` | builtin.Int | 基础大整数 class 对象（唯一成员 `$impl`；见 [runtime/bigint.md](runtime/bigint.md)） |
 
 **元类型规则**：类型对象是其实例元类型（metatype）的实例——类对象 `type` 指向 `builtin.Class`，故 `biu_type_is_type(类对象, builtin.Class)` 为真；符号量对象 `type` 指向 `builtin.Symbol` 同理；函数描述对象 / type_spec / type_var / 枚举 / 接口 / type_exp 各自的 metatype 判定同理（[type_sys.md](type_sys.md) §16.1 步骤 5b）。
@@ -98,7 +98,7 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 构造内容（`src/biu_rt/builtin.c`，静态辅助 mkBytes / mkMemberIndex / mkClass / mkSymbol / mkVarDesc）：
 
 - `body[0]`（`BIU_MODULE_NAME_FIELD`）= `biu_bytes`，完整 module 名「builtin」；
-- **builtin 内容对象**（§3 实体构造状态）：Class 自指（`type` → 自身）后，Any / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 共 9 个 class 对象（`type` → builtin.Class，成员索引表逐名填充或 NULL）；`builtin.Int` 为普通 class（唯一成员 `$impl`，成员索引表 1 项；`body[5]` 装零值预填充函数，见 [runtime/bigint.md](runtime/bigint.md)）；Bool 与 Operator 枚举对象（`type` → builtin.Enum——Bool 符号表 `[False, True]`；Operator 符号表 21 个运算符成员符号，序见 [grammar/exp.md](grammar/exp.md) §5）+ False / True 符号（`type` → builtin.Symbol，`body[1]` = Bool）；None 无实体对象（C NULL）；
+- **builtin 内容对象**（§3 实体构造状态）：Class 自指（`type` → 自身）后，Any / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 共 9 个 class 对象（`type` → builtin.Class，成员索引表逐名填充或 NULL）；`builtin.Int` 为普通 class（唯一成员 `$impl`，成员索引表 1 项；`body[5]` 装零值预填充函数，见 [runtime/bigint.md](runtime/bigint.md)）；Bool 与 Operator 枚举对象（`type` → builtin.Enum——Bool 符号表 `[False, True]`；Operator 符号表 22 个运算符成员符号，序见 [grammar/exp.md](grammar/exp.md) §5）+ False / True 符号（`type` → builtin.Symbol，`body[1]` = Bool）；None 无实体对象（C NULL）；
 - `body[1]`（`BIU_MODULE_VARS_FIELD`）= closure 对象（模块实际变量环境）：**16 个 var_desc 模块变量**（§3 变量表表序 None … Int；var_desc 最小约定 `[name, value]` 见 [runtime/layout.md](runtime/layout.md) §4）；
 - `type` = **builtin.Module** 类型对象（§3 变量表中的 Module；[runtime/layout.md](runtime/layout.md) §6.1 旧约定「构造 builtin module 时 `type` 可能尚未填充」已随 builtin.Module 实体构造完成而解除）；
 - `ctx->builtins` = 本 module 对象（`(biu_ptr)mod`；builtin 锚点迁移，§4——runtime_ctx 构造时清零（默认 NULL），由本入口填充）。
@@ -117,7 +117,7 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 | `src/biu_rt/bigint.h` / `bigint.c` | `builtin.Int` 的 `$impl` 载荷、构造原语与 `biu_new` 零值预填充（[runtime/bigint.md](runtime/bigint.md)） |
 | `src/biu_rt/layout.h` | module 对象布局与入口宏（`BIU_MODULE_*`）；builtin 入口引用注释 |
 | `CMakeLists.txt` | `biu_rt` 目标源列表含 `src/biu_rt/builtin.c` / `src/biu_rt/bigint.c`；链接 `gmp` |
-| `test/builtin_test.cpp` | 7 用例：入口符号链接、init 构造（含 GC 两周期存活）、closure 16 变量（含 Operator / Int）、元类型对象细节、Operator 枚举符号表（21 符号、成员不进 closure）、类型系统集成（init 自动填充 `ctx->builtins` 锚点）、宏入口无操作 |
+| `test/builtin_test.cpp` | 7 用例：入口符号链接、init 构造（含 GC 两周期存活）、closure 16 变量（含 Operator / Int）、元类型对象细节、Operator 枚举符号表（22 符号含 `Hash`、成员不进 closure、索引表 16 项）、类型系统集成（init 自动填充 `ctx->builtins` 锚点）、宏入口无操作 |
 | `src/biu_rt/type_sys.c` | 锚点解析（`biu_builtin_var`，公开函数，§4：经 `ctx->builtins` 的 closure 变量环境按名解析；消费方含 `builtin.Int` 的 class 解析） |
 
 ## 6. 状态与交叉引用

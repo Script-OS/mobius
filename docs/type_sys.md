@@ -108,7 +108,7 @@
 
 `body[6]` 记录该 class 的**运算符重载**信息。这一节定义**数据模型**；检索与调用链路见 §5.2.2（`biu_call_op`）。
 
-**运算符索引**：可重载运算符按 [exp.md](grammar/exp.md) §5.1 的固定顺序映射到连续索引 `0 .. BIU_OP_COUNT-1`（`BIU_OP_COUNT = 15`）——
+**运算符索引**：可重载运算符按 [exp.md](grammar/exp.md) §5.1 的固定顺序映射到连续索引 `0 .. BIU_OP_COUNT-1`（`BIU_OP_COUNT = 16`）——
 
 | 索引 | 运算符 | `builtin.Operator` 枚举位置（`enumPos`） | 操作数个数（`arity`） |
 |---|---|---|---|
@@ -127,20 +127,22 @@
 | 12 | `BitXor` | 12 | 2 |
 | 13 | `BitOr` | 13 | 2 |
 | 14 | `Compare` | 20 | 2 |
+| 15 | `Hash` | 21 | 1 |
 
 - 六个比较运算符 `LT` / `LE` / `GT` / `GE` / `EQ` / `NEQ`（枚举位置 14..19）统一经 `Compare` 协议实现，**不占索引**：`biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` 对它们返回 `-1`；六个比较符的**求值入口**是 ops 组件的 `biu_compare`（`ops.h` §6 / [runtime.md](runtime/runtime.md) §2）：它把这些符号解析成一次 `Compare` 分派，再把 `builtin.Int` 结果的符号推导为 `builtin.Bool.True` / `False`。
+- `Hash`（枚举位置 21、索引 15、`arity = 1`）是**仅用于运算符重载**的成员：`biu_op_index_of_*` 对它返回 `15`，但它在 `commonExp` 中**没有语法形式、不参与运算优先级排序**（[exp.md](grammar/exp.md) §5）——运行期唯一入口是 `biu_call_op(ctx, Hash符号, 被哈希对象, NULL)`；哈希协议（返回值类型）与 `hash_map` 消费方接线仍留后续。
 - 表本身为 `src/biu_rt/type_sys.c` 的 `biu_op_index_table`（`biu_op_desc { int enumPos; const char *name; int arity; }`），表项顺序即索引；`biu_op_index_of_name` 同时接受短名（`"Add"`）与完整类型名（`"builtin.Operator.Add"`）。
 
 **格式不变量**：
 
-1. `__op_table` 是一个 `biu_tuple`，长度**恰为** `BIU_OP_COUNT`（15）；第 `i` 项对应索引 `i` 的运算符。
+1. `__op_table` 是一个 `biu_tuple`，长度**恰为** `BIU_OP_COUNT`（16）；第 `i` 项对应索引 `i` 的运算符。
 2. 每一项要么是 **NULL**（该运算符**完全没有**被重载），要么是一个 `op_impl_list`。
 3. `op_impl_list` 也是一个 `biu_tuple`，长度是 `BIU_OP_IMPL_STRIDE`（3）的**整数倍**；每 3 个元素为一组，描述一个重载实现：
    - `+BIU_OP_IMPL_LEFT_OFF`（0）左操作数类型；
    - `+BIU_OP_IMPL_RIGHT_OFF`（1）右操作数类型；
    - `+BIU_OP_IMPL_FUNC_OFF`（2）实现该运算符的函数对象（或函数描述对象）。
 4. 每组中**至少有一个**操作数类型是 `Self`（不带名字的 `type_var`，§8）。
-5. `arity == 1` 的运算符（`Neg` / `LogicNot` / `BitNot`）右操作数类型**必须为 `None`**（NULL）；其余运算符的右操作数类型必须是非 `None` 类型。
+5. `arity == 1` 的运算符（`Neg` / `LogicNot` / `BitNot` / `Hash`）右操作数类型**必须为 `None`**（NULL）；其余运算符的右操作数类型必须是非 `None` 类型。
 6. 一个 class 如果**完全没有重载任何运算符**，`__op_table` 可以为 **NULL**（整个槽留空）。
 
 **校验入口**：
@@ -174,7 +176,7 @@ biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
 |---|---|---|
 | 二元，命中左表 | 条目自身（类方法 → 所属 class） | 2 个：左操作数、右操作数 |
 | 二元，反射命中右表 | 条目自身（同上） | 2 个：左操作数、右操作数 |
-| 一元（`arity == 1`） | 条目自身（同上） | 1 个：左操作数 |
+| 一元（`arity == 1`，含 `Neg` / `LogicNot` / `BitNot` / **`Hash`**） | 条目自身（同上） | 1 个：左操作数（`Hash` 即被哈希对象） |
 
 即「把 self 槽计入参数表」时，二元运算符的 Mobius 函数签名为 3 个参数（self + 左、右操作数），一元为 2 个参数（self + 左操作数），与 [exp.md](grammar/exp.md) §5.1 的「不含 self：二元 2 / 一元 1」等价。反射只影响「在哪张表里检索」，不影响实参顺序。
 
@@ -531,7 +533,7 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | `biu_resolve_param_constraint(ctx, env, rawDesc, constraint)` | `type_sys.c` | 特化调用参数约束的**逐参数惰性消解**：type_var → 按名取 env 最内层实参（`biu_fill_named_var`）；复合 → 递归消去（`biu_fill_composite`）；其余 / 无占位 → 原样（见 [call.md](runtime/call.md) §4.2 与 [roadmap.md](roadmap.md)）；等价于 `biu_resolve_param_constraint_self(..., selfSource = NULL)` |
 | `biu_resolve_param_constraint_self(ctx, env, rawDesc, constraint, selfSource)` | `type_sys.c` | 同上，另解析 `Self`（不带名字的 `type_var`）：`env == NULL` 时裸 `Self` → `biu_self_type_of(selfSource)`；`env != NULL` 时经 fill 流程递归解析复合约束中的 `Self`（§8.2） |
 | `biu_is_self_type(type)` / `biu_self_type_of(source)` | `type_sys.c` | `Self` 判定与「当前类型对应的 class」求解（§8.1） |
-| `biu_op_index_table` / `biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` / `biu_op_index_name` / `biu_op_arity_of_index` | `type_sys.c` | 可重载运算符 → 连续索引 `0..14` 的映射表与查询（§5.2.1；六个比较运算符无索引 → `-1`） |
+| `biu_op_index_table` / `biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` / `biu_op_index_name` / `biu_op_arity_of_index` | `type_sys.c` | 可重载运算符 → 连续索引 `0..15` 的映射表与查询（§5.2.1；六个比较运算符无索引 → `-1`；`Hash` = 索引 15、arity 1，仅重载用） |
 | `biu_op_table_check(ctx, opTable)` / `biu_op_impl_list(cls, index)` | `type_sys.c` | `__op_table` / `op_impl_list` 格式不变量校验与访问（§5.2.1） |
 | `biu_call_op(ctx, op, left, right)` | `type_sys.c` | 运算符重载分派与求值（§5.2.2）：查 `__op_table` → 逆序匹配 `op_impl_list` → 以类方法调用执行实现（操作数作位置实参、不改写 self 槽）；失败置错返回 NULL |
 | `biu_compare(ctx, op, left, right)` | `ops.c` | **比较协议求值**（归属 ops 组件，`ops.h` §6 / [runtime.md](runtime/runtime.md) §2）：六个比较符号 → 分派 `Compare` → 取 `builtin.Int` 结果载荷 `size` 的符号 → 返回 `builtin.Bool.True` / `False` 符号量；失败置错返回 NULL |
@@ -593,6 +595,7 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | 成员预填充函数内容 | 类内初始化语句的编译产物（§5.5）依赖代码生成阶段；当前以 mock 测试覆盖流程 |
 | 运算符重载分派与求值 | **已实现**（§5.2.2 `biu_call_op`）：查 `__op_table` → 逆序匹配 `op_impl_list` → 类方法调用（self 槽 = 条目自身，不改写；全部操作数作位置实参——二元 2 个、一元 1 个）。剩余留空项见下两行 |
 | `op_impl_list` 的构造 / 写入 | 属代码生成阶段（`src/biuc` 尚未生成 `__op_table`）；runtime 侧只做读取与校验 |
+| `Hash` 运算符 | **部分实现**（枚举值 + 索引槽）：`builtin.Operator.Hash`（位置 21）、`__op_table[15]`、`arity = 1`、`biu_call_op` 可分派；**无 `commonExp` 语法、不参与优先级排序**（[exp.md](grammar/exp.md) §5）。留空：重载声明语法、返回值（哈希值）协议、`hash_map` 消费方接线 |
 | 比较协议结果推导 | **已实现**：ops 的 `biu_compare`（`src/biu_rt/ops.h` §6、[runtime.md](runtime/runtime.md) §2）承接六个比较符号 → `Compare` 分派 → `builtin.Int` 结果符号 → `builtin.Bool.True`/`False`；六个比较符号本身仍不占 `__op_table` 索引，`biu_call_op` 对它们置错（须经 `biu_compare`）。留空：`builtin.Int` 自身的 `Compare` 实现（`__op_table` 填充）与其算术（[exp.md](grammar/exp.md) §6.4） |
 | `Self` 在无当前类型处无法解析 | 不带名字的 `type_var` = 当前类型（§8.1）；`biu_resolve_param_constraint_self` 在 `env == NULL` 且 `selfSource` 给不出 class 时无解（裸 `Self` → NULL，复合约束中 `Self` 保留原样）；`biu_call` 中被调函数对象 self 槽为空（非方法）时行为与实现前一致；文法层已提供 `Self` 关键字原子（[grammar/exp.md](grammar/exp.md) §4，AST `subId = CommonExpId::Self`），语义层的 `TypeVar` 构造与消解对接仍待实现 |
 | `builtin.None` / `builtin.Any` 对象 | 除 None（保持 C NULL 占位）外，builtin 内容对象（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号 + `builtin.Int` class）已由 `biu_module$init$builtin` 构造并经 module 对象 closure 变量环境访问（[builtin.md](builtin.md) §3/§5；`builtin.Int` 见 [runtime/bigint.md](runtime/bigint.md)）；Any 经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析 |

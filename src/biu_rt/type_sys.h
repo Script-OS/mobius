@@ -75,7 +75,7 @@ extern "C"
     //   [+BIU_OP_IMPL_RIGHT_OFF] = 右操作数类型；单操作数运算符必须为 NULL（builtin.None）
     //   [+BIU_OP_IMPL_FUNC_OFF]  = 实现该运算符的函数对象 / 函数描述对象
     // 每组左、右操作数类型至少有一个是 Self）。
-#define BIU_OP_COUNT          15
+#define BIU_OP_COUNT          16
 #define BIU_OP_IMPL_STRIDE    3
 #define BIU_OP_IMPL_LEFT_OFF  0
 #define BIU_OP_IMPL_RIGHT_OFF 1
@@ -83,10 +83,12 @@ extern "C"
 
     // 可重载运算符索引表（docs/grammar/exp.md §5.1）：把 builtin.Operator 枚举中
     // 「可被用户重载」的成员按序映射到连续 0..BIU_OP_COUNT-1 的索引。
-    // 表项顺序即索引；enumPos = 该运算符在 builtin.Operator 符号表中的位置（0..20）；
+    // 表项顺序即索引；enumPos = 该运算符在 builtin.Operator 符号表中的位置（0..21）；
     // arity = 语言内重载函数的操作数个数（1 = 单操作数，右操作数类型必须为 None；
     // 2 = 双操作数）。六个比较运算符（LT/LE/GT/GE/EQ/NEQ）经 Compare 协议统一实现，
     // 不占索引（biu_op_index_of_* 对它们返回 -1）。
+    // Hash（位置 21）为「仅用于运算符重载」的运算符：有索引（15）与 arity（1），但
+    // commonExp 中没有对应语法、不参与运算优先级排序——只能经 biu_call_op 显式分派。
     typedef struct
     {
         int enumPos;
@@ -96,7 +98,7 @@ extern "C"
 
     extern const biu_op_desc biu_op_index_table[BIU_OP_COUNT];
 
-    // 枚举位置（0..20）→ 索引；无索引（六个比较运算符）/ 越界 → -1。
+    // 枚举位置（0..21）→ 索引；无索引（六个比较运算符）/ 越界 → -1。
     int biu_op_index_of_enum_pos(int enumPos);
     // 运算符名（接受 "Add" 与 "builtin.Operator.Add"）→ 索引；未知 → -1。
     int biu_op_index_of_name(const char *name);

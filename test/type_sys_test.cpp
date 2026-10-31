@@ -398,7 +398,7 @@ TEST_CASE("TypeSys.LayoutConstants", "[type_sys]")
     CHECK(BIU_CLASS_MEMBERS_BASE == 8);
     CHECK(BIU_CLASS_EXTEND_TYPE == 2);
     // 运算符重载表（§5.2.1）
-    CHECK(BIU_OP_COUNT == 15);
+    CHECK(BIU_OP_COUNT == 16);
     CHECK(BIU_OP_IMPL_STRIDE == 3);
     CHECK(BIU_OP_IMPL_LEFT_OFF == 0);
     CHECK(BIU_OP_IMPL_RIGHT_OFF == 1);
@@ -1375,7 +1375,7 @@ TEST_CASE("TypeSys.ResolveParamConstraint", "[type_sys]")
 // ---------------------------------------------------------------------------
 TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
 {
-    // 15 项顺序即索引：14 个直接可重载运算符 + Compare（enumPos 为 Operator 符号表位置）
+    // 16 项顺序即索引：14 个直接可重载运算符 + Compare + Hash（enumPos 为 Operator 符号表位置）
     struct Row
     {
         int enumPos;
@@ -1386,7 +1386,7 @@ TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
         {0, "Index", 2},       {1, "Neg", 1},        {2, "LogicNot", 1},  {3, "BitNot", 1},
         {4, "Mul", 2},         {5, "Div", 2},        {6, "Mod", 2},       {7, "Add", 2},
         {8, "Sub", 2},         {9, "ShiftLeft", 2},  {10, "ShiftRight", 2}, {11, "BitAnd", 2},
-        {12, "BitXor", 2},     {13, "BitOr", 2},     {20, "Compare", 2},
+        {12, "BitXor", 2},     {13, "BitOr", 2},     {20, "Compare", 2},  {21, "Hash", 1},
     };
     for (int i = 0; i < BIU_OP_COUNT; ++i)
     {
@@ -1405,7 +1405,8 @@ TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
     for (int pos = 14; pos <= 19; ++pos)
         CHECK(biu_op_index_of_enum_pos(pos) == -1);
     CHECK(biu_op_index_of_enum_pos(20) == 14); // Compare
-    CHECK(biu_op_index_of_enum_pos(21) == -1);
+    CHECK(biu_op_index_of_enum_pos(21) == 15); // Hash（仅重载：有槽位、无 commonExp 语法）
+    CHECK(biu_op_index_of_enum_pos(22) == -1);
     CHECK(biu_op_index_of_enum_pos(-1) == -1);
     // 比较运算符名无索引
     CHECK(biu_op_index_of_name("LT") == -1);
@@ -1426,9 +1427,15 @@ TEST_CASE("TypeSys.OperatorIndexSymbol", "[type_sys]")
     biu_object *symAdd = f.makeSymbol(f.state, "builtin.Operator.Add", nullptr);
     biu_object *symNeg = f.makeSymbol(f.state, "builtin.Operator.Neg", nullptr);
     biu_object *symCmp = f.makeSymbol(f.state, "builtin.Operator.Compare", nullptr);
+    biu_object *symHash = f.makeSymbol(f.state, "builtin.Operator.Hash", nullptr);
     CHECK(biu_op_index_of_symbol((biu_ptr)symAdd) == 7);
     CHECK(biu_op_index_of_symbol((biu_ptr)symNeg) == 1);
     CHECK(biu_op_index_of_symbol((biu_ptr)symCmp) == 14);
+    // Hash 有索引（15）：仅重载用，但不需要语法层支持
+    CHECK(biu_op_index_of_symbol((biu_ptr)symHash) == 15);
+    CHECK(biu_op_index_of_name("Hash") == 15);
+    CHECK(biu_op_index_of_name("builtin.Operator.Hash") == 15);
+    CHECK(biu_op_arity_of_index(15) == 1);
 
     // 比较运算符符号量无索引
     biu_object *symLT = f.makeSymbol(f.state, "builtin.Operator.LT", nullptr);
@@ -2051,6 +2058,75 @@ TEST_CASE("TypeSys.CallOpMatch", "[type_sys]")
         CHECK(g_opA.calls == 1);
         CHECK(g_opB.calls == 0);
     }
+}
+
+TEST_CASE("TypeSys.CallOpHash", "[type_sys]")
+{
+    // Hash（builtin.Operator 位置 21、__op_table 索引 15、arity 1）：**仅用于运算符重载**——
+    // commonExp 中没有对应语法、不参与运算优先级排序，唯一入口是 biu_call_op 的显式分派。
+    TypeSysTestFixture f;
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);
+    auto inst = [&](biu_object *cls) {
+        return createGCObject(f.state, true, (biu_ptr)cls, nullptr, 0);
+    };
+    auto newTable = [&]() {
+        biu_tuple *t = createGCTuple(f.state, true, BIU_OP_COUNT);
+        for (int i = 0; i < BIU_OP_COUNT; ++i)
+            t->value[i] = nullptr;
+        return t;
+    };
+    auto group = [&](std::initializer_list<biu_ptr> items) {
+        biu_tuple *t = createGCTuple(f.state, true, items.size());
+        size_t i = 0;
+        for (biu_ptr v : items)
+            t->value[i++] = v;
+        return t;
+    };
+    // 一元实现：只收 1 个位置实参（被哈希对象）
+    biu_tuple *paramsOneAny = makeParamDesc(f.state, {"value"}, {(biu_ptr)f.any}, {nullptr});
+    biu_object *fnUnA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                                               nullptr, paramsOneAny), nullptr);
+    biu_ptr opHash = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Hash");
+
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_object *x = inst(classX);
+    biu_tuple *t = newTable();
+    t->value[15] = (biu_ptr)group({(biu_ptr)selfVar, nullptr, (biu_ptr)fnUnA}); // (Self, None, impl)
+    object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+
+    // 1. 索引 15 可派发：右操作数必须为 NULL，实现收到 1 个位置实参 = 被哈希对象
+    g_opA = OpCallRecord{};
+    g_opB = OpCallRecord{};
+    f.ctx.error = nullptr;
+    biu_ptr r = biu_call_op(&f.ctx, opHash, (biu_ptr)x, nullptr);
+    REQUIRE(r != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_opA.calls == 1);
+    CHECK(g_opA.argCount == 1);
+    CHECK(g_opA.arg0 == (biu_ptr)x);
+    CHECK(g_opA.arg1 == nullptr);
+
+    // 2. arity 1 约束：多传右操作数 → 置错，且不调用实现
+    g_opA = OpCallRecord{};
+    f.ctx.error = nullptr;
+    CHECK(biu_call_op(&f.ctx, opHash, (biu_ptr)x, (biu_ptr)x) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(g_opA.calls == 0);
+
+    // 3. 单操作数运算符的 op_impl_list 右槽必须为 None：写成非 None → 表校验拒绝
+    biu_object *classBad = f.makeClass(f.state, "Bad", nullptr, nullptr);
+    biu_tuple *badTable = newTable();
+    badTable->value[15] =
+        (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classX, (biu_ptr)fnUnA}); // (Self, X, impl)
+    object_set_field(classBad, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)badTable, FIELD_TAG_COMMON);
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)badTable));
+    CHECK(f.ctx.error != nullptr);
+
+    // 4. 合法表（Hash 槽为 (Self, None, impl)）通过校验
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, (biu_ptr)t));
+    CHECK(f.ctx.error == nullptr);
 }
 
 TEST_CASE("TypeSys.CallOpErrors", "[type_sys]")

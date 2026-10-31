@@ -1274,7 +1274,7 @@ namespace
             return nullptr;
         }
 
-        // class + __op_table（15 槽）：仅给的槽位填 op_impl_list 组 (Self, Self, implFn)；
+        // class + __op_table（16 槽）：仅给的槽位填 op_impl_list 组 (Self, Self, implFn)；
         // otherAny = true 时把「另一侧」约束改为 Any（供反射用例：另一操作数是别的类）
         biu_object *mkClassWithCmp(int slot, bool otherAny = false)
         {

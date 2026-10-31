@@ -23,9 +23,11 @@
 //   6. 宏入口无操作（返回 callee，不触碰任何状态）
 //   7. builtin.Operator 枚举（docs/grammar/exp.md §builtin.Operator + builtin.md §3）：
 //      枚举对象进 closure（type → Enum、extendType = BIU_ENUM_EXTEND_TYPE、符号表
-//      21 项按规格序）；21 个成员符号（type → Symbol、extendType =
+//      22 项按规格序）；22 个成员符号（type → Symbol、extendType =
 //      BIU_SYMBOL_EXTEND_TYPE、body[1] = Operator）仅经枚举符号表访问、不进 closure
-//      ——与 False/True（可作字面量引用的值、进 closure）不同
+//      ——与 False/True（可作字面量引用的值、进 closure）不同；末尾的 Hash 为
+//      「仅用于运算符重载」的成员（无 commonExp 语法、不参与优先级排序，占
+//      __op_table 索引 15、arity 1）
 //
 // 测试框架：Catch2 v3（Catch2::Catch2WithMain）；链接 biu_rt（共享库，C ABI）。
 
@@ -239,8 +241,8 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     CHECK(bytesEqCStr(biu_slot_ptr(trueSym->body[BIU_SYMBOL_NAME_FIELD]), "builtin.Bool.True"));
 
     // Operator：枚举对象（type → Enum 的实例；extendType = BIU_ENUM_EXTEND_TYPE；
-    // 符号表 21 项按序 [Index…Compare]，成员符号仅经枚举符号表访问、不进 closure——
-    // 与 False/True（可作字面量引用的值）不同，详见 Builtin.OperatorSymbols）
+    // 符号表 22 项按序 [Index…Compare, Hash]，成员符号仅经枚举符号表访问、不进
+    // closure——与 False/True（可作字面量引用的值）不同，详见 Builtin.OperatorSymbols）
     biu_object *operatorObj = (biu_object *)f.closureVar(mod, "Operator");
     REQUIRE(operatorObj != nullptr);
     CHECK(operatorObj->head.type == GC_TYPE_OBJECT);
@@ -395,21 +397,23 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
     CHECK(operatorObj->extendType == BIU_ENUM_EXTEND_TYPE);
     CHECK(bytesEqCStr(biu_slot_ptr(operatorObj->body[BIU_ENUM_NAME_FIELD]), "builtin.Operator"));
 
-    // 21 个成员符号按规格序（docs/grammar/exp.md §builtin.Operator）：
+    // 22 个成员符号按规格序（docs/grammar/exp.md §builtin.Operator）：
     // 14 个直接可重载运算符 + 六个比较运算符（语言内统一经 Compare 协议重载）+ Compare
+    // + Hash（末尾追加：**仅用于运算符重载**，无 commonExp 语法、不参与优先级排序）
     const char *memberNames[] = {
         "Index", "Neg", "LogicNot", "BitNot", "Mul", "Div", "Mod",
         "Add", "Sub", "ShiftLeft", "ShiftRight", "BitAnd", "BitXor", "BitOr",
         "LT", "LE", "GT", "GE", "EQ", "NEQ", "Compare",
+        "Hash",
     };
 
-    // body[1] = 符号表：21 项 biu_tuple，按序与 memberNames 一致
+    // body[1] = 符号表：22 项 biu_tuple，按序与 memberNames 一致
     biu_ptr symsPtr = biu_slot_ptr(operatorObj->body[BIU_ENUM_SYMBOLS_FIELD]);
     REQUIRE(symsPtr != nullptr);
     REQUIRE(symsPtr->type == GC_TYPE_TUPLE);
     biu_tuple *syms = (biu_tuple *)symsPtr;
-    CHECK(syms->size == 21);
-    for (size_t i = 0; i < 21; ++i)
+    CHECK(syms->size == 22);
+    for (size_t i = 0; i < 22; ++i)
     {
         INFO("member #" << i << " = " << memberNames[i]);
         biu_object *sym = (biu_object *)syms->value[i];
@@ -438,7 +442,7 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
         int pos = biu_op_index_table[i].enumPos;
         INFO("index #" << i << " → enumPos " << pos);
         REQUIRE(pos >= 0);
-        REQUIRE(pos < 21);
+        REQUIRE(pos < 22);
         CHECK(std::string(biu_op_index_table[i].name) == memberNames[pos]);
         CHECK(biu_op_index_of_symbol(syms->value[pos]) == i);
         CHECK(biu_op_index_of_name(memberNames[pos]) == i);
@@ -449,4 +453,8 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
         INFO("comparison symbol " << memberNames[i]);
         CHECK(biu_op_index_of_symbol(syms->value[i]) == -1);
     }
+    // Hash（枚举位置 21）有索引槽位 15、arity 1——**仅重载用**，不参与优先级排序
+    CHECK(biu_op_index_of_symbol(syms->value[21]) == 15);
+    CHECK(biu_op_arity_of_index(15) == 1);
+    CHECK(std::string(biu_op_index_name(15)) == "Hash");
 }

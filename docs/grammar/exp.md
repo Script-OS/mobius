@@ -113,9 +113,11 @@
 
 ## 5. builtin.Operator 枚举（runtime 实体）
 
-`builtin.Operator` 是 runtime 中的**枚举类型对象**（builtin module 的第 15 个 closure 变量；对象形态与 `builtin.Bool` 同构：type → `builtin.Enum`、extendType = `BIU_ENUM_EXTEND_TYPE`、body[0] = 完整类型名、body[1] = 符号表，见 [builtin.md](../builtin.md) §3）。符号表 21 项，表达**全部可重载运算符**。成员符号仅经枚举符号表访问（`builtin.Operator.<名>`，type → `builtin.Symbol`、body[1] = Operator），**不进 closure 变量**——与 `Bool` 的 `False`/`True`（可作字面量引用的值、进 closure）不同，Operator 成员是运算符名。
+`builtin.Operator` 是 runtime 中的**枚举类型对象**（builtin module 的第 15 个 closure 变量；对象形态与 `builtin.Bool` 同构：type → `builtin.Enum`、extendType = `BIU_ENUM_EXTEND_TYPE`、body[0] = 完整类型名、body[1] = 符号表，见 [builtin.md](../builtin.md) §3）。符号表 22 项，表达**全部可重载运算符**。成员符号仅经枚举符号表访问（`builtin.Operator.<名>`，type → `builtin.Symbol`、body[1] = Operator），**不进 closure 变量**——与 `Bool` 的 `False`/`True`（可作字面量引用的值、进 closure）不同，Operator 成员是运算符名。
 
-### 5.1 21 个成员（表序即枚举符号表序）
+> **`Hash` 是唯一没有语法形式的成员**：它只用于运算符重载（由运行期 / 标准库显式发起 `biu_call_op` 分派），`commonExp` 中没有对应词形、没有优先级层、没有 AST 节点——**不属于 `commonExp`、不参与运算优先级排序**（§6.1）。表格中它的「对应运算符」一栏因此标注为无语法形式。
+
+### 5.1 22 个成员（表序即枚举符号表序）
 
 | # | 枚举值名 | 对应运算符 | 重载函数参数数量（不含 self，= 操作数个数） | 重载索引槽位（`__op_table` 下标） | 操作数个数（`arity`） |
 |---|---|---|---|---|---|
@@ -140,10 +142,11 @@
 | 19 | `EQ` | `a == b` | 经 Compare 协议（§5.2） | — | — |
 | 20 | `NEQ` | `a != b` | 经 Compare 协议（§5.2） | — | — |
 | 21 | `Compare` | 比较协议符号（§5.2） | 2 | 14 | 2 |
+| 22 | `Hash` | （**无语法形式**；仅运算符重载） | 1 | 15 | 1 |
 
-即：**14 个直接可重载运算符**（Index/Neg/LogicNot/BitNot/Mul/Div/Mod/Add/Sub/ShiftLeft/ShiftRight/BitAnd/BitXor/BitOr）+ **六个比较运算符符号**（LT/LE/GT/GE/EQ/NEQ，语言内统一经 Compare 协议重载，见下）+ **Compare**，共 21。
+即：**14 个直接可重载运算符**（Index/Neg/LogicNot/BitNot/Mul/Div/Mod/Add/Sub/ShiftLeft/ShiftRight/BitAnd/BitXor/BitOr）+ **六个比较运算符符号**（LT/LE/GT/GE/EQ/NEQ，语言内统一经 Compare 协议重载，见下）+ **Compare** + **`Hash`**（仅重载、无 `commonExp` 语法），共 22。
 
-**重载索引槽位**：runtime 的 `biu_op_index_table`（`src/biu_rt/type_sys.c`，[type_sys.md](../type_sys.md) §5.2.1）把上表 **15 项**（14 个直接可重载运算符 + `Compare`）映射到连续索引 `0..14`，该索引即 class `__op_table`（`body[6]`）的下标；六个比较符号**不占槽位**（`biu_op_index_of_symbol` 返回 `-1`），因为它们的重载统一表达为 `Compare`。`arity` = 操作数个数：`1` 表示单操作数运算符（`Neg`/`LogicNot`/`BitNot`，其 `op_impl_list` 中右操作数类型必须为 `None`），`2` 为双操作数。
+**重载索引槽位**：runtime 的 `biu_op_index_table`（`src/biu_rt/type_sys.c`，[type_sys.md](../type_sys.md) §5.2.1）把上表 **16 项**（14 个直接可重载运算符 + `Compare` + `Hash`）映射到连续索引 `0..15`，该索引即 class `__op_table`（`body[6]`）的下标（因此 `BIU_OP_COUNT = 16`）；六个比较符号**不占槽位**（`biu_op_index_of_symbol` 返回 `-1`），因为它们的重载统一表达为 `Compare`。`arity` = 操作数个数：`1` 表示单操作数运算符（`Neg`/`LogicNot`/`BitNot`/`Hash`，其 `op_impl_list` 中右操作数类型必须为 `None`），`2` 为双操作数。**索引槽位与「是否参与优先级排序」无关**：`Hash` 有槽位但不属于 `commonExp`（§6.1），优先级表与 `CommonExpId` 均不含它。
 
 > **签名即操作数表**：重载实现的参数表就是操作数表——二元运算符 2 个参数（左、右操作数），一元 1 个参数（被操作对象），与 `arity` 相同，**不额外占一个 self 参数**。runtime 侧的 `biu_call_op` 即按此形态装配实参，并把实现当作**类方法**调用（self 就是承载实现的类本身，不指向操作数实例、分派也不改写 self 槽），见 [type_sys.md](../type_sys.md) §5.2.2。参数描述 / 类型特化实参中的「当前类型」约束以关键字原子 `Self` 书写（§4）：runtime 侧即不带名字的 `type_var`，由 `biu_call` 从被调条目的 self 槽消解。
 
@@ -156,11 +159,12 @@
 
 ## 6. 留空项（待后续轮次）
 
-1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，15 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、`builtin.Int` 自身的 `Compare` 实现与其算术（表示与构造已定义，算术待下一轮）。
+1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare + Hash）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，16 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、`builtin.Int` 自身的 `Compare` 实现与其算术（表示与构造已定义，算术待下一轮）。
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
 3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示与构造已定义**（普通 class + `$impl` 载荷 + 构造原语，见 [runtime/bigint.md](../runtime/bigint.md)），比较协议求值已实现（`biu_compare`，§5.2），但**算术 / 十进制转换**、`builtin.Int` 自身的 `Compare` 实现与 `builtin.Str` / `builtin.Range` 的类型定义仍留空。
 4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），但**前端 / 代码生成侧**的求值 lowering（表达式 → 调用）与 `is`（类型实现判断）、`:`（Range 构造）、赋值语句（`=` 非 commonExp 运算符，属于语句层，未定义）仍未实现。
 5. **`Self` 原子的语义化**：文法层已可书写 `Self`（§4，AST `subId = CommonExpId::Self`）。留空的是语义层——构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL）、在参数描述 / 类型特化实参中作为 `Self` 约束存放，以及在 `biu_call` / `biu_resolve_param_constraint_self` 侧的消解对接（[type_sys.md](../type_sys.md) §8）。
+6. **`Hash` 运算符的重载闭环**：枚举值（位置 21）、`__op_table` 槽位（索引 15）、`arity = 1` 与 `biu_call_op` 分派链路均已就绪；留空的是**重载声明语法**（前端，与其它运算符共用同一留空项）、**返回值协议**（是否必须 `builtin.Int` / 位宽语义）、以及**消费方接线**（`hash_map` 键哈希、对象哈希缓存等）。它**不属于 `commonExp`**，因此没有、也不会有词形 / 优先级 / AST 节点。
 
 ## 7. 已知解析限制（引擎忠实后果）
 
@@ -184,4 +188,4 @@
 | 装配复刻（测试夹具，与 compile.hpp 同步纪律；宏/CommonExp 两测试文件共用） | `test/grammar_test_util.hpp` `makeStandardBlock` |
 | 文法测试组（原子 / SubExp / 优先级与结合性 / Member / FuncCall / Index / TypeSpec / FuncType / PreUnary / await 与 Range / 比较与 is / 链式后缀 / 失败锁定 / 关键字词法） | `test/common_exp_test.cpp` `TEST_CASE("CommonExp.*", "[CommonExp]")`（14 个用例，自 macro_test.cpp 拆分迁出） |
 | 表达式语句可用性（`foo` / `123` / 字符串 → `builtin/expression-stmt`；失败句收窄） | `test/macro_test.cpp` `Macro_Block.ExpressionStmt` / `Macro_Block.BlockParseFailed` |
-| `builtin.Operator` 枚举：closure 变量 15 项、符号表 21 项按序、成员符号 type/backref、成员不进 closure | `src/biu_rt/builtin.c` init 入口；`test/builtin_test.cpp` `Builtin.OperatorSymbols` / `Builtin.ClosureVariables` |
+| `builtin.Operator` 枚举：closure 变量 15 项、符号表 **22 项**按序（…`Compare`、`Hash`）、索引表 **16 项**、成员符号 type/backref、成员不进 closure | `src/biu_rt/builtin.c` init 入口；`test/builtin_test.cpp` `Builtin.OperatorSymbols` / `Builtin.ClosureVariables`；`test/type_sys_test.cpp` `TypeSys.CallOpHash` |

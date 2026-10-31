@@ -233,8 +233,10 @@ biu_ptr biu_self_type_of(biu_ptr source)
 
 // 表项顺序即索引（0..BIU_OP_COUNT-1）；enumPos = builtin.Operator 符号表位置；
 // arity = 三元素组的操作数个数：1 = 仅左操作数（右操作数必须为 None，即 Neg/LogicNot/
-// BitNot 三个单操作数运算符）；2 = 左操作数 + 另一个操作数（含 Index 的下标操作数与
-// 全部二元运算符）。六个比较运算符经 Compare 协议实现，不在表内。
+// BitNot 三个单操作数运算符 + Hash）；2 = 左操作数 + 另一个操作数（含 Index 的下标
+// 操作数与全部二元运算符）。六个比较运算符经 Compare 协议实现，不在表内；Hash 在表内
+// （索引 15、arity 1）但**没有 commonExp 语法**——不参与运算优先级排序，只能由
+// biu_call_op 显式分派（docs/grammar/exp.md §5.1）。
 const biu_op_desc biu_op_index_table[BIU_OP_COUNT] = {
     {0, "Index", 2},        // 0
     {1, "Neg", 1},          // 1
@@ -251,6 +253,7 @@ const biu_op_desc biu_op_index_table[BIU_OP_COUNT] = {
     {12, "BitXor", 2},      // 12
     {13, "BitOr", 2},       // 13
     {20, "Compare", 2},     // 14
+    {21, "Hash", 1},        // 15（仅重载用：无 commonExp 语法，不参与优先级排序）
 };
 
 int biu_op_index_of_enum_pos(int enumPos)
