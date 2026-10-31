@@ -12,6 +12,10 @@
 //     iface 翻译写
 //   - biu_import：根模块（builtin）/ 目录型逐级链 a.b.c / 缓存命中恒等 + init 不重跑 /
 //     非法名与降级（moduleCache 缺失 → 每次新建 pin=true）
+//   - biu_compare（ops.h §6）：六符 × 三符号真值表（True/False 符号量恒等 + 种类判定）/
+//     分派形态（2 个位置实参、left→right 顺序、self 槽不改写）/ 反射命中右表 /
+//     op 与操作数校验 / Compare 返回非 builtin.Int 或载荷非法 / 无 __op_table 匹配
+//     （含 builtin.Int 暂不可比的显式锁定）/ builtin 未注册 / 入口清 ctx->error / GC 存活
 //   - hash map（type == NULL、extendType == 9）经四函数不开放（0.2 条款）
 //   - type_spec 对象本身作为目标：两条读路径（by-name / by-index fast）同走目标替换
 //     ——raw 为 class → 视同原始 class 对象（get(spec,n) ≡ get(raw,n)、
@@ -28,7 +32,8 @@
 #include <string>
 #include <vector>
 
-#include "../src/biu_rt/ops.h"       // 被测五函数（经 call.h 引入 runtime_ctx / 布局宏）
+#include "../src/biu_rt/ops.h"       // 被测六函数（经 call.h 引入 runtime_ctx / 布局宏）
+#include "../src/biu_rt/bigint.h"    // biu_int_from_i64 / biu_int_impl（Compare 返回值）
 #include "../src/biu_rt/hash_map.h"  // BIU_HASH_MAP_EXTEND_TYPE（map 识别断言）
 
 // 标准模块入口声明（layout.md §6.3）：前置声明携带 asm 标签绑定导出符号
@@ -1169,4 +1174,399 @@ TEST_CASE("Set.TypeSpecReadonly", "[ops]")
     biu_set(&f.ctx, (biu_ptr)iv, makeBytes(f.state, "stamp"), (biu_ptr)nv);
     CHECK(f.ctx.error != nullptr);
     CHECK(biu_slot_ptr(r->body[BIU_CLASS_MEMBERS_BASE]) == (biu_ptr)v0); // 槽仍未变
+}
+
+// ---------------------------------------------------------------------------
+// 比较协议求值（ops.h §6 / biu_compare）：六个比较运算符 → Compare 分派 →
+// builtin.Int 结果符号 → builtin.Bool.True / False 符号量
+// ---------------------------------------------------------------------------
+namespace
+{
+    // Compare 实现的调用记录（按类方法调用：2 个位置实参 = 左、右操作数）
+    struct CmpRecord
+    {
+        int calls = 0;
+        biu_ptr callee = nullptr;
+        biu_ptr selfSlot = nullptr;
+        size_t argCount = 0;
+        biu_ptr arg0 = nullptr;
+        biu_ptr arg1 = nullptr;
+    };
+    CmpRecord g_cmp;
+    int g_cmpSign = 0;          // Compare 返回值的符号（-1 / 0 / +1）
+    int g_cmpMode = 0;          // 0 = 正常 Int；1 = native；2 = True 符号；3 = 载荷非法 Int
+
+    biu_ptr mockCompare(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        biu_object *fn = (biu_object *)callee;
+        biu_tuple *a = (biu_tuple *)args;
+        g_cmp.calls++;
+        g_cmp.callee = callee;
+        g_cmp.selfSlot = fn != nullptr ? biu_slot_ptr(fn->body[BIU_FUNC_OBJ_SELF_FIELD]) : nullptr;
+        g_cmp.argCount = a != nullptr ? a->size : 0;
+        g_cmp.arg0 = (a != nullptr && a->size > 0) ? a->value[0] : nullptr;
+        g_cmp.arg1 = (a != nullptr && a->size > 1) ? a->value[1] : nullptr;
+
+        if (g_cmpMode == 1)
+            return (biu_ptr)createGCNative(ctx->state, true, 0);
+        if (g_cmpMode == 2)
+            return biu_builtin_var(ctx, "True");
+        if (g_cmpMode == 3)
+        {
+            // builtin.Int 实例 + 非法载荷（size 超出容量）→ biu_int_impl_of 应拒绝
+            biu_bytes *payload = createGCBytes(ctx->state, true, sizeof(biu_int_impl));
+            ((biu_int_impl *)payload->value)->size = 5;
+            biu_object *inst = createGCObject(ctx->state, true, biu_int_class(ctx), nullptr, 1);
+            object_set_field(inst, BIU_INT_IMPL_SLOT, (biu_ptr)payload, FIELD_TAG_COMMON);
+            unpinGCItem(payload);
+            unpinGCItem(inst);
+            return (biu_ptr)inst;
+        }
+        return biu_int_from_i64(ctx, g_cmpSign);
+    }
+
+    // 比较用例的装配辅助（真实 builtin module：Operator / Bool / True / False / Int 均可用）
+    struct CmpSetup
+    {
+        OpsTestFixture &f;
+        biu_object *selfVar; // 不带名字的 type_var = Self
+        biu_object *implFn;  // Compare 实现（函数对象，类级共享条目）
+
+        explicit CmpSetup(OpsTestFixture &fixture) : f(fixture), selfVar(nullptr), implFn(nullptr)
+        {
+            biu_object *typeVarType = (biu_object *)f.closureVar(f.builtinMod, "TypeVar");
+            selfVar = createGCObject(f.state, true, (biu_ptr)typeVarType, nullptr, 1);
+            selfVar->extendType = BIU_TYPE_VAR_EXTEND_TYPE;
+
+            // 参数描述对象：2 个无约束（Any）参数——与 Compare 的操作数表一致
+            biu_ptr anyT = f.closureVar(f.builtinMod, "Any");
+            biu_tuple *params = createGCTuple(f.state, true, 2 * BIU_PARAM_STRIDE);
+            params->value[0 * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = (biu_ptr)makeBytes(f.state, "left");
+            params->value[0 * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = anyT;
+            params->value[1 * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = (biu_ptr)makeBytes(f.state, "right");
+            params->value[1 * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = anyT;
+
+            // 函数描述对象（type_sys.md §2）：type → builtin.Func、extendType = FUNC
+            biu_object *desc = createGCObject(f.state, true, f.closureVar(f.builtinMod, "Func"), nullptr, 6);
+            desc->extendType = BIU_FUNC_EXTEND_TYPE;
+            object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)makeBytes(f.state, "Compare"), FIELD_TAG_COMMON);
+            object_set_field(desc, BIU_FUNC_PTR_FIELD,
+                             (biu_ptr)createGCNative(f.state, true, (uintptr_t)mockCompare), FIELD_TAG_COMMON);
+            object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
+            // 函数对象（layout.md §5.1）：self 槽留空（类方法条目由代码生成写 self；
+            // 本用例锁定「分派不改写 self 槽」）
+            implFn = createGCObject(f.state, true, (biu_ptr)desc, nullptr, 1);
+        }
+
+        // builtin.Operator 枚举成员符号（真实对象，名字为完整类型名）
+        biu_ptr opSym(const char *shortName)
+        {
+            biu_ptr enumPtr = f.closureVar(f.builtinMod, "Operator");
+            biu_tuple *syms = (biu_tuple *)biu_slot_ptr(((biu_object *)enumPtr)->body[BIU_ENUM_SYMBOLS_FIELD]);
+            for (size_t i = 0; i < syms->size; ++i)
+            {
+                biu_ptr sym = syms->value[i];
+                biu_ptr name = biu_slot_ptr(((biu_object *)sym)->body[BIU_SYMBOL_NAME_FIELD]);
+                if (bytesEqCStr(name, (std::string("builtin.Operator.") + shortName).c_str()))
+                    return sym;
+            }
+            FAIL("builtin.Operator 缺成员 " << shortName);
+            return nullptr;
+        }
+
+        // class + __op_table（15 槽）：仅给的槽位填 op_impl_list 组 (Self, Self, implFn)；
+        // otherAny = true 时把「另一侧」约束改为 Any（供反射用例：另一操作数是别的类）
+        biu_object *mkClassWithCmp(int slot, bool otherAny = false)
+        {
+            biu_object *cls = createGCObject(f.state, true, f.closureVar(f.builtinMod, "Class"), nullptr,
+                                             BIU_CLASS_MEMBERS_BASE);
+            cls->extendType = BIU_CLASS_EXTEND_TYPE;
+            object_set_field(cls, BIU_CLASS_NAME_FIELD, (biu_ptr)makeBytes(f.state, "Cmp"), FIELD_TAG_COMMON);
+            if (slot >= 0)
+            {
+                biu_tuple *table = createGCTuple(f.state, true, BIU_OP_COUNT);
+                biu_tuple *group = createGCTuple(f.state, true, BIU_OP_IMPL_STRIDE);
+                group->value[BIU_OP_IMPL_LEFT_OFF] =
+                    otherAny ? f.closureVar(f.builtinMod, "Any") : (biu_ptr)selfVar;
+                group->value[BIU_OP_IMPL_RIGHT_OFF] = (biu_ptr)selfVar;
+                group->value[BIU_OP_IMPL_FUNC_OFF] = (biu_ptr)implFn;
+                table->value[slot] = (biu_ptr)group;
+                object_set_field(cls, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)table, FIELD_TAG_COMMON);
+            }
+            return cls;
+        }
+
+        biu_object *mkInst(biu_object *cls)
+        {
+            return createGCObject(f.state, true, (biu_ptr)cls, nullptr, 0);
+        }
+
+        biu_ptr trueSym() { return f.closureVar(f.builtinMod, "True"); }
+        biu_ptr falseSym() { return f.closureVar(f.builtinMod, "False"); }
+        biu_ptr boolType() { return f.closureVar(f.builtinMod, "Bool"); }
+    };
+
+    // 独立运算符符号量（不依赖 builtin.Operator；用于非法 op 用例）
+    static biu_object *mkStandaloneOpSymbol(GCState *state, const char *fullName)
+    {
+        biu_object *sym = createGCObject(state, true, nullptr, nullptr, 2);
+        sym->extendType = BIU_SYMBOL_EXTEND_TYPE;
+        object_set_field(sym, BIU_SYMBOL_NAME_FIELD, (biu_ptr)makeBytes(state, fullName), FIELD_TAG_COMMON);
+        return sym;
+    }
+} // namespace
+
+TEST_CASE("Compare.TruthTable", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    biu_object *cls = s.mkClassWithCmp(14); // __op_table[14] = Compare
+    biu_object *x = s.mkInst(cls);
+    biu_object *y = s.mkInst(cls);
+
+    // 六符 × 三符号 → True/False（Compare 返回 builtin.Int，符号即载荷 size 的符号）
+    const char *names[6] = {"LT", "LE", "GT", "GE", "EQ", "NEQ"};
+    for (int k = 0; k < 6; ++k)
+    {
+        biu_ptr op = s.opSym(names[k]);
+        for (int signIndex = 0; signIndex < 3; ++signIndex)
+        {
+            static const int signs[3] = {-1, 0, 1};
+            g_cmp = CmpRecord{};
+            g_cmpMode = 0;
+            g_cmpSign = signs[signIndex];
+            biu_ptr r = biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y);
+            INFO(names[k] << " sign=" << g_cmpSign);
+            REQUIRE(r != nullptr);
+            CHECK(f.ctx.error == nullptr);
+            bool expectTrue = false;
+            switch (k)
+            {
+            case 0:
+                expectTrue = g_cmpSign < 0;
+                break;
+            case 1:
+                expectTrue = g_cmpSign <= 0;
+                break;
+            case 2:
+                expectTrue = g_cmpSign > 0;
+                break;
+            case 3:
+                expectTrue = g_cmpSign >= 0;
+                break;
+            case 4:
+                expectTrue = g_cmpSign == 0;
+                break;
+            default:
+                expectTrue = g_cmpSign != 0;
+                break;
+            }
+            CHECK(r == (expectTrue ? s.trueSym() : s.falseSym()));
+            // 结果就是 builtin.Bool 的符号量（bool 枚举成员 / Symbol 元类型实例）
+            CHECK(biu_obj_is_type(&f.ctx, r, s.boolType()));
+        }
+    }
+}
+
+TEST_CASE("Compare.DispatchShape", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    biu_object *cls = s.mkClassWithCmp(14);
+    biu_object *x = s.mkInst(cls);
+    biu_object *y = s.mkInst(cls);
+    biu_ptr op = s.opSym("EQ");
+
+    g_cmp = CmpRecord{};
+    g_cmpMode = 0;
+    g_cmpSign = 0;
+    biu_ptr r = biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y);
+    REQUIRE(r != nullptr);
+    CHECK(r == s.trueSym());
+
+    // 分派形态：恰好一次调用、2 个位置实参、顺序 =（左, 右）、self 槽未被改写
+    CHECK(g_cmp.calls == 1);
+    CHECK(g_cmp.argCount == 2);
+    CHECK(g_cmp.arg0 == (biu_ptr)x);
+    CHECK(g_cmp.arg1 == (biu_ptr)y);
+    CHECK(g_cmp.selfSlot == nullptr); // 类级共享条目：分派不改写 self 槽
+    CHECK(biu_slot_ptr(((biu_object *)s.implFn)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+
+    // 两侧同类型：左表命中即可，reflection 不参与（仍只调用一次）
+    g_cmp = CmpRecord{};
+    REQUIRE(biu_compare(&f.ctx, op, (biu_ptr)y, (biu_ptr)x) != nullptr);
+    CHECK(g_cmp.calls == 1);
+    CHECK(g_cmp.arg0 == (biu_ptr)y);
+    CHECK(g_cmp.arg1 == (biu_ptr)x);
+}
+
+TEST_CASE("Compare.ReflectRightTable", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    // 反射用例：右操作数的表命中（组内右槽 = Self），另一侧约束写 Any（左操作数是别的类）
+    biu_object *withTable = s.mkClassWithCmp(14, /*otherAny=*/true);
+    biu_object *plain = s.mkClassWithCmp(-1); // 无 __op_table
+    biu_object *x = s.mkInst(plain);          // 左操作数无表 → 反射到右操作数
+    biu_object *y = s.mkInst(withTable);
+
+    g_cmp = CmpRecord{};
+    g_cmpMode = 0;
+    g_cmpSign = 1;
+    biu_ptr r = biu_compare(&f.ctx, s.opSym("GT"), (biu_ptr)x, (biu_ptr)y);
+    REQUIRE(r != nullptr);
+    CHECK(r == s.trueSym());
+    CHECK(g_cmp.calls == 1);
+    CHECK(g_cmp.argCount == 2);
+    CHECK(g_cmp.arg0 == (biu_ptr)x); // 实参顺序仍是（左, 右），反射只影响检索的表
+    CHECK(g_cmp.arg1 == (biu_ptr)y);
+}
+
+TEST_CASE("Compare.OpValidation", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    biu_object *cls = s.mkClassWithCmp(14);
+    biu_object *x = s.mkInst(cls);
+    biu_object *y = s.mkInst(cls);
+
+    auto expectFail = [&](biu_ptr op) {
+        g_cmp = CmpRecord{};
+        g_cmpMode = 0;
+        f.ctx.error = nullptr;
+        CHECK(biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        CHECK(g_cmp.calls == 0); // 未进入分派
+    };
+
+    expectFail(nullptr);                                        // 缺 op
+    expectFail((biu_ptr)makeBytes(f.state, "LT"));              // 非运算符对象
+    expectFail((biu_ptr)mkStandaloneOpSymbol(f.state, "LT"));    // 短名不认
+    expectFail(s.opSym("Add"));                                 // 非比较运算符
+    expectFail(s.opSym("Compare"));                             // 协议本身不受理
+}
+
+TEST_CASE("Compare.OperandValidation", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    biu_object *cls = s.mkClassWithCmp(14);
+    biu_object *x = s.mkInst(cls);
+    biu_ptr op = s.opSym("EQ");
+
+    g_cmp = CmpRecord{};
+    g_cmpMode = 0;
+    CHECK(biu_compare(&f.ctx, op, nullptr, (biu_ptr)x) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(biu_compare(&f.ctx, op, (biu_ptr)x, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(g_cmp.calls == 0);
+}
+
+TEST_CASE("Compare.ResultMustBeInt", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    biu_object *cls = s.mkClassWithCmp(14);
+    biu_object *x = s.mkInst(cls);
+    biu_object *y = s.mkInst(cls);
+    biu_ptr op = s.opSym("EQ");
+
+    // Compare 返回 non-Int（native）→ 置错
+    g_cmp = CmpRecord{};
+    g_cmpMode = 1;
+    CHECK(biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // Compare 返回 Bool 符号量（非 Int）→ 置错
+    g_cmpMode = 2;
+    f.ctx.error = nullptr;
+    CHECK(biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // Compare 返回 builtin.Int 但载荷非法（size 超容量）→ 置错
+    g_cmpMode = 3;
+    f.ctx.error = nullptr;
+    CHECK(biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Compare.NoImplAndIntLimitation", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    biu_object *plain = s.mkClassWithCmp(-1);
+    biu_object *x = s.mkInst(plain);
+    biu_object *y = s.mkInst(plain);
+    biu_ptr op = s.opSym("LT");
+
+    // 两侧都无 __op_table → 分派失败
+    g_cmp = CmpRecord{};
+    g_cmpMode = 0;
+    CHECK(biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 当前范围锁定：builtin.Int 尚无 __op_table（内建 Compare 实现属后续轮次）
+    // → 两个 Int 直接相比同样失败
+    biu_ptr i1 = biu_int_from_i64(&f.ctx, 1);
+    REQUIRE(i1 != nullptr);
+    pinGCItem(f.state, i1);
+    biu_ptr i2 = biu_int_from_i64(&f.ctx, 2);
+    REQUIRE(i2 != nullptr);
+    pinGCItem(f.state, i2);
+    f.ctx.error = nullptr;
+    CHECK(biu_compare(&f.ctx, op, i1, i2) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    unpinGCItem(i1);
+    unpinGCItem(i2);
+}
+
+TEST_CASE("Compare.RequiresBuiltin", "[ops]")
+{
+    // 未注册 builtin：op 可识别（按全名）但 Compare 符号 / True / False 无法解析
+    OpsTestFixture f(false);
+    biu_object *op = mkStandaloneOpSymbol(f.state, "builtin.Operator.LT");
+    biu_object *lhs = createGCObject(f.state, true, nullptr, nullptr, 0);
+    biu_object *rhs = createGCObject(f.state, true, nullptr, nullptr, 0);
+
+    CHECK(biu_compare(&f.ctx, (biu_ptr)op, (biu_ptr)lhs, (biu_ptr)rhs) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // ctx 为 NULL → NULL（无法置错，不崩溃）
+    CHECK(biu_compare(nullptr, (biu_ptr)op, (biu_ptr)lhs, (biu_ptr)rhs) == nullptr);
+}
+
+TEST_CASE("Compare.ErrorResetAndGCSurvive", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    biu_object *cls = s.mkClassWithCmp(14);
+    biu_object *x = s.mkInst(cls);
+    biu_object *y = s.mkInst(cls);
+    biu_ptr op = s.opSym("LE");
+
+    // ops 惯例（ops.h §4）：入口清 ctx->error —— 预置旧 error，成功调用后应为 NULL
+    f.ctx.error = (biu_ptr)&f.ctx;
+    g_cmp = CmpRecord{};
+    g_cmpMode = 0;
+    g_cmpSign = 0;
+    biu_ptr r1 = biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y);
+    REQUIRE(r1 != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(r1 == s.trueSym()); // LE 且 sign == 0 → True
+
+    // 两周期 GC 后：builtin module（pin）与结果符号仍可解析，比较仍一致
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    g_cmp = CmpRecord{};
+    g_cmpSign = -1;
+    biu_ptr r2 = biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y);
+    REQUIRE(r2 != nullptr);
+    CHECK(r2 == s.trueSym()); // LE 且 sign == -1 → True
+    g_cmpSign = 1;
+    biu_ptr r3 = biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y);
+    REQUIRE(r3 != nullptr);
+    CHECK(r3 == s.falseSym()); // LE 且 sign == 1 → False
 }

@@ -4,7 +4,7 @@
 
 `commonExp` 是语言的一般表达式语法：**语句层面的表达式**（`builtin/expression-stmt` 语句的根节点，见 [parser.md](parser.md) §8），与宏文法内的 `<macro_exp>`（[macro.md](macro.md) §2.6，仅用于宏语句）相对——后者是宏专用表达式，前者覆盖语言常规运算（算术 / 位 / 移位 / 比较 / 逻辑 / 访问 / 调用 / 类型特化 / 函数类型描述 / 范围等）。
 
-本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**语义层留空**（见 §6）：比较协议求值、await 异步协议、`is` / `:` 的求值、赋值语句、`builtin.Str` / `builtin.Range` 类型定义（`builtin.Int` 的表示与构造已定义，见 [runtime/bigint.md](../runtime/bigint.md)，算术仍留空）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），剩余为 `__op_table` 生成（前端 / 代码生成阶段）与比较结果推导。
+本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**语义层留空**（见 §6）：await 异步协议、`is` / `:` 的求值、赋值语句、`builtin.Str` / `builtin.Range` 类型定义（`builtin.Int` 的表示与构造已定义，见 [runtime/bigint.md](../runtime/bigint.md)，算术仍留空）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2），剩余为 `__op_table` 生成（前端 / 代码生成阶段）与前端侧求值 lowering。
 
 设计要点：
 
@@ -152,14 +152,14 @@
 - 定义运算符号 `Compare`，通过重载这个运算符**同时实现所有比较运算**（`<`/`<=`/`>`/`>=`/`==`/`!=` 六者均不单独重载）。
 - 重载函数参数数量（不含 self）：**2**（即签名形如 `Compare(left, right)`，其中 `left` 为承载侧、`right` 为另一操作数；按类方法调用，self 就是承载实现的类本身，见 §6.1）。
 - **返回值要求必须是 `builtin.Int` 类型**：负值表示左操作数小于右操作数；正值表示左操作数大于右操作数；0 表示相等。
-- 求值语义（六个比较运算符如何由 `Compare` 结果推导）留空，见 §6.4。注意 `Compare` **本身可分派**（`__op_table` 索引 14），留空的只是「`Compare` 返回值 → 六个比较运算符」这一步推导；六个比较符号不占索引，`biu_call_op` 对其直接报错（[type_sys.md](../type_sys.md) §5.2.2）。
+- **求值语义已实现**：六个比较运算符的 runtime 入口是 ops 组件的 `biu_compare(ctx, op, left, right)`（详见 [type_sys.md](../type_sys.md) §5.2 与 [runtime.md](../runtime/runtime.md) §2）——识别 `op`（六个比较符号之一）→ 经 `ctx->builtins` 解析 `builtin.Operator.Compare` → `biu_call_op` 分派（§6.1 的类方法调用形态）→ 结果须为 `builtin.Int`，判定量取其载荷 `size` 的**符号**（**无需大整数算术**，见 [runtime/bigint.md](../runtime/bigint.md) §3）→ 映射为 `builtin.Bool.True` / `False` 并返回（`LT:<0`、`LE:≤0`、`GT:>0`、`GE:≥0`、`EQ:==0`、`NEQ:!=0`）。`Compare` 自身与其余运算符符号不受理（六个比较符号不占索引，`biu_call_op` 对它们直接报错）。
 
 ## 6. 留空项（待后续轮次）
 
-1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，15 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 §5.2.2）均已实现。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、六个比较符号的结果推导（§6.4，依赖 `builtin.Int` 的算术与比较——表示与构造已定义，算术待下一轮）。
+1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，15 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、`builtin.Int` 自身的 `Compare` 实现与其算术（表示与构造已定义，算术待下一轮）。
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
-3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示与构造已定义**（普通 class + `$impl` 载荷 + 构造原语，见 [runtime/bigint.md](../runtime/bigint.md)），但**算术 / 比较 / 十进制转换**与 `builtin.Str` / `builtin.Range` 的类型定义仍留空。
-4. **语义求值**：运算符求值、比较协议推导、`is`（类型实现判断）、`:`（Range 构造）、赋值语句（`=` 非 commonExp 运算符，属于语句层，未定义）一律未实现。
+3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示与构造已定义**（普通 class + `$impl` 载荷 + 构造原语，见 [runtime/bigint.md](../runtime/bigint.md)），比较协议求值已实现（`biu_compare`，§5.2），但**算术 / 十进制转换**、`builtin.Int` 自身的 `Compare` 实现与 `builtin.Str` / `builtin.Range` 的类型定义仍留空。
+4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），但**前端 / 代码生成侧**的求值 lowering（表达式 → 调用）与 `is`（类型实现判断）、`:`（Range 构造）、赋值语句（`=` 非 commonExp 运算符，属于语句层，未定义）仍未实现。
 5. **`Self` 原子的语义化**：文法层已可书写 `Self`（§4，AST `subId = CommonExpId::Self`）。留空的是语义层——构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL）、在参数描述 / 类型特化实参中作为 `Self` 约束存放，以及在 `biu_call` / `biu_resolve_param_constraint_self` 侧的消解对接（[type_sys.md](../type_sys.md) §8）。
 
 ## 7. 已知解析限制（引擎忠实后果）

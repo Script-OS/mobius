@@ -1,12 +1,14 @@
 #pragma once
 
-// runtime 通用操作（取成员 / 写成员 / import）：biu_get・biu_get_fast・biu_set・
-// biu_set_fast・biu_import。实现见 ops.c；本文件头注释 = 契约主文档。
+// runtime 通用操作（取成员 / 写成员 / import / 比较）：biu_get・biu_get_fast・
+// biu_set・biu_set_fast・biu_import・biu_compare。实现见 ops.c；本文件头注释 =
+// 契约主文档。
 //
-// 五函数以「对象自身布局 + 对象所属 class 的成员索引表（docs/type_sys.md §5.3）」
+// 前五函数以「对象自身布局 + 对象所属 class 的成员索引表（docs/type_sys.md §5.3）」
 // 执行成员定位与类型约束校验——定位统一规则见 §3；消费 type_sys.h 导出的
 // biu_class_of（类型对象 → 其 class）与 module_cache（docs/runtime/call.md §3.1，
-// 本轮首个消费方 = biu_import 缓存 + get/set 的子模块探测）。
+// 本轮首个消费方 = biu_import 缓存 + get/set 的子模块探测）。第六个操作
+// biu_compare 承接「六个比较运算符 → Compare 协议 → True/False」的求值（§6）。
 
 // ── 0. 支持的对象域 ─────────────────────────────────────────────
 // obj 支持 biu_object 与 biu_iface（含特殊对象，如 module 对象；module 语义见 §2）。
@@ -83,10 +85,12 @@
 // class → error（两条读路径一致）。
 
 // ── 4. 错误与 GC 纪律 ────────────────────────────────────────────
-// 五函数入口将 ctx->error 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
+// 六函数入口将 ctx->error 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
 // 不同；biu_import 对 mod_init 的失败判定依赖入口清零后的非 NULL）；失败置静态哨兵
 // 并返回 NULL（void 函数仅置错）。内部 helpers（module_cache / hash_map /
-// biu_obj_is_type）不触碰 ctx->error。
+// biu_obj_is_type / biu_call_op / biu_int_impl_of）只可能「置」错（失败即非 NULL），
+// 不再清零；清零点仅在本组入口。注意 biu_compare 的下游 biu_call_op / biu_call 是
+// 「只置不清」，故入口清零即是它唯一的 error 基线。
 // get / set / get_fast / set_fast 除 module 子模块探测键外零分配。
 // 新建对象一律 pin=true；unpin 仅发生在已挂接入 pin=true 根表可达链或已不再使用后；
 // 失败出口对已创建未挂接的 pin 对象逐一 unpin（防 pin 泄漏——pin 对象永不回收）。
@@ -115,6 +119,32 @@
 //     closure 变量环境扫 "Module" 变量；缺失 → type = NULL 防御容忍）。
 //   * biu_module_cache_put(ctx, mod)：成功 → unpin mod/full → 返回 mod；失败
 //     （缓存不可用 / OOM）→ mod 保持 pin=true 返回（降级保活，见 §4）。
+
+// ── 6. 比较（biu_compare）────────────────────────────────────────
+// 六个比较运算符的求值入口——把「比较协议 Compare」的结果推导成布尔：
+//   op ∈ {builtin.Operator.LT, LE, GT, GE, EQ, NEQ}（Operator 符号表枚举位置
+//   14..19；Compare 自身与其余运算符符号一律不受理）；left / right = 左右操作数。
+// 执行：
+//   1) 校验 ctx（NULL 直接返回 NULL，无法置错）/ ctx->state / ctx->callerFrame、
+//      left、right 非 NULL；入口清 ctx->error（§4）；
+//   2) 由 op 的 body[BIU_SYMBOL_NAME_FIELD] 全名定位六符之一（短名不认）；
+//   3) 经 ctx->builtins 的 closure 变量环境解析 "Operator" → 其符号表
+//      （body[BIU_ENUM_SYMBOLS_FIELD]）中全名 "builtin.Operator.Compare" 的成员；
+//      builtin 未注册 / 非枚举 / 表畸形 → error；
+//   4) biu_call_op(ctx, Compare, left, right) 分派（左表优先 → 逆序匹配 → 反射右表
+//      → 类方法调用，操作数作位置实参、不改写 self 槽）；失败置错返回 NULL；
+//   5) 结果必须是 builtin.Int 实例（协议要求，grammar/exp.md §5.2）→
+//      biu_int_impl_of 取载荷；判定量 = 载荷 size 的符号（-1 / 0 / +1）——
+//      载荷即「带符号 limb 数 + 幅值」，**无需任何大整数算术**；
+//   6) 映射：LT → sign<0、LE → sign<=0、GT → sign>0、GE → sign>=0、EQ → sign==0、
+//      NEQ → sign!=0。
+// 返回：builtin.Bool.True / builtin.Bool.False 符号量对象（经 ctx->builtins 的
+// closure 变量 "True" / "False" 解析；缺失 → error）。失败返回 NULL 并置 ctx->error。
+// GC：本函数自身零分配（分派侧实参元组 / 包装函数对象由 biu_call_op 自理）；Compare
+// 结果在推导期间临时 pin（推导结束即 unpin）；返回符号归 builtin module 所有（经其
+// closure 可达），本函数不改其 pin 状态；入参须由调用方在调用期间保持可达。
+// 已知限制：builtin.Int 目前没有 __op_table（内建 Int 的 Compare 实现属后续轮次）→
+// 两个 Int 直接相比无匹配实现，按失败路径处理；Compare 返回非 builtin.Int → error。
 #include "call.h" // 完整 runtime_ctx 定义（含 biu_ptr / biu_bytes / BIU_FN / size_t）
 
 #ifdef __cplusplus
@@ -165,6 +195,14 @@ extern "C"
     // 成功返回被 import 的 module 对象（缓存命中 / mod_init 构造 / 目录型空白构造
     // 三种形态；返回对象 GC 契约见 §4）；失败返回 NULL 并置 ctx->error。
     biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN mod_init);
+
+    // 比较：六个比较运算符（builtin.Operator 的 LT/LE/GT/GE/EQ/NEQ 符号量）经比较协议
+    // Compare 求值并推导成布尔。语义见上 §6。
+    //   op     六符之一的 operator 符号量（Compare 自身 / 其余符号 → error）
+    //   left   左操作数；right 右操作数（均须非 NULL）
+    // 成功返回 builtin.Bool.True / builtin.Bool.False 符号量对象（归 builtin module
+    // 所有，见 §6 GC 契约）；失败返回 NULL 并置 ctx->error。
+    biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
 
 #ifdef __cplusplus
 }

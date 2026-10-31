@@ -81,6 +81,8 @@ typedef struct biu_int_impl
 
 任一不符 → `ctx->error` 置静态哨兵并返回 NULL。
 
+> **比较协议消费的正是 `size` 的符号**：`builtin.Int` 的数值符号 = `sign(size)`，因此「`Compare` 结果 → 六个比较运算符」的推导（ops 的 `biu_compare`，见 [runtime.md](runtime.md) §2 / `src/biu_rt/ops.h` §6）**不需要任何大整数算术**——只要结果实例的载荷合法，`size > 0 / == 0 / < 0` 即「大于 / 等于 / 小于」。
+
 ### 3.3 对齐与 limb 宽度
 
 - `sizeof(biu_int_impl)` 与 `offsetof(biu_bytes, value)`（本机 16）都是 `_Alignof(mp_limb_t)` 的整数倍；`createGCBytes` 按 `PTR_ALIGNMENT = sizeof(uintptr_t)` 对齐分配 ⇒ `limbs` 天然满足 `mp_limb_t` 对齐。`bigint.c` 以 `_Static_assert` 固化，并在读取侧再做一次地址检查。
@@ -148,7 +150,7 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 
 `biu_rt` 源列表含 `src/biu_rt/bigint.c`；`unit_test` 同样获得 `GMP_INCLUDE_DIR`（测试包含 `bigint.h`）。产物 `libbiu_rt.so` 的 `NEEDED` 含 `libgmp.so.10`。
 
-本轮只使用 `mpn_copyi` / `mpn_zero`（表示层复制 / 清零），**不调用任何算术接口**。
+本轮只使用 `mpn_copyi` / `mpn_zero`（表示层复制 / 清零），**不调用任何算术接口**。比较协议（`Compare` 结果→六比较符）已由 ops 的 `biu_compare` 实现，它只读载荷 `size` 的符号（§3.2 末），同样不依赖下面这些算术接口。
 
 ---
 
@@ -168,9 +170,9 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 
 ## 9. 非目标（本轮）
 
-- 任何运行时算术：`cmp` / `add` / `sub` / `mul` / `neg` / `abs` / 除法取余 / 移位 / 位运算；
+- 任何运行时算术：`cmp` / `add` / `sub` / `mul` / `neg` / `abs` / 除法取余 / 移位 / 位运算（注：语言层比较不再受此限制——`biu_compare` 只用载荷符号推导；`builtin.Int` **自身**的 `Compare` 实现仍待 `mpn_cmp` 与 `__op_table` 填充）；
 - 十进制 / 字符串转换（`from_decimal` / `to_decimal` / `to_i64`）；
-- `builtin.Int` 的 `__op_table` 填充与比较协议结果推导（语言级 `+` / `==` 等）；
+- `builtin.Int` 的 `__op_table` 填充（含其自身的 `Compare` 实现——语言级 `+` / `==` 等；六个比较符的**求值协议**已由 ops 的 `biu_compare` 实现）；
 - `Int` 字面量的代码生成接线、语言级显式构造、`builtin.Str` 转换；
 - 载荷序列化 / 跨架构契约、跨 limb 宽度兼容；
 - 实例可变性 / 别名优化与小整数缓存；`$impl` 的写保护元数据（`ops` 仍可写）。

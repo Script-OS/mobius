@@ -1,7 +1,7 @@
 // runtime 通用操作实现（契约主文档 = ops.h 头注释；模块缓存见 docs/runtime/call.md
 // §3.1、成员索引表见 docs/type_sys.md §5.3、vTable 见 §9、类型检查见 §16.1）。
 // 内容：取成员（biu_get / biu_get_fast）、写成员（biu_set / biu_set_fast）、
-// import（biu_import）。
+// import（biu_import）、比较（biu_compare：六个比较运算符经 Compare 协议求值）。
 //
 // 设计要点：
 //   - 成员定位：by-name 经 biu_class_of(obj->type) 的 body[3] 成员索引表（class 对象
@@ -23,6 +23,7 @@
 //     不触碰 ctx->error。
 
 #include "ops.h"
+#include "bigint.h"        // biu_int_impl_of（比较结果 builtin.Int 的载荷符号，ops.h §6）
 #include "module_cache.h" // moduleCache 读写（子模块探测 / import 缓存）
 #include <string.h>
 
@@ -673,4 +674,178 @@ biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN m
         return (biu_ptr)mod;
     }
     return (biu_ptr)mod;
+}
+
+// ---- 比较（ops.h §6：六个比较运算符经 Compare 协议求值）----
+
+// 六个比较运算符：表序即判定用的本地索引，enumPos = builtin.Operator 符号表位置
+// （与 type_sys.c 的 biu_op_index_table 对比较符的「无索引」互补：那里返回 -1，
+// 此处给出符号表位置 14..19）。shortName 用于全名匹配 "builtin.Operator.<名>"。
+typedef struct
+{
+    int enumPos;
+    const char *shortName;
+} ops_cmp_desc;
+
+static const ops_cmp_desc ops_cmp_table[6] = {
+    {14, "LT"},  // 0
+    {15, "LE"},  // 1
+    {16, "GT"},  // 2
+    {17, "GE"},  // 3
+    {18, "EQ"},  // 4
+    {19, "NEQ"}, // 5
+};
+
+// 符号量判定（type_sys.h 的种类常量；type_sys.c 的同名谓词为 static）
+static bool ops_is_symbol(biu_ptr p)
+{
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_OBJECT)
+        return false;
+    return ((biu_object *)p)->extendType == BIU_SYMBOL_EXTEND_TYPE;
+}
+
+// 符号量完整名是否等于 "builtin.Operator.<shortName>"（短名不认——运算符符号量的
+// body[0] 由 builtin 模块写成完整类型名，见 docs/builtin.md §3）
+static bool ops_bytes_eq_op_full_name(biu_ptr p, const char *shortName)
+{
+    static const char prefix[] = "builtin.Operator.";
+    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_BYTES)
+        return false;
+    biu_bytes *b = (biu_bytes *)p;
+    const size_t plen = sizeof(prefix) - 1;
+    const size_t slen = strlen(shortName);
+    return b->size == plen + slen && memcmp(b->value, prefix, plen) == 0 &&
+           memcmp(b->value + plen, shortName, slen) == 0;
+}
+
+// op 命中的局部索引（0..5）；非比较符号量 / NULL / 短名 → -1
+static int ops_cmp_kind(biu_ptr op)
+{
+    if (!ops_is_symbol(op))
+        return -1;
+    biu_ptr namePtr = biu_slot_ptr(((biu_object *)op)->body[BIU_SYMBOL_NAME_FIELD]);
+    if (namePtr == NULL)
+        return -1;
+    for (int i = 0; i < 6; i++)
+    {
+        if (ops_bytes_eq_op_full_name(namePtr, ops_cmp_table[i].shortName))
+            return i;
+    }
+    return -1;
+}
+
+// builtin.Operator 枚举的成员符号（ops.h §6 步骤 3）：经 ctx->builtins 的 closure
+// 变量环境解析 "Operator" → 校验为枚举 → 其符号表（body[BIU_ENUM_SYMBOLS_FIELD]）
+// 中按全名查找。未注册 / 非枚举 / 表畸形 / 成员缺失 → NULL（调用方置错）。
+static biu_ptr ops_operator_member(runtime_ctx *ctx, const char *shortName)
+{
+    biu_ptr enumPtr = biu_builtin_var(ctx, "Operator");
+    if (enumPtr == NULL || ((biu_object *)enumPtr)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    if (((biu_object *)enumPtr)->extendType != BIU_ENUM_EXTEND_TYPE)
+        return NULL;
+    biu_ptr symsPtr = biu_slot_ptr(((biu_object *)enumPtr)->body[BIU_ENUM_SYMBOLS_FIELD]);
+    if (symsPtr == NULL || ((biu_object *)symsPtr)->head.type != GC_TYPE_TUPLE)
+        return NULL;
+    biu_tuple *syms = (biu_tuple *)symsPtr;
+    for (size_t i = 0; i < syms->size; i++)
+    {
+        biu_ptr symPtr = syms->value[i];
+        if (!ops_is_symbol(symPtr))
+            continue;
+        biu_ptr namePtr = biu_slot_ptr(((biu_object *)symPtr)->body[BIU_SYMBOL_NAME_FIELD]);
+        if (ops_bytes_eq_op_full_name(namePtr, shortName))
+            return symPtr;
+    }
+    return NULL;
+}
+
+biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错（ops.h §4）
+    ctx->error = NULL; // §4：ops 入口清 ctx->error（本次调用自洽）
+
+    // ---- 1. 校验 ----
+    if (ctx->state == NULL || ctx->callerFrame == NULL)
+    {
+        ops_error(ctx); // 无法装配分派调用
+        return NULL;
+    }
+    int kind = ops_cmp_kind(op);
+    if (kind < 0)
+    {
+        ops_error(ctx); // 非六个比较运算符（含 Compare 自身 / 其它运算符 / 非符号量）
+        return NULL;
+    }
+    if (left == NULL || right == NULL)
+    {
+        ops_error(ctx); // 比较协议恒为二元（左右操作数都必需）
+        return NULL;
+    }
+
+    // ---- 2. 解析 Compare 运算符符号（builtin.Operator 枚举成员）----
+    biu_ptr compareSym = ops_operator_member(ctx, "Compare");
+    if (compareSym == NULL)
+    {
+        ops_error(ctx); // builtin 未注册 / 枚举缺失 / 符号表无 Compare
+        return NULL;
+    }
+
+    // ---- 3. 分派（type_sys.md §5.2.2：左表优先 → 逆序匹配 → 反射右表）----
+    biu_ptr result = biu_call_op(ctx, compareSym, left, right);
+    if (result == NULL)
+    {
+        if (ctx->error == NULL)
+            ops_error(ctx); // 下游只置不清；此处兜底
+        return NULL;
+    }
+
+    // ---- 4. 推导：Compare 结果须为 builtin.Int，符号即其载荷 size 的符号 ----
+    //（载荷 = 带符号 limb 数 + 幅值，size 的符号就是数值符号——无需大整数算术，
+    //  见 docs/runtime/bigint.md §3；推导期临时 pin 结果防悬垂）
+    pinGCItem(ctx->state, result);
+    const biu_int_impl *impl = biu_int_impl_of(ctx, result);
+    int sign = 0;
+    if (impl != NULL)
+        sign = (impl->size > 0) - (impl->size < 0);
+    unpinGCItem(result);
+    if (impl == NULL)
+    {
+        if (ctx->error == NULL)
+            ops_error(ctx); // 非 builtin.Int / 载荷非法（biu_int_impl_of 已置错）
+        return NULL;
+    }
+
+    bool truth = false;
+    switch (kind)
+    {
+    case 0: // LT
+        truth = sign < 0;
+        break;
+    case 1: // LE
+        truth = sign <= 0;
+        break;
+    case 2: // GT
+        truth = sign > 0;
+        break;
+    case 3: // GE
+        truth = sign >= 0;
+        break;
+    case 4: // EQ
+        truth = sign == 0;
+        break;
+    default: // NEQ（kind == 5）
+        truth = sign != 0;
+        break;
+    }
+
+    // ---- 5. 布尔结果（builtin.Bool 的两个符号量）----
+    biu_ptr boolSym = biu_builtin_var(ctx, truth ? "True" : "False");
+    if (boolSym == NULL)
+    {
+        ops_error(ctx); // builtin 未注册 / 缺 True / False 变量
+        return NULL;
+    }
+    return boolSym;
 }
