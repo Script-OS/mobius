@@ -33,6 +33,8 @@
 #include "../src/biuc/parser.hpp"
 #include "../src/biuc/macro.hpp"
 #include "../src/biuc/exp.hpp"
+#include "../src/biuc/import.hpp"
+#include "../src/biuc/compile.hpp" // importStateOf 的定义（import.hpp 的 transform 回调依赖）
 
 namespace biuc
 {
@@ -71,9 +73,12 @@ namespace biuc
             nullptr));
 
         // initMacrosStmt 现同时注册四条宏语句规则的语义检查 TransformRule（见 macro.hpp）；
-        // 文法测试不消费 transforms，本地建空表传入即可。
+        // initImportsStmt 注册四条 import 语句规则（文法 + 三阶段回调，见 import.hpp）——
+        // 与 compile.hpp 构造装配同步（装配双点纪律）。文法测试不消费 transforms，
+        // 本地建空表传入即可。
         std::vector<TransformRule> transforms;
         initMacrosStmt(commonBlock, keywords, transforms);
+        initImportsStmt(commonBlock, keywords, transforms);
         return commonBlock;
     }
 

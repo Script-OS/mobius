@@ -75,7 +75,7 @@ __foo
 - 仅 `Word` token 参与子类型判定；通过 `addSubTypes(predicate)` 注册判定谓词，**逆序尝试、首个命中者胜出**，`subtype` 即谓词下标。
 - 标准注册（`initStandardTokenStream`，规则键常量定义于 `tokenizer.hpp` 末尾）：
   - `IdentifierTokenId = 0`：`IdentifierRE` 全匹配 → 标识符
-  - `KeywordTokenId = 1`：关键词词表成员（当前词表：`macro`、`pass`、`import`、`not`、`is`、`and`、`xor`、`or`、`await`、`Self`）
+  - `KeywordTokenId = 1`：关键词词表成员（当前词表：`macro`、`pass`、`import`、`from`、`as`、`not`、`is`、`and`、`xor`、`or`、`await`、`Self`）
 - **无任何子类型命中 → 抛 `illegal token.`**（防御性路径，实际不可达：Word 由 `IdentifierRE` 前缀匹配产出，token 数据即匹配前缀，子类型 0 的全匹配谓词必然成功；关键字先按逆序命中子类型 1）。
 - 注：数字 0-9 不属于 `\p{L}`，`IdentifierRE` 要求首字符为字母——数字开头的输入**不成为 Word**，而是落入 `ConstantDecIntRE` 产出 `Int`（如 `123`、`1_000`）；`123abc` 两规则均不匹配，报 `can't parse token here.`（见 §4 与 §8）。
 
@@ -86,13 +86,13 @@ __foo
 | 终结符 | token 类型 / 子类型 | 说明 |
 |---|---|---|
 | `identifier` | `Word`，subtype `0` | 标识符（正则见 §4 `IdentifierRE`） |
-| `keyword` | `Word`，subtype `1` | 关键词词表成员（当前词表：`macro`、`pass`、`import`、`not`、`is`、`and`、`xor`、`or`、`await`、`Self`——前三个由宏文法、中间六个由 `commonExp` 装配作为词形运算符插入、`Self` 由 `commonExp` 作为关键字原子插入，见 [macro.md](macro.md) §3.3 与 [exp.md](exp.md) §4/§8） |
+| `keyword` | `Word`，subtype `1` | 关键词词表成员（当前词表：`macro`、`pass`、`import`、`from`、`as`、`not`、`is`、`and`、`xor`、`or`、`await`、`Self`——`macro`/`pass`/`import` 由宏文法、`from`/`as` 由 `initImportsStmt` 插入（见 [import.md](import.md) §1）、中间六个由 `commonExp` 装配作为词形运算符插入、`Self` 由 `commonExp` 作为关键字原子插入，见 [macro.md](macro.md) §3.3 与 [exp.md](exp.md) §4/§8） |
 | `str` | `Str`，subtype `0` | 单/双引号字符串字面量（正则见 §4 `StrRE`） |
 | `int` | `Int`，subtype `0` | 十进制整数（正则见 §4 `ConstantDecIntRE`） |
 
 派生规则 `qualified_name`（`identifier ( "." identifier )*`）不属于终结符，定义见 [macro.md](macro.md) §2.2。
 
-注意：关键词词表成员为 `macro`、`pass`、`import`（`initMacrosStmt` 插入，宏文法）与 `not`、`is`、`and`、`xor`、`or`、`await`（`initCommonExp` 插入，`commonExp` 词形运算符）以及 `Self`（`initCommonExp` 插入，`commonExp` 关键字原子，表示当前类型的 `TypeVar`，见 [exp.md](exp.md) §4），均 subtype 1；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。`import` 为**保留关键字**（为将来 import 语句预留；macro-import 现经编译器注释 `#biu:macro` 触发，见 [macro.md](macro.md) §2.8 与 [compile.md](../compile.md) §6.4）；`commonExp` 的 6 个词形运算符与 `Self` 同样为保留字——tokenizer 层恒为关键字子类型（不会是标识符子类型 0），不可作标识符 / 成员名；**模块名解析不受关键字限制**：`ModuleResolver` 段校验仅 `IdentifierRE` 全匹配，`macro` / `pass` / `import` 等关键字名段与普通标识符同样可作为包名 / 模块名段（见 [module.md](../module.md) §1/§6）。文法对 `block` 等词的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
+注意：关键词词表成员为 `macro`、`pass`、`import`（`initMacrosStmt` 插入，宏文法）、`from`、`as`（`initImportsStmt` 插入，import 语句，见 [import.md](import.md) §1）与 `not`、`is`、`and`、`xor`、`or`、`await`（`initCommonExp` 插入，`commonExp` 词形运算符）以及 `Self`（`initCommonExp` 插入，`commonExp` 关键字原子，表示当前类型的 `TypeVar`，见 [exp.md](exp.md) §4），均 subtype 1；`block`、`stmt`、`None`、`inf` **都不是关键字**，是文本恰好为 `"block"` / `"stmt"` / `"None"` / `"inf"` 的标识符（subtype 0）。`import` / `from` / `as` 为**保留关键字**（import 语句使用，见 [import.md](import.md) §1；macro-import 现经编译器注释 `#biu:macro` 触发，见 [macro.md](macro.md) §2.8 与 [compile.md](../compile.md) §6.4）；`commonExp` 的 6 个词形运算符与 `Self` 同样为保留字——tokenizer 层恒为关键字子类型（不会是标识符子类型 0），不可作标识符 / 成员名；**模块名解析不受关键字限制**：`ModuleResolver` 段校验仅 `IdentifierRE` 全匹配，`macro` / `pass` / `import` 等关键字名段与普通标识符同样可作为包名 / 模块名段（见 [module.md](../module.md) §1/§6）。文法对 `block` 等词的匹配基于 token 原文（规则按文本字面匹配，与子类型无关）。
 
 ---
 

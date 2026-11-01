@@ -336,10 +336,11 @@ biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
         biu_object *child = ops_module_probe_child(ctx, o, name);
         if (child != NULL)
             return (biu_ptr)child;
-        // 模块变量：命中 → value[1]（NULL = builtin.None，不置错）
+        // 模块变量：命中 → value[1]（NULL = builtin.None，不置错）——值可带 field tag
+        //（如 import 定义的 const 变量为 FIELD_TAG_CONST，见 ops.h §7），此处归一化后再返回
         biu_tuple *vd = ops_module_var_find(o, (biu_ptr)name);
         if (vd != NULL)
-            return vd->value[1];
+            return biu_slot_ptr(vd->value[1]);
         ops_error(ctx); // 变量未命中
         return NULL;
     }
@@ -443,7 +444,12 @@ void biu_set(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name, biu_ptr value)
         biu_tuple *vd = ops_module_var_find(o, (biu_ptr)name);
         if (vd == NULL)
         {
-            ops_error(ctx); // 不可新增模块变量
+            ops_error(ctx); // 不可新增模块变量（新增经 biu_scope_define，ops.h §7）
+            return;
+        }
+        if (biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST)
+        {
+            ops_error(ctx); // const 变量只读（import 定义的绑定，ops.h §7）
             return;
         }
         vd->value[1] = value; // 覆盖已存在变量（含置 NULL = None）；tuple 槽裸指针
@@ -848,4 +854,93 @@ biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
         return NULL;
     }
     return boolSym;
+}
+
+// ---- scope 定义与字符串字面量（ops.h §7：import 语句的代码生成支撑）----
+
+biu_bytes *biu_bytes_new(runtime_ctx *ctx, const char *data, size_t len, bool pin)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错（ops.h §4）
+    ctx->error = NULL;
+    if (ctx->state == NULL || (data == NULL && len != 0))
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_bytes *bytes = createGCBytes(ctx->state, pin, len);
+    if (bytes == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    if (len != 0)
+        memcpy(bytes->value, data, len);
+    return bytes;
+}
+
+bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst)
+{
+    if (ctx == NULL)
+        return false;
+    ctx->error = NULL;
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return false;
+    }
+    // 目标须为 module 对象；名字须为非空 biu_bytes
+    if (module == NULL || ((biu_object *)module)->head.type != GC_TYPE_OBJECT || !ops_is_module(module))
+    {
+        ops_error(ctx);
+        return false;
+    }
+    if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES || ((biu_bytes *)name)->size == 0)
+    {
+        ops_error(ctx);
+        return false;
+    }
+    biu_object *mod = (biu_object *)module;
+    // 同名已定义 → 拒绝（const 绑定不可重复定义；ops.h §7）
+    if (ops_module_var_find(mod, name) != NULL)
+    {
+        ops_error(ctx);
+        return false;
+    }
+    // 现有变量环境（body[1]，可为 NULL = 尚未定义任何变量）
+    biu_ptr oldPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    biu_tuple *old = NULL;
+    if (oldPtr != NULL)
+    {
+        if (((biu_object *)oldPtr)->head.type != GC_TYPE_TUPLE)
+        {
+            ops_error(ctx); // 变量环境畸形
+            return false;
+        }
+        old = (biu_tuple *)oldPtr;
+    }
+    const size_t oldSize = old != NULL ? old->size : 0;
+    // 新变量环境：旧元素逐个保留（槽位原样搬运，含已有 tag），末尾追加新 var_desc
+    biu_tuple *vars = createGCTuple(ctx->state, /*pin=*/true, oldSize + 1);
+    if (vars == NULL)
+    {
+        ops_error(ctx); // OOM
+        return false;
+    }
+    biu_tuple *vd = biu_var_create(ctx->state, /*pin=*/true, 2);
+    if (vd == NULL)
+    {
+        unpinGCItem(vars);
+        ops_error(ctx);
+        return false;
+    }
+    for (size_t i = 0; i < oldSize; i++)
+        vars->value[i] = old->value[i];
+    vd->value[0] = name; // var_desc = [名字, 值]；名字写入即相互保活（layout.md §4）
+    vd->value[1] = (biu_ptr)biu_field_create(value, isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
+    vars->value[oldSize] = (biu_ptr)vd;
+    object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON); // 挂接 → 模块可达
+    unpinGCItem(vd);
+    unpinGCItem(vars);
+    return true;
 }

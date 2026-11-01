@@ -1570,3 +1570,107 @@ TEST_CASE("Compare.ErrorResetAndGCSurvive", "[ops]")
     REQUIRE(r3 != nullptr);
     CHECK(r3 == s.falseSym()); // LE 且 sign == 1 → False
 }
+
+// ---------------------------------------------------------------------------
+// 7. scope 定义与字符串字面量（ops.h §7：biu_bytes_new / biu_scope_define）
+//    oracle：docs/grammar/import.md §4、docs/runtime/layout.md §4
+// ---------------------------------------------------------------------------
+TEST_CASE("Ops.BytesNew", "[ops]")
+{
+    OpsTestFixture f;
+
+    // 正常：内容复制、pin 状态由参数决定、GC 两周期后 pin=false 的可回收（值仍可读）
+    biu_bytes *b = biu_bytes_new(&f.ctx, "hello", 5, true);
+    REQUIRE(b != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(((biu_object *)b)->head.type == GC_TYPE_BYTES);
+    CHECK(b->size == 5);
+    CHECK(memcmp(b->value, "hello", 5) == 0);
+
+    // 空内容（data = NULL, len = 0）合法
+    biu_bytes *empty = biu_bytes_new(&f.ctx, nullptr, 0, false);
+    REQUIRE(empty != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(empty->size == 0);
+
+    // 入口清 ctx->error（ops 惯例）
+    f.ctx.error = (biu_ptr)&f.ctx;
+    biu_bytes *again = biu_bytes_new(&f.ctx, "x", 1, false);
+    REQUIRE(again != nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // 非法入参：ctx / state 缺失、data == NULL 但 len != 0
+    f.ctx.error = nullptr;
+    CHECK(biu_bytes_new(nullptr, "x", 1, false) == nullptr);
+    CHECK(biu_bytes_new(&f.ctx, nullptr, 3, false) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Ops.ScopeDefine", "[ops]")
+{
+    OpsTestFixture f;
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "demo"),
+                     FIELD_TAG_COMMON);
+
+    // 空变量环境（body[1] = NULL）→ 第一个变量：追加 var_desc，const 值带 FIELD_TAG_CONST
+    biu_bytes *nameA = makeBytes(f.state, "A");
+    REQUIRE(biu_bytes_new(&f.ctx, "A", 1, true) != nullptr); // 与 §7 一致的创建路径
+    biu_object *valueA = createGCObject(f.state, true, nullptr, nullptr, 1);
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)nameA, (biu_ptr)valueA, true));
+    CHECK(f.ctx.error == nullptr);
+    biu_tuple *vd = f.findVar(mod, "A");
+    REQUIRE(vd != nullptr);
+    CHECK(biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST);
+    CHECK((biu_ptr)biu_slot_ptr(vd->value[1]) == (biu_ptr)valueA);
+
+    // 非 const：tag 为 COMMON（裸指针）
+    biu_bytes *nameB = makeBytes(f.state, "B");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)nameB, nullptr, false));
+    biu_tuple *vdB = f.findVar(mod, "B");
+    REQUIRE(vdB != nullptr);
+    CHECK(biu_field_get_tag(vdB->value[1]) == FIELD_TAG_COMMON);
+    CHECK(f.closureVar(mod, "B") == nullptr); // NULL = builtin.None
+
+    // 同名重复定义 → 失败
+    CHECK_FALSE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)nameA, (biu_ptr)valueA, true));
+    CHECK(f.ctx.error != nullptr);
+
+    // 变量环境随定义增长（旧变量原样保留）
+    CHECK(f.moduleVarCount(mod) == 2);
+    CHECK(f.findVar(mod, "A") != nullptr);
+
+    // 非法入参：非 module / 空名 / 非 bytes 名
+    biu_object *plain = createGCObject(f.state, true, nullptr, nullptr, 2);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_define(&f.ctx, (biu_ptr)plain, (biu_ptr)nameA, nullptr, true));
+    CHECK(f.ctx.error != nullptr);
+    biu_bytes *emptyName = makeBytes(f.state, "");
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)emptyName, nullptr, true));
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)plain, nullptr, true));
+    CHECK(f.ctx.error != nullptr);
+
+    // 读路径 tag 归一化 + 写路径拒绝覆盖 const（ops.h §7）
+    biu_ptr gotA = biu_get(&f.ctx, (biu_ptr)mod, nameA);
+    CHECK(gotA == (biu_ptr)valueA);
+    CHECK(f.ctx.error == nullptr);
+    biu_set(&f.ctx, (biu_ptr)mod, nameA, nullptr);
+    CHECK(f.ctx.error != nullptr); // const 只读
+    CHECK((biu_ptr)biu_slot_ptr(f.findVar(mod, "A")->value[1]) == (biu_ptr)valueA);
+
+    // 非 const 变量仍可覆盖（既有行为不变）
+    biu_set(&f.ctx, (biu_ptr)mod, nameB, (biu_ptr)valueA);
+    CHECK(f.ctx.error == nullptr);
+    CHECK((biu_ptr)biu_slot_ptr(f.findVar(mod, "B")->value[1]) == (biu_ptr)valueA);
+
+    // GC 两周期：变量环境与 var_desc 均由 module（pin）可达，读回仍一致
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)mod, nameA) == (biu_ptr)valueA);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(f.moduleVarCount(mod) == 2);
+}

@@ -48,14 +48,16 @@
 
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/Builders.h"          // OpBuilder（函数体降级的插入点）
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Location.h" // UnknownLoc（定义于 BuiltinLocationAttributes.h.inc，由 Location.h 包含；本安装无独立 BuiltinLocationAttributes.h 主头）
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/SymbolTable.h" // irEnsureDecl：符号可见性检查
 #include "mlir/Dialect/Func/IR/FuncOps.h"     // func::FuncOp / func::FuncDialect
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"  // LLVM::LLVMDialect
-#include "mlir/Dialect/LLVMIR/LLVMTypes.h"    // LLVM::LLVMPointerType
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"  // LLVM::LLVMDialect（含 LLVMOps.h.inc：CallOp / NullOp / ConstantOp / GlobalOp / AddressOfOp）
+#include "mlir/Dialect/LLVMIR/LLVMTypes.h"    // LLVM::LLVMPointerType / LLVMArrayType
 
 #include "parser.hpp"
 #include "transform.hpp" // IR_RULE_SET / BUILTIN_RULE_SET
@@ -101,10 +103,271 @@ namespace biuc
             + "/" + std::string(reinterpret_cast<const char *>(std::get<1>(key).data()), std::get<1>(key).size());
     }
 
+    // ---- 通用生成辅助（docs/grammar/import.md §5）----
+
+    // 表驱动分派（定义见下：规则表就位后统一实现；$IR/func 的函数体降级需要它）
+    inline void irDispatch(mlir::MLIRContext &ctx, const AST &parent, std::u8string_view moduleName,
+                           mlir::Block *block);
+
+    inline mlir::Type irPtrType(mlir::MLIRContext &ctx)
+    {
+        return mlir::LLVM::LLVMPointerType::get(&ctx, 0);
+    }
+
+    // 函数体 block → 所属 module 的 body block（全局字符串常量挂在这里）
+    inline mlir::Block *irModuleBodyOf(mlir::Block *funcBody)
+    {
+        mlir::Operation *owner = funcBody->getParentOp();
+        if (owner == nullptr)
+            return nullptr;
+        auto moduleOp = owner->getParentOfType<mlir::ModuleOp>();
+        if (!moduleOp)
+            return nullptr;
+        return &moduleOp.getBodyRegion().front();
+    }
+
+    // 字符串常量 → !llvm.ptr：module 级 llvm.mlir.global internal constant（带结尾 NUL）
+    // + llvm.mlir.addressof。每次调用新建一个全局（名字按既有全局数递增，模块内唯一）。
+    // 注：本安装的 MLIR 无 `Op::create` 静态工厂 → 一律经 OpBuilder::create<T>。
+    inline mlir::Value irStringPtr(mlir::OpBuilder &builder, mlir::Block *funcBody, const std::u8string &text)
+    {
+        mlir::MLIRContext *ctx = builder.getContext();
+        mlir::Block *moduleBody = irModuleBodyOf(funcBody);
+        if (moduleBody == nullptr)
+            throw std::runtime_error("generateIR：无法定位 module body（函数体未挂接到 module）");
+        size_t index = 0;
+        for ([[maybe_unused]] auto global : moduleBody->getOps<mlir::LLVM::GlobalOp>())
+            ++index;
+        std::string name = "__biu_str_" + std::to_string(index);
+        std::string data(reinterpret_cast<const char *>(text.data()), text.size());
+        data.push_back('\0');
+        mlir::OpBuilder moduleBuilder(moduleBody, moduleBody->begin());
+        auto arrayTy = mlir::LLVM::LLVMArrayType::get(mlir::IntegerType::get(ctx, 8), data.size());
+        moduleBuilder.create<mlir::LLVM::GlobalOp>(mlir::UnknownLoc::get(ctx), arrayTy, /*isConstant=*/true,
+                                                   mlir::LLVM::Linkage::Internal, name,
+                                                   mlir::StringAttr::get(ctx, data));
+        return builder.create<mlir::LLVM::AddressOfOp>(mlir::UnknownLoc::get(ctx), irPtrType(*ctx),
+                                                       mlir::FlatSymbolRefAttr::get(ctx, name));
+    }
+
+    // 立即量：i64 / i1
+    inline mlir::Value irI64(mlir::OpBuilder &builder, int64_t value)
+    {
+        mlir::MLIRContext *ctx = builder.getContext();
+        return builder.create<mlir::LLVM::ConstantOp>(mlir::UnknownLoc::get(ctx), mlir::IntegerType::get(ctx, 64),
+                                                      builder.getI64IntegerAttr(value));
+    }
+
+    inline mlir::Value irBool(mlir::OpBuilder &builder, bool value)
+    {
+        mlir::MLIRContext *ctx = builder.getContext();
+        return builder.create<mlir::LLVM::ConstantOp>(mlir::UnknownLoc::get(ctx), mlir::IntegerType::get(ctx, 1),
+                                                     builder.getBoolAttr(value));
+    }
+
+    // 空指针常量（!llvm.ptr 的 0）
+    inline mlir::Value irNull(mlir::OpBuilder &builder)
+    {
+        mlir::MLIRContext *ctx = builder.getContext();
+        return builder.create<mlir::LLVM::ZeroOp>(mlir::UnknownLoc::get(ctx), irPtrType(*ctx));
+    }
+
+    // 外部符号声明（llvm.func，无 body）：LLVM 方言要求被 llvm.call / llvm.mlir.addressof
+    // 引用的符号在本 module 作用域内可见（否则验证失败「does not reference a symbol in
+    // the current scope」）。已存在同名符号 → 恒等返回。
+    inline void irEnsureDecl(mlir::Block *moduleBody, llvm::StringRef name, mlir::Type result,
+                             llvm::ArrayRef<mlir::Type> inputs)
+    {
+        mlir::Operation *moduleOp = moduleBody->getParentOp();
+        mlir::MLIRContext *ctx = moduleOp->getContext();
+        if (mlir::SymbolTable::lookupSymbolIn(moduleOp, name) != nullptr)
+            return;
+        mlir::OpBuilder moduleBuilder(moduleBody, moduleBody->begin());
+        auto fnType = mlir::LLVM::LLVMFunctionType::get(result, inputs);
+        moduleBuilder.create<mlir::LLVM::LLVMFuncOp>(mlir::UnknownLoc::get(ctx), name, fnType);
+    }
+
+    // runtime C 函数声明（签名见 src/biu_rt/ops.h；全部 !llvm.ptr 参与）
+    inline void irDeclareRuntimeFns(mlir::Block *moduleBody)
+    {
+        mlir::MLIRContext *ctx = moduleBody->getParentOp()->getContext();
+        mlir::Type ptr = irPtrType(*ctx);
+        mlir::Type i64 = mlir::IntegerType::get(ctx, 64);
+        mlir::Type i1 = mlir::IntegerType::get(ctx, 1);
+        mlir::Type voidTy = mlir::LLVM::LLVMVoidType::get(ctx);
+        irEnsureDecl(moduleBody, "biu_bytes_new", ptr, {ptr, ptr, i64, i1});
+        irEnsureDecl(moduleBody, "biu_import", ptr, {ptr, ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_get", ptr, {ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_scope_define", voidTy, {ptr, ptr, ptr, ptr, i1});
+    }
+
+    // 目标 module 的 init 入口声明（BIU_FN：biu_ptr(runtime_ctx*, biu_ptr, biu_ptr)）
+    inline void irDeclareInitFn(mlir::Block *moduleBody, llvm::StringRef symbol)
+    {
+        mlir::MLIRContext *ctx = moduleBody->getParentOp()->getContext();
+        mlir::Type ptr = irPtrType(*ctx);
+        irEnsureDecl(moduleBody, symbol, ptr, {ptr, ptr, ptr});
+    }
+
+    // biu_bytes_new(ctx, data, len, pin) —— 名字载体（见下方 pin 说明）
+    //
+    // pin = false：名称 bytes 在**同一次调用内即被消费**——要么经 biu_import 复制进
+    // 完整名（ops.h §5），要么写进 module 变量环境的 var_desc（biu_scope_define）后
+    // 由模块可达。本 runtime 的 GC 不在分配路径上触发（只有显式 GCCollect/GCLoop），
+    // 故两次调用之间不可能被回收；若将来改为分配触发 GC，须改 pin=true 并显式解除
+    // （`unpinGCItem` 是 gc.h 的宏、没有可调用的符号，故当前不能在 IR 里调用它）。
+    inline mlir::Value irBytesLiteral(mlir::OpBuilder &builder, mlir::Block *funcBody, mlir::Value ctxValue,
+                                      const std::u8string &text)
+    {
+        mlir::MLIRContext *ctx = builder.getContext();
+        mlir::Location loc = mlir::UnknownLoc::get(ctx);
+        mlir::Type ptr = irPtrType(*ctx);
+        mlir::Value data = irStringPtr(builder, funcBody, text);
+        mlir::Value len = irI64(builder, static_cast<int64_t>(text.size()));
+        mlir::Value pin = irBool(builder, false);
+        auto call = builder.create<mlir::LLVM::CallOp>(loc, mlir::TypeRange{ptr},
+                                                       mlir::FlatSymbolRefAttr::get(ctx, "biu_bytes_new"),
+                                                       mlir::ValueRange{ctxValue, data, len, pin});
+        return call.getResult();
+    }
+
+    // 外部 C 函数调用（全部 !llvm.ptr / 立即量参与，可选 !llvm.ptr 返回值）
+    inline mlir::Value irCall(mlir::OpBuilder &builder, llvm::StringRef callee, bool hasResult, mlir::ValueRange args)
+    {
+        mlir::MLIRContext *ctx = builder.getContext();
+        mlir::Location loc = mlir::UnknownLoc::get(ctx);
+        mlir::TypeRange results = hasResult ? mlir::TypeRange{irPtrType(*ctx)} : mlir::TypeRange{};
+        auto call = builder.create<mlir::LLVM::CallOp>(loc, results, mlir::FlatSymbolRefAttr::get(ctx, callee), args);
+        return hasResult ? call.getResult() : mlir::Value{};
+    }
+
+
+    // node 的 AST 子节点（$IR/import 的 seg / bind）
+    inline std::vector<const AST *> irAstChildren(const AST &node)
+    {
+        std::vector<const AST *> out;
+        for (const auto &sub : node.subNodes)
+            if (std::holds_alternative<AST>(sub))
+                out.push_back(&std::get<AST>(sub));
+        return out;
+    }
+
+    // 只含 token 的 $IR 节点的 token 文本
+    inline std::u8string irTokenText(const AST &node, size_t index)
+    {
+        size_t seen = 0;
+        for (const auto &sub : node.subNodes)
+        {
+            if (!std::holds_alternative<TokenStream::Token>(sub))
+                continue;
+            if (seen++ == index)
+                return std::get<TokenStream::Token>(sub).data;
+        }
+        return u8"";
+    }
+
+    // $IR/import（docs/grammar/import.md §5）：逐段 biu_import 链 + 一次 scope 绑定
+    inline void irGenerateImport(mlir::MLIRContext &ctx, const AST &node, std::u8string_view moduleName,
+                                 mlir::Block *block)
+    {
+        (void)moduleName;
+        mlir::OpBuilder builder(&ctx);
+        builder.setInsertionPointToEnd(block);
+        mlir::Location loc = mlir::UnknownLoc::get(&ctx);
+        mlir::Type ptr = irPtrType(ctx);
+
+        std::vector<const AST *> segs;
+        std::vector<const AST *> binds;
+        for (const AST *child : irAstChildren(node))
+        {
+            if (std::get<1>(child->rule) == u8"import_seg")
+                segs.push_back(child);
+            else if (std::get<1>(child->rule) == u8"import_bind")
+                binds.push_back(child);
+            else
+                throw error(*node.filename, node.position,
+                            "generateIR：$IR/import 的子节点只能是 import_seg / import_bind");
+        }
+        if (segs.empty() || binds.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/import 缺少 import_seg 或 import_bind");
+
+        mlir::Value ctxValue = block->getArgument(0);
+        mlir::Value moduleValue = block->getArgument(1);
+        // LLVM 方言要求被引用符号在本 module 作用域内可见 → 先声明 runtime C 函数
+        mlir::Block *moduleBody = irModuleBodyOf(block);
+        if (moduleBody == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/import 未挂接在 module 下");
+        irDeclareRuntimeFns(moduleBody);
+        mlir::Value base = irNull(builder);
+        std::vector<mlir::Value> modules;
+        std::u8string fullName;
+        for (size_t i = 0; i < segs.size(); ++i)
+        {
+            const std::u8string segment = irTokenText(*segs[i], 0);
+            if (segment.empty())
+                throw error(*node.filename, node.position, "generateIR：$IR/import_seg 缺少段名 token");
+            if (i > 0)
+                fullName += u8'.';
+            fullName += segment;
+            mlir::Value nameBytes = irBytesLiteral(builder, block, ctxValue, segment);
+            // 第 4 实参 = 目标 init 入口（BIU_FN）；目录型 module（无源文件）传 NULL
+            mlir::Value initFn;
+            if (segs[i]->subId != 0)
+            {
+                std::u8string symbol = u8"biu_module$init$" + irMangleModuleName(fullName);
+                llvm::StringRef symbolRef(reinterpret_cast<const char *>(symbol.data()), symbol.size());
+                irDeclareInitFn(moduleBody, symbolRef);
+                initFn = builder.create<mlir::LLVM::AddressOfOp>(loc, ptr,
+                                                                mlir::FlatSymbolRefAttr::get(&ctx, symbolRef));
+            }
+            else
+            {
+                initFn = irNull(builder);
+            }
+            mlir::Value imported = irCall(builder, "biu_import", /*hasResult=*/true,
+                                          mlir::ValueRange{ctxValue, base, nameBytes, initFn});
+            base = imported;
+            modules.push_back(imported);
+        }
+
+        for (const AST *bind : binds)
+        {
+            const size_t kind = bind->subId; // 0 = 根模块；1 = 末段模块；2 = 末段模块成员变量
+            if (kind > 2)
+                throw error(*node.filename, node.position, "generateIR：$IR/import_bind 的 subId 非法");
+            mlir::Value value;
+            std::u8string bindName;
+            if (kind == 2)
+            {
+                const std::u8string varName = irTokenText(*bind, 0);
+                bindName = irTokenText(*bind, 1);
+                if (varName.empty() || bindName.empty())
+                    throw error(*node.filename, node.position, "generateIR：$IR/import_bind 缺少变量名/绑定名 token");
+                mlir::Value varBytes = irBytesLiteral(builder, block, ctxValue, varName);
+                value = irCall(builder, "biu_get", /*hasResult=*/true,
+                               mlir::ValueRange{ctxValue, modules.back(), varBytes});
+            }
+            else
+            {
+                bindName = irTokenText(*bind, 0);
+                if (bindName.empty())
+                    throw error(*node.filename, node.position, "generateIR：$IR/import_bind 缺少绑定名 token");
+                value = kind == 0 ? modules.front() : modules.back();
+            }
+            mlir::Value bindBytes = irBytesLiteral(builder, block, ctxValue, bindName);
+            mlir::Value isConst = irBool(builder, true);
+            irCall(builder, "biu_scope_define", /*hasResult=*/false,
+                   mlir::ValueRange{ctxValue, moduleValue, bindBytes, value, isConst});
+        }
+    }
+
+    // $IR/pass 与 $IR/macro_*：无生成代码（pass 为无操作；macro 的运行期注册语义留空，
+    // docs/compile.md §6.2）。
+    inline void irGenerateNoop(mlir::MLIRContext &, const AST &, std::u8string_view, mlir::Block *) {}
+
     // $IR/func → func.func：sym_name 按 subId 区分入口，function_type 符合 BIU_FN。
-    // 函数体本轮为空（1 个 region，含 1 个空 block）。
-    // 生成的 op 追加到 block（表驱动 handler 契约：生成并挂到目标 block；
-    // 未来 func body 降级在此对 funcOp.getBody().front() 递归 irDispatch）。
+    // 函数体：3 个 !llvm.ptr 块参数（ctx / callee / args），按表降级承载 block 的子节点，
+    // 末尾 func.return %callee（init 入口返回构造好的 module 对象，docs/runtime/layout.md §6.2）。
     inline void irGenerateFunc(mlir::MLIRContext &ctx, const AST &node, std::u8string_view moduleName, mlir::Block *block)
     {
         if (node.subId != 0 && node.subId != 1)
@@ -126,12 +389,23 @@ namespace biuc
             llvm::StringRef(reinterpret_cast<const char *>(symName.data()), symName.size()),
             fnType);
 
-        // 函数体：本轮为空（1 个 region，含 1 个空 block、无 block 参数）
-        funcOp.getBody().emplaceBlock();
-
-        // 挂到目标 block（当前为 module body；未来 func body 降级时改为挂到
-        // funcOp.getBody().front() 并由 irDispatch 递归生成 stmt 级节点）
+        // 先挂到 module body：函数体的降级需要经父链定位 module（全局字符串常量）
         block->push_back(funcOp.getOperation());
+
+        // 函数体：1 个 region、1 个 block；addEntryBlock 按 function_type 自动补 3 个
+        // 入口参数（!llvm.ptr × 3 = BIU_FN 的 ctx / callee / args）
+        mlir::Block *body = funcOp.addEntryBlock();
+
+        // 承载 block = subNodes[0]（builtin/commonBlock，语法转换后仍属 builtin 规则集）
+        if (node.subNodes.empty() || !std::holds_alternative<AST>(node.subNodes[0]))
+            throw error(*node.filename, node.position, "generateIR：$IR/func 缺少承载 block 子节点");
+        const AST &carrier = std::get<AST>(node.subNodes[0]);
+        irDispatch(ctx, carrier, moduleName, body);
+
+        // 末尾返回被构造的 module 对象（callee = body 的第二个参数）
+        mlir::OpBuilder builder(&ctx);
+        builder.setInsertionPointToEnd(body);
+        builder.create<mlir::func::ReturnOp>(mlir::UnknownLoc::get(&ctx), mlir::ValueRange{body->getArgument(1)});
     }
 
     // 表驱动：$IR 规则 → 生成回调。handler 契约：按 node 生成 MLIR 节点并追加到
@@ -147,11 +421,18 @@ namespace biuc
     };
 
     // $IR 规则表：新增规则 = 表加一行 + 实现 handler，generateIR / irDispatch 不再改动
-    //（如 $IR/macro_* 运行期注册语义、func body 的 stmt 级降级属后续轮次）。
+    //（$IR/import 由 docs/grammar/import.md §5 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 1> irGenTable = {{
+    inline const std::array<IrRuleEntry, 8> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
+        {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
+        {RuleKey{IR_RULE_SET, u8"import_seg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
+        {RuleKey{IR_RULE_SET, u8"import_bind"}, &irGenerateNoop},  // 同上
+        {RuleKey{IR_RULE_SET, u8"pass"}, &irGenerateNoop},
+        {RuleKey{IR_RULE_SET, u8"macro_block"}, &irGenerateNoop},     // $IR/macro_* 运行期注册留空
+        {RuleKey{IR_RULE_SET, u8"macro_block_add"}, &irGenerateNoop}, // 同上
+        {RuleKey{IR_RULE_SET, u8"macro_stmt"}, &irGenerateNoop},      // 同上
     }};
 
     // 通用分派：parent 的直接 AST 子节点按 irGenTable 查回调生成 MLIR 节点并追加到

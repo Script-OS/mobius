@@ -62,6 +62,77 @@ namespace
         return module;
     }
 
+    // 手构 $IR/import：seg × N + bind（docs/grammar/import.md §5）。
+    //   segNames 各段名 + hasSource（是否传 init 符号）；bindSubId 0/1/2；
+    //   bindTexts：subId 2 → {变量名, 绑定名}，否则 {绑定名}。
+    AST makeImport(const std::string &filename, const std::vector<std::pair<std::string, bool>> &segNames,
+                   size_t bindSubId, const std::vector<std::string> &bindTexts)
+    {
+        auto node = [&filename](const RuleKey &rule, size_t subId, const std::vector<std::string> &texts) {
+            AST n;
+            n.rule = rule;
+            n.subId = subId;
+            n.filename = std::make_shared<std::string>(filename);
+            for (const auto &text : texts)
+            {
+                TokenStream::Token tok;
+                tok.type = Tokenizer::TokenType::Word;
+                tok.subtype = IdentifierTokenId;
+                tok.position = {};
+                tok.data = std::u8string(text.begin(), text.end());
+                n.subNodes.push_back(std::move(tok));
+            }
+            return n;
+        };
+        AST imp = node(RuleKey{IR_RULE_SET, u8"import"}, 0, {});
+        for (const auto &[name, hasSource] : segNames)
+            imp.subNodes.push_back(node(RuleKey{IR_RULE_SET, u8"import_seg"}, hasSource ? 1 : 0, {name}));
+        imp.subNodes.push_back(node(RuleKey{IR_RULE_SET, u8"import_bind"}, bindSubId, bindTexts));
+        return imp;
+    }
+
+    // 手构「$IR/module + 1 个 init 入口 $IR/func」，函数体携带给定语句序列
+    AST makeModuleWith(const std::vector<AST> &stmts)
+    {
+        AST module;
+        module.rule = RuleKey{IR_RULE_SET, u8"module"};
+        module.subId = 0;
+        module.filename = std::make_shared<std::string>("test.biu");
+        AST func;
+        func.rule = RuleKey{IR_RULE_SET, u8"func"};
+        func.subId = 0; // init 入口
+        func.filename = module.filename;
+        AST block;
+        block.rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"};
+        block.filename = module.filename;
+        for (const auto &stmt : stmts)
+            block.subNodes.push_back(stmt);
+        func.subNodes = {std::move(block)};
+        module.subNodes = {std::move(func)};
+        return module;
+    }
+
+    // 统计函数体内指定 callee 的 llvm.call 数量
+    unsigned countCalls(mlir::Block &body, llvm::StringRef callee)
+    {
+        unsigned count = 0;
+        for (auto call : body.getOps<mlir::LLVM::CallOp>())
+        {
+            auto attr = call.getCalleeAttr();
+            if (attr && attr.getValue() == callee)
+                ++count;
+        }
+        return count;
+    }
+
+    // module body 中第一个 func.func 的函数体 block（无 func → nullptr）
+    mlir::Block *firstFuncBody(mlir::Block &moduleBody)
+    {
+        for (auto fn : moduleBody.getOps<mlir::func::FuncOp>())
+            return &fn.getBody().front();
+        return nullptr;
+    }
+
     // 断言 op 为 func.func 且 sym_name / function_type 符合 BIU_FN 契约。
     void checkFuncOp(mlir::func::FuncOp op, const char *expectSymName)
     {
@@ -77,9 +148,15 @@ namespace
         CHECK(mlir::isa<mlir::LLVM::LLVMPointerType>(ft.getInput(1)));
         CHECK(mlir::isa<mlir::LLVM::LLVMPointerType>(ft.getInput(2)));
         CHECK(mlir::isa<mlir::LLVM::LLVMPointerType>(ft.getResult(0)));
-        // 函数体：本轮为空（1 个 region，含 1 个空 block、无 block 参数）
-        CHECK(op.getBody().getBlocks().size() == 1);
-        CHECK(op.getBody().front().empty());
+        // 函数体：1 个 region、1 个 block；3 个入口参数（BIU_FN 的 ctx / callee / args，
+        // 全 !llvm.ptr）+ 末尾 func.return（返回 callee = 构造好的 module 对象）
+        CHECK(static_cast<bool>(op.getBody().hasOneBlock()));
+        mlir::Block &bodyBlock = op.getBody().front();
+        CHECK(bodyBlock.getNumArguments() == 3);
+        for (unsigned i = 0; i < 3; ++i)
+            CHECK(mlir::isa<mlir::LLVM::LLVMPointerType>(bodyBlock.getArgument(i).getType()));
+        CHECK(!bodyBlock.empty());
+        CHECK(bodyBlock.back().getName().getStringRef() == "func.return");
     }
 } // namespace
 
@@ -149,6 +226,70 @@ int main()
         CHECK(it3 == funcs3.end());
     }
 
+    // $IR/import 与 $IR/pass 生成（docs/grammar/import.md §5）：
+    //   `import a.b as C` → 2 × biu_import（第 1 段目录型传 NULL、第 2 段传 init 符号）
+    //   + 1 × biu_scope_define（绑定末段模块）；每段/绑定名各 1 个 global 字符串常量，
+    //   用毕 unpinGCItem（4 次：2 个段名 + 1 个绑定名 … 本用例为 3 次 + 0）；
+    //   `pass` 不生成任何 MLIR 指令；ModuleOp 通过 verify()。
+    {
+        auto stmts = std::vector<AST>{
+            makeImport("test.biu", {{"a", false}, {"b", true}}, /*bindSubId=*/1, {"C"}),
+            AST{.rule = RuleKey{IR_RULE_SET, u8"pass"},
+                .subId = 0,
+                .filename = std::make_shared<std::string>("test.biu"),
+                .position = {},
+                .subNodes = {}},
+        };
+        auto imp = generateIR(ctx, makeModuleWith(stmts), u8"test.mod");
+        CHECK(imp);
+        CHECK(mlir::succeeded(imp->verify()));
+        mlir::Block &body = imp->getBodyRegion().front();
+        // 恰 1 个 func.func（init 入口）
+        unsigned funcCount = 0;
+        for ([[maybe_unused]] auto fn : body.getOps<mlir::func::FuncOp>())
+            ++funcCount;
+        CHECK(funcCount == 1);
+        mlir::Block *fnBody = firstFuncBody(body);
+        CHECK(fnBody != nullptr);
+        if (fnBody == nullptr)
+            return 1;
+        CHECK(countCalls(*fnBody, "biu_import") == 2);
+        CHECK(countCalls(*fnBody, "biu_scope_define") == 1);
+        CHECK(countCalls(*fnBody, "biu_get") == 0);       // 模块形式不取成员
+        CHECK(countCalls(*fnBody, "biu_bytes_new") == 3); // 2 段名 + 1 绑定名
+        // module 级全局字符串常量：3 个（internal constant）
+        unsigned globalCount = 0;
+        for ([[maybe_unused]] auto g : body.getOps<mlir::LLVM::GlobalOp>())
+            ++globalCount;
+        CHECK(globalCount == 3);
+        // 首段目录型（无源文件）→ 第 4 实参为 llvm.mlir.zero；第 2 段传 addressof
+        unsigned zeroCount = 0, addressOfCount = 0;
+        for ([[maybe_unused]] auto z : fnBody->getOps<mlir::LLVM::ZeroOp>())
+            ++zeroCount;
+        for ([[maybe_unused]] auto a : fnBody->getOps<mlir::LLVM::AddressOfOp>())
+            ++addressOfCount;
+        CHECK(zeroCount == 2);      // base 初值 1 个 + 首段目录型 initFn 1 个
+        CHECK(addressOfCount == 4); // 3 个字符串地址 + 1 个 init 符号
+    }
+
+    // $IR/import（变量形式）：`from a import v as x` → biu_get 取成员 + 1 次 scope 定义
+    {
+        auto stmts = std::vector<AST>{
+            makeImport("test.biu", {{"a", true}}, /*bindSubId=*/2, {"v", "x"}),
+        };
+        auto imp = generateIR(ctx, makeModuleWith(stmts), u8"test.mod");
+        CHECK(imp);
+        CHECK(mlir::succeeded(imp->verify()));
+        mlir::Block *fnBody = firstFuncBody(imp->getBodyRegion().front());
+        CHECK(fnBody != nullptr);
+        if (fnBody == nullptr)
+            return 1;
+        CHECK(countCalls(*fnBody, "biu_import") == 1);
+        CHECK(countCalls(*fnBody, "biu_get") == 1);
+        CHECK(countCalls(*fnBody, "biu_scope_define") == 1);
+        CHECK(countCalls(*fnBody, "biu_bytes_new") == 3); // 段名 + 变量名 + 绑定名
+    }
+
     // 错误路径 1：根非 $IR/module → 抛错
     {
         AST bad;
@@ -168,7 +309,7 @@ int main()
     // 错误路径 2：$IR/module 直接子节点为未知 $IR 节点 → 抛「未实现」
     {
         AST unknown;
-        unknown.rule = RuleKey{IR_RULE_SET, u8"macro_stmt"}; // 本轮未实现运行期注册语义
+        unknown.rule = RuleKey{IR_RULE_SET, u8"no_such_rule"}; // 未注册的 $IR 规则
         unknown.filename = std::make_shared<std::string>("u.biu");
         AST mod2;
         mod2.rule = RuleKey{IR_RULE_SET, u8"module"};

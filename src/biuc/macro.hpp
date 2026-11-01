@@ -1,3 +1,5 @@
+#pragma once // 可被多处包含（compile.hpp 与 test/grammar_test_util.hpp 均引入）
+
 #include "parser.hpp"
 #include "transform.hpp"
 

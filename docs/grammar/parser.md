@@ -127,7 +127,7 @@ Expression = { rule, opTable, wordMap, wordTypes }
 
 > 本节的留空 / 未来事项已统一收录于 [roadmap.md](../roadmap.md)（总表），随实现进度同步更新。
 
-- **装配**（`CompileContext` 构造，`src/biuc/compile.hpp`；`test/grammar_test_util.hpp` 的 `makeStandardBlock` 为其复刻（宏与 commonExp 两测试文件共用）——两处对 `commonExp` 同步调用 `initCommonExp`）：`commonBlock`（顶层块：`pass` 语句 + `expression-stmt` 规则 + `initMacrosStmt` 注册的宏规则）+ `initStandardTokenStream`（关键词表，含 `initCommonExp` 插入的 6 个词形运算符关键字 `not`/`is`/`and`/`xor`/`or`/`await` 与关键字原子 `Self`）；`demo.biu` 的完整 token 流与 AST 见 [macro.md](macro.md) §3.1。
+- **装配**（`CompileContext` 构造，`src/biuc/compile.hpp`；`test/grammar_test_util.hpp` 的 `makeStandardBlock` 为其复刻（宏与 commonExp 两测试文件共用）——两处对 `commonExp` 同步调用 `initCommonExp`）：`commonBlock`（顶层块：`pass` 语句 + `expression-stmt` 规则 + `initMacrosStmt` 注册的宏规则 + `initImportsStmt` 注册的 import 规则）+ `initStandardTokenStream`（关键词表，含 `initCommonExp` 插入的 6 个词形运算符关键字 `not`/`is`/`and`/`xor`/`or`/`await` 与关键字原子 `Self`）；`demo.biu` 的完整 token 流与 AST 见 [macro.md](macro.md) §3.1。
 - **语义检查**（`CompileContext::runTransforms`，`src/biuc/compile.hpp`）：`biu build` 在 `parseTopLevel` 成功后调用 transform 管线。入口先 `linkParents(root)`（§3.1）建立 parent 链，再按五阶段顺序先遍历 transform 阶段、按阶段要求遍历——语义检查等节点驱动阶段按源码顺序先序遍历 AST、逐节点按 `RuleKey` 分发到 `transforms` 表注册的规则回调（内置四条 macro 语句规则的语义检查回调仅校验 macro 语句位于文件根 block 下——直接 parent 为文件根 block 且祖父 rule 为 `builtin/moduleRoot`，见 [macro.md](macro.md) §3.2；不再登记——宏注册运行期经模块 macro 入口进行，见 [compile.md](../compile.md) §5/§6.2；包名段合法性由解析层覆盖）。
 - **表达式**：当前语言注册两条 `Expression` 规则：`builtin/macro_exp`（`macro.hpp` 中 `ruleExp`，**仅用于宏语句**的 `<macro_exp>` 槽位）与 `commonExp`（`expression-stmt` 的根节点）——两者均配置了 `rule` + `wordTypes` + `wordMap` + `opTable`。`commonExp` 由 `src/biuc/exp.hpp` 的 `initCommonExp` 装配为**完整 14 层运算符优先级表**（优先级 0–13：层 0 VarLike `SubExp`（括号）/`FuncType`（`{参数 -> 返回}`）、层 1 PostUnary `Member`/`FuncCall`/`Index`/`TypeSpec`、层 2 PreUnary `Neg`/`LogicNot`/`BitNot`、层 3-11 与层 13 Binary（算术/移位/位/比较/`is`/逻辑/`:` Range）、层 12 PreUnary `await`）+ 四个操作数原子（标识符 `Var` / `Int` / `Str`，以及关键字原子 `Self`——表示「当前类型的无名 `TypeVar`」，用 `wordMap` 的精确词形键登记），并把 `not`/`is`/`and`/`xor`/`or`/`await` 六个词形运算符与 `Self` 插入关键词表（保留字，不可作标识符/成员名）；表达式语句**可用**——裸标识符 / 整数 / 字符串等单行源码解析为 `builtin/expression-stmt`（原子、逐层运算符、`builtin.Operator` 可重载登记（22 符号，末尾 `Hash` 仅重载用、无语法形式）、比较协议 Compare 与已知解析限制见 [exp.md](exp.md)）。
 - **块**：当前仅有一个块 `commonBlock`（顶层块）；`StmtRule.subBlock` 机制已实现但当前无语句使用——宏语句均无子块（见 [macro.md](macro.md) §2）；设计允许为不同场景定义不同块（限制不同的 stmt 集合），属未来工作。
@@ -144,7 +144,7 @@ Expression = { rule, opTable, wordMap, wordTypes }
    - 两者都不中则整体失败——**不存在"匹配失败后回退重新匹配"**。
    - 失败时（折叠失败或收尾 `symbolStack` 非 1）仅**整体复位到表达式起点**返回 `std::nullopt`，交由上层（`StmtRule` / `BlockRule`）决定是否尝试其他规则。
    - `Expression::parse` 中被注释的 `ctx.mark/reset`（上下文回滚）即因这一设计而不再需要——表达式解析不修改、不依赖上下文；代价是上下文相关文法（如嵌套宏）暂不支持（属未来语义层工作，见 [roadmap.md](../roadmap.md) §1）。
-2. **块规则逆序匹配（设计功能）**：`BlockRule` 对 `subRules` **从后向前**尝试，**后注册者优先匹配**——新语句规则追加到块尾即自动获得更高优先级（可覆盖/细化先注册的同形规则），无需调整已有注册顺序。当前 `commonBlock` 的匹配顺序即由此决定：`macro_stmt` > `macro_block_add` > `macro_block` > `pass` > `expression-stmt`（见 [macro.md](macro.md) §2；macro-import 已非语句——经编译器注释 `#biu:macro` 触发，见 [macro.md](macro.md) §2.8）。
+2. **块规则逆序匹配（设计功能）**：`BlockRule` 对 `subRules` **从后向前**尝试，**后注册者优先匹配**——新语句规则追加到块尾即自动获得更高优先级（可覆盖/细化先注册的同形规则），无需调整已有注册顺序。当前 `commonBlock` 的匹配顺序即由此决定：`import_var_alias` > `import_var` > `import_mod_alias` > `import_mod` > `macro_stmt` > `macro_block_add` > `macro_block` > `pass` > `expression-stmt`（import 四条规则最后注册 → 最先尝试，见 [import.md](import.md) §1；宏见 [macro.md](macro.md) §2，macro-import 已非语句——经编译器注释 `#biu:macro` 触发，见 [macro.md](macro.md) §2.8）。
 
 ---
 
@@ -162,7 +162,8 @@ Expression = { rule, opTable, wordMap, wordTypes }
 | `Expression` 配置（`opTable` / `wordMap`（键含词形，构造用 `wordKey`）/ `wordTypes`）、`parseWord` 原子查表（精确词形优先、其次通配）、`StmtRule` | `src/biuc/parser.hpp` |
 | `BlockRule::parse`（多行/单行块、逆序匹配、`block parse failed.` / `unexplained dedent.`） | `src/biuc/parser.cpp` |
 | `Expression::parse`（`symbolStack` / `opLevelStack` 折叠） | `src/biuc/parser.cpp` |
-| 顶层块装配、`pass`、`expression-stmt`、编译器注释解析（`parseCompilerComments(current, resolver)`，见 [compile.md](../compile.md) §6.4）、语义检查（`CompileContext::semanticCheck`，独立方法，返回 import 目标列表，见 [compile.md](../compile.md) §5；三条 macro 规则语义检查回调注册于 `transforms` 表）与 transform 管线（`CompileContext::runTransforms`，§8；不再含语义检查阶段） | `src/biuc/compile.hpp` |
+| 顶层块装配、`pass`、`expression-stmt`、编译器注释解析（`parseCompilerComments(current, resolver)`，见 [compile.md](../compile.md) §6.4）、语义检查（`CompileContext::semanticCheck`，独立方法，返回 import 目标列表，见 [compile.md](../compile.md) §5；三条 macro 规则与四条 import 规则的语义检查回调注册于 `transforms` 表，import 语义见 [import.md](import.md) §3）与 transform 管线（`CompileContext::runTransforms`，§8；不再含语义检查阶段） | `src/biuc/compile.hpp` |
 | 宏文法（基于本框架注册的 `macro_block` / `macro_block_add` / `macro_stmt` 规则与 `macro_exp` 表达式） | `src/biuc/macro.hpp` |
+| import 语句文法（`import_mod` / `import_mod_alias` / `import_var` / `import_var_alias` 四条语句规则 + 关键字 `import` / `from` / `as` + 三阶段回调与 `$IR/import` 构造） | `src/biuc/import.hpp`、[import.md](import.md) |
 | 一般表达式文法 `commonExp`（`CommonExpId` 枚举、6 词形运算符关键字、原子 wordMap、14 层 opTable 装配）与规格 | `src/biuc/exp.hpp`、[exp.md](exp.md) |
 | 单元测试（parser 引擎：TokenNode/SeqNode/SelectNode/RepeatNode 各 Node 的 parse 直接用例、表达式引擎、块/语句规则；自包含迷你文法驱动，本文档为测试基准） | `test/parser_test.cpp` |

@@ -47,17 +47,14 @@
 #include "tokenizer.hpp"
 #include "macro.hpp"
 #include "exp.hpp"
+#include "import.hpp"
 #include "transform.hpp"
 #include "package.hpp"
 
 namespace biuc
 {
-    // 公开内容判定：非空且首字符非 '_' 的名称视为可在其他 module 中访问的信息
-    //（函数内的局部变量不在讨论范围内；docs/compile.md §4）。
-    inline bool isPublicName(std::u8string_view name) noexcept
-    {
-        return !name.empty() && name.front() != u8'_';
-    }
+    // 公开内容判定 isPublicName 见 import.hpp（docs/compile.md §4；import 的 from-引入
+    // 检查复用同一实现）。
 
     // 公开内容登记条目（docs/compile.md §4）：name 为非下划线开头的名称，
     // rule 为声明该名称的语法条目。
@@ -86,6 +83,10 @@ namespace biuc
         // semanticCheck 结束后返回本列表，由 compile() 对每个目标 emit + co_await。
         // 当前无 import 语句规则注册（语法未实现），恒为空——机制本身已实现可测。
         std::vector<package::ModulePath> imports;
+        // import 语句的编译期状态（docs/grammar/import.md §3）：语义检查登记的解析结果、
+        // 当前模块根 scope、目标 publics 与公开名表；targets 指向上面的 imports 成员
+        //（同一份依赖目标列表，语义检查后由 compile() 取出 emit）。
+        ImportState importState;
 
         // 从文件路径构造（文件词法读取器；docs/compile.md §2 组件①）。
         explicit CompileContext(const std::string &filename)
@@ -99,6 +100,7 @@ namespace biuc
               keywords(std::make_shared<std::set<std::u8string>>())
         {
             initStandardTokenStream(this->lexer, keywords);
+            importState.targets = &imports; // 依赖目标共用同一列表（docs/grammar/import.md §3）
 
             // 顶层语法装配（docs/grammar/parser.md §8、docs/grammar/exp.md）。
             auto commonExp = std::make_shared<Expression>();
@@ -169,7 +171,21 @@ namespace biuc
                     return {std::move(func)}; // 恰 1 节点 → 替换进 moduleRoot.subNodes[下标]
                 },
             });
+            // builtin/pass → $IR/pass（无操作语句）：$IR/func 的 body 现在会递归降级，
+            // pass 必须降到 $IR 才能通过生成侧的规则表（docs/compile.md §3）。
+            transforms.push_back(TransformRule{
+                RuleKey{BUILTIN_RULE_SET, u8"pass"},
+                std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                [](CompileContext &, AST &node) -> std::vector<AST> {
+                    node.rule = RuleKey{IR_RULE_SET, u8"pass"};
+                    return {std::move(node)};
+                },
+            });
             initMacrosStmt(commonBlock, keywords, transforms);
+            // import 语句（docs/grammar/import.md）：四条语句规则 + 语义检查 / 变量名
+            // 注册 / 语法转换三阶段回调。最后注册 → SyntaxConvert 最先应用（就地替换为
+            // $IR/import，早于 commonBlock 包装）。
+            initImportsStmt(commonBlock, keywords, transforms);
 
             blocks.push_back(commonBlock);
             expressions.push_back(commonExp);
@@ -377,6 +393,14 @@ namespace biuc
             return std::move(imports);
         }
 
+        // import 绑定解析（docs/grammar/import.md §3）：在全部 import 目标编译完成之后由
+        // compile() 调用——用目标 module 的 publics 校验 `from … import v` 的变量确实存在
+        //（含 builtin 的静态公开表），并把结果保存在 importState.results 供后续阶段使用。
+        void resolveImportBindings(const std::vector<ResolvedImport> &results)
+        {
+            biuc::resolveImportBindings(importState, results);
+        }
+
         // transform 管线（docs/compile.md §5）：先 linkParents 建立 parent 链（parser.md
         // §3.1，幂等；语义检查阶段已拆分独立为 semanticCheck，compile() 在其后调用），
         // 再按阶段顺序驱动其余节点驱动阶段与语法转换；内层遍历方式按阶段要求选择：
@@ -400,6 +424,10 @@ namespace biuc
             // block-category / 变量名注册 / 变量分析。
             runNodeDriven(root, TransformStage::BlockCategory);
             runNodeDriven(root, TransformStage::VarRegister);
+            // import 绑定名登记为公开内容（docs/compile.md §4）：VarRegister 阶段由
+            // import 规则回调记入 importState.publicNames，此处汇总进 publics 登记表。
+            for (const auto &name : importState.publicNames)
+                publics.push_back(PublicEntry{name, RuleKey{BUILTIN_RULE_SET, u8"import"}});
             runNodeDriven(root, TransformStage::VarAnalysis);
 
             // 语法转换（SyntaxConvert）为规则驱动：按注册逆序逐条规则遍历 AST
@@ -427,6 +455,13 @@ namespace biuc
             return result;
         }
     };
+
+    // CompileContext → ImportState（import.hpp 的 transform 回调经此取得编译期状态；
+    // 声明在 import.hpp，定义在此处——使 import.hpp 可被文法测试单独包含）。
+    inline ImportState *importStateOf(CompileContext &ctx)
+    {
+        return &ctx.importState;
+    }
 } // namespace biuc
 
 #endif // BIUC_COMPILE_HPP

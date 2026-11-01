@@ -52,9 +52,9 @@ name: <name>
 2. **包路径与目标 ModulePath**：从入口所在目录**逐级向上**找最近的含 `package.yaml` 的目录为包根（找不到则以入口所在目录为包根）；`parts` = 入口相对包根的分量（文件形态去掉 `.biu` 扩展名；目录形态保留目录名分量，且包根查找从入口的父目录起——避免「目录自身是包根 → parts 为空 → 包根 module 无实现」边界）；`Package.name` 经 `ModuleResolver::readPackageName` 读取（[module.md](module.md) §4/§6）。解析失败（非法段——如 `my-file` 的 `-` 非标识符；或 file-wins 严格失败）→ 「biu: 入口模块解析失败：<module>」。
 3. **CompileManager 编译**：缓存目录 = 当前工作目录下 `.biu_cache`；构造 `ModuleResolver`（**单参** `libraryPath` = 当前工作目录，**无关键字列表**——段校验仅 `IdentifierRE` 全匹配，见 [module.md](module.md) §6）；基于二者构造 `CompileManager`，依次调用：
    - `clean()`——清理缓存（清空编译记录与队列、重建 `.biu_cache` 目录）；
-   - `emit(ModulePath)`——注册入口 module 并启动编译，返回**可等待完成的对象**，随后 `.wait()` 同步等待编译完成（多 module 编译管理、macro-import 依赖处理与环检测见 [compile.md](compile.md) §6/§8/§9）；
+   - `emit(ModulePath)`——注册入口 module 并启动编译，返回**可等待完成的对象**，随后 `.wait()` 同步等待编译完成（多 module 编译管理、`import` 语句与 macro-import 依赖处理、环检测见 [compile.md](compile.md) §6/§8/§9；import 语义见 [grammar/import.md](grammar/import.md)）。编译产物含 **MLIR 文本**（`CompileResult::mlir`，`generateIR` 生成）——目前只在内存中，尚未落盘；
    - `link(ModulePath, output)`——链接输出可执行文件（当前为**校验 stub**：仅确认入口已编译，不写入文件）。
-4. **编译错误传播**：词法/语法解析失败、编译器注释格式错误（「编译器注释格式错误：…」，见 [compile.md](compile.md) §6.4）、语义检查失败（如「macro 语句必须在文件根 block 下」）、macro-import 依赖成环（「import 循环依赖：<a> -> <b>」）等均经 `CompileManager` 抛 `runtime_error`（错误文本与原异常一致），统一输出 `biu: <what>` 到 stderr、退出码 1。
+4. **编译错误传播**：词法/语法解析失败、编译器注释格式错误（「编译器注释格式错误：…」，见 [compile.md](compile.md) §6.4）、语义检查失败（如「macro 语句必须在文件根 block 下」「import 模块解析失败：…」「import 变量不存在：…」）、macro-import 依赖成环（「import 循环依赖：<a> -> <b>」）等均经 `CompileManager` 抛 `runtime_error`（错误文本与原异常一致），统一输出 `biu: <what>` 到 stderr、退出码 1。
 
 **可执行文件生成未实现**（[roadmap.md](roadmap.md) §1「build 产物生成（可执行文件、默认输出名）」）。
 

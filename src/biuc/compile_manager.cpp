@@ -22,6 +22,7 @@
 #include "compile_manager.hpp"
 
 #include "compile.hpp"
+#include "mlir_gen.hpp" // generateIR（$IR AST → MLIR；biuc_core 链接 libMLIR）
 #include "tokenizer.hpp"
 #include "transform.hpp"
 
@@ -59,6 +60,23 @@ namespace
         }
         if (s.empty())
             s = "<包根>";
+        return s;
+    }
+
+    // 模块全名（运行期 body[0] 与入口符号 mangle 用，docs/grammar/import.md §5）：
+    // 各段以 '.' 连接；包根 module（parts 空）取 package 名——与 biu_import 逐段构造
+    // 运行期模块名的约定一致。
+    std::u8string moduleFullName(const package::ModulePath &mp)
+    {
+        std::u8string s;
+        for (size_t i = 0; i < mp.parts.size(); ++i)
+        {
+            if (i > 0)
+                s += u8'.';
+            s += mp.parts[i];
+        }
+        if (s.empty())
+            s.assign(mp.package.name.begin(), mp.package.name.end());
         return s;
     }
 
@@ -168,8 +186,11 @@ CompileTask CompileManager::compile(package::ModulePath mp)
     if (!mp.sourceFile)
         throw std::runtime_error("模块没有源文件：" + describeModule(mp));
 
-    // 创建编译上下文（docs/compile.md §2/§6）：词法读取器就绪，供编译器注释解析使用。
+    // 创建编译上下文（docs/compile.md §2/§6）：词法读取器就绪，供编译器注释解析使用；
+    // 同时设置 import 语义所需的 module 解析器与当前 module（docs/grammar/import.md §3）。
     CompileContext ctx(mp.sourceFile->string());
+    ctx.importState.resolver = resolver_.get();
+    ctx.importState.currentModule = mp;
 
     // ① 编译器注释解析（docs/compile.md §6.4）：用 ctx 的 tokenizer 调用注释解析器，
     // 解析文件开头的注释段（空行 / #! / #biu: 行）；该函数在返回前将 tokenizer
@@ -213,12 +234,12 @@ CompileTask CompileManager::compile(package::ModulePath mp)
 
     // ⑤ 正常编译流程（tokenizer 已由注释解析器重置到文件开始）：
     //    a. parse → 语义检查（semanticCheck，docs/compile.md §5：独立拆分阶段，
-    //       返回 import 列表）；
-    //    b. import 目标（docs/compile.md §6.1）：语义检查后逐个 emit + co_await 等待
-    //       完成——机制已实现（挂起释放 worker 线程）；import 语句语法尚未实现
-    //       （无 import 规则注册）→ 本轮列表恒为空；
-    //    c. 随后继续完整 transform（block-category → 变量名注册 → 变量分析 →
-    //       语法转换）。
+    //       返回 import 目标列表——import 语句规则把目标登记进 ctx.imports）；
+    //    b. import 目标（docs/compile.md §6.1）：逐个 emit + co_await 等待完成（挂起释放
+    //       worker 线程）；随后把各目标的 publics 交给 ctx.resolveImportBindings 做
+    //       `from … import v` 的变量存在性检查（docs/grammar/import.md §3）；
+    //    c. 继续完整 transform（block-category → 变量名注册 → 变量分析 → 语法转换）；
+    //    d. 纯 $IR AST → MLIR 文本（generateIR，docs/compile.md §1 流程⑤）。
     auto ast = ctx.parseTopLevel();
     auto importTargets = ctx.semanticCheck(*ast);
     std::vector<CompileEmit> importEmits;
@@ -226,10 +247,35 @@ CompileTask CompileManager::compile(package::ModulePath mp)
         importEmits.push_back(enqueueTarget(target));
     for (auto &e : importEmits)
         co_await e;
+    // 目标均已编译完成 → 收集 publics（含 builtin 的静态表由 import.hpp 处理）
+    std::vector<ResolvedImport> importResults;
+    for (const auto &target : importTargets)
+    {
+        CompileResult targetResult = resultOfChecked(target);
+        ResolvedImport resolved;
+        resolved.path = target;
+        for (const auto &entry : targetResult.publics)
+            resolved.publics.push_back(entry.name);
+        importResults.push_back(std::move(resolved));
+    }
+    ctx.resolveImportBindings(importResults);
+
     auto finalAst = ctx.runTransforms(*ast);
 
-    // 单 module 编译结果：纯 $IR AST 生成 MLIR 未实现（docs/roadmap.md §1）→ mlir=nullopt。
-    h.promise().result = CompileResult{std::move(finalAst), std::nullopt, {}};
+    // 纯 $IR AST → MLIR（docs/compile.md §1 流程⑤ / §3）：先 transform 到 $IR，再生成
+    // 一个 MLIR module 并把文本存入编译结果（产物落盘 / 可执行文件仍留空）。
+    std::string mlirText;
+    {
+        mlir::DialectRegistry registry;
+        registry.insert<mlir::func::FuncDialect>();
+        registry.insert<mlir::LLVM::LLVMDialect>();
+        mlir::MLIRContext mlirCtx(registry);
+        auto moduleOp = generateIR(mlirCtx, finalAst, moduleFullName(mp));
+        llvm::raw_string_ostream os(mlirText);
+        moduleOp->print(os);
+    }
+
+    h.promise().result = CompileResult{std::move(finalAst), std::move(mlirText), {}, ctx.publics};
     co_return;
 }
 
@@ -329,8 +375,21 @@ void CompileManager::finishModule(CompileTaskHandle h)
     cv_.notify_all();
 }
 
-CompileResult CompileManager::resultOfChecked(const package::ModulePath &mp)
+std::optional<CompileResult> CompileManager::tryResult(const package::ModulePath &mp)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = records_.find(mp);
+    if (it == records_.end())
+        return std::nullopt; // 未注册
+    auto &rec = it->second;
+    if (rec.state == State::Error)
+        throw std::runtime_error(rec.result ? rec.result->error : std::string("未知错误"));
+    if (!rec.result)
+        return std::nullopt; // 仍在编译
+    return *rec.result;
+}
+
+CompileResult CompileManager::resultOfChecked(const package::ModulePath &mp){
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = records_.find(mp);
     if (it == records_.end())

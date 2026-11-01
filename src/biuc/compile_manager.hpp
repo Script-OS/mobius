@@ -41,16 +41,20 @@
 
 #include "package.hpp"
 #include "parser.hpp"
+#include "compile.hpp" // PublicEntry（公开内容登记条目，docs/compile.md §4）
 
 namespace biuc
 {
     // 单个 module 的编译结果（docs/compile.md §9）：ast 为 transform 后的最终 AST，
-    // mlir 为纯 $IR AST 生成的 MLIR 代码（本轮未实现 → nullopt），error 为编译错误文本。
+    // mlir 为纯 $IR AST 生成的 MLIR 文本（generateIR + 打印），error 为编译错误文本，
+    // publics 为本 module 对外公开的名字集合（import 依赖方的 `from … import v` 检查用，
+    // docs/grammar/import.md §3）。
     struct CompileResult
     {
         std::optional<AST> ast;
         std::optional<std::string> mlir;
         std::string error;
+        std::vector<PublicEntry> publics;
     };
 
     // compile 协程的任务类型（cpp20 coroutine）：initial_suspend/final_suspend 均为
@@ -147,6 +151,11 @@ namespace biuc
         // 链接：校验目标 module 已编译（Done），output 为输出可执行文件路径。
         // 本轮为校验 stub：不写入文件（docs/roadmap.md §1）。
         void link(const package::ModulePath &mp, const std::filesystem::path &output);
+
+        // 读取已完成 module 的编译结果（docs/compile.md §9）：Done → 结果（ast / mlir 文本 /
+        // publics）；Error → 抛原错误文本（与 resultOfChecked 一致）；未注册 / 仍在编译 →
+        // nullopt。供 CLI 与测试检查 MLIR 文本、import 依赖方收集 publics。
+        std::optional<CompileResult> tryResult(const package::ModulePath &mp);
 
     private:
         enum class State

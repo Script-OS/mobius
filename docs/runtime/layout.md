@@ -74,6 +74,7 @@
 - var_desc 对象是一个 `biu_tuple` 类型对象。
 - **具体定义细节暂时保留**（变量名、类型、值、读写语义等留待类型系统/变量语义相关文档补全后另行实现；见 [roadmap.md](../roadmap.md) §4）。
 - **部分定义（模块变量环境专用）**：作 module 对象 `body[1]` closure 的模块变量时，var_desc 采用最小约定——size 2，`value[0]` = `biu_bytes` 变量名、`value[1]` = 变量值（可为 NULL = `builtin.None`）。builtin module 的 init 入口已按此填充 16 个模块变量（[builtin.md](../builtin.md) §3 变量表）。
+- **值槽可带 field tag**：`value[1]` 允许带 `FIELD_TAG_CONST`（import 绑定即 const，见 [grammar/import.md](../grammar/import.md) §4）——`biu_get` 读时经 `biu_slot_ptr` 归一化，`biu_set` 遇 CONST 拒绝覆盖；GC 对 tuple 槽位本就按 tag 掩码（[gc.md](gc.md) §3.4）。新增模块变量只能经 `biu_scope_define`（`ops.h` §7），`biu_set` 仅可覆盖既有变量。
 - 本阶段仅提供创建原语（`biu_var_create`，槽位清零），并约定其作为虚拟栈帧 `value[3]` 起的变量存储单元与 closure 的元素类型。
 
 ## 5. 函数对象布局

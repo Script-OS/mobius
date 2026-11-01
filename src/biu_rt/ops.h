@@ -1,8 +1,8 @@
 #pragma once
 
-// runtime 通用操作（取成员 / 写成员 / import / 比较）：biu_get・biu_get_fast・
-// biu_set・biu_set_fast・biu_import・biu_compare。实现见 ops.c；本文件头注释 =
-// 契约主文档。
+// runtime 通用操作（取成员 / 写成员 / import / 比较 / scope 定义）：
+// biu_get・biu_get_fast・biu_set・biu_set_fast・biu_import・biu_compare・
+// biu_bytes_new・biu_scope_define。实现见 ops.c；本文件头注释 = 契约主文档。
 //
 // 前五函数以「对象自身布局 + 对象所属 class 的成员索引表（docs/type_sys.md §5.3）」
 // 执行成员定位与类型约束校验——定位统一规则见 §3；消费 type_sys.h 导出的
@@ -85,7 +85,7 @@
 // class → error（两条读路径一致）。
 
 // ── 4. 错误与 GC 纪律 ────────────────────────────────────────────
-// 六函数入口将 ctx->error 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
+// 八函数入口将 ctx->error 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
 // 不同；biu_import 对 mod_init 的失败判定依赖入口清零后的非 NULL）；失败置静态哨兵
 // 并返回 NULL（void 函数仅置错）。内部 helpers（module_cache / hash_map /
 // biu_obj_is_type / biu_call_op / biu_int_impl_of）只可能「置」错（失败即非 NULL），
@@ -145,6 +145,21 @@
 // closure 可达），本函数不改其 pin 状态；入参须由调用方在调用期间保持可达。
 // 已知限制：builtin.Int 目前没有 __op_table（内建 Int 的 Compare 实现属后续轮次）→
 // 两个 Int 直接相比无匹配实现，按失败路径处理；Compare 返回非 builtin.Int → error。
+
+// ── 7. scope 定义与字符串字面量（biu_bytes_new / biu_scope_define）──────────
+// 供代码生成使用（消费方 = import 语句的 MLIR 降级，docs/grammar/import.md §6）：
+//   biu_bytes_new(ctx, data, len, pin) —— MLIR 的 global 常量是裸字节，需转成 biu_bytes
+//     才能交给 biu_import / biu_scope_define（名字载体）。代码生成一律 pin=true 创建、
+//     用毕显式 unpinGCItem（期间即使触发 GC 也不会被回收）。
+//   biu_scope_define(ctx, module, name, value, isConst) —— 把变量定义进模块的变量环境
+//     （module body[1] closure）：追加 var_desc [name, 带 tag 的 value]。这是「赋值到
+//     scope」的唯一入口——biu_set 对 module 只允许覆盖既有变量、不可新增。
+// 权限（const）：值槽以 FIELD_TAG_CONST 标记写入，读侧 biu_get 归一化（biu_slot_ptr），
+// 写侧 biu_set 拒绝覆盖；GC 的 tuple 槽位标记本就按 tag 掩码（docs/runtime/gc.md §3.4），
+// 故带 tag 的值对 GC 安全。非 const 写入用 FIELD_TAG_COMMON（tag 0 = 裸指针，与既有
+// builtin 变量兼容）。
+// 错误与 GC 纪律：与 §4 一致（入口清 ctx->error、失败置哨兵）；两个函数失败的出口均
+// 不遗留 pin 对象（已创建未挂接的一律 unpin）。
 #include "call.h" // 完整 runtime_ctx 定义（含 biu_ptr / biu_bytes / BIU_FN / size_t）
 
 #ifdef __cplusplus
@@ -203,6 +218,20 @@ extern "C"
     // 成功返回 builtin.Bool.True / builtin.Bool.False 符号量对象（归 builtin module
     // 所有，见 §6 GC 契约）；失败返回 NULL 并置 ctx->error。
     biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
+
+    // 新建 biu_bytes（§7，代码生成支撑）：data[0..len) 复制进新对象，pin 决定初始 pin
+    // 状态（代码生成用 true，用毕由生成代码显式 unpinGCItem）。data 可为 NULL（len == 0）。
+    // 成功返回新对象；失败（ctx/state 为 NULL、非法入参、OOM）返回 NULL 并置 ctx->error。
+    biu_bytes *biu_bytes_new(runtime_ctx *ctx, const char *data, size_t len, bool pin);
+
+    // 在 module 的变量环境（body[1] closure）中定义变量（§7，import 语句的落地原语）：
+    //   module  须为 module 对象（extendType == BIU_MODULE_EXTEND_TYPE 且 size == 2）
+    //   name    须为非空 biu_bytes（写入 var_desc 后与值相互保活）
+    //   value   变量值（可为 NULL = builtin.None）
+    //   isConst true → 值槽以 FIELD_TAG_CONST 标记（biu_get 读时归一化、biu_set 拒绝覆盖）
+    // 同名已存在 → 失败。成功把 [name, 带 tag 的 value] 作为新 var_desc 追加到变量环境
+    //（重建更长的 closure 元组，旧元素原样保留），并返回 true；失败返回 false 并置 ctx->error。
+    bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst);
 
 #ifdef __cplusplus
 }

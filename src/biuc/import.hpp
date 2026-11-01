@@ -1,0 +1,555 @@
+#pragma once
+
+// import 语句（docs/grammar/import.md）：语法装配 + 三阶段 transform 回调 + $IR 节点构造。
+//
+// 四种语句形式（规则键均为 builtin/*，与 docs/grammar/import.md §1 一一对应）：
+//   import_mod        import qualified_name
+//   import_mod_alias  import qualified_name as Identifier
+//   import_var        from qualified_name import Identifier (',' Identifier){0,inf}
+//   import_var_alias  from qualified_name import Identifier as Identifier
+//
+// 装配入口 initImportsStmt（与 macro.hpp 的 initMacrosStmt 同款签名）在
+// CompileContext::CompileContext 中于 initMacrosStmt **之后**调用：BlockRule::parse 按
+// 子规则**逆序**匹配，后注册者优先（`import` / `from` 为关键字 token，expression-stmt
+// 不会误吃）。test/grammar_test_util.hpp 的 makeStandardBlock 同步调用（装配双点纪律）。
+//
+// 三阶段职责（docs/compile.md §5 / docs/grammar/import.md §3）：
+//   * SemanticCheck —— 放置检查（文件根 block 下）+ 模块名解析（ROOT/LIBS 头、裸头拒绝、
+//     builtin 特例、resolver 逐前缀解析）+ 依赖目标登记（CompileContext::imports）。
+//   * VarRegister  —— 绑定名登记进当前模块根 scope（重复定义 → 报错）与公开名表。
+//   * SyntaxConvert —— 语句就地转换为 $IR/import 节点（返回 1 个节点 → convertNode 原位
+//     替换；不改写父节点向量，避免迭代期失效）。
+//
+// 编译期状态集中在 ImportState（CompileContext 持有）：CompileContext 在本头仅前置声明，
+// 回调经 importStateOf(ctx) 取得状态（定义在 compile.hpp）——这样本头可被文法测试单独
+// 包含（makeStandardBlock 只需装配，不驱动 transform）。
+
+#include "parser.hpp"
+#include "package.hpp"
+#include "transform.hpp"
+
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace biuc
+{
+    // 公开内容判定（docs/compile.md §4）：非空且首字符非 '_' 的名称视为可在其他 module
+    // 中访问的信息。定义于此（import 的 from-引入检查需要），compile.hpp 复用同一实现。
+    inline bool isPublicName(std::u8string_view name) noexcept
+    {
+        return !name.empty() && name.front() != u8'_';
+    }
+
+    struct CompileContext; // 完整定义见 compile.hpp（importStateOf 定义于该头）
+
+    // ---- 语句形式（docs/grammar/import.md §1）----
+    enum class ImportKind
+    {
+        Mod,      // import a.b             → 绑定根模块（首段名）
+        ModAlias, // import a.b as x        → 绑定末段模块（别名）
+        Var,      // from a.b import v…     → 绑定被引入变量（同名）
+        VarAlias, // from a.b import v as x → 绑定被引入变量（别名）
+    };
+
+    // ---- builtin 模块的公开名字表（docs/builtin.md §3 变量表，与 builtin.c 的 closure
+    // 顺序一致；builtin_test 用真实 biu_module$init$builtin 对表守护）----
+    inline const std::vector<std::u8string> &importBuiltinPublics()
+    {
+        static const std::vector<std::u8string> names = {
+            u8"None", u8"Any", u8"Class", u8"Func", u8"TypeSpec", u8"TypeVar",
+            u8"Enum", u8"Symbol", u8"Interface", u8"TypeExp", u8"Module",
+            u8"Bool", u8"False", u8"True", u8"Operator", u8"Int",
+        };
+        return names;
+    }
+
+    // 一条 import 语句的解析结果（SemanticCheck 登记；SyntaxConvert 按 (row, col) 回查）
+    struct ImportEntry
+    {
+        ImportKind kind = ImportKind::Mod;
+        std::vector<std::u8string> segments;     // 模块名各段（已去掉 ROOT/LIBS 头）
+        std::vector<std::u8string> vars;         // 被引入的变量名（Mod* 形式为空）
+        std::optional<std::u8string> alias;      // 别名（仅 *Alias 形式）
+        bool builtinTarget = false;              // 目标为 runtime 内置 builtin 模块
+        std::vector<package::ModulePath> levels; // 各前缀层（长度 = segments.size()）
+        std::vector<bool> levelHasSource;        // 各层是否有源文件（→ 是否传 init 符号）
+        std::string filename;                    // 语句所在文件（错误消息用）
+        size_t row = 0;
+        size_t col = 0;
+    };
+
+    // 当前模块根 scope 的一个名字（VarRegister 登记）
+    struct ScopeEntry
+    {
+        std::u8string name;
+        bool isConst = true;
+    };
+
+    // 目标模块的公开名字集合（目标编译完成后由 compile() 收集）
+    struct ResolvedImport
+    {
+        package::ModulePath path;
+        std::vector<std::u8string> publics;
+    };
+
+    // import 的编译期状态（CompileContext 成员）
+    struct ImportState
+    {
+        package::ModuleResolver *resolver = nullptr; // 由 compile() 设置（NULL → 需解析时报错）
+        package::ModulePath currentModule;           // 由 compile() 设置（resolveModule 的 current）
+        std::vector<ImportEntry> entries;            // 按源码顺序
+        std::vector<ScopeEntry> rootScope;           // 当前模块根 scope
+        std::vector<ResolvedImport> results;         // 目标 publics（resolveImportBindings 填充）
+        std::vector<std::u8string> publicNames;      // 本模块对外公开的名字（来自 import 绑定）
+        std::vector<package::ModulePath> *targets = nullptr; // 指向 CompileContext::imports
+    };
+
+    // CompileContext → ImportState（定义见 compile.hpp）
+    ImportState *importStateOf(CompileContext &ctx);
+
+    // ---- 语句结构抽取 ----
+
+    // 子树内全部 Word token（关键字 / 标识符），按源码顺序
+    inline void importCollectWords(const AST &node, std::vector<const TokenStream::Token *> &out)
+    {
+        for (const auto &sub : node.subNodes)
+        {
+            if (std::holds_alternative<TokenStream::Token>(sub))
+            {
+                const auto &tok = std::get<TokenStream::Token>(sub);
+                if (tok.type == Tokenizer::TokenType::Word)
+                    out.push_back(&tok);
+            }
+            else if (std::holds_alternative<AST>(sub))
+            {
+                importCollectWords(std::get<AST>(sub), out);
+            }
+        }
+    }
+
+    struct ImportStmtInfo
+    {
+        ImportKind kind = ImportKind::Mod;
+        std::vector<std::u8string> segments;
+        std::vector<std::u8string> vars;
+        std::optional<std::u8string> alias;
+    };
+
+    inline std::optional<ImportStmtInfo> importStmtInfo(const AST &stmt)
+    {
+        std::vector<const TokenStream::Token *> words;
+        importCollectWords(stmt, words);
+        ImportStmtInfo info;
+        const std::u8string &ruleName = std::get<1>(stmt.rule);
+        if (ruleName == u8"import_mod")
+        {
+            info.kind = ImportKind::Mod;
+            for (size_t i = 1; i < words.size(); ++i) // words[0] = import
+                info.segments.push_back(words[i]->data);
+        }
+        else if (ruleName == u8"import_mod_alias")
+        {
+            info.kind = ImportKind::ModAlias;
+            if (words.size() < 4) // import + ≥1 段 + as + 别名
+                return std::nullopt;
+            info.alias = words.back()->data;
+            for (size_t i = 1; i + 2 < words.size(); ++i) // 去掉首 import 与尾 as + 别名
+                info.segments.push_back(words[i]->data);
+        }
+        else if (ruleName == u8"import_var" || ruleName == u8"import_var_alias")
+        {
+            const bool withAlias = ruleName == u8"import_var_alias";
+            info.kind = withAlias ? ImportKind::VarAlias : ImportKind::Var;
+            size_t importPos = words.size();
+            for (size_t i = 1; i < words.size(); ++i)
+            {
+                if (words[i]->data == u8"import")
+                {
+                    importPos = i;
+                    break;
+                }
+            }
+            if (importPos == words.size())
+                return std::nullopt;
+            if (withAlias && words.size() < importPos + 4) // import + 变量 + as + 别名
+                return std::nullopt;
+            for (size_t i = 1; i < importPos; ++i) // words[0] = from
+                info.segments.push_back(words[i]->data);
+            const size_t varEnd = withAlias ? words.size() - 2 : words.size(); // 去尾 as + 别名
+            for (size_t i = importPos + 1; i < varEnd; ++i)
+                info.vars.push_back(words[i]->data);
+            if (withAlias)
+                info.alias = words.back()->data;
+            if (info.vars.empty())
+                return std::nullopt;
+        }
+        else
+        {
+            return std::nullopt;
+        }
+        if (info.segments.empty())
+            return std::nullopt;
+        return info;
+    }
+
+    // 模块名各段 → "a.b.c"
+    inline std::string importJoinName(const std::vector<std::u8string> &segments)
+    {
+        std::string out;
+        for (size_t i = 0; i < segments.size(); ++i)
+        {
+            if (i > 0)
+                out += '.';
+            out.append(segments[i].begin(), segments[i].end());
+        }
+        return out;
+    }
+
+    // 剥掉 ROOT / LIBS 头（docs/module.md §1）：首段恰为 ROOT/LIBS → 去掉该段。
+    // 返回的是「模块名各段」（语义检查解析、$IR/import_seg、绑定名首段都基于它）。
+    inline std::vector<std::u8string> importStripPrefix(const std::vector<std::u8string> &segments,
+                                                        package::Prefix *prefix = nullptr)
+    {
+        std::vector<std::u8string> parts = segments;
+        package::Prefix p = package::Prefix::UNKNOWN;
+        if (!parts.empty() && parts.front() == u8"ROOT")
+        {
+            p = package::Prefix::ROOT;
+            parts.erase(parts.begin());
+        }
+        else if (!parts.empty() && parts.front() == u8"LIBS")
+        {
+            p = package::Prefix::LIBS;
+            parts.erase(parts.begin());
+        }
+        if (prefix != nullptr)
+            *prefix = p;
+        return parts;
+    }
+
+    // 只含 token 的 AST 节点（$IR/import_seg、$IR/import_bind 的载荷）
+    inline AST importMakeNode(const RuleKey &rule, size_t subId, const std::shared_ptr<std::string> &filename,
+                              const Tokenizer::CodePosition &position, const std::vector<std::u8string> &texts)
+    {
+        AST node;
+        node.rule = rule;
+        node.subId = subId;
+        node.filename = filename;
+        node.position = position;
+        for (const auto &text : texts)
+        {
+            node.subNodes.push_back(TokenStream::Token{
+                .type = Tokenizer::TokenType::Word,
+                .subtype = IdentifierTokenId,
+                .position = position,
+                .data = text,
+            });
+        }
+        return node;
+    }
+
+    // ---- 目标 public 表的变量存在性检查（compile() 在目标编译完成后调用）----
+    inline void resolveImportBindings(ImportState &state, const std::vector<ResolvedImport> &results)
+    {
+        state.results = results;
+        for (const auto &entry : state.entries)
+        {
+            if (entry.kind != ImportKind::Var && entry.kind != ImportKind::VarAlias)
+                continue;
+            const std::vector<std::u8string> *table = nullptr;
+            if (entry.builtinTarget)
+            {
+                table = &importBuiltinPublics();
+            }
+            else
+            {
+                for (const auto &r : results)
+                {
+                    if (r.path.package.path == entry.levels.back().package.path &&
+                        r.path.package.name == entry.levels.back().package.name &&
+                        r.path.parts == entry.levels.back().parts)
+                    {
+                        table = &r.publics;
+                        break;
+                    }
+                }
+                if (table == nullptr)
+                    continue; // 目标未提供 public 表（目录型 module 等）→ 不做存在性检查
+            }
+            for (const auto &v : entry.vars)
+            {
+                const Tokenizer::CodePosition pos{static_cast<int>(entry.row), static_cast<int>(entry.col)};
+                if (!isPublicName(v))
+                    throw error(entry.filename, pos,
+                                "import 语句引入的变量名不是公开名：" + std::string(v.begin(), v.end()));
+                const bool found =
+                    std::any_of(table->begin(), table->end(), [&v](const std::u8string &n) { return n == v; });
+                if (!found)
+                    throw error(entry.filename, pos,
+                                "import 变量不存在：" + importJoinName(entry.segments) + "." +
+                                    std::string(v.begin(), v.end()));
+            }
+        }
+    }
+
+    // ---- 装配入口 ----
+
+    inline void initImportsStmt(BlockRule::Ptr &commonBlock,
+                                std::shared_ptr<std::set<std::u8string>> &keywords,
+                                std::vector<TransformRule> &transforms)
+    {
+        keywords->insert(u8"import"); // 幂等（initMacrosStmt 亦注册；保留本头独立可用性）
+        keywords->insert(u8"from");
+        keywords->insert(u8"as");
+
+        // qualified_name = Identifier ('.' Identifier)*（与 macro.hpp 的局部构造同构）
+        auto qualifiedName = SeqNode{{
+            RepeatNode{
+                SeqNode{{
+                    TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8"."},
+                }},
+                0, std::string::npos},
+            TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+        }};
+
+        // import qualified_name
+        commonBlock->subRules.push_back(std::make_shared<StmtRule>(
+            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import_mod"},
+            0,
+            SeqNode{{
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"import"},
+                qualifiedName,
+            }},
+            nullptr));
+
+        // import qualified_name as Identifier
+        commonBlock->subRules.push_back(std::make_shared<StmtRule>(
+            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import_mod_alias"},
+            0,
+            SeqNode{{
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"import"},
+                qualifiedName,
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"as"},
+                TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+            }},
+            nullptr));
+
+        // from qualified_name import Identifier (',' Identifier){0,inf}
+        commonBlock->subRules.push_back(std::make_shared<StmtRule>(
+            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import_var"},
+            0,
+            SeqNode{{
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"from"},
+                qualifiedName,
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"import"},
+                TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+                RepeatNode{
+                    SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
+                        TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+                    }},
+                    0, std::string::npos},
+            }},
+            nullptr));
+
+        // from qualified_name import Identifier as Identifier
+        commonBlock->subRules.push_back(std::make_shared<StmtRule>(
+            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import_var_alias"},
+            0,
+            SeqNode{{
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"from"},
+                qualifiedName,
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"import"},
+                TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"as"},
+                TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+            }},
+            nullptr));
+
+        // ---- SemanticCheck：放置检查 + 模块名解析 + 依赖登记 ----
+        auto importSemanticCheck = [](CompileContext &ctx, AST &node) {
+            ImportState &state = *importStateOf(ctx);
+            if (node.parent == nullptr || node.parent->parent == nullptr ||
+                node.parent->parent->rule != RuleKey{std::u8string(BUILTIN_RULE_SET), u8"moduleRoot"})
+                throw error(*node.filename, node.position, "import 语句必须在文件根 block 下");
+            auto info = importStmtInfo(node);
+            if (!info.has_value())
+                throw error(*node.filename, node.position, "import 语句结构非法");
+
+            // ROOT / LIBS 头（docs/module.md §1）：首段恰为 ROOT/LIBS → 对应 Prefix，其余段
+            // 为解析名；非首段的 ROOT/LIBS 为普通标识符段。裸头（无后续段）拒绝。
+            package::Prefix prefix = package::Prefix::UNKNOWN;
+            std::vector<std::u8string> queryParts = importStripPrefix(info->segments, &prefix);
+            if (queryParts.empty())
+                throw error(*node.filename, node.position, "import 语句的模块名不能只是 LIBS/ROOT");
+
+            ImportEntry entry;
+            entry.kind = info->kind;
+            entry.segments = queryParts;
+            entry.vars = info->vars;
+            entry.alias = info->alias;
+            entry.filename = *node.filename;
+            entry.row = static_cast<size_t>(node.position.row);
+            entry.col = static_cast<size_t>(node.position.col);
+
+            // builtin 特例：runtime 内置模块，不经 resolver、不登记依赖（init 符号由
+            // libbiu_rt 提供，docs/builtin.md §5）
+            if (prefix == package::Prefix::UNKNOWN && queryParts.size() == 1 &&
+                queryParts.front() == u8"builtin")
+            {
+                entry.builtinTarget = true;
+                entry.levels.push_back(
+                    package::ModulePath{state.currentModule.package, queryParts, std::nullopt, false});
+                entry.levelHasSource.push_back(true);
+            }
+            else
+            {
+                if (state.resolver == nullptr)
+                    throw error(*node.filename, node.position, "import 语句缺少 module 解析器");
+                // 逐前缀解析（长度 1..N）：每层决定是否有源文件（→ 是否传 init 符号）
+                for (size_t i = 1; i <= queryParts.size(); ++i)
+                {
+                    std::vector<std::u8string> prefixParts(queryParts.begin(), queryParts.begin() + i);
+                    package::ModulePath query{state.currentModule.package, prefixParts, std::nullopt, false};
+                    auto resolved = state.resolver->resolveModule(state.currentModule, prefix, query);
+                    if (!resolved.has_value())
+                        throw error(*node.filename, node.position,
+                                    "import 模块解析失败：" + importJoinName(queryParts));
+                    entry.levelHasSource.push_back(resolved->sourceFile.has_value());
+                    entry.levels.push_back(std::move(*resolved));
+                }
+            }
+
+            // 依赖目标登记（去重）：仅登记有源文件的层（目录型 module 无需编译）
+            if (state.targets != nullptr && !entry.builtinTarget)
+            {
+                for (size_t i = 0; i < entry.levels.size(); ++i)
+                {
+                    if (!entry.levelHasSource[i])
+                        continue;
+                    const package::ModulePath &level = entry.levels[i];
+                    const bool exists = std::any_of(
+                        state.targets->begin(), state.targets->end(), [&level](const package::ModulePath &t) {
+                            return t.package.path == level.package.path && t.package.name == level.package.name &&
+                                   t.parts == level.parts && t.sourceFile == level.sourceFile;
+                        });
+                    if (!exists)
+                        state.targets->push_back(level);
+                }
+            }
+            state.entries.push_back(std::move(entry));
+        };
+
+        // ---- VarRegister：绑定名登记（当前模块根 scope + 公开名）----
+        auto importVarRegister = [](CompileContext &ctx, AST &node) {
+            ImportState &state = *importStateOf(ctx);
+            auto info = importStmtInfo(node);
+            if (!info.has_value())
+                throw error(*node.filename, node.position, "import 语句结构非法");
+            std::vector<std::u8string> bindNames;
+            // 绑定名基于「模块名各段」（ROOT/LIBS 头已剥离）：无别名 mod 形式绑首段
+            const std::vector<std::u8string> queryParts = importStripPrefix(info->segments);
+            if (queryParts.empty())
+                throw error(*node.filename, node.position, "import 语句的模块名不能只是 LIBS/ROOT");
+            switch (info->kind)
+            {
+            case ImportKind::Mod:
+                bindNames.push_back(queryParts.front()); // 首段（根模块）
+                break;
+            case ImportKind::ModAlias:
+                bindNames.push_back(*info->alias);
+                break;
+            case ImportKind::Var:
+                bindNames = info->vars; // 同名绑定
+                break;
+            case ImportKind::VarAlias:
+                bindNames.push_back(*info->alias);
+                break;
+            }
+            for (const auto &bindName : bindNames)
+            {
+                const bool exists = std::any_of(state.rootScope.begin(), state.rootScope.end(),
+                                                [&bindName](const ScopeEntry &e) { return e.name == bindName; });
+                if (exists)
+                    throw error(*node.filename, node.position,
+                                "import 名字与当前模块根 scope 已定义的名字冲突：" +
+                                    std::string(bindName.begin(), bindName.end()));
+                state.rootScope.push_back(ScopeEntry{bindName, true});
+                if (isPublicName(bindName))
+                    state.publicNames.push_back(bindName);
+            }
+        };
+
+        // ---- SyntaxConvert：就地转换为 $IR/import（返回 1 个节点 → 原位置替换）----
+        auto importSyntaxConvert = [](CompileContext &ctx, AST &node) -> std::vector<AST> {
+            ImportState &state = *importStateOf(ctx);
+            auto info = importStmtInfo(node);
+            if (!info.has_value())
+                throw error(*node.filename, node.position, "import 语句结构非法");
+            // 按 (row, col) 回查 SemanticCheck 登记的解析结果（树拷贝位置不变）
+            const ImportEntry *entry = nullptr;
+            for (const auto &candidate : state.entries)
+            {
+                if (candidate.row == static_cast<size_t>(node.position.row) &&
+                    candidate.col == static_cast<size_t>(node.position.col))
+                {
+                    entry = &candidate;
+                    break;
+                }
+            }
+            if (entry == nullptr)
+                throw error(*node.filename, node.position,
+                            "import 语句缺少语义检查结果（未执行 semanticCheck？）");
+
+            AST ir;
+            ir.rule = RuleKey{std::u8string(IR_RULE_SET), u8"import"};
+            ir.subId = 0;
+            ir.filename = node.filename;
+            ir.position = node.position;
+            for (size_t i = 0; i < entry->segments.size(); ++i)
+            {
+                ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_seg"},
+                                                     entry->levelHasSource[i] ? 1 : 0, node.filename,
+                                                     node.position, {entry->segments[i]}));
+            }
+            // 绑定节点：0 = 根模块（首段）；1 = 末段模块；2 = 末段模块的成员变量
+            switch (entry->kind)
+            {
+            case ImportKind::Mod:
+                ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 0,
+                                                     node.filename, node.position, {entry->segments.front()}));
+                break;
+            case ImportKind::ModAlias:
+                ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 1,
+                                                     node.filename, node.position, {*entry->alias}));
+                break;
+            case ImportKind::Var:
+                for (const auto &v : entry->vars)
+                    ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 2,
+                                                         node.filename, node.position, {v, v}));
+                break;
+            case ImportKind::VarAlias:
+                ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 2,
+                                                     node.filename, node.position,
+                                                     {entry->vars.front(), *entry->alias}));
+                break;
+            }
+            return {std::move(ir)};
+        };
+
+        static constexpr std::array<std::u8string_view, 4> importRuleNames{
+            u8"import_mod", u8"import_mod_alias", u8"import_var", u8"import_var_alias"};
+        for (const auto &ruleName : importRuleNames)
+        {
+            transforms.push_back(TransformRule{
+                RuleKey{std::u8string(BUILTIN_RULE_SET), std::u8string(ruleName)},
+                importSemanticCheck, std::nullopt, importVarRegister, std::nullopt, importSyntaxConvert});
+        }
+    }
+} // namespace biuc

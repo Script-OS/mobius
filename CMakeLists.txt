@@ -45,8 +45,10 @@ if(NOT MLIR_INCLUDE_DIR OR NOT MLIR_LIBRARY OR NOT MLIR_CAPI_LIBRARY OR NOT MLIR
 endif()
 
 add_library(biuc_core STATIC ${biuc_src})
-target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp argparse::argparse)  # argparse：CLI 接口解析（docs/cli.md §1），PUBLIC 供 unit_test 传递
-target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+# MLIR：compile() 现在真正执行 AST→MLIR 降级（generateIR，docs/compile.md §9）——
+# biuc_core 需要 MLIR 头与实现（PUBLIC 传递到 compiler / unit_test）。
+target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR} ${MLIR_INCLUDE_DIR})
+target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp argparse::argparse ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})  # argparse：CLI 接口解析（docs/cli.md §1），PUBLIC 供 unit_test 传递
 
 add_executable(compiler src/biuc/main.cpp)
 target_link_libraries(compiler PRIVATE biuc_core)  # 编译器前端依赖 biuc_core；MLIR 接线见 mlir_smoke_test 与 docs/compile.md §1
@@ -74,6 +76,8 @@ list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_smoke_test
 list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_gen_test.cpp")
 add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})
+# 示例程序目录（grammar_test/<类别>/*.biu）在测试运行时按源码树路径读取（docs/grammar/import.md §7）
+target_compile_definitions(unit_test PRIVATE MOBIUS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic)  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）
 catch_discover_tests(unit_test)
 
