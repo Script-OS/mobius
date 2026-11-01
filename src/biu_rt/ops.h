@@ -102,7 +102,12 @@
 // 每次调用新建、无去重）；长期持用方自行 pin/挂接。
 
 // ── 5. import（biu_import）───────────────────────────────────────
-// 实现 import 操作（逐级使用约定：name 为单段、不含 '.'）：
+// 实现 import 操作（逐级使用约定：name 为单段、不含 '.'）。
+// 完整名 = 规范 module 名（docs/module.md §5.4）：代码生成从 **package 层**起调用——
+// biu_import(NULL, "pkg", NULL)（package 段 = 目录型空白 module，包根 module 恒无实现
+// 文件）→ biu_import(pkg, "a", init) → …，故末段 module 的 body[0] = "pkg.a"。
+// moduleCache 的 trie 首层因此恒为 package 名 → 跨 package 的同名 module 落在不同子树，
+// 互不共享条目。唯一无 package 段的名字是 runtime 内置的 "builtin"（全局名，直接位于根表）。
 //   * 校验：ctx 非 NULL；name 为 biu_bytes、非空、不含 '.'；base_mod 为 NULL
 //     （根模块）或合法 module 对象；ctx->state 非 NULL；违者 error + NULL。
 //   * 完整名 = base_mod 的 body[0] 名 + "." + name（base_mod NULL → 即 name），

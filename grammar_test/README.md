@@ -27,10 +27,16 @@ import/
   sub_module.biu               # import builtin（供 demo_root 依赖）
   demo_root.biu                # import ROOT.sub_module / from ROOT.sub_module import builtin
   demo_libs.biu                # import LIBS.grammarlib.mod
+  demo_cross_pkg.biu           # import LIBS.grammarlib.mod as A / import LIBS.other_lib.mod as B
   libs/grammarlib/package.yaml # name: grammarlib（依赖库根 = import/libs）
   libs/grammarlib/mod.biu      # import builtin
+  libs/other_lib/package.yaml  # name: other_lib（第二个依赖包，与 grammarlib 有同名 module）
+  libs/other_lib/mod.biu       # import builtin
 ```
 
 - 仅依赖 `builtin` 的示例（`demo_import_*` / `demo_all` / `sub_module`）是**自包含**的，
   可经 MLIR JIT 真实执行（`test/import_test.cpp` 的 JIT 用例）。
 - `demo_root.biu` / `demo_libs.biu` 覆盖 `ROOT` / `LIBS` 头与依赖编译链（`ModuleResolver`）。
+- `demo_cross_pkg.biu` 覆盖**跨 package 同名 module**：`grammarlib.mod` 与 `other_lib.mod`
+  叶段同名，规范 module 名（含 package 首段）不同 → 符号名与 `moduleCache` 条目互不共享
+  （`docs/module.md` §5.4、`test/import_test.cpp` 的 `Import.CrossPackageSymbols`）。

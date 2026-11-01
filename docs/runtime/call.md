@@ -76,7 +76,7 @@ struct runtime_ctx
 
 ## 3.1 moduleCache（模块实例缓存）
 
-`runtime_ctx.moduleCache` 为**已 import 的 module 实例缓存**——**消费方 = ops 组件**：`biu_import`（import 缓存优先，命中不重复执行 init）与 `biu_get`（module 子模块探测，命中优先于模块变量），契约见 `src/biu_rt/ops.h`（§5 / §2，总览见 [runtime.md](runtime.md) §2 ops 组件）；语言层 import 语句已接线：编译期经 `ModuleResolver` 逐前缀解析并生成 `biu_import` 链 + `biu_scope_define`（见 [grammar/import.md](../grammar/import.md) §5）。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
+`runtime_ctx.moduleCache` 为**已 import 的 module 实例缓存**——**消费方 = ops 组件**：`biu_import`（import 缓存优先，命中不重复执行 init）与 `biu_get`（module 子模块探测，命中优先于模块变量），契约见 `src/biu_rt/ops.h`（§5 / §2，总览见 [runtime.md](runtime.md) §2 ops 组件）；语言层 import 语句已接线：编译期经 `ModuleResolver` 逐前缀解析并生成 `biu_import` 链（**从 package 层起**）+ `biu_scope_define`（见 [grammar/import.md](../grammar/import.md) §5）。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
 
 **结构**：按模块名段（`.` 分隔）分层的**嵌套 `biu_hash_map` 树**（trie）。根表即 `ctx->moduleCache`；每层 key = 完整模块名的一段（`biu_bytes` 段名，GC 对象，hash/eq = `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`），路径拼接 = 完整模块名：
 
@@ -84,6 +84,8 @@ struct runtime_ctx
 put "pkg.foo.bar" →
   根表 { "pkg" → 条目 } → 子表 { "foo" → 条目 } → 子表 { "bar" → 条目（叶）}
 ```
+
+**首层 = package 名（跨包唯一性）**：完整名恒为**规范 module 名**（[module.md](../module.md) §5.4：`package.name + "." + parts…`），故 trie 的第一层就是 package——`pkgA.mod` 与 `pkgB.mod` 落在两棵独立子树，同名叶段互不共享条目。`biu_import` 链因此**从 package 层起**：`biu_import(NULL, "pkgA", NULL)` 构造 package 段（目录型空白 module，因包根 module 恒无实现文件）→ `biu_import(pkgA, "mod", init)` 得到 `body[0] = "pkgA.mod"`。唯一无 package 段的名字是 runtime 内置的 `builtin`（全局名，直接位于根表）。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
 
 **条目形状（全部条目统一）**：每条目值 = **长度 2 的 `biu_tuple`**：
 

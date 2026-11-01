@@ -4,7 +4,10 @@
 // 模块实例缓存（module_cache）：runtime_ctx.moduleCache（docs/runtime/call.md §3.1）
 // 的读写 helpers。结构：按模块名段（'.' 分隔）分层的嵌套 biu_hash_map 树——每层
 // key = biu_bytes 段名、路径拼接 = 完整模块名（如 pkg.foo.bar → 根表 key "pkg" →
-// 子表 key "foo" → 子表 key "bar"）。每条目值 = 长度 2 的 biu_tuple：
+// 子表 key "foo" → 子表 key "bar"）。完整名恒为**规范 module 名**（package 名 + 规范
+// 模块段，docs/module.md §5.4），故**根层即 package**：跨 package 的同名 module 落在
+// 不同子树，互不共享条目（测试 ModuleCache.PackageIsolation；`builtin` 为无 package
+// 段的全局名，直接位于根表）。每条目值 = 长度 2 的 biu_tuple：
 //   value[0] = 该路径前缀的 module 实例（纯路径容器、尚未导入 → NULL）
 //   value[1] = 子模块 hash 表（叶子 = 空表；全部条目形状统一）
 // GC 可达性与 pin 纪律：根表 ctx->moduleCache pin=true，整树经条目引用保活（子表与

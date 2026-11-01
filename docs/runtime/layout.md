@@ -120,7 +120,7 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 
 ### 6.2 编译产物入口函数
 
-编译后的 module 产生**两个**标准 `BIU_FN`（见 [call.md](call.md) §2）入口函数。符号名 = `biu_module$init$`/`biu_module$macro$` + 模块名；模块名**逐段**转换、段间 `.` 保留：纯 ASCII 段原样（如 `foo.bar` → `biu_module$init$foo.bar`，`.` 为 MLIR/LLVM 裸标识符合法字符、不再转下划线），含非 ASCII 段该段整体 base64（RFC 4648 无填充、`+`→`_`、`/`→`$`、`b64$` 前缀，如 `测试` 段 → `b64$5rWL6K_V`；转换由代码生成阶段完成，见 §6.3 与 `mlir_gen.hpp` 的 `irMangleModuleName`）。
+编译后的 module 产生**两个**标准 `BIU_FN`（见 [call.md](call.md) §2）入口函数。符号名 = `biu_module$init$`/`biu_module$macro$` + **规范模块全名**（[module.md](../module.md) §5.4：`package.name + "." + parts…`，与模块对象 `body[0]`、`moduleCache` 路径同一字符串）；模块名**逐段**转换、段间 `.` 保留：段内字符全属 `[A-Za-z0-9_$]` 才原样（如 `foo.bar` → `biu_module$init$foo.bar`，`.` 为 MLIR/LLVM 裸标识符合法字符、不再转下划线），否则**该段整体** base64（RFC 4648 无填充、`+`→`_`、`/`→`$`、`b64$` 前缀，如 `测试` 段 → `b64$5rWL6K_V`、package 名 `my-lib` → `b64$bXktbGli`——`-` 不在裸标识符安全集内；转换由代码生成阶段完成，见 §6.3 与 `mlir_gen.hpp` 的 `irMangleModuleName`）。
 
 **初始化入口**（宏 `BIU_MODULE_INIT_FN(name)` + `asm(BIU_MODULE_INIT_SYMBOL(name))` → 导出符号 `biu_module$init$foo.bar`）：
 

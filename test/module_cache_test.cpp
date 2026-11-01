@@ -194,6 +194,47 @@ TEST_CASE("ModuleCache.PutGetMultiSegment", "[module_cache]")
 }
 
 // ---------------------------------------------------------------------------
+// 3b. PackageIsolation：缓存树首层 = package 名（规范模块全名的首段，
+//     docs/module.md §5.4）→ 跨包同名 module 落在不同子树，互不共享/互不可见
+// ---------------------------------------------------------------------------
+TEST_CASE("ModuleCache.PackageIsolation", "[module_cache]")
+{
+    ModuleCacheTestFixture f;
+
+    // 两个 package 下各有一个同名叶段 module（规范名 pkgA.mod / pkgB.mod）
+    biu_object *modA = makeModule(f.state, "pkgA.mod");
+    biu_object *modB = makeModule(f.state, "pkgB.mod");
+    REQUIRE(biu_module_cache_put(&f.ctx, modA));
+    REQUIRE(biu_module_cache_put(&f.ctx, modB));
+
+    // 根层两个 package 键（互不覆盖），各自子树独立
+    REQUIRE(biu_hash_map_size(f.ctx.moduleCache) == 2);
+    CHECK(iterate(f.ctx.moduleCache) == std::vector<std::string>{"pkgA", "pkgB"});
+    CHECK(cacheGet(&f.ctx, f.state, "pkgA.mod") == modA);
+    CHECK(cacheGet(&f.ctx, f.state, "pkgB.mod") == modB);
+    CHECK(cacheGet(&f.ctx, f.state, "pkgA.mod") != cacheGet(&f.ctx, f.state, "pkgB.mod"));
+    // 叶段本身不是根层键（无「裸 mod」条目 → 不会跨包串味）
+    CHECK(cacheGet(&f.ctx, f.state, "mod") == nullptr);
+
+    // 包根容器：各 package 的首层条目 value[0] = NULL（纯路径容器）
+    CHECK(cacheGet(&f.ctx, f.state, "pkgA") == nullptr);
+    CHECK(cacheGet(&f.ctx, f.state, "pkgB") == nullptr);
+
+    // 同一 package 下再挂一个同名叶段以外的 module：只落在该 package 子树
+    biu_object *other = makeModule(f.state, "pkgA.other");
+    REQUIRE(biu_module_cache_put(&f.ctx, other));
+    CHECK(cacheGet(&f.ctx, f.state, "pkgA.other") == other);
+    CHECK(cacheGet(&f.ctx, f.state, "pkgB.other") == nullptr);
+    CHECK(biu_hash_map_size(f.ctx.moduleCache) == 2); // 根层键数不变
+
+    // GC×2：两条路径均经根表保活
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(cacheGet(&f.ctx, f.state, "pkgA.mod") == modA);
+    CHECK(cacheGet(&f.ctx, f.state, "pkgB.mod") == modB);
+}
+
+// ---------------------------------------------------------------------------
 // 4. ContainerModuleOrders（先深后容器）：put pkg.a.b 产生中间容器条目（value[0]=NULL），
 //    随后 put module pkg.a → value[0] 补上、子表（b）保留
 // ---------------------------------------------------------------------------

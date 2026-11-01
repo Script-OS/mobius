@@ -61,7 +61,12 @@
    - 剥掉 `ROOT` / `LIBS` 头（`importStripPrefix`），得到「模块名各段」；
    - **`builtin` 特例**：段序列恰为 `{builtin}` 且无头 → 目标为 runtime 内置模块，不经 resolver、不登记编译依赖（其 init 入口由 `libbiu_rt.so` 提供，[builtin.md](../builtin.md) §5）；
    - 其余：**逐前缀**解析（长度 1..N），每层记录 `ModulePath` 与该层**是否有源文件**（`levelHasSource`，决定 §5 是否为该段传 init 符号）。任一层失败 → 「import 模块解析失败：`<模块名>`」。
-3. **依赖目标登记**：有源文件的各层去重后追加进 `CompileContext::imports`（`semanticCheck()` 的返回值，由 `compile()` 环检测 + `emit` + `co_await`）。目录型 module（无同名 `.biu`）无需编译，不登记。
+3. **跨包一致性与自洽校验**（`$IR` 的 package 段只能有一个，故必须同包）：
+   - 各层 `package.name` / `package.path` 必须相同，否则「import 模块名跨越 package 边界：`<模块名>`」——`Prefix::UNKNOWN` 的逐前缀解析理论上可「浅层按 ROOT 命中当前 package、深层退回 LIBS 命中别家 package」，链式 `biu_import` 无法表达换包，必须拒绝；
+   - 每层 `parts` 必须是 `levels.back().parts` 的递增前缀，否则「import 解析结果不自洽：`<模块名>`」（防御）。
+4. **规范名投影**：记录 `packageName`（= 目标 package 名）、`canonicalParts`（= `levels.back().parts`，即**规范模块段**）、`canonicalHasSource`（每段是否有源文件）、`firstSegIndex`（首段模块在链中的下标：`levels.front().parts.size()`，0 = 包根 module 本身 / 1 = 包内第一段）。
+   **注意**：句法段 `segments` 与 `canonicalParts` 不等价——`LIBS.grammarlib.mod` 的 `segments = [grammarlib, mod]`，而 `levels[0].parts = []`（包根 module）、`levels[1].parts = ["mod"]`；IR 与代码生成一律用后者。
+5. **依赖目标登记**：有源文件的各层去重后追加进 `CompileContext::imports`（`semanticCheck()` 的返回值，由 `compile()` 环检测 + `emit` + `co_await`）。目录型 module（无同名 `.biu`）无需编译，不登记。
 
 ### 3.2 目标编译完成后的绑定解析（`resolveImportBindings`）
 
@@ -87,43 +92,49 @@
 
 | 规则 | 结构 |
 |---|---|
-| `$IR/import` | `subNodes = [$IR/import_seg × N, $IR/import_bind…]` |
-| `$IR/import_seg` | `subNodes = [Token(段名)]`；`subId = 1` 该段有源文件（传 init 符号）/ `0` 目录型（传 NULL） |
-| `$IR/import_bind` | `subId = 0` 绑根模块（第 0 段）/ `1` 绑末段模块 / `2` 取末段模块的成员变量；`subNodes = [Token(变量名), Token(绑定名)]`（`subId 2` 才有两个 token） |
+| `$IR/import` | `subNodes = [$IR/import_pkg?, $IR/import_seg × N, $IR/import_bind…]` |
+| `$IR/import_pkg` | `subNodes = [Token(package 名)]`；`subId = 首段模块在链中的下标`（`0` = 首段就是 package 段本身，如 `LIBS.pkg` / `LIBS.pkg.mod`；`1` = 首段是包内第一段）。**`builtin` 目标不生成该节点**（runtime 内置名无 package 段）。package 段恒为目录型空白 module（包根 module 无实现文件 → init 恒 NULL） |
+| `$IR/import_seg` | 规范模块段（`levels.back().parts`，**不含 package 段**）；`subNodes = [Token(段名)]`；`subId = 1` 该段有源文件（传 init 符号）/ `0` 目录型（传 NULL） |
+| `$IR/import_bind` | `subId = 0` 绑首段模块（下标由 `import_pkg.subId` 给出；无 `import_pkg` 时为链首）/ `1` 绑末段模块 / `2` 取末段模块的成员变量；`subNodes = [Token(变量名), Token(绑定名)]`（`subId 2` 才有两个 token） |
 
 配套：`builtin/pass → $IR/pass`（无操作语句，使 `$IR/func` 的函数体可整体降级）；`$IR/macro_*` 在生成侧为 no-op（运行期注册语义仍留空，[compile.md](../compile.md) §6.2）。
 
-### 5.2 生成序列（以 `import a.b as C` 为例）
+### 5.2 生成序列（以 `import a.b as C`（package `pkg`）为例）
+
+完整名 = **规范 module 名** `pkg.a.b`（[module.md](../module.md) §5.4）：模块对象的 `body[0]`、入口符号 mangle 的输入、`moduleCache` 路径三者同一字符串。
 
 ```
 ; module 级：字符串常量 + 外部符号声明
-llvm.mlir.global internal constant @__biu_str_0("a\00") {addr_space = 0 : i32}
+llvm.mlir.global internal constant @__biu_str_0("pkg\00") {addr_space = 0 : i32}
 llvm.func @biu_bytes_new(!llvm.ptr, !llvm.ptr, i64, i1) -> !llvm.ptr
 llvm.func @biu_import(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> !llvm.ptr
 llvm.func @biu_scope_define(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i1)
-llvm.func @biu_module$init$b(!llvm.ptr, !llvm.ptr, !llvm.ptr) -> !llvm.ptr   ; 有源文件的段
+llvm.func @biu_module$init$pkg.a.b(!llvm.ptr, !llvm.ptr, !llvm.ptr) -> !llvm.ptr ; 有源文件的段
 
 ; 函数体（init 入口）
-%0  = llvm.mlir.zero : !llvm.ptr                                ; base = NULL（根模块）
-%1  = llvm.mlir.addressof @__biu_str_0 : !llvm.ptr
-%2  = llvm.mlir.constant(1 : i64) : i64                         ; len
-%3  = llvm.mlir.constant(false) : i1                            ; pin
+%0  = llvm.mlir.zero : !llvm.ptr                                 ; base = NULL（根模块）
+%1  = … @__biu_str_0("pkg") …
 %4  = llvm.call @biu_bytes_new(%arg0, %1, %2, %3) : … -> !llvm.ptr
-%5  = llvm.mlir.zero : !llvm.ptr                                 ; 目录型段的 initFn = NULL
-%6  = llvm.call @biu_import(%arg0, %0, %4, %5) : … -> !llvm.ptr  ; a
-%7  = … @__biu_str_1("b") …
+%5  = llvm.mlir.zero : !llvm.ptr                                 ; package 段 initFn = NULL（包根无实现文件）
+%6  = llvm.call @biu_import(%arg0, %0, %4, %5) : … -> !llvm.ptr   ; package 段 → module "pkg"
+%7  = … @__biu_str_1("a") …
 %10 = llvm.call @biu_bytes_new(…) -> !llvm.ptr
-%12 = llvm.mlir.addressof @biu_module$init$b : !llvm.ptr
-%13 = llvm.call @biu_import(%arg0, %6, %10, %12) : … -> !llvm.ptr ; b
-%17 = … @__biu_str_2("C") …                                     ; 绑定名
-%18 = llvm.mlir.constant(true) : i1                              ; isConst
-llvm.call @biu_scope_define(%arg0, %arg1, %17, %13, %18) : … -> ()   ; 定义进模块 scope
-llvm.return %arg1 : !llvm.ptr                                    ; init 返回构造好的 module
+%11 = llvm.mlir.zero : !llvm.ptr                                 ; 目录型段 initFn = NULL
+%12 = llvm.call @biu_import(%arg0, %6, %10, %11) : … -> !llvm.ptr ; a → module "pkg.a"
+%13 = … @__biu_str_2("b") …
+%16 = llvm.call @biu_bytes_new(…) -> !llvm.ptr
+%17 = llvm.mlir.addressof @biu_module$init$pkg.a.b : !llvm.ptr    ; 完整名含 package 首段
+%18 = llvm.call @biu_import(%arg0, %12, %16, %17) : … -> !llvm.ptr ; b → module "pkg.a.b"
+%22 = … @__biu_str_3("C") …                                      ; 绑定名
+%23 = llvm.mlir.constant(true) : i1                               ; isConst
+llvm.call @biu_scope_define(%arg0, %arg1, %22, %18, %23) : … -> ()    ; 定义进模块 scope
+llvm.return %arg1 : !llvm.ptr                                     ; init 返回构造好的 module
 ```
 
 - `%arg0 / %arg1 / %arg2` = `$IR/func` 函数体的三个入口参数（`ctx` / `callee` / `args`，BIU_FN 契约，[runtime/layout.md](../runtime/layout.md) §6.2）；`biu_scope_define` 的目标模块就是 `callee`。
-- 绑定值：`import_mod` → 第 0 段模块；`import_mod_alias` → 末段模块；`import_var*` → `llvm.call @biu_get(ctx, 末段模块, 变量名bytes)`。
-- 参数名各段**逐段调用** `biu_import`（`base` 依次串联），与 [runtime.md](../runtime/runtime.md) §2 的逐级约定一致。
+- **链从 package 层起**：`biu_import(NULL, "pkg", NULL)` 构造 package 段（目录型空白 module——包根 module 恒无实现文件），随后逐规范段下行；`moduleCache` 的 trie 首层即 package 名，故跨 package 的同名 module 落在不同子树（[call.md](../runtime/call.md) §3.1）。`builtin` 无 package 段（runtime 内置全局名），链根直接是 `builtin`。
+- **init 符号**：第 j 段的 init 符号 = `biu_module$init$` + mangle(package 名 + 段…段 j)——与编译该 module 时 `moduleFullName` 生成的符号一致（`compile_manager.cpp`）。
+- 绑定值：`import_mod` → 首段模块（下标由 `$IR/import_pkg.subId` 给出）；`import_mod_alias` → 末段模块；`import_var*` → `llvm.call @biu_get(ctx, 末段模块, 变量名bytes)`。
 - **LLVM 方言的符号可见性**：被 `llvm.call` / `llvm.mlir.addressof` 引用的符号必须在 module 作用域可见，故生成前先写 `llvm.func` 外部声明（`irEnsureDecl`，已存在则跳过）。
 - **名称 bytes 的 pin**：`biu_bytes_new` 以 `pin=false` 创建——名称在同一次调用内即被消费（`biu_import` 复制进完整名、`biu_scope_define` 写进 var_desc 后由模块可达）；本 runtime 的 GC 不在分配路径触发（只有显式 `GCCollect` / `GCLoop`），故安全。`unpinGCItem` 是 `gc.h` 的宏（无符号），因此生成代码不调用它。
 
@@ -154,15 +165,19 @@ demo_all.biu            # 四种形式各一条 + pass
 sub_module.biu          # import builtin（demo_root 的依赖目标，publics = {builtin}）
 demo_root.biu           # import ROOT.sub_module / from ROOT.sub_module import builtin
 demo_libs.biu           # import LIBS.grammarlib.mod
+demo_cross_pkg.biu      # import LIBS.grammarlib.mod as A / import LIBS.other_lib.mod as B（跨包同名）
 libs/grammarlib/package.yaml  # name: grammarlib（依赖库根 = import/libs）
 libs/grammarlib/mod.biu       # import builtin
+libs/other_lib/package.yaml   # name: other_lib
+libs/other_lib/mod.biu        # import builtin（与 grammarlib/mod.biu 同名不同包）
 ```
 
-`test/import_test.cpp`（`[import]`）分八组：解析（四形式 / 多变量 / 多段名）、解析负例、语义正例（builtin 特例、ROOT、LIBS、publics）、语义负例（裸头、模块不存在、缺 resolver、变量不存在、非公开名、名字冲突）、transform（`$IR/import` 结构 + `$IR/pass`）、MLIR 结构（`biu_import` / `biu_get` / `biu_scope_define` / `biu_bytes_new` 计数、全局常量数、`verify()`）、`CompileManager` 全流程（依赖编译 + `CompileResult::mlir` 文本）、**JIT 真实执行**（`convert-to-llvm` → `mlir::ExecutionEngine` → 调用 `biu_module$init$<名>`，断言模块变量环境真的多出 const 绑定且 `biu_set` 拒绝覆盖）。
+`test/import_test.cpp`（`[import]`）分八组：解析（四形式 / 多变量 / 多段名）、解析负例、语义正例（builtin 特例、ROOT、LIBS、publics）、语义负例（裸头、模块不存在、缺 resolver、变量不存在、非公开名、名字冲突、**跨 package 边界**）、transform（`$IR/import` + `$IR/import_pkg` + `$IR/import_seg` 结构、`$IR/pass`）、MLIR 结构（`biu_import` / `biu_get` / `biu_scope_define` / `biu_bytes_new` 计数、全局常量数、规范名符号、`verify()`）、`CompileManager` 全流程（依赖编译 + `CompileResult::mlir` 文本，符号为规范全名）、**JIT 真实执行**（`convert-to-llvm` → `mlir::ExecutionEngine` → 调用 `biu_module$init$<规范名>`，断言模块变量环境真的多出 const 绑定且 `biu_set` 拒绝覆盖）。跨包唯一性由 `Import.CrossPackageSymbols`（两个 init 符号不同）与运行期用例 `ModuleCache.PackageIsolation` / `Import.PackageLevelChain` 守护。
 
 ## 8. 已知限制与非目标
 
-- 运行期模块名不含包名（moduleCache 按点分名寻径）：不同 package 的同名 module 会共享缓存条目。
+- `builtin` 是 runtime 内置的**全局名**（无 package 段，直接位于 `moduleCache` 根表）；若某 package 命名为 `builtin` 会与之冲突（保留名）。
+- 包根 module 恒为目录形态、无实现文件（[module.md](../module.md) §5），因此 package 段的 `mod_init` 恒为 NULL；`from LIBS.<包> import v` 这类「从包根取变量」的语句运行期必然取不到变量（编译期因无 publics 表而不校验）。
 - 不支持 `import *` 批量导入、嵌套 / 条件导入、多行续写。
 - 表达式求值 lowering（`expression-stmt` → MLIR）仍未实现，因此 import 之外的语句还不能生成代码；`$IR/macro_*` 的运行期注册语义同样留空（[compile.md](../compile.md) §6.2/§10）。
 - 前端尚未产出变量定义语句，`publics` 目前只由 import 绑定贡献（[compile.md](../compile.md) §4 的完整登记规则仍留空）。

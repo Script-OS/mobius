@@ -21,8 +21,9 @@
 //   function_type = (ptr, ptr, ptr) -> ptr；subId 0 = biu_module$init$<名>、
 //   subId 1 = biu_module$macro$<名> 入口（docs/runtime/layout.md §6.2），
 //   名 = 模块名逐段 mangle（§6.3 由代码生成阶段完成，即 irMangleModuleName）：
-//   纯 ASCII 段原样保留、含非 ASCII 段整体 base64（b64$ 前缀）、段间 '.' 保留。
-//   moduleName 为编译元数据（模块全名，点号分隔），由调用方传入（AST 不含模块名）。
+//   段内字符全属 [A-Za-z0-9_$] 原样保留、其余整段 base64（b64$ 前缀）、段间 '.' 保留。
+//   moduleName 为编译元数据（**规范模块全名**，含 package 首段、点号分隔；AST 不含模块名），
+//   由调用方传入——与运行期模块对象 body[0]、moduleCache 路径、import 链的完整名一致。
 // - 函数体（func.func 的 body region）本轮生成空 region（1 个空 block）；
 //   stmt 级 $IR 降级与 $IR/macro_* 的运行期注册语义（向编译器上下文注册 block/stmt
 //   规则）属后续轮次——届时在 irGenerateFunc 内对 funcOp.getBody().front()
@@ -68,12 +69,14 @@ namespace biuc
 {
     // 模块名 → 入口符号后缀：逐段转换、段间 '.' 保留
     //（docs/runtime/layout.md §6.2/§6.3：biu_module$init$<名> / biu_module$macro$<名>）。
-    // - 纯 ASCII 段（模块段字符集 ASCII 子集 [A-Za-z0-9_]）→ 原样保留：'.' 为
-    //   MLIR 裸标识符 / LLVM IR 裸标识符合法字符（已实证），不再转下划线；
-    // - 含非 ASCII 段（UTF-8 多语言字符，MLIR 符号名无法裸表示）→ 该段整体 base64
-    //   （base64Encode：无填充、'+'→'_'、'/'→'$'）并加前缀 "b64$"——'$' 不在模块段
-    //   字符集中，保证 base64 段与原样 ASCII 段永不碰撞；
-    // - 段间 '.' 分隔符原样保留（便于识别分段）。
+    // - 段内字符全属 MLIR/LLVM 裸标识符安全集 [A-Za-z0-9_$] → 原样保留：'.' 为 MLIR 裸
+    //   标识符 / LLVM IR 裸标识符合法字符（已实证），不再转下划线；
+    // - 否则该段整体 base64（base64Encode：无填充、'+'→'_'、'/'→'$'）并加前缀 "b64$"——
+    //   '$' 不在模块段字符集中，保证 base64 段与原样 ASCII 段永不碰撞。
+    //   该分支覆盖两类段：(a) 含非 ASCII 段（UTF-8 多语言字符，MLIR 符号名无法裸表示）；
+    //   (b) 含非标识符 ASCII 字符的段——典型是 package 名（package.yaml 的 name 不做
+    //   标识符校验，如 "my-lib"），其 '-' 等字符必须在符号名中转义，否则
+    //   ModuleOp::verify / JIT 直接失败。
     inline std::u8string irMangleModuleName(std::u8string_view moduleName)
     {
         std::u8string result;
@@ -84,8 +87,10 @@ namespace biuc
             std::u8string_view seg = (dot == std::u8string_view::npos)
                 ? moduleName.substr(start)
                 : moduleName.substr(start, dot - start);
-            if (std::all_of(seg.begin(), seg.end(),
-                            [](char8_t c) { return static_cast<unsigned char>(c) < 0x80; }))
+            if (std::all_of(seg.begin(), seg.end(), [](char8_t c) {
+                    return (c >= u8'a' && c <= u8'z') || (c >= u8'A' && c <= u8'Z') ||
+                           (c >= u8'0' && c <= u8'9') || c == u8'_' || c == u8'$';
+                }))
                 result += seg;
             else
                 result += u8"b64$" + base64Encode(seg);
@@ -267,7 +272,7 @@ namespace biuc
         return u8"";
     }
 
-    // $IR/import（docs/grammar/import.md §5）：逐段 biu_import 链 + 一次 scope 绑定
+    // $IR/import（docs/grammar/import.md §5）：[package 段 +] 逐段 biu_import 链 + scope 绑定
     inline void irGenerateImport(mlir::MLIRContext &ctx, const AST &node, std::u8string_view moduleName,
                                  mlir::Block *block)
     {
@@ -277,20 +282,27 @@ namespace biuc
         mlir::Location loc = mlir::UnknownLoc::get(&ctx);
         mlir::Type ptr = irPtrType(ctx);
 
+        const AST *pkg = nullptr;
         std::vector<const AST *> segs;
         std::vector<const AST *> binds;
         for (const AST *child : irAstChildren(node))
         {
-            if (std::get<1>(child->rule) == u8"import_seg")
+            if (std::get<1>(child->rule) == u8"import_pkg")
+            {
+                if (pkg != nullptr)
+                    throw error(*node.filename, node.position, "generateIR：$IR/import 只能有一个 import_pkg");
+                pkg = child;
+            }
+            else if (std::get<1>(child->rule) == u8"import_seg")
                 segs.push_back(child);
             else if (std::get<1>(child->rule) == u8"import_bind")
                 binds.push_back(child);
             else
                 throw error(*node.filename, node.position,
-                            "generateIR：$IR/import 的子节点只能是 import_seg / import_bind");
+                            "generateIR：$IR/import 的子节点只能是 import_pkg / import_seg / import_bind");
         }
-        if (segs.empty() || binds.empty())
-            throw error(*node.filename, node.position, "generateIR：$IR/import 缺少 import_seg 或 import_bind");
+        if (binds.empty() || (segs.empty() && pkg == nullptr))
+            throw error(*node.filename, node.position, "generateIR：$IR/import 缺少 import_pkg/import_seg 或 import_bind");
 
         mlir::Value ctxValue = block->getArgument(0);
         mlir::Value moduleValue = block->getArgument(1);
@@ -299,21 +311,42 @@ namespace biuc
         if (moduleBody == nullptr)
             throw error(*node.filename, node.position, "generateIR：$IR/import 未挂接在 module 下");
         irDeclareRuntimeFns(moduleBody);
-        mlir::Value base = irNull(builder);
+
+        // 链根：package 段（目录型空白 module：包根 module 恒无实现文件，init = NULL）。
+        // modules[i] = 链上第 i 个模块实例；首段模块的下标由 import_pkg.subId 给出
+        //（0 = package 段本身；1 = 包内第一段）。builtin 等全局模块无 import_pkg（链根 = NULL）。
+        mlir::Value base; // 空 = 根模块（NULL base_mod）
         std::vector<mlir::Value> modules;
         std::u8string fullName;
-        for (size_t i = 0; i < segs.size(); ++i)
+        size_t firstIdx = 0;
+        if (pkg != nullptr)
         {
-            const std::u8string segment = irTokenText(*segs[i], 0);
+            const std::u8string pkgName = irTokenText(*pkg, 0);
+            if (pkgName.empty())
+                throw error(*node.filename, node.position, "generateIR：$IR/import_pkg 缺少 package 名 token");
+            if (pkg->subId > 1)
+                throw error(*node.filename, node.position, "generateIR：$IR/import_pkg 的 subId 非法");
+            firstIdx = pkg->subId;
+            mlir::Value pkgBytes = irBytesLiteral(builder, block, ctxValue, pkgName);
+            base = irCall(builder, "biu_import", /*hasResult=*/true,
+                          mlir::ValueRange{ctxValue, irNull(builder), pkgBytes, irNull(builder)});
+            modules.push_back(base);
+            fullName = pkgName;
+        }
+        // 规范模块段逐段下行：完整名 = package 名 + "." + 段…（模块对象 body[0] 与入口符号
+        // 的 mangle 输入即该完整名，与 compile_manager 的 moduleFullName 一致）
+        for (const AST *seg : segs)
+        {
+            const std::u8string segment = irTokenText(*seg, 0);
             if (segment.empty())
                 throw error(*node.filename, node.position, "generateIR：$IR/import_seg 缺少段名 token");
-            if (i > 0)
+            if (!fullName.empty())
                 fullName += u8'.';
             fullName += segment;
             mlir::Value nameBytes = irBytesLiteral(builder, block, ctxValue, segment);
             // 第 4 实参 = 目标 init 入口（BIU_FN）；目录型 module（无源文件）传 NULL
             mlir::Value initFn;
-            if (segs[i]->subId != 0)
+            if (seg->subId != 0)
             {
                 std::u8string symbol = u8"biu_module$init$" + irMangleModuleName(fullName);
                 llvm::StringRef symbolRef(reinterpret_cast<const char *>(symbol.data()), symbol.size());
@@ -325,15 +358,20 @@ namespace biuc
             {
                 initFn = irNull(builder);
             }
+            mlir::Value baseArg = base ? base : irNull(builder); // 无 package 段的首个调用 → 根模块
             mlir::Value imported = irCall(builder, "biu_import", /*hasResult=*/true,
-                                          mlir::ValueRange{ctxValue, base, nameBytes, initFn});
+                                          mlir::ValueRange{ctxValue, baseArg, nameBytes, initFn});
             base = imported;
             modules.push_back(imported);
         }
 
+        if (firstIdx >= modules.size())
+            throw error(*node.filename, node.position,
+                        "generateIR：$IR/import_pkg 的首段下标超出链长（缺 import_seg）");
+
         for (const AST *bind : binds)
         {
-            const size_t kind = bind->subId; // 0 = 根模块；1 = 末段模块；2 = 末段模块成员变量
+            const size_t kind = bind->subId; // 0 = 首段模块；1 = 末段模块；2 = 末段模块成员变量
             if (kind > 2)
                 throw error(*node.filename, node.position, "generateIR：$IR/import_bind 的 subId 非法");
             mlir::Value value;
@@ -353,7 +391,8 @@ namespace biuc
                 bindName = irTokenText(*bind, 0);
                 if (bindName.empty())
                     throw error(*node.filename, node.position, "generateIR：$IR/import_bind 缺少绑定名 token");
-                value = kind == 0 ? modules.front() : modules.back();
+                // kind 0（首段模块）在链上的下标由 import_pkg.subId 给出（0 = package 段本身）
+                value = kind == 0 ? modules[firstIdx] : modules.back();
             }
             mlir::Value bindBytes = irBytesLiteral(builder, block, ctxValue, bindName);
             mlir::Value isConst = irBool(builder, true);
@@ -422,13 +461,15 @@ namespace biuc
     };
 
     // $IR 规则表：新增规则 = 表加一行 + 实现 handler，generateIR / irDispatch 不再改动
-    //（$IR/import 由 docs/grammar/import.md §5 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
+    //（$IR/import 及其 import_pkg/import_seg/import_bind 载荷由 docs/grammar/import.md §5
+    // 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 8> irGenTable = {{
+    inline const std::array<IrRuleEntry, 9> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
-        {RuleKey{IR_RULE_SET, u8"import_seg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
+        {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
+        {RuleKey{IR_RULE_SET, u8"import_seg"}, &irGenerateNoop},   // 同上
         {RuleKey{IR_RULE_SET, u8"import_bind"}, &irGenerateNoop},  // 同上
         {RuleKey{IR_RULE_SET, u8"pass"}, &irGenerateNoop},
         {RuleKey{IR_RULE_SET, u8"macro_block"}, &irGenerateNoop},     // $IR/macro_* 运行期注册留空

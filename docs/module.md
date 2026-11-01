@@ -167,6 +167,16 @@ name: vec
 
 解析结果的规范 module 名 = `package.name + "." + parts.join(".")`（`parts` 为空即 package 根 module，规范名 = `package.name`）。`ModulePath.parts` **不含** package 名段——package 名由 `ModulePath.package.name` 承载。
 
+**规范名即运行期模块全名**——以下三处**恒为同一字符串**（由 `compile_manager.cpp` 的 `moduleFullName` 与 `import.hpp` 的 `$IR/import_pkg` + 规范段共同保证）：
+
+| 用途 | 位置 |
+|---|---|
+| 模块对象全名 | `body[0]`（`BIU_MODULE_NAME_FIELD`，`biu_import` 逐段拼接得到） |
+| 入口符号后缀 | `biu_module$init$` / `biu_module$macro$` + mangle(规范名)（[runtime/layout.md](runtime/layout.md) §6.2） |
+| `moduleCache` 路径 | 按 `.` 分段的 trie，**首层 = package 名**（[runtime/call.md](runtime/call.md) §3.1） |
+
+因此跨 package 的同名 module（`pkgA.mod` 与 `pkgB.mod`）在符号名、模块对象名与缓存条目三处均**互不冲突**。
+
 ---
 
 ## 6. API

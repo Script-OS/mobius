@@ -66,7 +66,8 @@ namespace
     //   segNames 各段名 + hasSource（是否传 init 符号）；bindSubId 0/1/2；
     //   bindTexts：subId 2 → {变量名, 绑定名}，否则 {绑定名}。
     AST makeImport(const std::string &filename, const std::vector<std::pair<std::string, bool>> &segNames,
-                   size_t bindSubId, const std::vector<std::string> &bindTexts)
+                   size_t bindSubId, const std::vector<std::string> &bindTexts,
+                   const std::string &pkgName = {}, size_t firstSegIndex = 1)
     {
         auto node = [&filename](const RuleKey &rule, size_t subId, const std::vector<std::string> &texts) {
             AST n;
@@ -85,6 +86,9 @@ namespace
             return n;
         };
         AST imp = node(RuleKey{IR_RULE_SET, u8"import"}, 0, {});
+        // import_pkg：package 段（链根）；空名 = 不生成（builtin 等全局模块）
+        if (!pkgName.empty())
+            imp.subNodes.push_back(node(RuleKey{IR_RULE_SET, u8"import_pkg"}, firstSegIndex, {pkgName}));
         for (const auto &[name, hasSource] : segNames)
             imp.subNodes.push_back(node(RuleKey{IR_RULE_SET, u8"import_seg"}, hasSource ? 1 : 0, {name}));
         imp.subNodes.push_back(node(RuleKey{IR_RULE_SET, u8"import_bind"}, bindSubId, bindTexts));
@@ -288,6 +292,70 @@ int main()
         CHECK(countCalls(*fnBody, "biu_get") == 1);
         CHECK(countCalls(*fnBody, "biu_scope_define") == 1);
         CHECK(countCalls(*fnBody, "biu_bytes_new") == 3); // 段名 + 变量名 + 绑定名
+    }
+
+    // $IR/import_pkg（package 段 = 链根）：`import a.b as C`（package "pkg"）→
+    //   3 次 biu_import（pkg / a / b）、1 次 scope 定义；
+    //   字符串常量 4 个（pkg 名 + a + b + 绑定名 C）；zero 3 个（pkg 的 base 与 init 各 1、
+    //   首段 a 目录型 init 1）；addressof 5 个（4 个字符串地址 + init 符号
+    //   @biu_module$init$pkg.a.b —— 完整名含 package 首段）
+    {
+        auto stmts = std::vector<AST>{
+            makeImport("test.biu", {{"a", false}, {"b", true}}, /*bindSubId=*/1, {"C"},
+                       /*pkgName=*/"pkg", /*firstSegIndex=*/1),
+        };
+        auto imp = generateIR(ctx, makeModuleWith(stmts), u8"pkg.test");
+        CHECK(imp);
+        CHECK(mlir::succeeded(imp->verify()));
+        mlir::Block &body = imp->getBodyRegion().front();
+        mlir::Block *fnBody = firstFuncBody(body);
+        CHECK(fnBody != nullptr);
+        if (fnBody == nullptr)
+            return 1;
+        CHECK(countCalls(*fnBody, "biu_import") == 3);
+        CHECK(countCalls(*fnBody, "biu_scope_define") == 1);
+        CHECK(countCalls(*fnBody, "biu_get") == 0);
+        CHECK(countCalls(*fnBody, "biu_bytes_new") == 4); // pkg 名 + 2 段名 + 绑定名
+        unsigned globalCount = 0;
+        for ([[maybe_unused]] auto g : body.getOps<mlir::LLVM::GlobalOp>())
+            ++globalCount;
+        CHECK(globalCount == 4);
+        unsigned zeroCount = 0, addressOfCount = 0;
+        for ([[maybe_unused]] auto z : fnBody->getOps<mlir::LLVM::ZeroOp>())
+            ++zeroCount;
+        for ([[maybe_unused]] auto a : fnBody->getOps<mlir::LLVM::AddressOfOp>())
+            ++addressOfCount;
+        CHECK(zeroCount == 3);
+        CHECK(addressOfCount == 5);
+        std::string text;
+        llvm::raw_string_ostream os(text);
+        imp->print(os);
+        // 完整名 = package 首段 + 规范模块段
+        CHECK(os.str().find("@biu_module$init$pkg.a.b") != std::string::npos);
+    }
+
+    // 符号 mangle：package 名含非标识符 ASCII（如 "my-lib" 的 '-'）→ 该段整段 base64
+    //（'-' 不在 MLIR / LLVM 裸标识符安全集 [A-Za-z0-9_$] 内，原样保留会让 verify 失败）
+    {
+        auto stmts = std::vector<AST>{
+            makeImport("test.biu", {{"mod", true}}, /*bindSubId=*/0, {"mod"},
+                       /*pkgName=*/"my-lib", /*firstSegIndex=*/0),
+        };
+        auto imp = generateIR(ctx, makeModuleWith(stmts), u8"my-lib.test");
+        CHECK(imp);
+        CHECK(mlir::succeeded(imp->verify())); // 符号名合法（base64 段）
+        mlir::Block &body = imp->getBodyRegion().front();
+        // 当前 module 的入口符号同样整段 base64：my-lib → b64$bXktbGli
+        {
+            auto funcs = body.getOps<mlir::func::FuncOp>();
+            auto it = funcs.begin();
+            CHECK(it != funcs.end());
+            CHECK((*it).getSymName() == "biu_module$init$b64$bXktbGli.test");
+        }
+        std::string text;
+        llvm::raw_string_ostream os(text);
+        imp->print(os);
+        CHECK(os.str().find("@biu_module$init$b64$bXktbGli.mod") != std::string::npos);
     }
 
     // 错误路径 1：根非 $IR/module → 抛错

@@ -63,20 +63,19 @@ namespace
         return s;
     }
 
-    // 模块全名（运行期 body[0] 与入口符号 mangle 用，docs/grammar/import.md §5）：
-    // 各段以 '.' 连接；包根 module（parts 空）取 package 名——与 biu_import 逐段构造
-    // 运行期模块名的约定一致。
+    // 模块全名 = 规范 module 名（docs/module.md §5.4、docs/grammar/import.md §5）：
+    // package.name + "." + parts 逐段——**恒含 package 首段**（包根 module（parts 空）
+    // 即 package 名）。该字符串同时决定三处：模块对象 body[0]、入口符号
+    // biu_module$init$/macro$ 的 mangle 输入、moduleCache 的路径（首层 = package）——
+    // 跨 package 的同名 module 因此不会共享缓存条目/符号名。
     std::u8string moduleFullName(const package::ModulePath &mp)
     {
-        std::u8string s;
-        for (size_t i = 0; i < mp.parts.size(); ++i)
+        std::u8string s(mp.package.name.begin(), mp.package.name.end());
+        for (const auto &part : mp.parts)
         {
-            if (i > 0)
-                s += u8'.';
-            s += mp.parts[i];
+            s += u8'.';
+            s += part;
         }
-        if (s.empty())
-            s.assign(mp.package.name.begin(), mp.package.name.end());
         return s;
     }
 

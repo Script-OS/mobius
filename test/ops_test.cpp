@@ -936,6 +936,50 @@ TEST_CASE("Import.DirModuleAndChain", "[ops]")
 }
 
 // ---------------------------------------------------------------------------
+// Import.PackageLevelChain：package 层作为链根 → 跨包同名 module 互不共享
+//（docs/runtime/call.md §3.1、docs/grammar/import.md §5；修复「运行期模块名不含包名」）
+// ---------------------------------------------------------------------------
+TEST_CASE("Import.PackageLevelChain", "[ops]")
+{
+    OpsTestFixture f;
+
+    // 两个 package（目录型空白 module），各自下挂同名叶段 "mod"
+    biu_object *pkgA = (biu_object *)biu_import(&f.ctx, nullptr, makeBytes(f.state, "pkgA"), nullptr);
+    REQUIRE(pkgA != nullptr);
+    REQUIRE(f.ctx.error == nullptr);
+    CHECK(bytesEqCStr(biu_slot_ptr(pkgA->body[BIU_MODULE_NAME_FIELD]), "pkgA"));
+    biu_object *pkgB = (biu_object *)biu_import(&f.ctx, nullptr, makeBytes(f.state, "pkgB"), nullptr);
+    REQUIRE(pkgB != nullptr);
+    CHECK(pkgA != pkgB);
+
+    // 叶段同名 → 完整名不同（规范名含 package 首段）→ 两个独立实例
+    biu_object *modA = (biu_object *)biu_import(&f.ctx, (biu_ptr)pkgA, makeBytes(f.state, "mod"), nullptr);
+    REQUIRE(modA != nullptr);
+    biu_object *modB = (biu_object *)biu_import(&f.ctx, (biu_ptr)pkgB, makeBytes(f.state, "mod"), nullptr);
+    REQUIRE(modB != nullptr);
+    CHECK(modA != modB);
+    CHECK(bytesEqCStr(biu_slot_ptr(modA->body[BIU_MODULE_NAME_FIELD]), "pkgA.mod"));
+    CHECK(bytesEqCStr(biu_slot_ptr(modB->body[BIU_MODULE_NAME_FIELD]), "pkgB.mod"));
+
+    // 缓存命中各自独立：同 base 同 name 恒等，且不串味
+    CHECK(biu_import(&f.ctx, (biu_ptr)pkgA, makeBytes(f.state, "mod"), nullptr) == (biu_ptr)modA);
+    CHECK(biu_import(&f.ctx, (biu_ptr)pkgB, makeBytes(f.state, "mod"), nullptr) == (biu_ptr)modB);
+
+    // 子模块探测不串味：get(pkgA, "mod") = modA（不是 modB），get(pkgB, "mod") = modB
+    CHECK(biu_get(&f.ctx, (biu_ptr)pkgA, makeBytes(f.state, "mod")) == (biu_ptr)modA);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)pkgB, makeBytes(f.state, "mod")) == (biu_ptr)modB);
+    CHECK(f.ctx.error == nullptr);
+
+    // GC×2：两条路径均经 moduleCache 保活
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)pkgA, makeBytes(f.state, "mod")) == (biu_ptr)modA);
+    CHECK(biu_get(&f.ctx, (biu_ptr)pkgB, makeBytes(f.state, "mod")) == (biu_ptr)modB);
+    CHECK(f.ctx.error == nullptr);
+}
+
+// ---------------------------------------------------------------------------
 // Import.InvalidAndDegrade：非法名 / 非法 base_mod → error；moduleCache 缺失（降级）
 // → 每次新建、返回对象保持 pin=true（防悬垂）
 // ---------------------------------------------------------------------------

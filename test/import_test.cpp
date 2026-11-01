@@ -133,6 +133,12 @@ namespace
         return ctx.runTransforms(*ast);
     }
 
+    // 示例 module 的**规范全名**（docs/module.md §5.4：package 名 + "." + parts）
+    std::string canonicalName(const std::string &name)
+    {
+        return "import_demo." + name;
+    }
+
     // ---- MLIR 辅助 ----
 
     // $IR 树 → MLIR（OwningOpRef）
@@ -726,7 +732,7 @@ TEST_CASE("Import.Transform", "[import]")
     CHECK(rules[3] == "$IR/import");
     CHECK(rules[4] == "$IR/pass");
 
-    // 每条 $IR/import 的结构：N 个 import_seg + 1 个 import_bind
+    // 每条 $IR/import 的结构：builtin 目标无 import_pkg → 1 个 import_seg + 1 个 import_bind
     const AST &import0 = std::get<AST>(carrier->subNodes[0]);
     REQUIRE(import0.subNodes.size() == 2); // seg(builtin) + bind
     const AST *seg0 = biuc::subAst(import0, 0);
@@ -765,7 +771,10 @@ TEST_CASE("Import.Transform", "[import]")
 
 TEST_CASE("Import.TransformRootSegments", "[import]")
 {
-    // demo_libs.biu：LIBS 头剥离、两段各有 levelHasSource → import_seg.subId 0 / 1
+    // demo_libs.biu（`import LIBS.grammarlib.mod`）：
+    //   * import_pkg = 包名 "grammarlib"，subId = 0（首段模块 = 包根 module 本身：
+    //     levels[0].parts 为空——句法段 "grammarlib" 与规范模块段不同，故 seg 只有 "mod"）；
+    //   * import_seg = ["mod"]，subId = 1（文件型 module → 传 init 符号）。
     auto resolver = makeResolver();
     CompileContext ctx = makeFileContext("demo_libs", resolver.get());
     auto ast = ctx.parseTopLevel();
@@ -778,15 +787,89 @@ TEST_CASE("Import.TransformRootSegments", "[import]")
     REQUIRE(carrier != nullptr);
     REQUIRE(carrier->subNodes.size() == 1);
     const AST &imp = std::get<AST>(carrier->subNodes[0]);
-    REQUIRE(imp.subNodes.size() == 3); // seg × 2 + bind
-    const AST *segA = biuc::subAst(imp, 0);
-    const AST *segB = biuc::subAst(imp, 1);
+    REQUIRE(imp.subNodes.size() == 3); // pkg + seg × 1 + bind
+    const AST *pkg = biuc::subAst(imp, 0);
+    REQUIRE(pkg != nullptr);
+    CHECK(pkg->rule == RuleKey{IR_RULE_SET, u8"import_pkg"});
+    CHECK(biuc::irTokenText(*pkg, 0) == u8"grammarlib");
+    CHECK(pkg->subId == 0); // 首段模块 = 包根 module（链上第 0 个）
+    const AST *segA = biuc::subAst(imp, 1);
     REQUIRE(segA != nullptr);
-    REQUIRE(segB != nullptr);
-    CHECK(biuc::irTokenText(*segA, 0) == u8"grammarlib");
-    CHECK(segA->subId == 0); // 包根 module：无源文件 → 传 NULL init
-    CHECK(biuc::irTokenText(*segB, 0) == u8"mod");
-    CHECK(segB->subId == 1); // 文件型 module → 传 init 符号
+    CHECK(segA->rule == RuleKey{IR_RULE_SET, u8"import_seg"});
+    CHECK(biuc::irTokenText(*segA, 0) == u8"mod");
+    CHECK(segA->subId == 1); // 文件型 module → 传 init 符号
+}
+
+TEST_CASE("Import.IrPkgNode", "[import]")
+{
+    // $IR/import_pkg（docs/grammar/import.md §5.1）：
+    //   * ROOT.sub_module（demo_root）→ pkg = "import_demo"、subId = 1（首段模块是包内第一段）
+    //   * LIBS.grammarlib.mod（demo_libs）→ pkg = "grammarlib"、subId = 0（首段 = 包根 module）
+    //   * builtin（demo_all 的第一条）→ 无 import_pkg（runtime 内置名无 package 段）
+    auto resolver = makeResolver();
+    {
+        AST finalAst = compileExample("demo_root", resolver.get());
+        const AST *initFunc = biuc::subAst(finalAst, 0);
+        REQUIRE(initFunc != nullptr);
+        const AST *carrier = biuc::subAst(*initFunc, 0);
+        REQUIRE(carrier != nullptr);
+        REQUIRE(carrier->subNodes.size() == 2);
+        const AST &imp = std::get<AST>(carrier->subNodes[0]); // import ROOT.sub_module
+        const AST *pkg = biuc::subAst(imp, 0);
+        REQUIRE(pkg != nullptr);
+        CHECK(pkg->rule == RuleKey{IR_RULE_SET, u8"import_pkg"});
+        CHECK(biuc::irTokenText(*pkg, 0) == u8"import_demo");
+        CHECK(pkg->subId == 1);
+        const AST *seg = biuc::subAst(imp, 1);
+        REQUIRE(seg != nullptr);
+        CHECK(biuc::irTokenText(*seg, 0) == u8"sub_module"); // 规范段不含 package 段
+    }
+    {
+        AST finalAst = compileExample("demo_all", resolver.get());
+        const AST *initFunc = biuc::subAst(finalAst, 0);
+        REQUIRE(initFunc != nullptr);
+        const AST *carrier = biuc::subAst(*initFunc, 0);
+        REQUIRE(carrier != nullptr);
+        const AST &imp = std::get<AST>(carrier->subNodes[0]); // import builtin
+        const AST *first = biuc::subAst(imp, 0);
+        REQUIRE(first != nullptr);
+        CHECK(first->rule == RuleKey{IR_RULE_SET, u8"import_seg"}); // 无 import_pkg
+    }
+    // LIBS 包根 module（segs 为空：链上只有 package 段）
+    {
+        auto ctx = makeTextContext(exampleSource("demo_libs"), resolver.get());
+        auto ast = ctx->parseTopLevel();
+        REQUIRE(ast.has_value());
+        ctx->semanticCheck(*ast);
+        REQUIRE(ctx->importState.entries.size() == 1);
+        CHECK(ctx->importState.entries[0].packageName == u8"grammarlib");
+        REQUIRE(ctx->importState.entries[0].canonicalParts.size() == 1);
+        CHECK(ctx->importState.entries[0].canonicalParts[0] == u8"mod");
+        CHECK(ctx->importState.entries[0].firstSegIndex == 0);
+    }
+    {
+        auto ctx = makeTextContext("import LIBS.grammarlib\n", resolver.get());
+        auto ast = ctx->parseTopLevel();
+        REQUIRE(ast.has_value());
+        ctx->semanticCheck(*ast);
+        REQUIRE(ctx->importState.entries.size() == 1);
+        const ImportEntry &entry = ctx->importState.entries[0];
+        CHECK(entry.packageName == u8"grammarlib");
+        CHECK(entry.canonicalParts.empty()); // 包根 module：无规范模块段
+        CHECK(entry.firstSegIndex == 0);
+        auto finalAst = ctx->runTransforms(*ast);
+        const AST *initFunc = biuc::subAst(finalAst, 0);
+        REQUIRE(initFunc != nullptr);
+        const AST *carrier = biuc::subAst(*initFunc, 0);
+        REQUIRE(carrier != nullptr);
+        REQUIRE(carrier->subNodes.size() == 1);
+        const AST &imp = std::get<AST>(carrier->subNodes[0]);
+        REQUIRE(imp.subNodes.size() == 2); // pkg + bind（无 seg）
+        const AST *pkg = biuc::subAst(imp, 0);
+        REQUIRE(pkg != nullptr);
+        CHECK(pkg->rule == RuleKey{IR_RULE_SET, u8"import_pkg"});
+        CHECK(pkg->subId == 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -801,7 +884,7 @@ TEST_CASE("Import.Mlir", "[import]")
     registry.insert<mlir::func::FuncDialect, mlir::LLVM::LLVMDialect>();
     mlir::MLIRContext mlirCtx(registry);
 
-    auto module = generate(mlirCtx, finalAst, "demo_all");
+    auto module = generate(mlirCtx, finalAst, canonicalName("demo_all"));
     REQUIRE(module);
     CHECK(mlir::succeeded(mlir::verify(*module)));
 
@@ -809,7 +892,8 @@ TEST_CASE("Import.Mlir", "[import]")
     mlir::Block *fnBody = firstFuncBody(moduleBody);
     REQUIRE(fnBody != nullptr);
 
-    // 4 条 import 语句 → 4 次 biu_import；每次绑定的名字都经 biu_scope_define（4 次）
+    // demo_all 的 4 条语句全部指向 builtin（无 package 段：runtime 内置全局名）
+    // → 4 条 import 语句恰 4 次 biu_import；每次绑定的名字都经 biu_scope_define（4 次）
     CHECK(countCalls(*fnBody, "biu_import") == 4);
     CHECK(countCalls(*fnBody, "biu_scope_define") == 4);
     // var 形式 2 条 → 2 次 biu_get；其余 2 条不取成员
@@ -831,32 +915,34 @@ TEST_CASE("Import.Mlir", "[import]")
     auto funcs = moduleBody.getOps<mlir::func::FuncOp>();
     auto it = funcs.begin();
     REQUIRE(it != funcs.end());
-    CHECK((*it).getSymName() == "biu_module$init$demo_all");
+    CHECK((*it).getSymName() == "biu_module$init$import_demo.demo_all");
     ++it;
     REQUIRE(it != funcs.end());
-    CHECK((*it).getSymName() == "biu_module$macro$demo_all");
+    CHECK((*it).getSymName() == "biu_module$macro$import_demo.demo_all");
 }
 
 TEST_CASE("Import.MlirImportChain", "[import]")
 {
-    // demo_libs.biu：两段 import 链——第 1 段 NULL init，第 2 段传 init 符号
+    // demo_libs.biu（`import LIBS.grammarlib.mod`）：链 = package 段 + 规范模块段
+    //   biu_import(NULL, "grammarlib", NULL) → 包根（目录型，init = NULL）
+    //   biu_import(pkg,  "mod", @biu_module$init$grammarlib.mod) → 规范全名 grammarlib.mod
     auto resolver = makeResolver();
     AST finalAst = compileExample("demo_libs", resolver.get());
 
     mlir::DialectRegistry registry;
     registry.insert<mlir::func::FuncDialect, mlir::LLVM::LLVMDialect>();
     mlir::MLIRContext mlirCtx(registry);
-    auto module = generate(mlirCtx, finalAst, "demo_libs");
+    auto module = generate(mlirCtx, finalAst, canonicalName("demo_libs"));
     REQUIRE(module);
     CHECK(mlir::succeeded(mlir::verify(*module)));
 
     mlir::Block &moduleBody = module->getBodyRegion().front();
     mlir::Block *fnBody = firstFuncBody(moduleBody);
     REQUIRE(fnBody != nullptr);
-    CHECK(countCalls(*fnBody, "biu_import") == 2); // 逐段两次
+    CHECK(countCalls(*fnBody, "biu_import") == 2); // package 段 + 规范段
     CHECK(countCalls(*fnBody, "biu_scope_define") == 1);
     CHECK(countCalls(*fnBody, "biu_get") == 0); // import_mod 不取成员
-    // llvm.mlir.zero：base 初值 1 + 第 1 段目录型 initFn 1 = 2
+    // llvm.mlir.zero：package 段的 base 实参 1 + package 段 initFn（包根无实现文件）1 = 2
     unsigned zeroCount = 0;
     for ([[maybe_unused]] auto z : fnBody->getOps<mlir::LLVM::ZeroOp>())
         ++zeroCount;
@@ -867,6 +953,115 @@ TEST_CASE("Import.MlirImportChain", "[import]")
     llvm::raw_string_ostream os(text);
     module->print(os);
     CHECK(os.str().find("biu_module$init$grammarlib.mod") != std::string::npos);
+    // package 段的 init 是 NULL（包根 module 恒无实现文件）
+    CHECK(os.str().find("biu_module$init$grammarlib ") == std::string::npos);
+}
+
+TEST_CASE("Import.CrossPackageSymbols", "[import]")
+{
+    // 跨 package 同名 module 的唯一性（本轮修复的核心）：
+    //   LIBS.grammarlib.mod 与 LIBS.other_lib.mod 的叶段同名（"mod"），旧实现两者的
+    //   入口符号都退化为 biu_module$init$mod → 符号冲突 + moduleCache 条目共享；
+    //   现在完整名含 package 首段 → 两个不同的符号 @biu_module$init$grammarlib.mod /
+    //   @biu_module$init$other_lib.mod。
+    auto resolver = makeResolver();
+    AST finalAst = compileExample("demo_cross_pkg", resolver.get());
+
+    mlir::DialectRegistry registry;
+    registry.insert<mlir::func::FuncDialect, mlir::LLVM::LLVMDialect>();
+    mlir::MLIRContext mlirCtx(registry);
+    auto module = generate(mlirCtx, finalAst, canonicalName("demo_cross_pkg"));
+    REQUIRE(module);
+    CHECK(mlir::succeeded(mlir::verify(*module)));
+
+    mlir::Block &moduleBody = module->getBodyRegion().front();
+    mlir::Block *fnBody = firstFuncBody(moduleBody);
+    REQUIRE(fnBody != nullptr);
+    // 两条语句各 2 段（package + mod）→ 4 次 biu_import；各 1 次绑定 → 2 次 scope_define
+    CHECK(countCalls(*fnBody, "biu_import") == 4);
+    CHECK(countCalls(*fnBody, "biu_scope_define") == 2);
+    CHECK(countCalls(*fnBody, "biu_get") == 0);
+
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    module->print(os);
+    const std::string symbA = "biu_module$init$grammarlib.mod";
+    const std::string symbB = "biu_module$init$other_lib.mod";
+    CHECK(os.str().find("@" + symbA) != std::string::npos);
+    CHECK(os.str().find("@" + symbB) != std::string::npos);
+    CHECK(symbA != symbB); // 旧实现会退化成同一个 biu_module$init$mod
+
+    // 依赖目标：两个不同 package 的 mod module 都被登记（各一次）
+    CompileContext ctx = makeFileContext("demo_cross_pkg", resolver.get());
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    auto targets = ctx.semanticCheck(*ast);
+    REQUIRE(targets.size() == 2);
+    CHECK(targets[0].package.name == "grammarlib");
+    CHECK(targets[1].package.name == "other_lib");
+}
+
+TEST_CASE("Import.CrossPackageBoundaryRejected", "[import]")
+{
+    // 链式 biu_import 只能在同一个 package 前缀下向下构造；Prefix::UNKNOWN 的逐前缀解析
+    // 理论上可落到不同 package（浅层按 ROOT 命中当前 package、深层退回 LIBS 命中别家包）
+    // → 必须拒绝（docs/grammar/import.md §3）。
+    // 场景：当前 package pkgA 有目录 module a/（无 a.biu），依赖库根有 package named "a"
+    // 且含 b.biu；`import a.b` 的浅层 "a" 走 ROOT（pkgA/a 目录型）、深层 "a.b" 走 LIBS
+    // （包 a 的 b module）。
+    auto tmp = std::filesystem::temp_directory_path() / "biu_import_boundary";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp / "pkgA" / "a");
+    std::filesystem::create_directories(tmp / "libs" / "a");
+    {
+        std::ofstream(tmp / "pkgA" / "package.yaml") << "name: pkgA\n";
+        std::ofstream(tmp / "pkgA" / "main.biu") << "pass\n";
+        std::ofstream(tmp / "libs" / "a" / "package.yaml") << "name: a\n";
+        std::ofstream(tmp / "libs" / "a" / "b.biu") << "pass\n";
+    }
+    package::ModuleResolver resolver(tmp / "libs");
+
+    auto makeCtx = [&]() {
+        auto ctx = std::make_unique<CompileContext>(
+            TokenStream(Tokenizer("test.biu", biuc::makeStream("import a.b\n"), false)));
+        ctx->importState.resolver = &resolver;
+        ctx->importState.currentModule =
+            package::ModulePath{package::Package{tmp / "pkgA", "pkgA"}, {u8"main"}, std::nullopt, false};
+        return ctx;
+    };
+
+    // 前置确认：跨包确实发生（浅层 pkgA/a、深层 包 a 的 b）
+    {
+        auto ctx = makeCtx();
+        auto ast = ctx->parseTopLevel();
+        REQUIRE(ast.has_value());
+        CHECK_THROWS_WITH(ctx->semanticCheck(*ast),
+                          Catch::Matchers::ContainsSubstring("跨越 package 边界"));
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+TEST_CASE("Import.PackageQualifiedNames", "[import]")
+{
+    // 规范全名（package 首段 + 规范模块段）在 ImportEntry 上的投影（docs/module.md §5.4）
+    auto resolver = makeResolver();
+    CompileContext ctx = makeFileContext("demo_root", resolver.get());
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    ctx.semanticCheck(*ast);
+    REQUIRE(ctx.importState.entries.size() == 2);
+    // import ROOT.sub_module → package 名 + 规范段；首段模块 = 包内第一段（下标 1）
+    const ImportEntry &e0 = ctx.importState.entries[0];
+    CHECK(e0.packageName == u8"import_demo");
+    REQUIRE(e0.canonicalParts.size() == 1);
+    CHECK(e0.canonicalParts[0] == u8"sub_module");
+    CHECK(e0.canonicalHasSource[0] == true);
+    CHECK(e0.firstSegIndex == 1);
+    // from ROOT.sub_module import builtin → 同上（末段仍是 sub_module）
+    const ImportEntry &e1 = ctx.importState.entries[1];
+    CHECK(e1.packageName == u8"import_demo");
+    CHECK(e1.canonicalParts == std::vector<std::u8string>{u8"sub_module"});
+    CHECK(e1.firstSegIndex == 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -891,8 +1086,9 @@ TEST_CASE("Import.CompileManagerFlow", "[import]")
     // MLIR 文本已生成，并引用了被依赖 module 的 init 入口
     REQUIRE(result.mlir.has_value());
     CHECK(!result.mlir->empty());
-    CHECK(result.mlir->find("biu_module$init$demo_root") != std::string::npos);
-    CHECK(result.mlir->find("biu_module$init$sub_module") != std::string::npos);
+    // 符号名 = 规范全名（含 package 首段，docs/module.md §5.4）
+    CHECK(result.mlir->find("biu_module$init$import_demo.demo_root") != std::string::npos);
+    CHECK(result.mlir->find("biu_module$init$import_demo.sub_module") != std::string::npos);
     CHECK(result.mlir->find("biu_scope_define") != std::string::npos);
     CHECK(result.mlir->find("biu_import") != std::string::npos);
 
@@ -963,12 +1159,13 @@ namespace
         mlirCtx.getOrLoadDialect<mlir::func::FuncDialect>();
         mlirCtx.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
 
-        auto module = generate(mlirCtx, finalAst, name);
+        auto module = generate(mlirCtx, finalAst, canonicalName(name));
         REQUIRE(module);
         auto engine = makeEngine(module.release());
         REQUIRE(engine != nullptr);
 
-        const std::string symbol = "biu_module$init$" + name;
+        // 入口符号 = biu_module$init$ + 规范全名（package 首段 + 模块段）
+        const std::string symbol = "biu_module$init$" + canonicalName(name);
         auto addr = engine->lookup(symbol);
         if (!addr)
         {

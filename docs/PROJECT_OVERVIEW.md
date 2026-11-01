@@ -69,7 +69,7 @@ list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_gen_test.c
 add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})   # 测试包含 biu_rt 头（queue.h / gc.h / layout.h / call.h / type_sys.h / bigint.h）
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic) # 链接运行时动态库 + libatomic（16 字节 CAS）
-catch_discover_tests(unit_test)                             # ctest 逐个注册 355 个用例
+catch_discover_tests(unit_test)                             # ctest 逐个注册 361 个用例
 # MLIR 冒烟测试（独立于 unit_test，docs/compile.md §1/§9）：libMLIR.so 运行期依赖若无法解析仅本用例失败
 add_executable(mlir_smoke_test test/mlir_smoke_test.cpp)
 target_include_directories(mlir_smoke_test PRIVATE ${MLIR_INCLUDE_DIR})
@@ -129,7 +129,7 @@ add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 │       ├── exp.hpp            # 一般表达式文法 commonExp（header-only inline：CommonExpId 枚举 / initCommonExp 装配 14 层 opTable + Var/Int/Str 操作数原子 + 关键字原子 Self（表示当前类型的 TypeVar）+ not/is/and/xor/or/await 六个保留关键字；compile.hpp 与测试夹具共用（test/grammar_test_util.hpp makeStandardBlock），见 docs/grammar/exp.md）
 │       ├── import.hpp        # import 语句（header-only inline：initImportsStmt 装配四条语句规则 import_mod/import_mod_alias/import_var/import_var_alias + 关键字 import/from/as；三阶段回调——语义检查（放置检查 + ROOT/LIBS 头解析 + builtin 特例 + 逐前缀 resolver 解析 + 依赖目标登记）/ 变量名注册（根 scope 绑定名 + publics）/ SyntaxConvert（→ $IR/import）；ImportState / ImportEntry / ResolvedImport / importStmtInfo / importBuiltinPublics / resolveImportBindings，见 docs/grammar/import.md）
 │       ├── main.cpp          # CLI 入口（argparse，程序 biu；仅保留 biuc::cli::run 薄包装，见 docs/cli.md）
-│       ├── mlir_gen.hpp      # 纯 $IR AST → MLIR 生成（header-only inline，MLIR C++ API：generateIR(mlir::MLIRContext&, const AST&, moduleName) 返回 mlir::OwningOpRef<mlir::ModuleOp>，**表驱动**——$IR 规则 → 生成回调表 irGenTable（RuleKey → IrGenHandler）+ 通用分派 irDispatch，新增规则只需表加一行；$IR/module → builtin.module、$IR/func → func.func（BIU_FN 签名 (ptr,ptr,ptr)->ptr、sym_name = biu_module$init$/macro$ + 模块名逐段 mangle（ASCII 段原样保留点号、非 ASCII 段整体 base64（b64$ 前缀、'+'→'_'、'/'→'$'））、body 含 3 个 !llvm.ptr 块参数 + 递归降级后的语句 + func.return %callee；共 8 项（$IR/func、$IR/import、$IR/import_seg、$IR/import_bind、$IR/pass、三条 $IR/macro_* no-op），$IR/import 生成逐段 biu_import + biu_scope_define 并先写 llvm.func 外部声明；**已由 CompileManager::compile 调用**（biuc_core PUBLIC 链接 libMLIR.so），见 docs/compile.md §3/§9 与 docs/grammar/import.md §5）
+│       ├── mlir_gen.hpp      # 纯 $IR AST → MLIR 生成（header-only inline，MLIR C++ API：generateIR(mlir::MLIRContext&, const AST&, moduleName) 返回 mlir::OwningOpRef<mlir::ModuleOp>，**表驱动**——$IR 规则 → 生成回调表 irGenTable（RuleKey → IrGenHandler）+ 通用分派 irDispatch，新增规则只需表加一行；$IR/module → builtin.module、$IR/func → func.func（BIU_FN 签名 (ptr,ptr,ptr)->ptr、sym_name = biu_module$init$/macro$ + **规范模块全名**（含 package 首段）逐段 mangle（段内字符全属 [A-Za-z0-9_$] 原样保留点号、否则整段 base64（b64$ 前缀、'+'→'_'、'/'→'$'））、body 含 3 个 !llvm.ptr 块参数 + 递归降级后的语句 + func.return %callee；共 9 项（$IR/func、$IR/import、$IR/import_pkg、$IR/import_seg、$IR/import_bind、$IR/pass、三条 $IR/macro_* no-op），$IR/import 生成 package 段 + 逐段 biu_import + biu_scope_define 并先写 llvm.func 外部声明；**已由 CompileManager::compile 调用**（biuc_core PUBLIC 链接 libMLIR.so），见 docs/compile.md §3/§9 与 docs/grammar/import.md §5）
 │       ├── package.cpp       # module/package 解析实现（ModuleResolver，见 module.md §6）
 │       ├── package.hpp       # module/package 系统 API（Prefix / Package / ModulePath / ModuleResolver）
 │       ├── parser.hpp        # AST、BlockRule/StmtRule/Expression、节点组合子声明
@@ -139,7 +139,7 @@ add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 │       └── utils/
 │           └── regexp.hpp    # PCRE2 薄封装（RegExp、regexp_match、runeCount）
 ├── grammar_test/             # 语句示例程序目录约定（每条新增语句 → 示例 + 对应测试，见 grammar_test/README.md）
-│   └── import/              # import 语句示例（package.yaml + 7 个 .biu + libs/grammarlib/，见 docs/grammar/import.md §7）
+│   └── import/              # import 语句示例（package.yaml + 9 个 .biu + libs/grammarlib/ + libs/other_lib/，见 docs/grammar/import.md §7）
 ├── test/
 │   ├── tokenizer_test.cpp       # 单元测试源（20 用例，oracle: docs/grammar/tokenizer.md）
 │   ├── parser_test.cpp          # 单元测试源（parser 引擎 27 用例，oracle: docs/grammar/parser.md，自包含迷你文法）
@@ -157,13 +157,13 @@ add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 │   ├── compile_test.cpp         # 单元测试源（编译上下文 26 用例，oracle: docs/compile.md §2/§3/§4/§5/§6.4：规则集常量/公开名判定/五阶段/上下文装配/顶层解析/transform 表扩展与内置 macro 规则注册/管线分派（节点驱动三阶段 + SyntaxConvert 注册逆序整树后序递归、token 保留、按 rule 匹配才回调）/公开内容登记/semanticCheck 拆分（独立方法：parent 链、文件根 block 归属（祖父 rule 须为 builtin/moduleRoot，不再登记，无包名校验）、返回 import 列表机制）/编译器注释（parseCompilerComments(current, resolver)：返回 ModulePath 列表、ROOT/LIBS 头（ROOT 裸头=包根、LIBS 解析与静默跳过）、macro 指令解析与 reset、#! 忽略、多指令、普通 # 行结束段、无注释、非法名/关键字段合法/未知指令/多余内容抛「编译器注释格式错误」）/$IR 规则集转换端到端（macro block + macro stmt + pass → 根 $IR/module、两个 $IR/func（subId 0/1 = init/macro 入口）、init 入口仅剩 pass、macro 入口含按源码顺序的 $IR/macro_* 节点））
 │   ├── cli_test.cpp             # 单元测试源（CLI 接口 23 用例，oracle: docs/cli.md：pkg init 任意名创建 package.yaml/已存在不覆盖/缺 name/build 文件与目录 module/包内构建（package.yaml + foo.biu，.biu_cache 生成）/非法入口名/入口缺失与缺实现/-o 接收/解析错误/macro-import（#biu:macro）构建成功与注释格式错误与可解析/macro-import 成环 rc 1/缺子命令/未知子命令）
 │   ├── compile_manager_test.cpp # 单元测试源（CompileManager 13 用例，oracle: docs/compile.md §6/§8：emit 成功/缓存命中/解析错误传播/缺源文件/link 校验（未编译/clean 后）/环检测 a↔b/自 macro-import/目标编译失败传播/macro-import 可解析与不可解析跳过/ROOT 头端到端（#biu:macro ROOT.b）/emit 拆分（返回可等待对象，错误在 .wait() 抛出））
-│   ├── module_cache_test.cpp    # 单元测试源（模块实例缓存 12 用例，oracle: docs/runtime/call.md §3.1：分层寻径 put/get/同名重 put 更新/容器与未命中/降级/GC 根表 pin 保活/pin 纪律）
-│   ├── ops_test.cpp             # 单元测试源（runtime 通用操作 32 用例，oracle: src/biu_rt/ops.h 头注释 + docs/type_sys.md §5.2.1/§5.2.2/§5.3/§9/§16.1 + docs/runtime/call.md §3.1：get/get_fast/set/set_fast/import/hash map 不开放/type_spec 目标两条读路径/class `__op_table` 核心槽/**比较协议求值 `biu_compare`**（六符真值表 / 分派形态 / 反射 / op 与操作数校验 / 非 Int 结果 / 无实现 / builtin 未注册 / error 清零点与 GC 存活）/**§7 scope 定义与字符串字面量**（`biu_bytes_new` 内容复制与入参校验、`biu_scope_define` 追加/const tag/重复定义拒绝/非法入参/读归一化/写拒绝 const/GC 存活））
-│   ├── import_test.cpp          # 单元测试源（import 语句 28 用例，oracle: docs/grammar/import.md + grammar_test/import/ 示例：解析四形式/多变量/多段名/解析负例/语义正例（builtin 特例·ROOT·LIBS·publics）/语义负例（裸头·模块不存在·缺 resolver·变量不存在·非公开名·名字冲突）/transform（$IR/import 结构 + $IR/pass）/MLIR 结构（biu_import·biu_get·biu_scope_define·biu_bytes_new 计数 + verify()）/CompileManager 全流程/MLIR ExecutionEngine JIT 真实执行）
+│   ├── module_cache_test.cpp    # 单元测试源（模块实例缓存 13 用例，oracle: docs/runtime/call.md §3.1：分层寻径 put/get/同名重 put 更新/容器与未命中/降级/GC 根表 pin 保活/pin 纪律）
+│   ├── ops_test.cpp             # 单元测试源（runtime 通用操作 33 用例，oracle: src/biu_rt/ops.h 头注释 + docs/type_sys.md §5.2.1/§5.2.2/§5.3/§9/§16.1 + docs/runtime/call.md §3.1：get/get_fast/set/set_fast/import/hash map 不开放/type_spec 目标两条读路径/class `__op_table` 核心槽/**比较协议求值 `biu_compare`**（六符真值表 / 分派形态 / 反射 / op 与操作数校验 / 非 Int 结果 / 无实现 / builtin 未注册 / error 清零点与 GC 存活）/**§7 scope 定义与字符串字面量**（`biu_bytes_new` 内容复制与入参校验、`biu_scope_define` 追加/const tag/重复定义拒绝/非法入参/读归一化/写拒绝 const/GC 存活））
+│   ├── import_test.cpp          # 单元测试源（import 语句 32 用例，oracle: docs/grammar/import.md + grammar_test/import/ 示例：解析四形式/多变量/多段名/解析负例/语义正例（builtin 特例·ROOT·LIBS·publics）/语义负例（裸头·模块不存在·缺 resolver·变量不存在·非公开名·名字冲突）/transform（$IR/import 结构 + $IR/pass）/MLIR 结构（biu_import·biu_get·biu_scope_define·biu_bytes_new 计数 + verify()）/CompileManager 全流程/MLIR ExecutionEngine JIT 真实执行）
 │   ├── mlir_smoke_test.cpp      # 独立 MLIR 冒烟测试（非 Catch2，单独注册 ctest；mlirContextCreate/Destroy，oracle: docs/compile.md §1/§9）
 │   ├── mlir_gen_test.cpp        # 独立 $IR→MLIR 生成测试（非 Catch2，单独注册 ctest；MLIR C++ API：手构 $IR/module AST → generateIR → 断言 builtin.module / 2 个 func.func / sym_name / function_type / 3 个块参数 + func.return / $IR/import 与 $IR/pass 的调用计数与全局常量数 / verify() 与错误路径，oracle: docs/compile.md §3/§9、docs/grammar/import.md §5）
 │   └── catch2_u8string_maker.hpp  # Catch2 StringMaker 特化：std::u8string / char8_t 字面量打印（header-only）
-│                                # （以上十九源文件统一编译为 build/unit_test，共 355 用例；mlir_smoke_test.cpp 与 mlir_gen_test.cpp 独立注册，ctest 合计 357 用例）
+│                                # （以上十九源文件统一编译为 build/unit_test，共 361 用例；mlir_smoke_test.cpp 与 mlir_gen_test.cpp 独立注册，ctest 合计 363 用例）
 └── build/                    # Debug+Ninja 构建产物（biu 二进制、config.h、CTest 日志）
 ```
 
@@ -324,7 +324,7 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 - ✅ Parser 框架：AST、组合子、块/语句规则、按优先级表表达式解析——实现完整。
 - ✅ 宏文法：`macro block` / `macro block A + B` / `macro stmt` 三条语句规则已注册（词表 `macro`/`pass`/`import`，`import` 为保留关键字），可在 `demo.biu` 上走通 token 打印与 AST 解析流程；宏引入操作不再是语句，改为文件开头编译器注释 `#biu:macro <qualified_name>` 触发（[compile.md](compile.md) §6.4）。
 - ✅ 一般表达式文法 `commonExp`：`expression-stmt` 语句已装配可用（compile.hpp ctor 经 `initCommonExp` 配置，`src/biuc/exp.hpp`）——14 层运算符优先级表（SubExp/FuncType、Member/FuncCall/Index/TypeSpec、Neg/LogicNot/BitNot、Mul…Range）+ Var/Int/Str 操作数原子与关键字原子 `Self`（表示「当前类型」的无名 `TypeVar`；原子词表键含词形，故关键字可与 `not` 等同 subtype 关键字区分），并注册 `not`/`is`/`and`/`xor`/`or`/`await` 六个词形运算符与 `Self` 共七个保留关键字（关键字词表全前端共享，见 [macro.md](grammar/macro.md)）；`foo` / `123` / 字符串字面量现可解析为表达式语句（原 `BlockParseFailed` 断言相应翻转）；运算符重载**数据模型与分派链路**已在 runtime 实现（运算符索引表 + class `__op_table` + `biu_call_op`，见 [type_sys.md](type_sys.md) §5.2.1 / §5.2.2），但**重载声明语法（前端）与 `__op_table` 生成、运算符求值 lowering 留空**；`builtin.Operator` 枚举 22 值（其中 16 项映射到连续索引 0..15；末尾 `Hash` 仅重载用、无语法形式、不入优先级表）、比较协议 Compare（六比较符统一重载）与已知解析限制见 [exp.md](grammar/exp.md)；求值语义留空（[roadmap.md](roadmap.md)）。
-- ✅ 单元测试框架：十九个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 355 个，全部通过；另有独立 MLIR 冒烟测试与 `$IR`→MLIR 生成测试，ctest 合计 357）。
+- ✅ 单元测试框架：十九个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 361 个，全部通过；另有独立 MLIR 冒烟测试与 `$IR`→MLIR 生成测试，ctest 合计 363）。
 - ✅ 单元测试（tokenizer）：`test/tokenizer_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 20 个用例，ctest 全绿。覆盖：文档 4 行示例完整 token 流、多字符符号、字符串与转义、整数负向前瞻、注释（行尾/整行）、缩进矩阵（同级/Indent/Dedent 缓存/wrong indent/多级跳变/文件结束补发 Dedent）、REPL（EOF/缩进回退）、空文件、末行无换行、I/O 错误、TokenStream（子类型/illegal token/缓存回溯/debug 格式）。
 - ✅ 单元测试（parser 引擎）：`test/parser_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 27 个用例，ctest 全绿。覆盖：组合子各 Node 的 parse 直接用例（TokenNode 类型/子类型/specValue/通配值、SeqNode 顺序与中途失败复位、SelectNode 分支优先与全失败复位、RepeatNode min/max/npos/min=0 零次匹配）、表达式引擎（优先级/左结合/前后缀/子表达式/失败复位）、块（多行/单行/逆序匹配/`block parse failed.`/`unexplained dedent.`/空子块）、语句（行尾 EOL、`:`+EOL 消费不入 AST）。全部用自包含迷你文法驱动，不依赖宏文法（oracle: parser.md §4-§7/§9/§10.1）。
 - ✅ 单元测试（宏文法与顶层装配）：`test/macro_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 19 个用例，ctest 全绿。覆盖：demo.biu 全 token 流与全 AST 精确匹配（oracle: macro.md §3.1）、宏语句三规则形态与匹配序（macro_block / macro_block_add / macro_stmt，均无 `:`、无子块；`import` 为保留关键字——ImportIsKeyword 用例，macro-import 语句语法已移除，见 macro.md §2.8）、宏表达式全部 MacroExpId 形态/优先级链/非法形式、关键字/标识符子类型区分（oracle: macro.md + parser.md + tokenizer.md §3.1）、表达式语句可用性（`foo`/`123`/字符串 → `builtin/expression-stmt`，commonExp 节点 subId = CommonExpId；失败句收窄，见 Macro_Block.ExpressionStmt / BlockParseFailed）。
@@ -343,7 +343,7 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 - ✅ 单元测试（CompileManager）：`test/compile_manager_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 13 个用例，ctest 全绿。覆盖：`emit` 成功（协程 compile 完成、结果入缓存）、二次 emit 缓存命中（不重复编译）、解析错误传播（`@` → 错误含源文件路径）、缺源文件（「模块没有源文件」）、`link` 校验（未编译 / clean 后 → 「模块尚未编译」）、emit 拆分（`emit` 返回可等待对象、不阻塞，错误在 `.wait()` 抛出）、环检测（a↔b 相互 `#biu:macro` 引用 → 「import 循环依赖」）、自引用（自身成环）、目标编译失败向导入方传播原错误文本、macro-import 可解析（`#biu:macro` 目标编译完成后本模块继续）、**ROOT 头端到端**（`#biu:macro ROOT.b` + b.biu → 等待完成无异常）、macro-import 不可解析静默跳过（oracle: docs/compile.md §6/§8）。
 - ✅ CLI 接口：程序 `biu`（argparse v3.1 解析，`src/biuc/cli.hpp` / `cli.cpp`，入口 `main.cpp` 薄包装）：`pkg init <name>` 创建 `package.yaml`（名字原样写入，不做校验；非法名由消费层 resolve 期 `ModuleResolver` 段校验拒绝）；`build <module> [-o <file>]` 按 CompileManager 流程执行——入口路径解析出包路径与目标 ModulePath（`resolveBuildEntry` + `resolveEntryModulePath`，失败 → 「biu: 入口模块解析失败：<module>」rc 1）→ 当前目录 `.biu_cache` → `ModuleResolver(libraryPath)`（**单参，无关键字列表**）→ `CompileManager` 的 `clean`（清理缓存）/ `emit`（启动编译并同步等待；协程 `compile` 内完成词法 + 语法解析 + 语义检查（semanticCheck，返回 import 列表）+ 完整 transform + MLIR 文本生成，import 语句与 macro-import 触发依赖编译与环检测）/ `link`（校验入口已编译）——`emit`/`link` 抛出的 `runtime_error` 以 `biu: <what>` 输出；`-o` 接收并预留，**可执行文件生成未实现**（登记 [roadmap.md](roadmap.md) §1「build 产物生成」）；退出码 0 / 1，见 [cli.md](cli.md) §4。
 - ✅ MLIR 冒烟测试：`test/mlir_smoke_test.cpp`（独立 main，非 Catch2）经 `add_test` 注册单个 ctest 用例，构建链接 MLIR 头文件 + C API 静态库 `libMLIRCAPIIR.a` + `libMLIR.so` + 系统 `libLLVM-20.so`，运行通过——`mlirContextCreate` / `mlirContextDestroy` 可用，libMLIR.so 运行期依赖可解析（oracle: docs/compile.md §1/§9）。
-- ✅ MLIR 生成测试：`test/mlir_gen_test.cpp`（独立 main，非 Catch2）经 `add_test` 注册单个 ctest 用例，构建链接 MLIR 头文件 + `libMLIR.so` + 系统 `libLLVM-20.so`（**MLIR C++ API**：`DialectRegistry` 注册 func/llvm 方言 → `MLIRContext`，实现全部位于 `libMLIR.so`），运行通过——手构 `$IR/module` AST（2 个 `$IR/func` + block 子节点）→ `generateIR(ctx, root, u8"test.mod")` 返回 `OwningOpRef<ModuleOp>`（**表驱动**：`irGenTable` 规则表（8 项）+ `irDispatch` 通用分派；builtin.module，body 恰 2 个 func.func，sym_name = `biu_module$init$test.mod` / `biu_module$macro$test.mod`，function_type = `(ptr,ptr,ptr)->ptr`；`getOps<mlir::func::FuncOp>` + `getSymName`/`getFunctionType` + `isa<LLVMPointerType>` 断言；函数体 3 个 `!llvm.ptr` 块参数 + 末尾 `func.return`；`$IR/import` / `$IR/pass` 用例断言 `biu_import` / `biu_scope_define` / `biu_get` / `biu_bytes_new` 调用数、module 级全局常量数与 `ModuleOp::verify()`）；错误路径（根非 `$IR/module` / 未知 `$IR` 子节点 / 子节点非 AST / subId 越界）抛异常（oracle: docs/compile.md §3/§9、docs/grammar/import.md §5）。
+- ✅ MLIR 生成测试：`test/mlir_gen_test.cpp`（独立 main，非 Catch2）经 `add_test` 注册单个 ctest 用例，构建链接 MLIR 头文件 + `libMLIR.so` + 系统 `libLLVM-20.so`（**MLIR C++ API**：`DialectRegistry` 注册 func/llvm 方言 → `MLIRContext`，实现全部位于 `libMLIR.so`），运行通过——手构 `$IR/module` AST（2 个 `$IR/func` + block 子节点）→ `generateIR(ctx, root, u8"test.mod")` 返回 `OwningOpRef<ModuleOp>`（**表驱动**：`irGenTable` 规则表（9 项）+ `irDispatch` 通用分派；builtin.module，body 恰 2 个 func.func，sym_name = `biu_module$init$test.mod` / `biu_module$macro$test.mod`（含 package 段的用例断言 `biu_module$init$pkg.a.b`；package 名含 `-` 等非标识符字符时该段整段 base64，如 `my-lib` → `b64$bXktbGli`），function_type = `(ptr,ptr,ptr)->ptr`；`getOps<mlir::func::FuncOp>` + `getSymName`/`getFunctionType` + `isa<LLVMPointerType>` 断言；函数体 3 个 `!llvm.ptr` 块参数 + 末尾 `func.return`；`$IR/import` / `$IR/pass` 用例断言 `biu_import` / `biu_scope_define` / `biu_get` / `biu_bytes_new` 调用数、module 级全局常量数与 `ModuleOp::verify()`）；错误路径（根非 `$IR/module` / 未知 `$IR` 子节点 / 子节点非 AST / subId 越界）抛异常（oracle: docs/compile.md §3/§9、docs/grammar/import.md §5）。
 - ✅ 单元测试（import 语句）：`test/import_test.cpp`（Catch2 v3，标签 `[import]`）经 `catch_discover_tests` 注册 28 个用例，全部通过。以 `grammar_test/import/` 的示例程序为 oracle（路径经 CMake 的 `MOBIUS_SOURCE_DIR` 定位）：解析四种形式 / 多变量 / 多段名与解析负例；语义正例（`builtin` 静态公开表 16 项与真实 init 对表、`ROOT`/`LIBS` 逐前缀解析、依赖目标去重、绑定名进根 scope 与 `publics`）与负例（裸 `LIBS`/`ROOT`、模块不存在、缺 resolver、变量不存在、非公开名、名字冲突）；transform（`$IR/import` 的 seg/bind `subId`、`$IR/pass`）；MLIR 结构（`biu_import` = 段数、`biu_scope_define` = 语句数、`biu_get` 仅 var 形式、`biu_bytes_new` = 段名+变量名+绑定名、全局常量数、`verify()`）；`CompileManager` 全流程（`demo_root` 依赖 `sub_module`、`demo_libs` 经 `LIBS`、`CompileResult::mlir` 文本含被依赖 init 符号、错误传播）；**JIT 真实执行**（`convert-to-llvm` → `mlir::ExecutionEngine` → 调 `biu_module$init$<名>`，断言模块变量环境真的多出 const 绑定、值与运行期 `biu_import`/`biu_get` 恒等、`biu_set` 拒绝覆盖）（oracle: docs/grammar/import.md §3/§5/§7）。- ✅ 运行时 `biu_rt`：动态库 target 已建立（`libbiu_rt.so`，纯 C 实现、导出 C ABI）；**GC 组件已实现**——六类对象创建、三色标记-清扫回收（终结器为新三参 `BIU_FN`，args 非 NULL 空元组）、pin/unpin 构造协议、无锁队列与 mm 封装；**布局层、调用协议与类型系统已实现**——虚拟栈帧 / closure / var_desc 与函数对象布局（见 [layout.md](runtime/layout.md)）、`biu_call` 调用协议（见 [call.md](runtime/call.md)）、类型系统（函数描述对象 / class / type_spec / type_var / enum / symbol / interface / type_exp 布局与判定、类型特化、类实例化、vTable 生成，见 [type_sys.md](type_sys.md)）；**builtin 内置模块已实现**——两个标准模块入口（`biu_module$init$builtin` / `biu_module$macro$builtin`）与全部 builtin 内容对象（元类型实体 + Bool/Operator 枚举 + False/True 符号 + `builtin.Int` class（Operator 成员符号仅存于枚举符号表），填充 16 个模块变量 closure，见 [builtin.md](builtin.md) §3/§5）；**大整数组件（表示与构造）已实现**——`builtin.Int` 的 `$impl` 载荷、构造原语与 `biu_new` 零值预填充，已接入 libgmp（算术待下一轮，见 [bigint.md](runtime/bigint.md)），总览见 [runtime.md](runtime/runtime.md) 与 [gc.md](runtime/gc.md)。
 - ❌ 可执行文件生成：`biu build` 当前执行到 CompileManager 流程（入口解析 → `emit` 完成词法 + 语法解析 + 语义检查（semanticCheck，§5）+ transform 管线 → `link` 校验），可执行文件生成未实现（`-o` 接收并预留，登记 [roadmap.md](roadmap.md) §1「build 产物生成」，见 [cli.md](cli.md) §3）。
 - ◑ 语义分析：**部分实现**——`biu build` 在解析成功后先调用 `CompileContext::semanticCheck(AST&)`（独立方法，返回 import 目标列表（`builtin/import_*` 登记），见 [compile.md](compile.md) §5/§6.1），再执行 transform 管线 `CompileContext::runTransforms`（[compile.md](compile.md) §5）：`macro.hpp` `initMacrosStmt` 在 `transforms` 表注册三条内置 macro 语句规则的语义检查回调（linkParents、macro 语句文件根 block 归属检查——祖父 rule 须为 `builtin/moduleRoot`（`parseTopLevel` 返回的包装根，见 [compile.md](compile.md) §2）；**不再登记**——宏注册操作编译进模块 macro 入口函数（`biu_module$macro$*`），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（[layout.md](runtime/layout.md) §6.2））；包名段合法性由解析层覆盖，语义层不再校验）；语义层的名字解析 / 类别绑定（`+` 的继承扩展、None / qualified_name 类别绑定）未实现；**SyntaxConvert 阶段已挂载**（构造时先注册 `builtin/moduleRoot` 转换规则（最先注册、应用逆序最后执行，把根 rule 改为 `$IR/module`）、再注册 `builtin/commonBlock` 转换规则（把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为两个 `$IR/func`），三条内置 macro 语句规则把自身转换为 `$IR/macro_*` 节点按源码顺序追加到 moduleRoot 子1 并返回空数组，见 [compile.md](compile.md) §3/§5/§6.2）；**AST→MLIR 降级已实现并接入 `compile()`**（`generateIR`，mlir_gen.hpp，**MLIR C++ API**：输入 `MLIRContext&`、返回 `OwningOpRef<ModuleOp>`；`$IR/module` → builtin.module、`$IR/func` → func.func（BIU_FN 签名）、`$IR/macro_*` 运行期注册语义与 func body 降级属后续轮次，见 [compile.md](compile.md) §3/§9）；MLIR 构建接线已完成（冒烟测试 `mlir_smoke_test` 与生成测试 `mlir_gen_test` 通过，见 [compile.md](compile.md) §1/§9）。
@@ -358,7 +358,7 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 2. **`demo.biu` 仅为示例源码**：`demo.biu` 保留为示例源码（宏文法示例，`test/macro_test.cpp` 内嵌同文本）；编译入口由 `biu build <module>` 参数指定（[cli.md](cli.md) §3），不再硬编码路径。
 3. **拼写错误**：`VERISON_STRING`（`config.h.in`）为历史拼写错误（当前未被源码引用，改名无破坏性）；`expression-stmt`（`compile.hpp` 的 `CompileContext` 构造注册）已修正为正确拼写。
 4. **`runeCount` 为字节级近似**：多字节 UTF-8 字符只按"非 0x80 开头字节"计数，非真正码点数；对缩进/列号统计在多字节场景下可能偏差。
-5. **module/package 系统限制**：`package.yaml` 由 libyaml-cpp 解析但仅读取 `name` 字段（其余忽略）；同名文件/目录并存时仅文件格式合法，目录格式子树整体不可解析（严格，file-wins）；依赖库根仅**直接子目录**视为 package（嵌套 package 不递归、不检测）；重名 package 属定义错误（行为取排序首个）；**ModuleResolver 无关键字列表**（段校验仅 `IdentifierRE` 全匹配，关键字不构成限制；tokenizer 关键字词表保留，详见 module.md §1/§6）。
+5. **module/package 系统限制**：`package.yaml` 由 libyaml-cpp 解析但仅读取 `name` 字段（其余忽略）；同名文件/目录并存时仅文件格式合法，目录格式子树整体不可解析（严格，file-wins）；依赖库根仅**直接子目录**视为 package（嵌套 package 不递归、不检测）；重名 package 属定义错误（行为取排序首个）；**ModuleResolver 无关键字列表**（段校验仅 `IdentifierRE` 全匹配，关键字不构成限制；tokenizer 关键字词表保留，详见 module.md §1/§6）。 **运行期模块名已含 package 首段**（规范名 = `package.name + "." + parts…`，三处一致：`body[0]` / 入口符号 mangle / `moduleCache` 路径）→ 跨 package 同名 module 不再共享缓存条目与符号名（[module.md](module.md) §5.4、[runtime/call.md](runtime/call.md) §3.1）；`builtin` 仍为无 package 段的全局名（保留名，与名为 `builtin` 的 package 冲突）；`moduleCache` 的层重建仍是 O(n²)（模块变量数小，暂可接受）。
 6. **GLOB 拾取新源文件需重新 configure**：`CMakeLists.txt` 用 `file(GLOB_RECURSE ...)` 收集 `src/biuc/*.cpp` 与 `test/*.cpp`，新增文件不触发自动重配，需 `cmake -S . -B build` 后再构建。
 7. **头文件守卫一律用 `#ifndef`（不用 `#pragma once`）**：命名规则 = 路径前缀 + 文件名 + 扩展名，全大写、`_` 分隔——`src/biuc/**/*.hpp` → `BIUC_[子目录_]名_HPP`（如 `BIUC_UTILS_REGEXP_HPP`）、`src/biu_rt/**/*.h` → `BIU_RT_[子目录_]名_H`（如 `BIU_RT_GC_GC_H`）、`src/config.h.in` → `MOBIUS_CONFIG_H`；正文首行 `#ifndef X` / 次行 `#define X`，文件末尾 `#endif // X`。唯一例外是第三方 vendored 头 `src/biu_rt/murmur/MurmurHash3.h`（保留上游 `_MURMURHASH3_H_`）。
 8. **运行时留空项**：类型检查已实现（`biu_obj_is_type` / `biu_type_is_type`，带 ctx，见 [type_sys.md](type_sys.md) §16.1；NULL = builtin.None 严格、无约束用 Any）；**builtin 模块的两个标准入口与全部 builtin 内容对象已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，构造元类型实体 + Bool/Operator 枚举 + False/True 符号 + `builtin.Int` class 并填充 16 个模块变量 closure，见 [builtin.md](builtin.md) §3/§5；Operator 成员符号仅存于枚举符号表、不进 closure；None 保持 C NULL，`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；`builtin.Int` 的表示与构造见 [bigint.md](runtime/bigint.md)，算术 / 十进制转换待下一轮；**比较协议求值已实现**——六个比较符经 ops 的 `biu_compare` 分派 `Compare` 并由 `builtin.Int` 结果的符号推导 `builtin.Bool.True`/`False`（`src/biu_rt/ops.h` §6、[runtime.md](runtime/runtime.md) §2），`builtin.Int` 自身的 `Compare` 实现（`__op_table` 填充）仍留后续）；**类型特化的函数描述对象已支持**（extendType 分派 + 参数约束惰性消解，见 [call.md](runtime/call.md) §6）；泛型函数描述对象未特化直接调用报错（须先经 `biu_type_spec`）；可变参数（位置可变参数 → 列表对象、命名可变参数 → 字典对象）功能留空，可变参数在参数描述对象中的表示未定义（见 [call.md](runtime/call.md) §6 与 [type_sys.md](type_sys.md) §16.3）；**vTable 全局缓存已接线**（`runtime_ctx.vtableCache` = pin=true 的 `biu_hash_map`，`biu_runtime_ctx_init` 初始化时立即分配；键 = fromType+toType 指针拼接 `biu_bytes`；`biu_vtable_get` 命中恒等 / 未命中缓存 / 无效对不缓存 / 缓存 NULL 降级）+ **vTable 引用计数已接线**（头部后计数槽 refcount：bit31 cache-managed 标志 + 低 31 位计数；`createGCIface` retain、`releaseGCItem` IFACE 分支 release + rc 归 0 移除条目，见 [type_sys.md](type_sys.md) §9.4）；`ctx->builtins` = builtin module 对象（init 填充；Union / Intersection 锚点变量待定义，type_exp 分支保守，见 [builtin.md](builtin.md) §4）；`runtime_ctx.error` 现阶段为静态哨兵（仅作非 NULL 错误标志，未来替换为真实异常对象）；以上留空项统一收录于 [roadmap.md](roadmap.md)。
@@ -374,7 +374,7 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 cmake -S . -B build -G Ninja
 cmake --build build
 
-# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎、宏文法、module/package 解析、queue、GC、布局层、调用协议、类型系统、builtin、builtin.Int 大整数、保序 hash 表、编译上下文、CompileManager、module 缓存、ops 通用操作（含比较协议求值、scope 定义原语）、import 语句（解析 / 语义 / `$IR` / MLIR / JIT 执行）与 CLI 全部 355 个用例，外加独立注册的 MLIR 冒烟测试 mlir_smoke_test 与 $IR→MLIR 生成测试 mlir_gen_test，ctest 合计 357）
+# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎、宏文法、module/package 解析、queue、GC、布局层、调用协议、类型系统、builtin、builtin.Int 大整数、保序 hash 表、编译上下文、CompileManager、module 缓存、ops 通用操作（含比较协议求值、scope 定义原语）、import 语句（解析 / 语义 / `$IR` / MLIR / JIT 执行）与 CLI 全部 361 个用例，外加独立注册的 MLIR 冒烟测试 mlir_smoke_test 与 $IR→MLIR 生成测试 mlir_gen_test，ctest 合计 363）
 ctest --test-dir build --output-on-failure
 
 # CLI 用法（docs/cli.md）：帮助 / 版本 / 初始化 package / 编译入口 module
@@ -399,13 +399,13 @@ ctest --test-dir build --output-on-failure
 | `src/biuc/parser.cpp` | 287 |
 | `src/biuc/macro.hpp` | 202 |
 | `src/biuc/exp.hpp` | 377 |
-| `src/biuc/mlir_gen.hpp` | 480 |
+| `src/biuc/mlir_gen.hpp` | 524 |
 | `src/biuc/transform.hpp` | 52 |
 | `src/biuc/package.cpp` | 176 |
 | `src/biuc/package.hpp` | 59 |
 | `src/biuc/compile_manager.hpp` | 205 |
-| `src/biuc/compile_manager.cpp` | 444 |
-| `src/biuc/import.hpp` | 555 |
+| `src/biuc/compile_manager.cpp` | 443 |
+| `src/biuc/import.hpp` | 618 |
 | `src/biuc/utils/regexp.hpp` | 90 |
 | `src/biuc/main.cpp` | 11 |
 | `src/biuc/cli.hpp` | 39 |
@@ -421,7 +421,8 @@ ctest --test-dir build --output-on-failure
 | `src/biu_rt/builtin.c` | 281 |
 | `src/biu_rt/bigint.h` | 102 |
 | `src/biu_rt/bigint.c` | 322 |
-| `src/biu_rt/ops.h` | 238 |
+| `src/biu_rt/ops.h` | 246 |
+| `src/biu_rt/module_cache.h` | 53 |
 | `src/biu_rt/ops.c` | 946 |
 | `src/biu_rt/gc/gc.c` | 490 |
 | `src/biu_rt/gc/gc.h` | 120 |
@@ -440,10 +441,11 @@ ctest --test-dir build --output-on-failure
 | `test/package_test.cpp` | 656 |
 | `test/compile_manager_test.cpp` | 223 |
 | `test/mlir_smoke_test.cpp` | 28 |
-| `test/mlir_gen_test.cpp` | 379 |
-| `test/ops_test.cpp` | 1676 |
-| `test/import_test.cpp` | 1076 |
+| `test/mlir_gen_test.cpp` | 447 |
+| `test/ops_test.cpp` | 1720 |
+| `test/module_cache_test.cpp` | 571 |
+| `test/import_test.cpp` | 1273 |
 | `test/int_test.cpp` | 413 |
-| **合计** | **约 16729 行** |
+| **合计** | **约 17776 行** |
 
 > 注：行数以 `wc -l` 实测为准（本轮 import 语句落地后：`import.hpp` / `import_test.cpp` 新增，`compile.hpp` / `mlir_gen.hpp` / `compile_manager.*` / `ops.*` 的增量计入）；本表仅列出上表测试清单之外的实现/构建文件与本次涉及的主要测试文件。

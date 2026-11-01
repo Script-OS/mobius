@@ -73,12 +73,19 @@ namespace biuc
     struct ImportEntry
     {
         ImportKind kind = ImportKind::Mod;
-        std::vector<std::u8string> segments;     // 模块名各段（已去掉 ROOT/LIBS 头）
+        std::vector<std::u8string> segments;     // 模块名各段（已去掉 ROOT/LIBS 头；绑定名用）
         std::vector<std::u8string> vars;         // 被引入的变量名（Mod* 形式为空）
         std::optional<std::u8string> alias;      // 别名（仅 *Alias 形式）
         bool builtinTarget = false;              // 目标为 runtime 内置 builtin 模块
         std::vector<package::ModulePath> levels; // 各前缀层（长度 = segments.size()）
         std::vector<bool> levelHasSource;        // 各层是否有源文件（→ 是否传 init 符号）
+
+        // 规范 module 名相关（docs/module.md §5.4）：package 名段 + 规范模块段
+        std::u8string packageName;               // 目标 package 名（builtinTarget → 空：无 package 段）
+        std::vector<std::u8string> canonicalParts; // = levels.back().parts（规范模块段，不含 package 段）
+        std::vector<bool> canonicalHasSource;    // 与 canonicalParts 等长：该段是否有源文件
+        size_t firstSegIndex = 0;                // 首段模块在链中的下标（0 = package 段本身）
+
         std::string filename;                    // 语句所在文件（错误消息用）
         size_t row = 0;
         size_t col = 0;
@@ -427,6 +434,54 @@ namespace biuc
                 }
             }
 
+            // 规范 module 名（docs/module.md §5.4 / docs/grammar/import.md §5）：
+            // 运行期模块全名 = package 名 + "." + 规范模块段。此处在编译期把「链的起点」
+            // 定下来——链 = [package 段] + canonicalParts：
+            //   * builtinTarget → 无 package 段（runtime 内置全局名 "builtin"）；
+            //   * 其余 → packageName = levels.front().package.name，canonicalParts =
+            //     levels.back().parts（**不用** segments：LIBS.pkg 的 levels[0].parts 为空、
+            //     LIBS.pkg.mod 的 levels[0]/[1] 段数不齐，句法段与规范段不等价）；
+            //     firstSegIndex = 首段模块在链中的下标（levels.front().parts.size()：
+            //     LIBS.pkg(.…) → 0 = package 段本身；其余 → 1）。
+            if (entry.builtinTarget)
+            {
+                entry.canonicalParts = entry.segments;
+                entry.canonicalHasSource.assign(entry.canonicalParts.size(), true);
+                entry.firstSegIndex = 0;
+            }
+            else
+            {
+                // 跨包一致性：链式 biu_import 只能在同一个 package 前缀下向下构造；
+                // Prefix::UNKNOWN 的逐前缀解析理论上可落到不同 package（前缀按 ROOT 命中、
+                // 更深层退回 LIBS 命中）→ 无法表达，拒绝对应输入。
+                for (const auto &level : entry.levels)
+                {
+                    if (level.package.name != entry.levels.front().package.name ||
+                        level.package.path != entry.levels.front().package.path)
+                        throw error(*node.filename, node.position,
+                                    "import 模块名跨越 package 边界：" + importJoinName(queryParts));
+                }
+                entry.packageName.assign(entry.levels.front().package.name.begin(),
+                                         entry.levels.front().package.name.end());
+                entry.canonicalParts = entry.levels.back().parts;
+                entry.firstSegIndex = entry.levels.front().parts.size();
+
+                // 前缀自洽：各层 parts 须是规范段的递增前缀（防御解析器行为变化）
+                entry.canonicalHasSource.assign(entry.canonicalParts.size(), false);
+                for (size_t i = 0; i < entry.levels.size(); ++i)
+                {
+                    const std::vector<std::u8string> &parts = entry.levels[i].parts;
+                    const bool isPrefix = parts.size() <= entry.canonicalParts.size() &&
+                                          std::equal(parts.begin(), parts.end(), entry.canonicalParts.begin());
+                    if (!isPrefix || (i > 0 && parts.size() <= entry.levels[i - 1].parts.size()))
+                        throw error(*node.filename, node.position,
+                                    "import 解析结果不自洽：" + importJoinName(queryParts));
+                    if (parts.empty())
+                        continue; // 包根层：无模块段（init 恒 NULL，包根 module 恒目录形态）
+                    entry.canonicalHasSource[parts.size() - 1] = entry.levelHasSource[i];
+                }
+            }
+
             // 依赖目标登记（去重）：仅登记有源文件的层（目录型 module 无需编译）
             if (state.targets != nullptr && !entry.builtinTarget)
             {
@@ -513,12 +568,17 @@ namespace biuc
             ir.subId = 0;
             ir.filename = node.filename;
             ir.position = node.position;
-            for (size_t i = 0; i < entry->segments.size(); ++i)
-            {
+            // package 段（链根，目录型空白 module）：非 builtin 目标才有；subId = 首段模块
+            // 在链中的下标（0 = package 段本身，如 LIBS.pkg / LIBS.pkg.mod；1 = 包内第一段）
+            if (!entry->builtinTarget)
+                ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_pkg"},
+                                                     entry->firstSegIndex, node.filename, node.position,
+                                                     {entry->packageName}));
+            // 规范模块段（不含 package 段）：subId = 1 该段有源文件（传 init 符号）/ 0 目录型
+            for (size_t j = 0; j < entry->canonicalParts.size(); ++j)
                 ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_seg"},
-                                                     entry->levelHasSource[i] ? 1 : 0, node.filename,
-                                                     node.position, {entry->segments[i]}));
-            }
+                                                     entry->canonicalHasSource[j] ? 1 : 0, node.filename,
+                                                     node.position, {entry->canonicalParts[j]}));
             // 绑定节点：0 = 根模块（首段）；1 = 末段模块；2 = 末段模块的成员变量
             switch (entry->kind)
             {
