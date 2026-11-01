@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_TYPE_SYS_H
+#define BIU_RT_TYPE_SYS_H
 
 // 类型系统布局常量与辅助函数声明（docs/type_sys.md）。
 // 类型系统模型：函数描述对象 / 参数描述对象 / class / type_spec / type_var /
@@ -294,3 +295,5 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#endif // BIU_RT_TYPE_SYS_H

@@ -1,4 +1,6 @@
-#pragma once // 可被多处包含（compile.hpp 与 test/grammar_test_util.hpp 均引入）
+// 可被多处包含（compile.hpp 与 test/grammar_test_util.hpp 均引入）
+#ifndef BIUC_MACRO_HPP
+#define BIUC_MACRO_HPP
 
 #include "parser.hpp"
 #include "transform.hpp"
@@ -204,3 +206,5 @@ namespace biuc
         }
     }
 }
+
+#endif // BIUC_MACRO_HPP

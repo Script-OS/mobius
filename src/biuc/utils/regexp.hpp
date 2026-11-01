@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIUC_UTILS_REGEXP_HPP
+#define BIUC_UTILS_REGEXP_HPP
 
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
@@ -88,3 +89,5 @@ namespace biuc::regexp
         return ret;
     }
 }
+
+#endif // BIUC_UTILS_REGEXP_HPP

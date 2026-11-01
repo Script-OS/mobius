@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIUC_PACKAGE_HPP
+#define BIUC_PACKAGE_HPP
 
 #include <bits/stdc++.h>
 
@@ -55,3 +56,5 @@ namespace biuc::package
         std::filesystem::path libraryPath;
     };
 }
+
+#endif // BIUC_PACKAGE_HPP

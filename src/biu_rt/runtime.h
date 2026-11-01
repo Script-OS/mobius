@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_RUNTIME_H
+#define BIU_RT_RUNTIME_H
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -125,3 +126,5 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#endif // BIU_RT_RUNTIME_H

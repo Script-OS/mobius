@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIUC_TOKENIZER_HPP
+#define BIUC_TOKENIZER_HPP
 
 #include <bits/stdc++.h>
 #include "utils/regexp.hpp"
@@ -413,3 +414,5 @@ namespace biuc
             });
     }
 }
+
+#endif // BIUC_TOKENIZER_HPP

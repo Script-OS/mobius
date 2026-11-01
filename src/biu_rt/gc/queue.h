@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_GC_QUEUE_H
+#define BIU_RT_GC_QUEUE_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -56,3 +57,5 @@ void *LockFreeDeQueue(Queue *q);
 #endif
 
 #undef ATOMIC
+
+#endif // BIU_RT_GC_QUEUE_H

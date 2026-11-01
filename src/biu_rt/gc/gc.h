@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_GC_GC_H
+#define BIU_RT_GC_GC_H
 
 #include "runtime.h"
 #include <stdbool.h>
@@ -118,3 +119,5 @@ extern "C"
 #endif
 
 #undef ATOMIC
+
+#endif // BIU_RT_GC_GC_H

@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_GC_MM_H
+#define BIU_RT_GC_MM_H
 
 #include <mimalloc.h>
 
@@ -48,3 +49,5 @@ extern "C"
 #endif
 
 #undef ATOMIC
+
+#endif // BIU_RT_GC_MM_H

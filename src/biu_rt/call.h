@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_CALL_H
+#define BIU_RT_CALL_H
 
 // 类型系统布局与类型检查辅助自 type_sys.h 引入（type_sys.h 内部包含 layout.h）。
 // 函数描述对象 / 参数描述对象布局见 docs/type_sys.md §2/§4。
@@ -77,3 +78,5 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#endif // BIU_RT_CALL_H

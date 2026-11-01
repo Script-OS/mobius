@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIUC_IMPORT_HPP
+#define BIUC_IMPORT_HPP
 
 // import 语句（docs/grammar/import.md）：语法装配 + 三阶段 transform 回调 + $IR 节点构造。
 //
@@ -553,3 +554,5 @@ namespace biuc
         }
     }
 } // namespace biuc
+
+#endif // BIUC_IMPORT_HPP

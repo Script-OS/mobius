@@ -38,7 +38,8 @@
 //（C++ API 实现全部位于 libMLIR.so；libMLIRCAPIIR.a 等 C API 静态库仅冒烟测试使用，
 // 见 CMakeLists.txt 与 docs/compile.md §1/§9）。
 
-#pragma once
+#ifndef BIUC_MLIR_GEN_HPP
+#define BIUC_MLIR_GEN_HPP
 
 #include <algorithm>
 #include <array>
@@ -478,3 +479,5 @@ namespace biuc
         return mlir::OwningOpRef<mlir::ModuleOp>(moduleOp);
     }
 } // namespace biuc
+
+#endif // BIUC_MLIR_GEN_HPP

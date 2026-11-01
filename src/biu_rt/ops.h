@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_OPS_H
+#define BIU_RT_OPS_H
 
 // runtime 通用操作（取成员 / 写成员 / import / 比较 / scope 定义）：
 // biu_get・biu_get_fast・biu_set・biu_set_fast・biu_import・biu_compare・
@@ -236,3 +237,5 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#endif // BIU_RT_OPS_H

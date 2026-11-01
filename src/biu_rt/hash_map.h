@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_HASH_MAP_H
+#define BIU_RT_HASH_MAP_H
 
 // 保序 hash 表工具类（docs/runtime/hash_map.md）。
 // 定位：GC 管理的、严格保序（遍历按插入顺序）的 hash 表。接口 key 为格式无关的 biu_ptr
@@ -112,3 +113,5 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#endif // BIU_RT_HASH_MAP_H

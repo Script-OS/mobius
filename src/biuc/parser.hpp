@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIUC_PARSER_HPP
+#define BIUC_PARSER_HPP
 
 #include <bits/stdc++.h>
 #include "tokenizer.hpp"
@@ -391,3 +392,5 @@ namespace biuc
         }
     };
 }
+
+#endif // BIUC_PARSER_HPP

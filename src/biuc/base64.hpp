@@ -15,7 +15,8 @@
 // 后续 MLIR 涉及模块名的场合（func body 降级、$IR/macro_* 运行期注册等）
 // 复用本函数。
 
-#pragma once
+#ifndef BIUC_BASE64_HPP
+#define BIUC_BASE64_HPP
 
 #include <cstdint>
 #include <string>
@@ -61,3 +62,5 @@ namespace biuc
         return result;
     }
 }
+
+#endif // BIUC_BASE64_HPP

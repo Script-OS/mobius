@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_MODULE_CACHE_H
+#define BIU_RT_MODULE_CACHE_H
 
 // 模块实例缓存（module_cache）：runtime_ctx.moduleCache（docs/runtime/call.md §3.1）
 // 的读写 helpers。结构：按模块名段（'.' 分隔）分层的嵌套 biu_hash_map 树——每层
@@ -45,3 +46,5 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#endif // BIU_RT_MODULE_CACHE_H

@@ -8,7 +8,8 @@
 // CompileContext 仅需前置声明：TransformRule 的回调签名按引用使用它，
 // 无需完整定义（完整定义见 compile.hpp）。
 
-#pragma once
+#ifndef BIUC_TRANSFORM_HPP
+#define BIUC_TRANSFORM_HPP
 
 #include "parser.hpp"
 
@@ -50,3 +51,5 @@ namespace biuc
         std::optional<std::function<std::vector<AST>(CompileContext &, AST &)>> syntaxConvert;
     };
 } // namespace biuc
+
+#endif // BIUC_TRANSFORM_HPP

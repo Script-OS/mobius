@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BIU_RT_BIGINT_H
+#define BIU_RT_BIGINT_H
 
 // builtin.Int —— 基础大整数类型（docs/runtime/bigint.md）。
 //
@@ -100,3 +101,5 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#endif // BIU_RT_BIGINT_H
