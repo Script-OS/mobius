@@ -239,6 +239,58 @@ TEST_CASE("Int.FromI64", "[int]")
     CHECK(biu_int_impl_of(&f.ctx, z)->size == 0);
 }
 
+TEST_CASE("Int.FromDecimal", "[int]")
+{
+    IntFixture f;
+
+    auto mag = [&f](const char *digits) {
+        std::vector<mp_limb_t> out;
+        biu_ptr v = f.keep(biu_int_from_decimal(&f.ctx, digits, strlen(digits)));
+        REQUIRE(v != nullptr);
+        const biu_int_impl *impl = biu_int_impl_of(&f.ctx, v);
+        REQUIRE(impl != nullptr);
+        const size_t n = impl->size < 0 ? (size_t)(-(int64_t)impl->size) : (size_t)impl->size;
+        for (size_t i = 0; i < n; ++i)
+            out.push_back(impl->limbs[i]);
+        return out;
+    };
+
+    // 规范零：单个 '0' 与全零串都归一为 size == 0（无 limb）
+    CHECK(mag("0").empty());
+    CHECK(mag("000000").empty());
+
+    // 单 limb：前导零被吸收，数值不变
+    CHECK(mag("7") == std::vector<mp_limb_t>{(mp_limb_t)7});
+    CHECK(mag("12345") == std::vector<mp_limb_t>{(mp_limb_t)12345});
+    CHECK(mag("00012345") == std::vector<mp_limb_t>{(mp_limb_t)12345});
+
+    // 与 i64 路径在共同可表示处一致（含 INT64_MAX）
+    CHECK(mag("9223372036854775807") == limbsOfU64((uint64_t)INT64_MAX));
+
+    // 2^64 = 18446744073709551616 → limbs {0, 1}（跨 limb 进位的回归锚点）
+    CHECK(mag("18446744073709551616") ==
+          (std::vector<mp_limb_t>{(mp_limb_t)0, (mp_limb_t)1}));
+
+    // 30 位十进制（远超 i64）：非零且规范化（最高位 limb 非 0）
+    std::vector<mp_limb_t> big = mag("123456789012345678901234567890");
+    REQUIRE(!big.empty());
+    CHECK(big.back() != (mp_limb_t)0);
+
+    // 非法入参：空串 / 非数字（含符号与分隔符）/ NULL → NULL 且置错
+    f.ctx.error = nullptr;
+    CHECK(biu_int_from_decimal(&f.ctx, "", 0) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_int_from_decimal(&f.ctx, "1_0", 3) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_int_from_decimal(&f.ctx, "-1", 2) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_int_from_decimal(&f.ctx, nullptr, 4) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
 TEST_CASE("Int.NewNormalization", "[int]")
 {
     IntFixture f;

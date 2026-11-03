@@ -7,6 +7,7 @@
 // 函数对象不属于类型系统（见 docs/runtime/layout.md §5.1）。
 
 #include "layout.h"
+#include "op_enum.h" // 运算符编号（biu_op_pos / biu_op_index，与前端共用）
 
 // 槽位取值：全 F 无意义值（BIU_PTR_UNFILLED）→ NULL；否则掩码低 2 位（biu_field tag）。
 // 必须先判全 F 再掩码：0xFF..FF & ~0b11 = 0xFF..FFFC 既非 NULL 也非哨兵（gc.md §3.4 同一顺序）。
@@ -76,7 +77,8 @@ extern "C"
     //   [+BIU_OP_IMPL_RIGHT_OFF] = 右操作数类型；单操作数运算符必须为 NULL（builtin.None）
     //   [+BIU_OP_IMPL_FUNC_OFF]  = 实现该运算符的函数对象 / 函数描述对象
     // 每组左、右操作数类型至少有一个是 Self）。
-#define BIU_OP_COUNT          16
+    // BIU_OP_COUNT（槽位数 = 16）与各运算符的槽位 / 符号表位置见 op_enum.h 的
+    // biu_op_index / biu_op_pos（本文件不再重复定义数字）。
 #define BIU_OP_IMPL_STRIDE    3
 #define BIU_OP_IMPL_LEFT_OFF  0
 #define BIU_OP_IMPL_RIGHT_OFF 1
@@ -84,23 +86,25 @@ extern "C"
 
     // 可重载运算符索引表（docs/grammar/exp.md §5.1）：把 builtin.Operator 枚举中
     // 「可被用户重载」的成员按序映射到连续 0..BIU_OP_COUNT-1 的索引。
-    // 表项顺序即索引；enumPos = 该运算符在 builtin.Operator 符号表中的位置（0..21）；
+    // 表项顺序即索引（biu_op_index）；enumPos = 该运算符在 builtin.Operator 符号表
+    // 中的位置（biu_op_pos）；
     // arity = 语言内重载函数的操作数个数（1 = 单操作数，右操作数类型必须为 None；
     // 2 = 双操作数）。六个比较运算符（LT/LE/GT/GE/EQ/NEQ）经 Compare 协议统一实现，
     // 不占索引（biu_op_index_of_* 对它们返回 -1）。
-    // Hash（位置 21）为「仅用于运算符重载」的运算符：有索引（15）与 arity（1），但
-    // commonExp 中没有对应语法、不参与运算优先级排序——只能经 biu_call_op 显式分派。
+    // Hash（BIU_OP_POS_HASH）为「仅用于运算符重载」的运算符：有索引
+    // （BIU_OP_IDX_HASH）与 arity（1），但 commonExp 中没有对应语法、不参与运算优先级
+    // 排序——只能经 biu_call_op 显式分派。
     typedef struct
     {
-        int enumPos;
+        biu_op_pos enumPos;
         const char *name; // 枚举成员短名（如 "Add"；完整名为 "builtin.Operator.Add"）
         int arity;
     } biu_op_desc;
 
     extern const biu_op_desc biu_op_index_table[BIU_OP_COUNT];
 
-    // 枚举位置（0..21）→ 索引；无索引（六个比较运算符）/ 越界 → -1。
-    int biu_op_index_of_enum_pos(int enumPos);
+    // 枚举位置（biu_op_pos）→ 索引；无索引（六个比较运算符）/ 越界 → -1。
+    int biu_op_index_of_enum_pos(biu_op_pos enumPos);
     // 运算符名（接受 "Add" 与 "builtin.Operator.Add"）→ 索引；未知 → -1。
     int biu_op_index_of_name(const char *name);
     // 运算符符号量对象（builtin.Operator.<名> 的实例）→ 索引；非符号 / 无索引 → -1。
@@ -235,6 +239,13 @@ extern "C"
     // 返回实现结果；失败（含两侧均无匹配）返回 NULL 并置 ctx->error——不清除既有
     // 错误标志（与 biu_call 一致；入口清零的约定属 ops.*）。
     biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
+
+    // 同上，但**按运算符索引**入口（`biu_op_index_table` 的表序，即 `biu_op_index`）：
+    // 生成代码用这一形态——索引是编译期常量（builtin.Operator 的顺序固定，见
+    // op_enum.h 的顺序表与 type_sys.c 的 biu_op_index_table），因此完全没有符号量
+    // 构造与名字查找。opIndex 越界 → 置 ctx->error。
+    // biu_call_op 即「biu_op_index_of_symbol(op) → 委托本函数」的薄包装。
+    biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right);
 
     // 类型对象 → 其 class（docs/type_sys.md §2）：输入为 class → 原样返回；
     // 类型特化的 class（type_spec）→ 返回其原始 class（最内层）；其余（含 NULL /

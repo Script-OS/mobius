@@ -34,6 +34,9 @@ typedef biu_ptr (*BIU_FN)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 - **被调用方**（BIU_FN 本身）负责虚拟栈帧生命周期：
   - 函数开始时**创建一个虚拟栈帧**（`biu_frame_create`）并**挂链**（`biu_frame_link(ctx->callerFrame, myFrame)`，见 [layout.md](layout.md) §2.3）；
   - 函数结束时**断链**（`biu_frame_unlink(ctx->callerFrame)`）并释放（断链后由 GC 回收）。
+- **代码生成产物同样遵守本协议**：`$IR/func` 生成的 `func.func` 经 ops 组件的三个原语完成上述动作（`ops.h` §8，[layout.md](layout.md) §2.5）——入口 `biu_frame_current` 存下调用方帧 → `biu_frame_enter` 建帧 + 挂链 + 把 `ctx->callerFrame` 切到本帧 → 语句降级 → 出口 `biu_frame_leave` 断链 + 还原 `ctx->callerFrame`。帧内临时槽即表达式的求值栈（[grammar/exp.md](../grammar/exp.md) §9）。
+- **短路分支由生成代码实现**：`and` / `or` 的真值判定与分支是 `ops` 的 `biu_bool_test` / `biu_bool_normalize` + 生成代码里的 `scf.if`（[grammar/exp.md](../grammar/exp.md) §9.5），调用协议本身不感知短路——`biu_call` / `biu_new` 只是被调用的那一侧。
+- **语言层调用入口 `biu_invoke`**（`ops.h` §9）：`commonExp` 的 `FuncCall` 求值不直接调 `biu_call`，而是经 `biu_invoke(ctx, callee, args, kwargs)` 分派——`biu_class_of(callee) != NULL`（class 或 raw 为 class 的类型特化对象）→ **`biu_new`（实例化，§5.6 of [type_sys.md](../type_sys.md)）**，否则 → **`biu_call`**。这条判据与 `biu_new` / `biu_call` 各自的前置校验一致；将来出现其它可调用种类（interface / type_exp）需在此扩展。`args` / `kwargs` 的约定与 `biu_call` 相同（kwargs = 成对 `(biu_bytes 名, 值)` 的元组，NULL = 无具名实参），由生成代码用 `biu_tuple_new` / `biu_tuple_set`（`ops.h` §9）装配到帧槽后传入（[grammar/exp.md](../grammar/exp.md) §9.5）。
 
 ### 2.2 `BIU_FN` 同时作为终结器类型
 
@@ -55,6 +58,7 @@ obj->finalizer((runtime_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple)
 struct runtime_ctx
 {
     GCState *state;         // GC 上下文（biu_call 构造临时对象需要；「包括但不限于」允许追加字段）
+    biu_ptr operatorSymbols; // builtin.Operator 的符号表元组（builtin init 填充；ops.h §8 按位置直取）
     biu_tuple *callerFrame; // 调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
     biu_ptr builtins; // builtin module 对象锚点（biu_ptr；NULL = 未注册 → 类型判定保守降级；由 builtin 模块 init 入口填充，见 builtin.md §5.1）
     biu_ptr error;          // 错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
@@ -178,3 +182,4 @@ bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是
 - **module 对象与编译产物入口**：[layout.md](layout.md) §6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏 `BIU_MODULE_INIT_SYMBOL` / `BIU_MODULE_INIT_FN` / `BIU_MODULE_MACRO_SYMBOL` / `BIU_MODULE_MACRO_FN` 定义于 `layout.h`）。
 - **GC 底层结构与可达性**：[gc.md](gc.md) §3.4（tuple/object 子引用遍历）、§4.2（终结器调用形态）。
 - **测试基准**：`test/call_test.cpp`（Catch2，20 用例，oracle 本节 + [type_sys.md](../type_sys.md) §2/§4）覆盖：函数对象布局导航（`type` → 6 槽函数描述对象 → native / 参数描述，布局定义见 type_sys.md §2/§4）、位置填充（含免分配复用）、越界错误、命名填充、未知名错误、覆盖已填项错误、默认值（工厂收到 `args == emptyTuple` 非 NULL）、缺少必需参数错误、类型检查无约束（类型槽 = Any → 任意值通过）、类型检查接线（类型槽 = 类约束 → 经 `biu_obj_is_type` 真实判定：匹配通过 / 不匹配装配失败）、**类型特化调用支持**（泛型函数描述对象 `G{T}` → `biu_type_spec` 特化 → `biu_call` 经 extendType 分派识别特化描述对象、参数约束经 `biu_resolve_param_constraint` 惰性消解后判定：T=classX 实例通过 / classY 实例装配失败；泛型未特化直接调用报错；非 FUNC/TYPE_SPEC 描述对象 → 「callee 不是标准函数对象」）、调用期间 GC 可达性（临时 callee/self 挂载于帧 var 槽、args 经 `value[2]` 挂载 → 中途两轮 GCCollect 存活；卸载后两周期回收）、装配期帧挂载（默认值工厂内观测 `value[2]` 已持有 final；未 pin 工厂产物经受后续工厂 GC 存活）、被调用方帧挂链/复位（`value[0]`）、**`Self` 约束解析**（方法函数对象 self 槽 = X 实例、参数约束为不带名字的 `type_var`：同 class 实例经位置填充与命名填充均通过并进入实现 / 异 class 实例装配失败 / 函数对象 self 槽为 NULL 时无法求当前类型、维持原失败路径）、NULL 防御校验。
+- **帧生命周期与调用的代码生成侧测试**：`test/exp_lowering_test.cpp` `ExpLowering.FrameLifecycle` / `.SlotStack` / `.SlotStackGCSurvival` / `.PrimitiveTuple` / `.PrimitiveInvoke`（`ops.h` §8/§9 原语）与 `[ExpLowering]` 的 JIT 用例——生成的 `biu_module$init$*` 执行后 `ctx->callerFrame` 复原、`value[BIU_FRAME_NEXT]` 断链、帧内临时槽两轮 GC 后仍存活；`JitFuncCallClass`（`I()` → `biu_invoke` 的实例化分支）、`JitFuncCallNative` / `JitFuncCallNamed`（`biu_invoke` 的函数调用分支：位置 / 具名实参经元组装配真的到达实现，返回值经帧槽回传）。`biu_invoke` 的 class 分支即 [type_sys.md](../type_sys.md) §5.6 的 `biu_new`。

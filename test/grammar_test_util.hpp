@@ -79,6 +79,7 @@ namespace biuc
         std::vector<TransformRule> transforms;
         initMacrosStmt(commonBlock, keywords, transforms);
         initImportsStmt(commonBlock, keywords, transforms);
+        initExpStmtTransforms(transforms); // 表达式语句 → $IR/exp（与 compile.hpp 同步，见 exp.md §9）
         return commonBlock;
     }
 

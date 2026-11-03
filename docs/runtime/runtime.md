@@ -63,7 +63,7 @@
 
 - `builtin.Int` 是**普通 class**（唯一成员 `$impl`），`$impl` 为 `biu_bytes`，载荷 = `int32_t size`（带符号 limb 数，同 `mpz_t._mp_size`）+ 内联 `mp_limb_t` 数组（小端，符号 + 幅值）；容量由 `biu_bytes.size` 推导；
 - 已实现：`biu_int_class` / `biu_int_is` / `biu_int_impl_of`（载荷校验视图）、`biu_int_new` / `biu_int_from_u64` / `biu_int_from_i64`（规范化构造）、`biu_int_install_prefill`（class `body[5]` 成员预填充 → `biu_new(builtin.Int)` 得到零值实例，`Int()` = 0）；
-- **已接入 libgmp**（`gmp.h` + 链接 `gmp`，`libbiu_rt.so` 的 `NEEDED` 含 `libgmp.so.10`），本轮仅用 `mpn_copyi` / `mpn_zero` 做表示层操作；**算术 / 比较 / 十进制转换未实现**，下一轮基于 `mpn_cmp` / `mpn_add` / `mpn_sub` / `mpn_mul` / `mpn_set_str` / `mpn_get_str`；
+- **已接入 libgmp**（`gmp.h` + 链接 `gmp`，`libbiu_rt.so` 的 `NEEDED` 含 `libgmp.so.10`），目前用 `mpn_copyi` / `mpn_zero` 做表示层操作、`mpn_mul_1` / `mpn_add_1` 做十进制解析的逐位累加（`biu_int_from_decimal`）；**算术 / 比较实现 / 十进制输出未实现**，下一轮基于 `mpn_cmp` / `mpn_add` / `mpn_sub` / `mpn_mul` / `mpn_get_str`；
 - 边界：载荷仅作本运行期内表示（无序列化契约）；`$impl` 以 `$` 开头，语言源码不可书写；`__op_table` 为空（无运算符重载）。
 
 **保序 hash 表（hash_map）工具组件已实现**（`src/biu_rt/hash_map.h` / `hash_map.c`）：
@@ -90,7 +90,23 @@
   - `biu_bytes_new(ctx, data, len, pin)` —— 把裸字节（MLIR 的 global 常量）转成 `biu_bytes`（名字载体）；`data` 可为 NULL（`len == 0`）；失败返回 NULL 并置错；
   - `biu_scope_define(ctx, module, name, value, isConst)` —— 把 `[name, 带 tag 的 value]` 追加进 module 的变量环境（重建更长的 closure，旧元素原样保留），这是**新增模块变量**的唯一入口（`biu_set` 对 module 只可覆盖既有变量）；同名已存在 → 失败；`isConst` 写 `FIELD_TAG_CONST`（读路径 `biu_get` 归一化、写路径 `biu_set` 拒绝覆盖）；
   - 两函数遵循 ops 的「入口清 `ctx->error`、失败置哨兵」纪律，失败出口不遗留 pin 对象；
-- 六函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；GC 纪律与返回对象契约见 ops.h。
+- 栈帧生命周期与求值栈（**ops.h §8**，代码生成支撑，消费方 = 表达式语句的 MLIR 降级，见 [grammar/exp.md](../grammar/exp.md) §9 与 [layout.md](layout.md) §2.5）：
+  - `biu_frame_current(ctx)` —— 返回 `ctx->callerFrame`（生成代码在函数入口先存下调用方帧）；
+  - `biu_frame_enter(ctx, extraSlots)` / `biu_frame_leave(ctx, callerFrame)` —— 被调用方入口建帧（容量 `BIU_FRAME_VAR_BASE + extraSlots`）+ 挂链 + 切换 `ctx->callerFrame`，出口断链 + 还原（[layout.md](layout.md) §2.1 协议的落地形态）；
+  - `biu_frame_push` / `biu_frame_read` / `biu_frame_pop(ctx, frame, slot[, value])` —— 帧内临时槽的写入 / 非破坏读取 / 读取并清槽（`slot` 是编译期常量，运行期只做边界校验；**中间结果落进帧才受 GC 保护**——SSA 值不是 GC 根）；
+  - `biu_op_symbol_at(ctx, biu_op_pos)` —— 运算符符号量按**枚举位置**直取（22 个 `builtin.Operator` 成员，含六个不占索引的比较符）。位置用 `src/biu_rt/op_enum.h` 的 `biu_op_pos`（`BIU_OP_POS_*`）表达、由代码生成给成编译期常量（表见 [grammar/exp.md](../grammar/exp.md) §9.4），符号表缓存在 `ctx->operatorSymbols`，**没有名字遍历**；供 `biu_compare` 作 `op` 实参（可重载运算符改用 `biu_call_op_at`，连符号量都不需要）。越界 → NULL 并置错。
+  - `biu_call_op_at(ctx, biu_op_index, left, right)` —— 按 `__op_table` 索引直取（`biu_op_index`，`BIU_OP_IDX_*`），无符号量构造、无名字查找。
+  - 两套编号（位置 / 索引）的**唯一来源是 `src/biu_rt/op_enum.h`**（零依赖头：不 include 任何东西、无函数 / 宏 / extern 数据），故前端代码生成（`src/biuc/mlir_exp.hpp`，经 `biuc_core` 的 `${src}` include 目录）与运行时共用同一份；顺序表被改错会先在该头的 `static_assert`（22 / 16）上编译失败。
+- 求值支撑原语（**ops.h §9**，同样服务表达式语句的 MLIR 降级，见 [grammar/exp.md](../grammar/exp.md) §9.3/§9.5）：
+  - `biu_tuple_new(ctx, size)` / `biu_tuple_set(ctx, tuple, index, value)` —— 实参元组装配（FuncCall 的位置 / 具名实参、TypeSpec 的类型实参、FuncType 的参数类型表）；返回的新元组由生成代码**立即 push 进帧槽**；
+  - `biu_self_type_var(ctx)` —— 构造 `Self` 占位符（不带名字的 `type_var`，[type_sys.md](../type_sys.md) §8.1）；
+  - `biu_func_type_new(ctx, param_types, ret_type)` —— 构造**无实现**的函数描述对象（`FuncType` 表达式：函数指针与泛型特化描述为 NULL、参数名槽 NULL）；
+  - `biu_invoke(ctx, callee, args, kwargs)` —— 语言层调用入口：class / class 的 type_spec → `biu_new`，其余 → `biu_call`；
+  - `biu_bool_is_type(ctx, obj, type)` / `biu_bool_and` / `biu_bool_or` / `biu_bool_xor(ctx, l, r)` —— `is` 与逻辑三符，一律产出 `builtin.Bool.True` / `False` **符号量**（不经 C `bool` 返回 ABI）；逻辑运算**严格真值化**（只认那两个锚点）；
+  - `biu_bool_test(ctx, value)` → C `bool`（LLVM `i1`）与 `biu_bool_normalize(ctx, value)` → 符号量 —— `and` / `or` **短路**的两块底座：生成代码用前者取 `scf.if` 的条件、用后者确认分支交出的结果仍是 `builtin.Bool`；
+  - 类型特化复用 type_sys 的 `biu_type_spec(ctx, callee, args)`（ops 不重复实现）。
+  - 与 §7 的差别：**本组只置不清 `ctx->error`**（参与线性生成代码，失败必须存活到函数返回）；
+- 六函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；§8 / §9 原语只置不清（它们参与线性生成代码）；GC 纪律与返回对象契约见 ops.h。
 
 > **ops 契约（分派表 / iface 寻址 / module 与 import 语义 / 错误与 GC 纪律）详见 `src/biu_rt/ops.h` 头注释**；测试基准 `test/ops_test.cpp`（20 用例）。
 
@@ -99,7 +115,7 @@
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / gmp（libgmp.so.10）/ pthread
 ```
 

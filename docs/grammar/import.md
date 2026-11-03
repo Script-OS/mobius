@@ -179,6 +179,6 @@ libs/other_lib/mod.biu        # import builtin（与 grammarlib/mod.biu 同名�
 - `builtin` 是 runtime 内置的**全局名**（无 package 段，直接位于 `moduleCache` 根表）；若某 package 命名为 `builtin` 会与之冲突（保留名）。
 - 包根 module 恒为目录形态、无实现文件（[module.md](../module.md) §5），因此 package 段的 `mod_init` 恒为 NULL；`from LIBS.<包> import v` 这类「从包根取变量」的语句运行期必然取不到变量（编译期因无 publics 表而不校验）。
 - 不支持 `import *` 批量导入、嵌套 / 条件导入、多行续写。
-- 表达式求值 lowering（`expression-stmt` → MLIR）仍未实现，因此 import 之外的语句还不能生成代码；`$IR/macro_*` 的运行期注册语义同样留空（[compile.md](../compile.md) §6.2/§10）。
+- 表达式求值 lowering 已实现一个子集（`expression-stmt` → `$IR/exp` → 栈式 runtime 调用，中间结果 push/pop 进当前帧临时槽，见 [exp.md](exp.md) §9）——import 之外的语句现在也能生成代码；仍未实现的是 [exp.md](exp.md) §9.3 的留空节点（`FuncCall` / `TypeSpec` / `Str` / `Self` / `FuncType` / `Is` / `And` / `Xor` / `Or` / `Await` / `Range`，编译期报错）。`$IR/macro_*` 的运行期注册语义同样留空（[compile.md](../compile.md) §6.2/§10）。
 - 前端尚未产出变量定义语句，`publics` 目前只由 import 绑定贡献（[compile.md](../compile.md) §4 的完整登记规则仍留空）。
 - 可执行文件生成（`link` 落盘）仍留空；MLIR 文本目前只存入编译结果。

@@ -398,7 +398,7 @@ TEST_CASE("TypeSys.LayoutConstants", "[type_sys]")
     CHECK(BIU_CLASS_MEMBERS_BASE == 8);
     CHECK(BIU_CLASS_EXTEND_TYPE == 2);
     // 运算符重载表（§5.2.1）
-    CHECK(BIU_OP_COUNT == 16);
+    CHECK((int)BIU_OP_COUNT == 16); // 契约值（op_enum.h 的 static_assert 冻结）
     CHECK(BIU_OP_IMPL_STRIDE == 3);
     CHECK(BIU_OP_IMPL_LEFT_OFF == 0);
     CHECK(BIU_OP_IMPL_RIGHT_OFF == 1);
@@ -1378,15 +1378,28 @@ TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
     // 16 项顺序即索引：14 个直接可重载运算符 + Compare + Hash（enumPos 为 Operator 符号表位置）
     struct Row
     {
-        int enumPos;
+        biu_op_pos enumPos;
         const char *name;
         int arity;
     };
+    // 表序即 biu_op_index（BIU_OP_IDX_*）；enumPos 用 biu_op_pos（op_enum.h）
     static const Row expected[BIU_OP_COUNT] = {
-        {0, "Index", 2},       {1, "Neg", 1},        {2, "LogicNot", 1},  {3, "BitNot", 1},
-        {4, "Mul", 2},         {5, "Div", 2},        {6, "Mod", 2},       {7, "Add", 2},
-        {8, "Sub", 2},         {9, "ShiftLeft", 2},  {10, "ShiftRight", 2}, {11, "BitAnd", 2},
-        {12, "BitXor", 2},     {13, "BitOr", 2},     {20, "Compare", 2},  {21, "Hash", 1},
+        {BIU_OP_POS_INDEX, "Index", 2},
+        {BIU_OP_POS_NEG, "Neg", 1},
+        {BIU_OP_POS_LOGIC_NOT, "LogicNot", 1},
+        {BIU_OP_POS_BIT_NOT, "BitNot", 1},
+        {BIU_OP_POS_MUL, "Mul", 2},
+        {BIU_OP_POS_DIV, "Div", 2},
+        {BIU_OP_POS_MOD, "Mod", 2},
+        {BIU_OP_POS_ADD, "Add", 2},
+        {BIU_OP_POS_SUB, "Sub", 2},
+        {BIU_OP_POS_SHIFT_LEFT, "ShiftLeft", 2},
+        {BIU_OP_POS_SHIFT_RIGHT, "ShiftRight", 2},
+        {BIU_OP_POS_BIT_AND, "BitAnd", 2},
+        {BIU_OP_POS_BIT_XOR, "BitXor", 2},
+        {BIU_OP_POS_BIT_OR, "BitOr", 2},
+        {BIU_OP_POS_COMPARE, "Compare", 2},
+        {BIU_OP_POS_HASH, "Hash", 1},
     };
     for (int i = 0; i < BIU_OP_COUNT; ++i)
     {
@@ -1401,13 +1414,13 @@ TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
         // 完整名同样接受
         CHECK(biu_op_index_of_name((std::string("builtin.Operator.") + expected[i].name).c_str()) == i);
     }
-    // 六个比较运算符经 Compare 协议统一实现 → 不占索引（enumPos 14..19）
-    for (int pos = 14; pos <= 19; ++pos)
-        CHECK(biu_op_index_of_enum_pos(pos) == -1);
-    CHECK(biu_op_index_of_enum_pos(20) == 14); // Compare
-    CHECK(biu_op_index_of_enum_pos(21) == 15); // Hash（仅重载：有槽位、无 commonExp 语法）
-    CHECK(biu_op_index_of_enum_pos(22) == -1);
-    CHECK(biu_op_index_of_enum_pos(-1) == -1);
+    // 六个比较运算符经 Compare 协议统一实现 → 不占索引（BIU_OP_POS_LT..BIU_OP_POS_NEQ）
+    for (int pos = (int)BIU_OP_POS_LT; pos <= (int)BIU_OP_POS_NEQ; ++pos)
+        CHECK(biu_op_index_of_enum_pos((biu_op_pos)pos) == -1);
+    CHECK(biu_op_index_of_enum_pos(BIU_OP_POS_COMPARE) == BIU_OP_IDX_COMPARE);
+    CHECK(biu_op_index_of_enum_pos(BIU_OP_POS_HASH) == BIU_OP_IDX_HASH); // 仅重载：有槽位、无 commonExp 语法
+    CHECK(biu_op_index_of_enum_pos(BIU_OP_POS_COUNT) == -1);
+    CHECK(biu_op_index_of_enum_pos((biu_op_pos)-1) == -1);
     // 比较运算符名无索引
     CHECK(biu_op_index_of_name("LT") == -1);
     CHECK(biu_op_index_of_name("builtin.Operator.NEQ") == -1);
@@ -1435,7 +1448,7 @@ TEST_CASE("TypeSys.OperatorIndexSymbol", "[type_sys]")
     CHECK(biu_op_index_of_symbol((biu_ptr)symHash) == 15);
     CHECK(biu_op_index_of_name("Hash") == 15);
     CHECK(biu_op_index_of_name("builtin.Operator.Hash") == 15);
-    CHECK(biu_op_arity_of_index(15) == 1);
+    CHECK(biu_op_arity_of_index(BIU_OP_IDX_HASH) == 1);
 
     // 比较运算符符号量无索引
     biu_object *symLT = f.makeSymbol(f.state, "builtin.Operator.LT", nullptr);

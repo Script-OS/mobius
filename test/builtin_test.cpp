@@ -412,7 +412,7 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
     REQUIRE(symsPtr != nullptr);
     REQUIRE(symsPtr->type == GC_TYPE_TUPLE);
     biu_tuple *syms = (biu_tuple *)symsPtr;
-    CHECK(syms->size == 22);
+    CHECK(syms->size == (size_t)BIU_OP_POS_COUNT);
     for (size_t i = 0; i < 22; ++i)
     {
         INFO("member #" << i << " = " << memberNames[i]);
@@ -442,19 +442,20 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
         int pos = biu_op_index_table[i].enumPos;
         INFO("index #" << i << " → enumPos " << pos);
         REQUIRE(pos >= 0);
-        REQUIRE(pos < 22);
+        REQUIRE((size_t)pos < (size_t)BIU_OP_POS_COUNT);
         CHECK(std::string(biu_op_index_table[i].name) == memberNames[pos]);
         CHECK(biu_op_index_of_symbol(syms->value[pos]) == i);
         CHECK(biu_op_index_of_name(memberNames[pos]) == i);
     }
-    // 六个比较运算符（枚举位置 14..19）无索引槽位
-    for (size_t i = 14; i <= 19; ++i)
+    // 六个比较运算符（BIU_OP_POS_LT..BIU_OP_POS_NEQ）无索引槽位
+    for (size_t i = (size_t)BIU_OP_POS_LT; i <= (size_t)BIU_OP_POS_NEQ; ++i)
     {
         INFO("comparison symbol " << memberNames[i]);
         CHECK(biu_op_index_of_symbol(syms->value[i]) == -1);
     }
-    // Hash（枚举位置 21）有索引槽位 15、arity 1——**仅重载用**，不参与优先级排序
-    CHECK(biu_op_index_of_symbol(syms->value[21]) == 15);
-    CHECK(biu_op_arity_of_index(15) == 1);
-    CHECK(std::string(biu_op_index_name(15)) == "Hash");
+    // Hash（BIU_OP_POS_HASH）有索引槽位 BIU_OP_IDX_HASH、arity 1——**仅重载用**，
+    // 不参与优先级排序
+    CHECK(biu_op_index_of_symbol(syms->value[BIU_OP_POS_HASH]) == BIU_OP_IDX_HASH);
+    CHECK(biu_op_arity_of_index(BIU_OP_IDX_HASH) == 1);
+    CHECK(std::string(biu_op_index_name(BIU_OP_IDX_HASH)) == "Hash");
 }

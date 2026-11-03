@@ -4,7 +4,7 @@
 
 `commonExp` 是语言的一般表达式语法：**语句层面的表达式**（`builtin/expression-stmt` 语句的根节点，见 [parser.md](parser.md) §8），与宏文法内的 `<macro_exp>`（[macro.md](macro.md) §2.6，仅用于宏语句）相对——后者是宏专用表达式，前者覆盖语言常规运算（算术 / 位 / 移位 / 比较 / 逻辑 / 访问 / 调用 / 类型特化 / 函数类型描述 / 范围等）。
 
-本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**语义层留空**（见 §6）：await 异步协议、`is` / `:` 的求值、赋值语句、`builtin.Str` / `builtin.Range` 类型定义（`builtin.Int` 的表示与构造已定义，见 [runtime/bigint.md](../runtime/bigint.md)，算术仍留空）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2），剩余为 `__op_table` 生成（前端 / 代码生成阶段）与前端侧求值 lowering。
+本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**求值 lowering 已实现子集**（§9：表达式语句 → `$IR/exp` → 栈式 runtime 调用）；仍留空的是 await 异步协议、`is` / `:` 的求值、赋值语句、`builtin.Str` / `builtin.Range` 类型定义与 `FuncCall` / `TypeSpec` 的实参元组装配（`builtin.Int` 的表示与构造已定义，见 [runtime/bigint.md](../runtime/bigint.md)，算术仍留空）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2），剩余为 `__op_table` 生成（前端 / 代码生成阶段）；前端侧求值 lowering 的覆盖矩阵见 §9.3。
 
 设计要点：
 
@@ -105,7 +105,7 @@
 | 变量 | `Identifier()` | 从当前上下文获取对应名称的变量（subId = `Var`） |
 | 整数 | `Int()` | 构造一个 `builtin.Int` 类型对象；`builtin.Int` 的**表示与构造**已定义（普通 class，唯一成员 `$impl`；载荷 = 带符号 limb 数 + 内联 `mp_limb_t` 数组，见 [runtime/bigint.md](../runtime/bigint.md)），**算术 / 比较 / 十进制转换仍留空**（§6.3） |
 | 字符串 | `Str()` | 构造一个 `builtin.Str` 类型对象；`builtin.Str` 具体类型定义暂时留空（§6.3） |
-| 当前类型 | `Keyword('Self')` | 构造一个**表示「当前类型」的无名 `TypeVar`**（即 [type_sys.md](../type_sys.md) §8.1 的 `Self`：`type` → `builtin.TypeVar`、名称槽为 NULL）；对象构造与消解属语义层，本轮仅文法占位（§6.5） |
+| 当前类型 | `Keyword('Self')` | 构造一个**表示「当前类型」的无名 `TypeVar`**（即 [type_sys.md](../type_sys.md) §8.1 的 `Self`：`type` → `builtin.TypeVar`、名称槽为 NULL）。**求值已实现**：`biu_self_type_var(ctx)` 新建该占位符（`ops.h` §9），消解由调用协议承担（`biu_resolve_param_constraint_self` / `biu_fill_type_var`），见 §9.5 第 4 条 |
 
 原子词表 `Expression::wordMap` 的键为 `{token 类型, 子类型, 词形}`：词形留空 = 通配（变量 / 整数 / 字符串），给出词形 = 精确匹配（关键字原子 `Self`）。之所以需要词形这一维：全部关键字共享同一 subtype（`KeywordTokenId`），只按 `{类型, 子类型}` 登记会把 `not` / `is` / `and` / `xor` / `or` / `await` / `macro` / `pass` / `import` 一并当作 `Self` 原子，并吞掉它们本应进入的运算符扫描。查表时**精确词形优先、其次通配**（见 [parser.md](parser.md) §7）。
 
@@ -119,34 +119,36 @@
 
 ### 5.1 22 个成员（表序即枚举符号表序）
 
-| # | 枚举值名 | 对应运算符 | 重载函数参数数量（不含 self，= 操作数个数） | 重载索引槽位（`__op_table` 下标） | 操作数个数（`arity`） |
-|---|---|---|---|---|---|
-| 1 | `Index` | `a[...]` 下标访问 | 2 | 0 | 2 |
-| 2 | `Neg` | `-a` 一元负号 | 1 | 1 | 1 |
-| 3 | `LogicNot` | `not a` 逻辑非 | 1 | 2 | 1 |
-| 4 | `BitNot` | `~a` 按位取反 | 1 | 3 | 1 |
-| 5 | `Mul` | `a * b` | 2 | 4 | 2 |
-| 6 | `Div` | `a / b` | 2 | 5 | 2 |
-| 7 | `Mod` | `a % b` | 2 | 6 | 2 |
-| 8 | `Add` | `a + b` | 2 | 7 | 2 |
-| 9 | `Sub` | `a - b` | 2 | 8 | 2 |
-| 10 | `ShiftLeft` | `a << b` | 2 | 9 | 2 |
-| 11 | `ShiftRight` | `a >> b` | 2 | 10 | 2 |
-| 12 | `BitAnd` | `a & b` | 2 | 11 | 2 |
-| 13 | `BitXor` | `a ^ b` | 2 | 12 | 2 |
-| 14 | `BitOr` | `a \| b` | 2 | 13 | 2 |
-| 15 | `LT` | `a < b` | 经 Compare 协议（§5.2） | — | — |
-| 16 | `LE` | `a <= b` | 经 Compare 协议（§5.2） | — | — |
-| 17 | `GT` | `a > b` | 经 Compare 协议（§5.2） | — | — |
-| 18 | `GE` | `a >= b` | 经 Compare 协议（§5.2） | — | — |
-| 19 | `EQ` | `a == b` | 经 Compare 协议（§5.2） | — | — |
-| 20 | `NEQ` | `a != b` | 经 Compare 协议（§5.2） | — | — |
-| 21 | `Compare` | 比较协议符号（§5.2） | 2 | 14 | 2 |
-| 22 | `Hash` | （**无语法形式**；仅运算符重载） | 1 | 15 | 1 |
+| # | 枚举值名 | 对应运算符 | 重载函数参数数量（不含 self，= 操作数个数） | 重载索引槽位（`__op_table` 下标） | 操作数个数（`arity`） | 位置 / 索引枚举 |
+|---|---|---|---|---|---|---|
+| 1 | `Index` | `a[...]` 下标访问 | 2 | 0 | 2 | `BIU_OP_POS_INDEX` / `BIU_OP_IDX_INDEX` |
+| 2 | `Neg` | `-a` 一元负号 | 1 | 1 | 1 | `BIU_OP_POS_NEG` / `BIU_OP_IDX_NEG` |
+| 3 | `LogicNot` | `not a` 逻辑非 | 1 | 2 | 1 | `BIU_OP_POS_LOGIC_NOT` / `BIU_OP_IDX_LOGIC_NOT` |
+| 4 | `BitNot` | `~a` 按位取反 | 1 | 3 | 1 | `BIU_OP_POS_BIT_NOT` / `BIU_OP_IDX_BIT_NOT` |
+| 5 | `Mul` | `a * b` | 2 | 4 | 2 | `BIU_OP_POS_MUL` / `BIU_OP_IDX_MUL` |
+| 6 | `Div` | `a / b` | 2 | 5 | 2 | `BIU_OP_POS_DIV` / `BIU_OP_IDX_DIV` |
+| 7 | `Mod` | `a % b` | 2 | 6 | 2 | `BIU_OP_POS_MOD` / `BIU_OP_IDX_MOD` |
+| 8 | `Add` | `a + b` | 2 | 7 | 2 | `BIU_OP_POS_ADD` / `BIU_OP_IDX_ADD` |
+| 9 | `Sub` | `a - b` | 2 | 8 | 2 | `BIU_OP_POS_SUB` / `BIU_OP_IDX_SUB` |
+| 10 | `ShiftLeft` | `a << b` | 2 | 9 | 2 | `BIU_OP_POS_SHIFT_LEFT` / `BIU_OP_IDX_SHIFT_LEFT` |
+| 11 | `ShiftRight` | `a >> b` | 2 | 10 | 2 | `BIU_OP_POS_SHIFT_RIGHT` / `BIU_OP_IDX_SHIFT_RIGHT` |
+| 12 | `BitAnd` | `a & b` | 2 | 11 | 2 | `BIU_OP_POS_BIT_AND` / `BIU_OP_IDX_BIT_AND` |
+| 13 | `BitXor` | `a ^ b` | 2 | 12 | 2 | `BIU_OP_POS_BIT_XOR` / `BIU_OP_IDX_BIT_XOR` |
+| 14 | `BitOr` | `a \| b` | 2 | 13 | 2 | `BIU_OP_POS_BIT_OR` / `BIU_OP_IDX_BIT_OR` |
+| 15 | `LT` | `a < b` | 经 Compare 协议（§5.2） | — | — | `BIU_OP_POS_LT` / — |
+| 16 | `LE` | `a <= b` | 经 Compare 协议（§5.2） | — | — | `BIU_OP_POS_LE` / — |
+| 17 | `GT` | `a > b` | 经 Compare 协议（§5.2） | — | — | `BIU_OP_POS_GT` / — |
+| 18 | `GE` | `a >= b` | 经 Compare 协议（§5.2） | — | — | `BIU_OP_POS_GE` / — |
+| 19 | `EQ` | `a == b` | 经 Compare 协议（§5.2） | — | — | `BIU_OP_POS_EQ` / — |
+| 20 | `NEQ` | `a != b` | 经 Compare 协议（§5.2） | — | — | `BIU_OP_POS_NEQ` / — |
+| 21 | `Compare` | 比较协议符号（§5.2） | 2 | 14 | 2 | `BIU_OP_POS_COMPARE` / `BIU_OP_IDX_COMPARE` |
+| 22 | `Hash` | （**无语法形式**；仅运算符重载） | 1 | 15 | 1 | `BIU_OP_POS_HASH` / `BIU_OP_IDX_HASH` |
+
+位置与索引两套编号都由 `src/biu_rt/op_enum.h` 的 `biu_op_pos` / `biu_op_index` 定义（零依赖头，运行时与前端代码生成共用，见 §9.4），表中「位置 / 索引枚举」列即写代码时该用的名字。
 
 即：**14 个直接可重载运算符**（Index/Neg/LogicNot/BitNot/Mul/Div/Mod/Add/Sub/ShiftLeft/ShiftRight/BitAnd/BitXor/BitOr）+ **六个比较运算符符号**（LT/LE/GT/GE/EQ/NEQ，语言内统一经 Compare 协议重载，见下）+ **Compare** + **`Hash`**（仅重载、无 `commonExp` 语法），共 22。
 
-**重载索引槽位**：runtime 的 `biu_op_index_table`（`src/biu_rt/type_sys.c`，[type_sys.md](../type_sys.md) §5.2.1）把上表 **16 项**（14 个直接可重载运算符 + `Compare` + `Hash`）映射到连续索引 `0..15`，该索引即 class `__op_table`（`body[6]`）的下标（因此 `BIU_OP_COUNT = 16`）；六个比较符号**不占槽位**（`biu_op_index_of_symbol` 返回 `-1`），因为它们的重载统一表达为 `Compare`。`arity` = 操作数个数：`1` 表示单操作数运算符（`Neg`/`LogicNot`/`BitNot`/`Hash`，其 `op_impl_list` 中右操作数类型必须为 `None`），`2` 为双操作数。**索引槽位与「是否参与优先级排序」无关**：`Hash` 有槽位但不属于 `commonExp`（§6.1），优先级表与 `CommonExpId` 均不含它。
+**重载索引槽位**：runtime 的 `biu_op_index_table`（`src/biu_rt/type_sys.c`，[type_sys.md](../type_sys.md) §5.2.1）把上表 **16 项**（14 个直接可重载运算符 + `Compare` + `Hash`）映射到连续索引 `0..15`，该索引即 class `__op_table`（`body[6]`）的下标（因此 `BIU_OP_COUNT`（`biu_op_index` 的上界成员）= 16）；六个比较符号**不占槽位**（`biu_op_index_of_symbol` 返回 `-1`），因为它们的重载统一表达为 `Compare`。`arity` = 操作数个数：`1` 表示单操作数运算符（`Neg`/`LogicNot`/`BitNot`/`Hash`，其 `op_impl_list` 中右操作数类型必须为 `None`），`2` 为双操作数。**索引槽位与「是否参与优先级排序」无关**：`Hash` 有槽位但不属于 `commonExp`（§6.1），优先级表与 `CommonExpId` 均不含它。
 
 > **签名即操作数表**：重载实现的参数表就是操作数表——二元运算符 2 个参数（左、右操作数），一元 1 个参数（被操作对象），与 `arity` 相同，**不额外占一个 self 参数**。runtime 侧的 `biu_call_op` 即按此形态装配实参，并把实现当作**类方法**调用（self 就是承载实现的类本身，不指向操作数实例、分派也不改写 self 槽），见 [type_sys.md](../type_sys.md) §5.2.2。参数描述 / 类型特化实参中的「当前类型」约束以关键字原子 `Self` 书写（§4）：runtime 侧即不带名字的 `type_var`，由 `biu_call` 从被调条目的 self 槽消解。
 
@@ -162,8 +164,8 @@
 1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare + Hash）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，16 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、`builtin.Int` 自身的 `Compare` 实现与其算术（表示与构造已定义，算术待下一轮）。
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
 3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示与构造已定义**（普通 class + `$impl` 载荷 + 构造原语，见 [runtime/bigint.md](../runtime/bigint.md)），比较协议求值已实现（`biu_compare`，§5.2），但**算术 / 十进制转换**、`builtin.Int` 自身的 `Compare` 实现与 `builtin.Str` / `builtin.Range` 的类型定义仍留空。
-4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），但**前端 / 代码生成侧**的求值 lowering（表达式 → 调用）与 `is`（类型实现判断）、`:`（Range 构造）、赋值语句（`=` 非 commonExp 运算符，属于语句层，未定义）仍未实现。
-5. **`Self` 原子的语义化**：文法层已可书写 `Self`（§4，AST `subId = CommonExpId::Self`）。留空的是语义层——构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL）、在参数描述 / 类型特化实参中作为 `Self` 约束存放，以及在 `biu_call` / `biu_resolve_param_constraint_self` 侧的消解对接（[type_sys.md](../type_sys.md) §8）。
+4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），**前端 / 代码生成侧的求值 lowering 已实现 32/35 个节点**（§9：全部原子与后缀、三个一元、10 个二元、六个比较符、`Self` / `FuncType` / `FuncCall` / `TypeSpec` / `is` / `and` / `xor` / `or` → 栈式 runtime 调用）；仍未实现：`Str`（`builtin.Str` 未定义）、`await`（异步协议未定义）、`:`（Range，`builtin.Range` 未定义）；另有语法允许但语义留空的形态（多下标访问、`TypeSpec` 具名类型实参）；`and`/`or` **已短路**（§9.5）。赋值语句仍留空（`=` 非 commonExp 运算符，属语句层）。覆盖矩阵与生成序列见 §9。
+5. **`Self` 原子的语义化**：**已实现**——文法层可书写 `Self`（§4，AST `subId = CommonExpId::Self`），求值经 `biu_self_type_var(ctx)` 构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL，`biu_is_self_type` 恒真，[type_sys.md](../type_sys.md) §8.1）；消解继续由 `biu_call` / `biu_resolve_param_constraint_self` / `biu_fill_type_var` 承担。`Self` 作为**类型实参**（如 `G{Self}`）或参数约束的闭环，仍取决于「重载声明语法」与「泛型类型语法」这两个留空项。
 6. **`Hash` 运算符的重载闭环**：枚举值（位置 21）、`__op_table` 槽位（索引 15）、`arity = 1` 与 `biu_call_op` 分派链路均已就绪；留空的是**重载声明语法**（前端，与其它运算符共用同一留空项）、**返回值协议**（是否必须 `builtin.Int` / 位宽语义）、以及**消费方接线**（`hash_map` 键哈希、对象哈希缓存等）。它**不属于 `commonExp`**，因此没有、也不会有词形 / 优先级 / AST 节点。
 
 ## 7. 已知解析限制（引擎忠实后果）
@@ -189,3 +191,120 @@
 | 文法测试组（原子 / SubExp / 优先级与结合性 / Member / FuncCall / Index / TypeSpec / FuncType / PreUnary / await 与 Range / 比较与 is / 链式后缀 / 失败锁定 / 关键字词法） | `test/common_exp_test.cpp` `TEST_CASE("CommonExp.*", "[CommonExp]")`（14 个用例，自 macro_test.cpp 拆分迁出） |
 | 表达式语句可用性（`foo` / `123` / 字符串 → `builtin/expression-stmt`；失败句收窄） | `test/macro_test.cpp` `Macro_Block.ExpressionStmt` / `Macro_Block.BlockParseFailed` |
 | `builtin.Operator` 枚举：closure 变量 15 项、符号表 **22 项**按序（…`Compare`、`Hash`）、索引表 **16 项**、成员符号 type/backref、成员不进 closure | `src/biu_rt/builtin.c` init 入口；`test/builtin_test.cpp` `Builtin.OperatorSymbols` / `Builtin.ClosureVariables`；`test/type_sys_test.cpp` `TypeSys.CallOpHash` |
+| 求值 lowering：`$IR/exp` 转换规则（`initExpStmtTransforms`，含 VarLike 节点规整 `normalizeCommonExpVarLike`） | `src/biuc/exp.hpp`；装配入口 `src/biuc/compile.hpp`（`builtin/pass` 之后注册） |
+| 求值 lowering：峰值 `irExpPeak` / 栈式降级 `irLowerExp` / `irExpTable` / `$IR/exp` handler | `src/biuc/mlir_exp.hpp`；语句调用点 `src/biuc/mlir_gen.hpp`（`irGenerateFunc` 的帧生命周期 + `irGenerateExp`） |
+| 帧原语与运算符符号按位置直取（`biu_frame_current/enter/leave/push/read/pop`、`biu_op_symbol_at`） | `src/biu_rt/ops.h` §8 / `ops.c` |
+| 求值支撑原语（`biu_tuple_new/set`、`biu_self_type_var`、`biu_func_type_new`、`biu_invoke`、`biu_bool_is_type/and/or/xor`、短路的 `biu_bool_test/normalize`） | `src/biu_rt/ops.h` §9 / `ops.c`（`biu_type_spec` 复用 type_sys） |
+| 求值 lowering 测试组（原语 / MLIR 结构 / 编译期错误 / JIT 执行） | `test/exp_lowering_test.cpp` `TEST_CASE("ExpLowering.*", "[ExpLowering]")`（35 个用例） |
+| `$IR/exp` 转换（仅语句层；表达式子树不拆 $IR） | `test/compile_test.cpp` `Compile.ExpressionStmtToIrExp` |
+| 示例程序 | `grammar_test/exp/`（`demo_int` / `demo_nested` / `demo_group` / `demo_compare` / `demo_var_member` / `demo_stmts` / `demo_self` / `demo_func_type` / `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint`） |
+
+## 9. 求值 lowering（栈式）
+
+表达式语句的求值走**栈式**降级：`commonExp` 表达式树 → `$IR/exp` → 一串 runtime 调用，**每个中间结果都 push 进当前函数栈帧的临时槽、消费后 pop**。这就是栈帧的原始含义——函数调用期间的临时对象存储（[runtime/layout.md](../runtime/layout.md) §2.5）。
+
+### 9.1 为什么必须落进帧
+
+MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（`builtin.Int` 实例、成员读取结果、运算符结果），若它们只被 SSA 寄存器持有，一次显式 `GCCollect` 就能把它们回收。写进帧槽后，它们随「pin 的底部帧 → 帧链」（[layout.md](../runtime/layout.md) §2.4）可达，与模块变量享受同一条可达性保证。**帧容量仍按规范在编译期规划**（`layout.md` §2.2「变量数量 + 临时对象峰值 + 3 个固定头槽位」），故槽号是编译期常量（生成代码里是 i64 立即量），运行期只做边界校验、不扩容。
+
+### 9.2 IR 形状与帧生命周期
+
+`builtin/expression-stmt` 的 `SyntaxConvert` 规则（`exp.hpp` `initExpStmtTransforms`）把**语句层**节点（直接挂在 `builtin/commonBlock` 下者）就地替换为 `$IR/exp`：`subNodes[0]` = 原表达式根（**不做表达式层的 `$IR` 拆分**——表达式节点的 `subId` 已是 `CommonExpId`，运算符身份在文法层即确定）。表达式内部节点与语句节点共用同一 `RuleKey`，靠父节点区分；转换时顺带**规整 VarLike 节点**（§9.5）。
+
+`irGenerateFunc`（`mlir_gen.hpp`）为每个 `$IR/func` 生成：
+
+```
+%prev  = llvm.call @biu_frame_current(%ctx)          ; 存下调用方帧
+%frame = llvm.call @biu_frame_enter(%ctx, <peak>)    ; 建帧 + 挂链 + 切 ctx->callerFrame
+...    (语句降级)
+        llvm.call @biu_frame_leave(%ctx, %prev)      ; 断链 + 还原 ctx->callerFrame
+        func.return %callee
+```
+
+`<peak>` = 该承载 block 内**各表达式语句峰值的最大值**（`irExpPeakOfBlock`，`import` / `pass` 贡献 0）。这是 `layout.md` §2.1 的「入口建帧 / 出口断链」协议首次由代码生成真正执行。
+
+### 9.3 槽位纪律与覆盖矩阵
+
+**单一不变量**：`irLowerExp(node)` 进入时 `stack.depth == d`，返回时结果位于槽 `d`、`stack.depth == d+1`；槽号 = `d`（帧内偏移，运行期加 `BIU_FRAME_VAR_BASE`）。峰值按同一规则推导，二者在 `mlir_exp.hpp` 中同步维护：
+
+| 节点 | 峰值 | 生成序列 |
+|---|---|---|
+| `Var`（标识符） | 1 | `biu_get(ctx, %callee, <名 bytes>)` → push `d` |
+| `Int`（十进制字面量） | 1 | `_` 分隔符忽略 → 装得进 i64 走 `biu_int_from_i64(ctx, <i64>)`，否则走 `biu_int_from_decimal(ctx, <数字串>, len)`（任意精度）；→ push `d` |
+| `SubExp`（`(expr)`） | `peak(inner)` | 透传：结果仍落 `d`，不占额外槽 |
+| `Member`（`.名`） | `peak(base)` | base@`d` → `biu_get(base, <名 bytes>)` → 覆写 `d` |
+| `Neg` / `LogicNot` / `BitNot` | `peak(operand)` | operand@`d` → `biu_call_op_at(ctx, BIU_OP_IDX_<OP>, slot d, NULL)` → 覆写 `d` |
+| `Index`（`a[i]`） | `max(peak(a), 1 + peak(i))` | 对象@`d`、下标@`d+1` → `biu_call_op_at(ctx, BIU_OP_IDX_INDEX, slot d, slot d+1)` → 覆写 `d`、pop `d+1` |
+| 二元 `Mul` `Div` `Mod` `Add` `Sub` `ShiftLeft` `ShiftRight` `BitAnd` `BitXor` `BitOr` | `max(peak(l), 1 + peak(r))` | 左@`d`、右@`d+1` → `biu_call_op_at(ctx, <opIndex>, slot d, slot d+1)` → 覆写 `d`、pop `d+1`（opIndex 是编译期常量，见 §9.4） |
+| 六个比较符 `LT` `LE` `GT` `GE` `EQ` `NEQ` | 同二元 | 同二元，但**入口是 `biu_compare`**（比较协议，§5.2）：先 `biu_op_symbol_at(ctx, BIU_OP_POS_LT..NEQ)` 取符号量，再分派 |
+| `Is`（`is`） | 同二元 | 左@`d`、右@`d+1` → `biu_bool_is_type(ctx, slot d, slot d+1)` → 覆写 `d`、pop `d+1` |
+| `Xor` | 同二元 | 左@`d`、右@`d+1` → `biu_bool_xor` → 覆写 `d`、pop `d+1` |
+| `And` / `Or` | 同二元 | **短路**（§9.5）：左@`d` → `biu_bool_test` 取 i1 条件 → `scf.if` 只在需要时求值右操作数并 `biu_bool_normalize` → 结果覆写 `d`、pop `d+1` |
+| `Self` | 1 | `biu_self_type_var(ctx)` → push `d`（不带名字的 `type_var`） |
+| `FuncType`（`{ 参数… -> 返回 }`） | `Σ peak(参数) + 1 + peak(返回)` | 参数逐个求值累积 → `biu_tuple_new(n)` 装参数类型元组（占一槽、**立即入帧**）→ `biu_tuple_set` 逐项装填 → 返回类型求值（再占栈顶）→ `biu_func_type_new(ctx, 元组槽, 返回槽)` → 覆写 `d`、其余出栈 |
+| `FuncCall`（`callee(实参…)`） | `peak(callee) + Σ peak(实参) + 1 (+1 具名)` | callee@`d` → 实参**按源码顺序**逐个求值累积（记录各自槽号）→ `biu_tuple_new(p)` 装位置实参元组（占一槽、立即入帧）→ 有具名实参时再 `biu_tuple_new(2k)` 装 (名字, 值) 对（再占一槽）→ `biu_invoke(ctx, callee, args, kwargs)` → 覆写 `d`、其余出栈 |
+| `TypeSpec`（`callee{类型实参…}`） | 同 `FuncCall`（无具名实参） | 同上，但入口是 `biu_type_spec(ctx, callee, args)`（无 kwargs 槽） |
+| 语句收尾（`$IR/exp`） | — | `biu_frame_pop(ctx, %frame, 0)`：丢弃语句值、释放槽（槽可被后续语句复用） |
+
+例：`1 + 2 * 3`（峰值 3）→ push 0(1)、push 1(2)、push 2(3)、read 1/2 + `Mul` → push 1、pop 2、read 0/1 + `Add` → push 0、pop 1、pop 0。
+
+**本轮覆盖矩阵**（未覆盖者在**编译期**抛 `表达式求值尚未实现：commonExp 节点 <名>（docs/grammar/exp.md §9 覆盖矩阵）`）：
+
+- ✔ 已实现（**32 / 35**）：`Var`、`Int`、`SubExp`、`Member`、`Index`（单下标）、`Self`、`FuncType`、`FuncCall`、`TypeSpec`、`Neg`/`LogicNot`/`BitNot`、`Mul`/`Div`/`Mod`/`Add`/`Sub`/`ShiftLeft`/`ShiftRight`/`BitAnd`/`BitXor`/`BitOr`、`LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ`、`Is`、`And`/`Xor`/`Or`。
+- 留空（附理由）：`Str`（`builtin.Str` 未定义）、`Await`（异步协议未定义）、`Range`（`builtin.Range` 未定义）。
+- 语法允许但语义留空（报错而非静默）：多下标访问、`TypeSpec` 的**具名类型实参**（`biu_type_spec` 无 kwargs 入口）——见 §9.7。
+
+逐节点实现统一走 `irExpTable`（`CommonExpId` → handler）；新增 / 启用一个节点 = 表加一行 + 峰值公式加一个 case。
+
+### 9.4 运算符符号量与错误
+
+运算符在生成代码里**不再以名字表达**：`builtin.Operator` 的成员顺序是固定约定，生成的代码直接把**枚举位置**当编译期常量传给 runtime——
+
+| 位置 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 符号 | Index | Neg | LogicNot | BitNot | Mul | Div | Mod | Add | Sub | ShiftLeft | ShiftRight | BitAnd | BitXor | BitOr | LT | LE | GT | GE | EQ | NEQ | Compare | Hash |
+| **位置枚举** `biu_op_pos` | INDEX | NEG | LOGIC_NOT | BIT_NOT | MUL | DIV | MOD | ADD | SUB | SHIFT_LEFT | SHIFT_RIGHT | BIT_AND | BIT_XOR | BIT_OR | LT | LE | GT | GE | EQ | NEQ | COMPARE | HASH |
+| `__op_table` 索引 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | — | — | — | — | — | — | 14 | 15 |
+| **索引枚举** `biu_op_index` | IDX_INDEX | IDX_NEG | IDX_LOGIC_NOT | IDX_BIT_NOT | IDX_MUL | IDX_DIV | IDX_MOD | IDX_ADD | IDX_SUB | IDX_SHIFT_LEFT | IDX_SHIFT_RIGHT | IDX_BIT_AND | IDX_BIT_XOR | IDX_BIT_OR | — | — | — | — | — | — | IDX_COMPARE | IDX_HASH |
+
+**这两套编号只有一个定义**：`src/biu_rt/op_enum.h` 的 `biu_op_pos`（`BIU_OP_POS_*`，上界 `BIU_OP_POS_COUNT` = 22）与 `biu_op_index`（`BIU_OP_IDX_*`，上界 `BIU_OP_COUNT` = 16）。该头**零依赖**（不 include 任何东西、无函数 / 宏 / extern 数据），因此运行时（C）与前端代码生成（C++，`src/biuc/mlir_exp.hpp` 经 `biuc_core` 的 `${src}` include 目录包含 `biu_rt/op_enum.h`）共用同一份，调用点不再出现裸数字；顺序表被改错会先在 `op_enum.h` 的 `static_assert`（22 / 16）上编译失败。
+
+- `biu_op_symbol_at(ctx, biu_op_pos)` —— **一次索引 + 边界校验**，符号表由 `ctx->operatorSymbols` 缓存（builtin init 填充），没有任何名字遍历；六个比较符经它取到符号量后交 `biu_compare`（`BIU_OP_POS_LT`…`BIU_OP_POS_NEQ`）。
+- `biu_call_op_at(ctx, biu_op_index, left, right)` —— 14 个可直接重载的运算符连符号量都不需要，按 `__op_table` 索引直接分派（`biu_call_op(ctx, op, …)` 是「先按符号求索引再委托」的兼容包装）。
+- 非运算符的表达式节点在 `irExpTable` 里用哨兵 `BIU_OP_POS_COUNT` / `BIU_OP_COUNT`（越界值 = 「本节点没有运算符」）。
+- 收益：模块里不再出现运算符名字的字符串常量与 `biu_bytes_new` 调用；每次运算符求值的 22 次全名比较 + 16 次闭包名比较 → 0。
+
+`biu_call_op` / `biu_compare` 会因「两侧均无匹配实现」等原因置 `ctx->error`；生成代码**不在每条语句后检查错误**（错误 / 异常传播的完整语义属后续轮次），因此现状是：语句序列会继续执行，`ctx->error` 反映**最后一次置错者**，函数仍正常返回。典型例子：`1 + 2` 生成正确的分派调用，但 `builtin.Int` 尚无 `__op_table`（§6.3）→ 运行期置错。
+
+### 9.4.1 每个生成节点都带源码位置
+
+求值 lowering 产出的每个 `llvm.call`（frame 原语、运算符分派、调用 / 特化 / 布尔原语 / 字面量构造）都带 `FileLineColLoc`，取自当前表达式的 AST 节点（`IrGenState::loc` 在 `irLowerExp` 入口按节点收窄）；`and` / `or` 的 `scf.if` / `scf.yield` 与所在表达式同位置。函数本身的 Location 另带 `!DISubprogram`，因此 MLIR 能翻译出带行号的 DWARF——机制、补齐规则与验证方式见 [compile.md](../compile.md) §11。位置缺失的节点（手构 AST）退化为 `UnknownLoc`，不会产生 `:0:0`。
+
+### 9.5 调用与类型构造的语义（`biu_invoke` / 真值化）
+
+新节点的求值依赖 ops 组件的四组原语（`src/biu_rt/ops.h` §9），语义约定如下：
+
+1. **`FuncCall` 的分派判据**：`biu_invoke(ctx, callee, args, kwargs)` —— `biu_class_of(callee) != NULL`（即 callee 是 class，或 raw 为 class 的类型特化对象）→ **`biu_new`（实例化）**；否则 → **`biu_call`（函数调用）**。这条判据与 `biu_new` / `biu_call` 各自的前置校验一致；将来若出现其它可调用种类（interface / type_exp）需在此扩展。`builtin.Int()` 因此是「实例化一个零值 Int」（`$impl` 由类预填充函数置零，[runtime/bigint.md](../runtime/bigint.md)）。
+2. **实参元组的装配**：位置实参与具名实参都先求值到帧槽，再按记录的槽号装填（不要求源码顺序连续）；位置实参元组总是创建（`f()` → 长度 0 的元组），具名实参元组只在其非空时创建、否则传 NULL。**元组创建后立即 `biu_frame_push` 进帧槽**——之后创建的名字 `biu_bytes`、嵌套调用的中间对象即使分配，元组仍经帧可达（§9.1 的同一论点）。
+3. **`FuncType` 产出的是「函数类型」而非「函数」**：`biu_func_type_new(ctx, 参数类型元组, 返回类型)` 建**无实现**的函数描述对象（`body[3]` 函数指针 NULL、`body[2]` 泛型特化描述 NULL、参数描述的名字槽 NULL＝参数无名）。因此函数类型表达式**不可直接调用**（`biu_call` 会报「函数指针缺失」）——函数类型 ≠ 函数实现。
+4. **`Self` 是一次求值即新建的占位符**：`biu_self_type_var(ctx)` 每次调用都新建一个不带名字的 `type_var`（[type_sys.md](../type_sys.md) §8.1 判定入口 `biu_is_self_type` 恒真）。它的**消解**由调用协议承担（`biu_resolve_param_constraint_self` / `biu_fill_type_var`），表达式的求值只负责把占位符对象交出去。
+5. **`is` 与逻辑三符一律产出 `builtin.Bool` 符号量**：`biu_bool_is_type` / `biu_bool_and` / `biu_bool_or` / `biu_bool_xor`，返回 `builtin.Bool.True` / `False` **符号量对象**（不经 C `bool` 的返回 ABI）。
+6. **逻辑三符严格真值化**：两个操作数必须恰好是 `builtin.Bool.True` / `False` 锚点（对象身份），其它值 → 运行期置错（`1 and 2` 是错误，不做隐式真值化）。
+7. **`and` / `or` 短路**：左操作数求值后由 `biu_bool_test` 取真值条件（严格：只认 True/False 锚点，其它值置错并返回 false），再用 **`scf.if`（带结果）** 决定是否求值右操作数——
+   - `and`：左为 True → 求值右并返回 `biu_bool_normalize(右)`；左为 False → 直接返回左（右**完全不求值**）；
+   - `or`：左为 True → 直接返回左；左为 False → 求值右并返回归一化结果。
+   `biu_bool_normalize` 保证「结果」仍是 `builtin.Bool`（`T and 1` 因此仍是错误）。两个分支共用同一帧，右操作数仍从槽 `d+1` 起算，故峰值公式不变。`xor` 无短路语义（保持急切求值）。
+
+### 9.6 文法层遗留：VarLike 节点没有 `rule`/`subId`
+
+解析引擎对层 0 的 VarLike 运算符（`SubExp` 括号、`FuncType` 函数类型）的处理是「把子规则的解析结果**直接入栈**」（[parser.md](parser.md) §8 的 `Expression::parse`），因此这两类节点在语法树上**没有 `rule` / `subId`**（`rule` 为空、`subId` 0），只有子规则结果的 token 树（`( expr )` / `{ 参数 -> 返回 }`）。求值 lowering 需要统一的节点身份，故转 `$IR` 时按**首 token** 规整（`normalizeCommonExpVarLike`：`(` → `SubExp`、`{` → `FuncType`）——忠于层 0 表格里两个子规则的首终结符。不改解析引擎（§7 的原则）。
+
+### 9.7 已知限制
+
+1. **多下标访问**：`a[i, j]` 的语义未定义（一次 `Index` 运算符只有 2 个操作数），本轮只支持单下标，多项 → 编译期报「多下标访问尚未实现」。
+2. **`TypeSpec` 的具名类型实参**：`x{T = 2}` 可解析，但 `biu_type_spec` 没有 kwargs 入口 → 编译期报「具名类型实参尚未实现」（不静默丢名字）。
+3. **大整数字面量已支持**：超出 i64 的字面量走 `biu_int_from_decimal`（任意精度）；仍留空的是十进制**输出**（`to_decimal` / `to_i64`，见 [runtime/bigint.md](../runtime/bigint.md)）。
+4. **`builtin.Int` 的算术**：`__op_table` 尚未生成（§6.1/§6.3）→ `1 + 2` 生成正确分派调用但运行期置错；分派链路本身由 `test/exp_lowering_test.cpp` 的 mock 类（`__op_table[Add]`）验证。
+5. **短路需要控制流**：`and` / `or` 生成 `scf.if`，因此消费方（JIT 管线）需要先 `convert-scf-to-cf` 再转 LLVM 方言（见 [compile.md](../compile.md) §3）。
+6. **错误不跨语句传播**：生成代码不在语句之间检查 `ctx->error`，出错后后续语句仍会执行（`ctx->error` 反映最后一次置错者）。
+7. **运算符符号已按位置直取**（§9.4）：每次求值只剩一次 runtime 索引，无需缓存。

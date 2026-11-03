@@ -13,6 +13,7 @@
 | 目录 | 语句 | 规格 | 测试 |
 |---|---|---|---|
 | `import/` | `import` 语句四种形式（`import m`、`import m as x`、`from m import v…`、`from m import v as x`） | [docs/grammar/import.md](../docs/grammar/import.md) | `test/import_test.cpp`（`[import]`） |
+| `exp/` | 表达式语句（`commonExp`：原子 / 括号 / 成员 / 下标 / 一元 / 二元 / 比较） | [docs/grammar/exp.md](../docs/grammar/exp.md) §9 | `test/exp_lowering_test.cpp`（`[ExpLowering]`） |
 
 ## `import/` 的目录结构
 
@@ -40,3 +41,39 @@ import/
 - `demo_cross_pkg.biu` 覆盖**跨 package 同名 module**：`grammarlib.mod` 与 `other_lib.mod`
   叶段同名，规范 module 名（含 package 首段）不同 → 符号名与 `moduleCache` 条目互不共享
   （`docs/module.md` §5.4、`test/import_test.cpp` 的 `Import.CrossPackageSymbols`）。
+
+## `exp/` 的目录结构
+
+```
+exp/
+  package.yaml             # name: exp_demo（本包名）
+  demo_int.biu             # 1                                    （峰值 1）
+  demo_nested.biu          # 1 + 2 * 3                            （峰值 3，右子树先算）
+  demo_group.biu           # (1 + 2) * (3 - 4)                    （括号透传，子树峰值复用）
+  demo_compare.biu         # 1 < 2                                （走比较协议 biu_compare）
+  demo_var_member.biu      # import builtin / builtin.Int         （Var 取值 + Member 读成员）
+  demo_stmts.biu           # 1 / 2 / 1 + 2 / pass                 （多语句复用槽位，帧容量取峰值）
+  demo_self.biu            # Self                                  （当前类型 → 不带名字的 TypeVar）
+  demo_func_type.biu       # import builtin / {builtin.Int -> builtin.Int}   （函数类型表达式）
+  demo_func_call.biu       # import builtin / builtin.Int()        （调用：class → 实例化）
+  demo_type_spec.biu       # import builtin / builtin.Int{}        （类型特化）
+  demo_is.biu              # import builtin / builtin.Int() is builtin.Int   （→ builtin.Bool.True）
+  demo_logic.biu           # import builtin / True and False / … xor … / … or …  （逻辑三符）
+```
+
+- 全部示例**自包含**（只依赖 `builtin`），可经 MLIR JIT 真实执行；`test/exp_lowering_test.cpp`
+  既断言生成的 MLIR 结构（帧容量 = `BIU_FRAME_VAR_BASE` + 槽位峰值、`biu_frame_push` /
+  `read` / `pop` 的槽位序列、`biu_op_symbol_at` 的运算符位置常量），也断言执行后 `ctx->error`
+  与 `ctx->callerFrame` 复原（栈帧纪律）。
+- `builtin.Int` 尚未生成 `__op_table`（算术属后续轮次），故 `1 + 2` 这类示例**结构正确、
+  运行期置错**；运算符分派链路本身由 `ExpLowering.JitOperatorDispatch` 用手建
+  `__op_table[Add]` 的测试类验证（示例程序不背这个语义）。
+- `demo_logic` 的 `and` / `or` **短路**：生成的 MLIR 里右操作数在 `scf.if` 的区域内，因此
+  消费方（JIT 管线）要先 `convert-scf-to-cf` 再转 LLVM 方言（`test/exp_lowering_test.cpp`
+  已按此装配；见 `docs/compile.md` §3）。
+- `demo_bigint` 的字面量超出 i64 → 走 `biu_int_from_decimal`（`mpn` 逐位累加，任意精度）；
+  十进制**输出**仍留空。
+- `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint` 只依赖 `builtin`，求值链路完整
+  （`biu_invoke` / `biu_type_spec` / `biu_bool_*` / `biu_int_from_decimal`，见 `docs/grammar/exp.md` §9.3 / §9.5）；它们的
+  **结果对象**由 `test/exp_lowering_test.cpp` 的 `cap(...)` 夹具（把子表达式作为实参传给 mock
+  函数后在 C 侧断言）验证，而不是写回变量——语言还没有变量定义 / 赋值语句。

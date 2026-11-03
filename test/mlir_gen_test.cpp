@@ -437,6 +437,45 @@ int main()
         }
     }
 
+    // 调试信息（docs/compile.md §11）：
+    // 1) 手构 AST 无位置（position = {0,0}）→ 不崩；函数带 DISubprogram 且 line >= 1
+    //    （DWARF 里 line 0 表示「无行号」，绝不能出现），body 调用为 UnknownLoc。
+    {
+        auto dbg = generateIR(ctx, makeModule(), u8"test.mod");
+        CHECK(dbg);
+        for (auto fn : dbg->getBodyRegion().front().getOps<mlir::func::FuncOp>())
+        {
+            auto fused = mlir::dyn_cast<mlir::FusedLoc>(fn.getLoc());
+            CHECK(fused != nullptr);
+            if (!fused)
+                continue;
+            auto subprogram = mlir::dyn_cast<mlir::LLVM::DISubprogramAttr>(fused.getMetadata());
+            CHECK(subprogram != nullptr);
+            if (!subprogram)
+                continue;
+            CHECK(subprogram.getLine() >= 1);
+            CHECK(subprogram.getScopeLine() >= 1);
+            CHECK(subprogram.getFile().getName().getValue() == "test.biu");
+        }
+        mlir::Block *body = firstFuncBody(dbg->getBodyRegion().front());
+        CHECK(body != nullptr);
+        if (body != nullptr)
+            for (auto call : body->getOps<mlir::LLVM::CallOp>())
+                CHECK(mlir::isa<mlir::UnknownLoc>(call.getLoc()));
+    }
+    // 2) emitDebugInfo = false → 函数与指令全为 UnknownLoc（等价旧行为）
+    {
+        auto plain = generateIR(ctx, makeModule(), u8"test.mod", /*emitDebugInfo=*/false);
+        CHECK(plain);
+        for (auto fn : plain->getBodyRegion().front().getOps<mlir::func::FuncOp>())
+            CHECK(mlir::isa<mlir::UnknownLoc>(fn.getLoc()));
+        mlir::Block *body = firstFuncBody(plain->getBodyRegion().front());
+        CHECK(body != nullptr);
+        if (body != nullptr)
+            for (auto call : body->getOps<mlir::LLVM::CallOp>())
+                CHECK(mlir::isa<mlir::UnknownLoc>(call.getLoc()));
+    }
+
     // 结尾：module（OwningOpRef）先于 ctx 析构；MLIRContext 析构自动清理。
     if (failures != 0)
     {

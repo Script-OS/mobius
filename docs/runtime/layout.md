@@ -41,12 +41,13 @@
 | `value[0]` | `BIU_FRAME_NEXT` | **下一个栈帧**（更深的帧） | 函数调用期间有效：入口由被调用方挂链，函数结束复位为 NULL |
 | `value[1]` | `BIU_FRAME_CLOSURE` | closure 对象 | 函数持有闭包时有效，否则 NULL |
 | `value[2]` | `BIU_FRAME_ARGS` | 用于调用功能的 args 临时对象 | 自装配开始由 `biu_call` 挂载（见 [call.md](call.md) §4），不用时保持 NULL |
-| `value[3]` 起 | `BIU_FRAME_VAR_BASE` | 具体变量存储（var_desc 对象） | 函数运行期按需使用 |
+| `value[3]` 起 | `BIU_FRAME_VAR_BASE` | 变量存储（var_desc 对象）**与求值栈临时槽**（§2.5） | 函数运行期按需使用 |
 
 ### 2.2 固定大小
 
 - 帧的容量在编译期预先规划（如变量数量 + 临时对象峰值 + 3 个固定头槽位），运行时**不做动态调整**。
 - 最小合法帧为 `size == BIU_FRAME_VAR_BASE`（3 槽，仅含三个头槽位）；`size < BIU_FRAME_VAR_BASE` 为非法，创建返回 NULL。
+- **「临时对象峰值」= 该函数体内单条表达式语句的求值栈峰值**（§2.5）：代码生成先对承载 block 的 `$IR/exp` 语句做峰值预扫描，再以 `BIU_FRAME_VAR_BASE + peak` 建帧（`biu_frame_enter`）。因此「栈指针」是编译期常量，运行期只做边界校验。
 
 ### 2.3 链接语义（调用期间）
 
@@ -60,6 +61,28 @@
 
 - 帧是 `biu_tuple`，其 `value[0..size)` **全部元素**在 MARK 阶段按子引用遍历（[gc.md](gc.md) §3.4）——只要底部帧是 pinned（固定）根，整条帧链（含帧内挂载的 closure、args 与各 var_desc 变量）每轮收集都被标记存活。
 - **底部帧固定责任**：帧链的底部帧必须由持有者（运行时启动/解释器/代码生成产物）以 `pin=true` 创建并保持固定；链上其余帧可不 pin，靠引用关系存活。断链后的帧在后续周期被回收（两周期语义，见 [gc.md](gc.md) §3.5）。
+
+### 2.5 求值栈（帧内临时槽）
+
+帧自 `value[BIU_FRAME_VAR_BASE]`（= 3）起的槽位既是变量存储，也是**表达式求值的操作数栈**：`commonExp` 的求值 lowering（[grammar/exp.md](../grammar/exp.md) §9）把每个中间结果 `biu_frame_push` 进槽、消费后 `biu_frame_pop` 出槽——这正是栈帧的原始含义（函数调用期间的临时对象存储）。
+
+**槽号是编译期常量**：`slot` 是「帧内偏移」（0 = `value[3]`），由表达式树的形状确定（父节点用 `d`，左子树用 `d`、右子树用 `d+1`……），生成代码里就是 `llvm` 的 i64 立即量。帧容量按语句峰值规划（§2.2），运行期只校验 `slot < size - BIU_FRAME_VAR_BASE`（越界 = 生成代码与规划不一致 → 置错）。
+
+**为什么必须落进帧，而不是留在 SSA 值里**：MLIR/LLVM 的 SSA 值不是 GC 根。`createGC*` 产生的中途对象（`builtin.Int` 实例、成员读取结果、运算符结果）若只被寄存器持有，一次显式 `GCCollect` 就能回收它；写进帧槽后它随「pin 的底部帧 → 帧链」（§2.4）可达，与变量存储享受同一条可达性保证。
+
+**元组与类型对象同样占槽**：函数调用（`biu_invoke`）、类型特化（`biu_type_spec`）、函数类型表达式（`biu_func_type_new`）都需要先把实参 / 类型实参求值出来、再装进 `biu_tuple`。装配用的元组本身也占**一个**临时槽，且 `biu_tuple_new` 之后**立即** `biu_frame_push`——之后再创建名字 `biu_bytes` 或求值嵌套调用，元组已可由帧追踪。峰值公式因此按「求出来的值留在栈上直到装进元组」累加（`FuncCall` / `TypeSpec` = `peak(callee) + Σpeak(实参) + 1 (+1 具名)`，`FuncType` = `Σpeak(参数) + 1 + peak(返回)`，见 [grammar/exp.md](../grammar/exp.md) §9.3）。
+
+**接口**（`ops.h` §8 / §9）：`biu_frame_push` / `biu_frame_read`（非破坏）/ `biu_frame_pop`（读取并清槽，槽可复用、引用交 GC）；元组装配用 §9 的 `biu_tuple_new` / `biu_tuple_set`。`ctx->callerFrame` 的切换与还原由 `biu_frame_enter` / `biu_frame_leave` 一并完成（§2.1 的「入口建帧 / 出口断链」由代码生成真正执行，不再只是协议约定）；生成的 `func.func` 形态为：
+
+```
+%prev  = call @biu_frame_current(ctx)          ; 存下调用方帧
+%frame = call @biu_frame_enter(ctx, <peak>)    ; 建帧 + 挂链 + 切 ctx->callerFrame
+...    (语句降级：push / read / pop)
+call @biu_frame_leave(ctx, %prev)              ; 断链 + 还原 ctx->callerFrame
+func.return %callee
+```
+
+**测试基准**：`test/exp_lowering_test.cpp`（`ExpLowering.FrameLifecycle` / `.SlotStack` / `.SlotStackGCSurvival` / `.PrimitiveTuple`，以及 `[ExpLowering]` 的 MLIR 结构与 JIT 用例——后者验证执行后 `ctx->callerFrame` 复原、`value[BIU_FRAME_NEXT]` 断链）。
 
 ## 3. closure 对象
 

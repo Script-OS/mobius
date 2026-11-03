@@ -300,11 +300,31 @@ namespace
         // import 的 module init 入口。注：`unpinGCItem` 是 gc.h 的宏（无符号），生成的
         // IR 因此不调用它——名称 bytes 以 pin=false 创建，在同一次调用内即被消费
         //（见 mlir_gen.hpp irBytesLiteral）。
+        // §8 栈帧原语：生成的 init 入口现在在函数体两端建帧 / 断链（docs/grammar/exp.md §9、
+        // docs/runtime/layout.md §2.5），故这些符号同样必须可解析——显式注册，不依赖
+        // ExecutionEngine 的进程内符号回退。
         static std::map<std::string, void *> symbols{
             {"biu_import", reinterpret_cast<void *>(&biu_import)},
             {"biu_get", reinterpret_cast<void *>(&biu_get)},
             {"biu_bytes_new", reinterpret_cast<void *>(&biu_bytes_new)},
             {"biu_scope_define", reinterpret_cast<void *>(&biu_scope_define)},
+            {"biu_frame_current", reinterpret_cast<void *>(&biu_frame_current)},
+            {"biu_frame_enter", reinterpret_cast<void *>(&biu_frame_enter)},
+            {"biu_frame_leave", reinterpret_cast<void *>(&biu_frame_leave)},
+            // §9 求值支撑原语：import 降级目前不产生它们，但 §9 的声明总是随
+            // irDeclareRuntimeFns 写进模块——显式注册以便后续表达式语句 JIT 复用本夹具
+            {"biu_tuple_new", reinterpret_cast<void *>(&biu_tuple_new)},
+            {"biu_tuple_set", reinterpret_cast<void *>(&biu_tuple_set)},
+            {"biu_self_type_var", reinterpret_cast<void *>(&biu_self_type_var)},
+            {"biu_func_type_new", reinterpret_cast<void *>(&biu_func_type_new)},
+            {"biu_invoke", reinterpret_cast<void *>(&biu_invoke)},
+            {"biu_type_spec", reinterpret_cast<void *>(&biu_type_spec)},
+            {"biu_bool_is_type", reinterpret_cast<void *>(&biu_bool_is_type)},
+            {"biu_bool_and", reinterpret_cast<void *>(&biu_bool_and)},
+            {"biu_bool_or", reinterpret_cast<void *>(&biu_bool_or)},
+            {"biu_bool_xor", reinterpret_cast<void *>(&biu_bool_xor)},
+            {"biu_bool_test", reinterpret_cast<void *>(&biu_bool_test)},
+            {"biu_bool_normalize", reinterpret_cast<void *>(&biu_bool_normalize)},
             {"biu_module$init$builtin", reinterpret_cast<void *>(&BIU_MODULE_INIT_FN(builtin))},
         };
 

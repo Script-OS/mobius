@@ -1,0 +1,4 @@
+import builtin
+builtin.True and builtin.False
+builtin.True xor builtin.True
+builtin.False or builtin.True

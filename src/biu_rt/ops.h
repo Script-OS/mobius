@@ -166,7 +166,69 @@
 // builtin 变量兼容）。
 // 错误与 GC 纪律：与 §4 一致（入口清 ctx->error、失败置哨兵）；两个函数失败的出口均
 // 不遗留 pin 对象（已创建未挂接的一律 unpin）。
-#include "call.h" // 完整 runtime_ctx 定义（含 biu_ptr / biu_bytes / BIU_FN / size_t）
+
+// ── 8. 栈帧生命周期与求值栈（biu_frame_* / biu_op_symbol_at）──────────────────
+// 供代码生成使用（消费方 = 表达式语句的 MLIR 降级，docs/grammar/exp.md §9）：
+// 表达式求值的**中间结果一律 push 进当前函数栈帧的变量槽、消费后 pop**——栈帧即
+// 求值栈（docs/runtime/layout.md §2.5）。槽位从 BIU_FRAME_VAR_BASE（= 3）起算，参数
+// slot 为帧内偏移（0 = 第一个临时槽）；帧容量在编译期按「语句内的槽位峰值」规划
+// （layout.md §2.2），故「栈指针」是编译期常量——运行期只做边界校验，不做动态扩容。
+// 为什么必须落进帧：MLIR 的 SSA 值不是 GC 根，只被寄存器持有的临时对象（builtin.Int
+// 实例、成员读取结果、运算符结果）会被一次显式 GCCollect 回收；写进帧槽后随
+//「底部帧 → 帧链」（layout.md §2.4）可达。
+//
+//   biu_frame_current(ctx) —— 返回 ctx->callerFrame（纯查询；NULL 不置错）。
+//   biu_frame_enter(ctx, extraSlots) —— 被调用方入口建帧：biu_frame_create(state, false,
+//     BIU_FRAME_VAR_BASE + extraSlots) → biu_frame_link(调用方帧, 本帧) → 把
+//     ctx->callerFrame 切换到本帧；返回本帧。失败（ctx / state / callerFrame 为 NULL、
+//     容量溢出、OOM）→ NULL 并置错。生成的代码在函数入口先取 current 存下调用方帧，
+//     再 enter（layout.md §2.1「入口建帧 / 挂链」的落地形态）。
+//   biu_frame_leave(ctx, callerFrame) —— 出口断链（callerFrame->value[0] = NULL）并把
+//     ctx->callerFrame 还原为 callerFrame；与 enter 严格配对（生成代码在 func.return 前调用）。
+//   biu_frame_push(ctx, frame, slot, value) —— frame->value[BIU_FRAME_VAR_BASE + slot] = value
+//     （新对象一经写入即经帧可达）。frame 非 biu_tuple / 槽越界 → 置错。
+//   biu_frame_read(ctx, frame, slot) —— 非破坏读取；槽内为 NULL（builtin.None）不置错，
+//     仅 frame 非法 / 越界 → NULL 并置错。
+//   biu_frame_pop(ctx, frame, slot) —— 读并清槽（置 NULL 交 GC，槽可复用）后返回原值。
+//   biu_op_symbol_at(ctx, enumPos) —— 运算符符号量按**枚举位置**直取（22 项，含六个
+//     不占 __op_table 索引的比较符）。位置用 op_enum.h 的 `biu_op_pos`
+//     （BIU_OP_POS_INDEX … BIU_OP_POS_HASH，共 BIU_OP_POS_COUNT 个）表达，调用点不写
+//     裸数字。builtin.Operator 的符号顺序是固定约定，故生成代码把位置当编译期常量
+//     传入，本函数只做一次索引 + 边界校验，**没有名字遍历**。
+//     符号表由 ctx->operatorSymbols 缓存（builtin init 填充；缺失时经 ctx->builtins
+//     解析一次并回填）。返回符号量对象（归 builtin module 所有、经其 closure 可达）；
+//     enumPos 越界（≥ BIU_OP_POS_COUNT）/ builtin 未注册 → NULL 并置错。生成代码把它
+//     作为 §6 的 biu_compare 的 op 实参（可重载运算符改用 type_sys 的 biu_call_op_at，
+//     连符号量都不需要）。
+//
+// 错误纪律（与 §7 的差别）：本组函数**只置不清** ctx->error——它们参与一段线性生成
+// 代码，任一环节失败必须存活到函数返回（§4 的「入口清错」会让后续 push/pop 抹掉前一步
+// 的错误）。generated code 不在每步之间检查错误，故跨语句的错误可见性为「最后一次
+// 置错者」；错误/异常传播的完整语义留待后续轮次（docs/grammar/exp.md §9）。
+// GC 纪律：本组函数自身零分配（enter 的建帧除外——经 biu_frame_create）；不 pin /
+// 不恢复入参对象的 GC 状态（入参须由调用方在调用期间保持可达）。
+//
+// ── 9. 求值支撑原语（元组 / Self / 函数类型 / 调用分派 / 真值）──────────────────
+// 消费方 = 表达式求值的 MLIR 降级（docs/grammar/exp.md §9）。上一轮的 §8 只给了
+// 「求值栈 + 运算符符号」；本轮把剩下四类节点的落地原语补齐：
+//   biu_tuple_new / biu_tuple_set —— 实参元组装配（FuncCall 的 args/kwargs、
+//     TypeSpec 的类型实参、FuncType 的参数类型表）：位置实参与具名实参都先求值到
+//     帧槽、再按记录槽号装填，故元组的创建紧跟 `biu_frame_push`（下一段分配前已可达）。
+//   biu_self_type_var —— `Self` 原子：不带名字的 type_var（type_sys.md §8.1）。
+//   biu_func_type_new —— `FuncType`（`{ 参数 -> 返回 }`）：无实现的函数描述对象
+//     （特化参数描述 / 函数指针为 NULL，参数名槽 NULL = 参数无名称）。
+//   biu_invoke —— `FuncCall`：class / class 的 type_spec → biu_new，其余 → biu_call。
+//   biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor —— `is` / 逻辑三符：
+//     一律产出 builtin.Bool.True / False 符号量（不经 C bool 返回 ABI）；逻辑运算
+//     **严格真值化**（只认那两个字面量锚点）。
+//   biu_bool_test / biu_bool_normalize —— `and` / `or` **短路**求值的两块底座：
+//     生成代码先 biu_bool_test 取 i1 条件，再用 `scf.if` 只在需要时求值右操作数，
+//     分支交出的值经 biu_bool_normalize 确认仍是 builtin.Bool。
+// 类型特化复用既有 biu_type_spec（type_sys.h），本组不重复实现。
+// 错误纪律与 §8 相同（只置不清）；GC 纪律：本组会分配，返回的新对象须在下一次分配前
+// 挂到可达处（生成代码立即 push 进帧槽）。
+#include "call.h"    // 完整 runtime_ctx 定义（含 biu_ptr / biu_bytes / BIU_FN / size_t）
+#include "op_enum.h" // 运算符编号（biu_op_pos / biu_op_index，与前端共用）
 
 #ifdef __cplusplus
 extern "C"
@@ -238,6 +300,99 @@ extern "C"
     // 同名已存在 → 失败。成功把 [name, 带 tag 的 value] 作为新 var_desc 追加到变量环境
     //（重建更长的 closure 元组，旧元素原样保留），并返回 true；失败返回 false 并置 ctx->error。
     bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst);
+
+    // ---- §8：栈帧生命周期与求值栈（契约见上 §8）----
+
+    // 当前帧（= ctx->callerFrame；纯查询）。ctx 为 NULL → NULL。
+    biu_ptr biu_frame_current(runtime_ctx *ctx);
+
+    // 建本帧（容量 BIU_FRAME_VAR_BASE + extraSlots）+ 挂链到当前帧 + 切换 ctx->callerFrame；
+    // 返回本帧。失败返回 NULL 并置 ctx->error（只置不清）。
+    biu_ptr biu_frame_enter(runtime_ctx *ctx, size_t extraSlots);
+
+    // 出口断链（callerFrame->value[0] = NULL）+ 还原 ctx->callerFrame；与 enter 严格配对。
+    void biu_frame_leave(runtime_ctx *ctx, biu_ptr callerFrame);
+
+    // 求值栈：把 value 写入帧内第 slot 个临时槽（偏移 BIU_FRAME_VAR_BASE）。
+    void biu_frame_push(runtime_ctx *ctx, biu_ptr frame, size_t slot, biu_ptr value);
+
+    // 求值栈：非破坏读取第 slot 个临时槽（NULL 内容 = builtin.None，不置错）。
+    biu_ptr biu_frame_read(runtime_ctx *ctx, biu_ptr frame, size_t slot);
+
+    // 求值栈：读取并清槽（抛出值后槽可复用，清掉的引用交 GC），返回原值。
+    biu_ptr biu_frame_pop(runtime_ctx *ctx, biu_ptr frame, size_t slot);
+
+    // 运算符符号量按**枚举位置**直取（builtin.Operator 的顺序是固定约定：
+    //   Index 0 · Neg 1 · LogicNot 2 · BitNot 3 · Mul 4 · Div 5 · Mod 6 · Add 7 ·
+    //   Sub 8 · ShiftLeft 9 · ShiftRight 10 · BitAnd 11 · BitXor 12 · BitOr 13 ·
+    //   LT 14 · LE 15 · GT 16 · GE 17 · EQ 18 · NEQ 19 · Compare 20 · Hash 21）。
+    // 符号表由 ctx->operatorSymbols 缓存（builtin init 填充，见 call.h），故本函数是
+    // O(1) 索引 + 边界校验，**不做任何名字查找**。enumPos >= 22 / 锚点缺失 → NULL 并置错。
+    biu_ptr biu_op_symbol_at(runtime_ctx *ctx, biu_op_pos enumPos);
+
+    // ---- §9：求值支撑原语（元组 / Self / 函数类型 / 调用分派 / 真值）----
+    //
+    // 消费方 = 表达式求值的 MLIR 降级（docs/grammar/exp.md §9）：函数调用与类型特化
+    // 需要把求值后的实参装成元组，`Self` / 函数类型表达式需要构造类型对象，
+    // `is` / `and` / `xor` / `or` 需要产出 builtin.Bool 符号量。
+    //
+    // 错误纪律同 §8：**只置不清** ctx->error（参与线性生成代码，失败必须存活到函数返回）。
+    // GC 纪律：本组函数会分配（元组 / 类型对象），返回的新对象在**下一次分配前**须由
+    // 调用方挂到可达处（生成代码立即 `biu_frame_push` 进帧槽，docs/runtime/layout.md §2.5）；
+    // 本组函数不 pin 入参、也不改变入参的 GC 状态。
+
+    // 新元组（size 个槽，槽位全 NULL，pin=false；size == 0 合法）。失败
+    // （ctx / ctx->state 为 NULL、OOM）→ NULL 并置错。
+    biu_tuple *biu_tuple_new(runtime_ctx *ctx, size_t size);
+
+    // 元组按序填槽（value[index] = value）。tuple 非 biu_tuple / index 越界 → 置错且不写。
+    void biu_tuple_set(runtime_ctx *ctx, biu_ptr tuple, size_t index, biu_ptr value);
+
+    // `Self`（当前类型，docs/type_sys.md §8.1）：新建不带名字的 type_var——
+    // type → builtin.TypeVar、extendType = BIU_TYPE_VAR_EXTEND_TYPE、名字槽 NULL
+    //（故 biu_is_self_type 恒真）。builtin 未注册 / OOM → NULL 并置错。
+    biu_ptr biu_self_type_var(runtime_ctx *ctx);
+
+    // 函数类型表达式（层 0 FuncType，docs/grammar/exp.md §3）：新建**无实现**函数描述
+    // 对象——type → builtin.Func、extendType = BIU_FUNC_EXTEND_TYPE、特化参数描述与
+    // 函数指针均为 NULL、返回值类型 = ret_type、参数描述由 param_types 展开（stride 3：
+    // 名字槽 NULL = 参数无名称、类型槽 = 对应元素、默认值槽 NULL）。
+    // param_types 须为 biu_tuple 且每个元素为类型对象（NULL 或 extendType != 0）；
+    // 违规 / builtin 未注册 / OOM → NULL 并置错。注：该对象**不可调用**（无函数指针，
+    // biu_call 报「函数指针缺失」）——函数类型 ≠ 函数实现。
+    biu_ptr biu_func_type_new(runtime_ctx *ctx, biu_ptr param_types, biu_ptr ret_type);
+
+    // 语言层调用入口（FuncCall 的求值）：callee 为 class 或 class 的 type_spec →
+    // biu_new（实例化）；否则 → biu_call（函数对象 / 类型特化的函数描述对象）。
+    // args / kwargs 约定同 biu_call（kwargs = 成对 (biu_bytes 名, 值) 的元组，NULL = 无）。
+    // 失败返回 NULL（ctx->error 由下游置位，本函数只置不清）。
+    biu_ptr biu_invoke(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+
+    // `is`（左操作数这个对象是否实现右操作数这个类型，docs/grammar/exp.md §3 层 10）：
+    // 经 biu_obj_is_type 判定后返回 builtin.Bool.True / False 符号量（不经 C bool
+    // 返回 ABI）。builtin 未注册 → NULL 并置错。
+    biu_ptr biu_bool_is_type(runtime_ctx *ctx, biu_ptr obj, biu_ptr type);
+
+    // `and` / `or` / `xor`（层 11）：**严格真值化**——两个操作数须恰是
+    // builtin.Bool.True / False 锚点（对象身份），其它值 → 置错返回 NULL（不做隐式
+    // 真值化：`1 and 2` 是错误而非真）。`xor` **无短路语义**，恒由本函数求值；
+    // `and` / `or` 的求值由生成代码以 `scf.if` 短路（见下），本函数保留为
+    // 「非短路求值」的等价入口（公共 API + 测试）。结果同为 True / False 符号量。
+    biu_ptr biu_bool_and(runtime_ctx *ctx, biu_ptr left, biu_ptr right);
+    biu_ptr biu_bool_or(runtime_ctx *ctx, biu_ptr left, biu_ptr right);
+    biu_ptr biu_bool_xor(runtime_ctx *ctx, biu_ptr left, biu_ptr right);
+
+    // 短路求值支撑（`and` / `or` 的生成代码：docs/grammar/exp.md §9.3）：
+    //
+    //   biu_bool_test —— 严格真值化，**返回 C `bool`（LLVM `i1`）**：恰为
+    //     builtin.Bool.True → true、恰为 .False → false、其它（含 NULL / 非符号量）
+    //     → 置错并返回 false。它是本组唯一的非 `biu_ptr` 返回值——生成代码把它
+    //     直接当作 `scf.if` 的条件。
+    //   biu_bool_normalize —— 若 value 恰是 True / False 锚点则**原样返回**（槽位 tag
+    //     已归一化），否则置错返回 NULL。短路分支把「右操作数」交出去前用它确认结果
+    //     仍是 builtin.Bool（严格类型：`T and 1` 是错误）。
+    bool biu_bool_test(runtime_ctx *ctx, biu_ptr value);
+    biu_ptr biu_bool_normalize(runtime_ctx *ctx, biu_ptr value);
 
 #ifdef __cplusplus
 }

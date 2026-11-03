@@ -1,7 +1,9 @@
 // runtime 通用操作实现（契约主文档 = ops.h 头注释；模块缓存见 docs/runtime/call.md
 // §3.1、成员索引表见 docs/type_sys.md §5.3、vTable 见 §9、类型检查见 §16.1）。
 // 内容：取成员（biu_get / biu_get_fast）、写成员（biu_set / biu_set_fast）、
-// import（biu_import）、比较（biu_compare：六个比较运算符经 Compare 协议求值）。
+// import（biu_import）、比较（biu_compare：六个比较运算符经 Compare 协议求值），
+// 以及代码生成支撑原语（§7 biu_bytes_new / biu_scope_define、§8 栈帧生命周期与
+// 求值栈 biu_frame_* / 运算符符号按枚举位置直取 biu_op_symbol_at）。
 //
 // 设计要点：
 //   - 成员定位：by-name 经 biu_class_of(obj->type) 的 body[3] 成员索引表（class 对象
@@ -686,20 +688,22 @@ biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN m
 
 // 六个比较运算符：表序即判定用的本地索引，enumPos = builtin.Operator 符号表位置
 // （与 type_sys.c 的 biu_op_index_table 对比较符的「无索引」互补：那里返回 -1，
-// 此处给出符号表位置 14..19）。shortName 用于全名匹配 "builtin.Operator.<名>"。
+// 此处给出符号表位置 BIU_OP_POS_LT..BIU_OP_POS_NEQ）。位置取自 op_enum.h，无裸数字。
 typedef struct
 {
-    int enumPos;
-    const char *shortName;
+    biu_op_pos enumPos;
 } ops_cmp_desc;
 
-static const ops_cmp_desc ops_cmp_table[6] = {
-    {14, "LT"},  // 0
-    {15, "LE"},  // 1
-    {16, "GT"},  // 2
-    {17, "GE"},  // 3
-    {18, "EQ"},  // 4
-    {19, "NEQ"}, // 5
+// 表长由枚举端点算出（BIU_OP_POS_LT..BIU_OP_POS_NEQ 恰 6 个连续位置），无裸数字。
+#define OPS_CMP_COUNT ((size_t)BIU_OP_POS_NEQ - (size_t)BIU_OP_POS_LT + 1u)
+
+static const ops_cmp_desc ops_cmp_table[OPS_CMP_COUNT] = {
+    {BIU_OP_POS_LT},  // 0
+    {BIU_OP_POS_LE},  // 1
+    {BIU_OP_POS_GT},  // 2
+    {BIU_OP_POS_GE},  // 3
+    {BIU_OP_POS_EQ},  // 4
+    {BIU_OP_POS_NEQ}, // 5
 };
 
 // 符号量判定（type_sys.h 的种类常量；type_sys.c 的同名谓词为 static）
@@ -710,41 +714,15 @@ static bool ops_is_symbol(biu_ptr p)
     return ((biu_object *)p)->extendType == BIU_SYMBOL_EXTEND_TYPE;
 }
 
-// 符号量完整名是否等于 "builtin.Operator.<shortName>"（短名不认——运算符符号量的
-// body[0] 由 builtin 模块写成完整类型名，见 docs/builtin.md §3）
-static bool ops_bytes_eq_op_full_name(biu_ptr p, const char *shortName)
+// builtin.Operator 的**符号表元组**（22 项按固定枚举顺序）。
+// 缓存于 ctx->operatorSymbols：builtin 模块 init 时填充；未命中（手工构造的上下文 /
+// 旧路径）则经 ctx->builtins 解析一次并回填——幂等，纯查询，**不改 ctx->error**。
+static biu_ptr ops_operator_symbols(runtime_ctx *ctx)
 {
-    static const char prefix[] = "builtin.Operator.";
-    if (p == NULL || ((biu_object *)p)->head.type != GC_TYPE_BYTES)
-        return false;
-    biu_bytes *b = (biu_bytes *)p;
-    const size_t plen = sizeof(prefix) - 1;
-    const size_t slen = strlen(shortName);
-    return b->size == plen + slen && memcmp(b->value, prefix, plen) == 0 &&
-           memcmp(b->value + plen, shortName, slen) == 0;
-}
-
-// op 命中的局部索引（0..5）；非比较符号量 / NULL / 短名 → -1
-static int ops_cmp_kind(biu_ptr op)
-{
-    if (!ops_is_symbol(op))
-        return -1;
-    biu_ptr namePtr = biu_slot_ptr(((biu_object *)op)->body[BIU_SYMBOL_NAME_FIELD]);
-    if (namePtr == NULL)
-        return -1;
-    for (int i = 0; i < 6; i++)
-    {
-        if (ops_bytes_eq_op_full_name(namePtr, ops_cmp_table[i].shortName))
-            return i;
-    }
-    return -1;
-}
-
-// builtin.Operator 枚举的成员符号（ops.h §6 步骤 3）：经 ctx->builtins 的 closure
-// 变量环境解析 "Operator" → 校验为枚举 → 其符号表（body[BIU_ENUM_SYMBOLS_FIELD]）
-// 中按全名查找。未注册 / 非枚举 / 表畸形 / 成员缺失 → NULL（调用方置错）。
-static biu_ptr ops_operator_member(runtime_ctx *ctx, const char *shortName)
-{
+    if (ctx == NULL)
+        return NULL;
+    if (ctx->operatorSymbols != NULL)
+        return ctx->operatorSymbols;
     biu_ptr enumPtr = biu_builtin_var(ctx, "Operator");
     if (enumPtr == NULL || ((biu_object *)enumPtr)->head.type != GC_TYPE_OBJECT)
         return NULL;
@@ -753,17 +731,55 @@ static biu_ptr ops_operator_member(runtime_ctx *ctx, const char *shortName)
     biu_ptr symsPtr = biu_slot_ptr(((biu_object *)enumPtr)->body[BIU_ENUM_SYMBOLS_FIELD]);
     if (symsPtr == NULL || ((biu_object *)symsPtr)->head.type != GC_TYPE_TUPLE)
         return NULL;
-    biu_tuple *syms = (biu_tuple *)symsPtr;
-    for (size_t i = 0; i < syms->size; i++)
+    ctx->operatorSymbols = symsPtr; // 经 builtin module closure 可达，缓存的只是指针
+    return symsPtr;
+}
+
+// op 命中的局部索引（0..5）；非六比较符之一 / NULL → -1。
+// 比较的对象是缓存符号表里的**同一个对象**（指针比较），不做任何名字匹配。
+static int ops_cmp_kind(runtime_ctx *ctx, biu_ptr op)
+{
+    biu_ptr symsPtr = ops_operator_symbols(ctx);
+    if (symsPtr == NULL)
+        return -1;
+    const biu_tuple *syms = (const biu_tuple *)symsPtr;
+    const biu_ptr sym = (biu_ptr)biu_slot_ptr(op);
+    if (sym == NULL)
+        return -1;
+    for (size_t i = 0; i < OPS_CMP_COUNT; i++)
     {
-        biu_ptr symPtr = syms->value[i];
-        if (!ops_is_symbol(symPtr))
-            continue;
-        biu_ptr namePtr = biu_slot_ptr(((biu_object *)symPtr)->body[BIU_SYMBOL_NAME_FIELD]);
-        if (ops_bytes_eq_op_full_name(namePtr, shortName))
-            return symPtr;
+        const size_t pos = (size_t)ops_cmp_table[i].enumPos;
+        if (pos < syms->size && (biu_ptr)biu_slot_ptr(syms->value[pos]) == sym)
+            return i;
     }
-    return NULL;
+    return -1;
+}
+
+// builtin.Operator 的**符号量按枚举位置直取**（ops.h §8）：一次索引 + 边界/种类校验，
+// 无名字遍历——枚举顺序是 builtin 模块的固定约定（见 ops.h §8 的位置表）。
+biu_ptr biu_op_symbol_at(runtime_ctx *ctx, biu_op_pos enumPos)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    biu_ptr symsPtr = ops_operator_symbols(ctx);
+    if (symsPtr == NULL)
+    {
+        ops_error(ctx); // builtin 未注册 / Operator 缺失 / 符号表畸形
+        return NULL;
+    }
+    const biu_tuple *syms = (const biu_tuple *)symsPtr;
+    if (enumPos < 0 || (size_t)enumPos >= syms->size)
+    {
+        ops_error(ctx); // 枚举位置越界（生成代码传入了非法常量）
+        return NULL;
+    }
+    biu_ptr symbol = (biu_ptr)biu_slot_ptr(syms->value[enumPos]);
+    if (!ops_is_symbol(symbol))
+    {
+        ops_error(ctx); // 符号表项不是符号量（畸形枚举）
+        return NULL;
+    }
+    return symbol;
 }
 
 biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
@@ -778,7 +794,7 @@ biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
         ops_error(ctx); // 无法装配分派调用
         return NULL;
     }
-    int kind = ops_cmp_kind(op);
+    int kind = ops_cmp_kind(ctx, op);
     if (kind < 0)
     {
         ops_error(ctx); // 非六个比较运算符（含 Compare 自身 / 其它运算符 / 非符号量）
@@ -790,11 +806,11 @@ biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
         return NULL;
     }
 
-    // ---- 2. 解析 Compare 运算符符号（builtin.Operator 枚举成员）----
-    biu_ptr compareSym = ops_operator_member(ctx, "Compare");
+    // ---- 2. 取 Compare 运算符符号（builtin.Operator 位置 20，常量索引）----
+    biu_ptr compareSym = biu_op_symbol_at(ctx, BIU_OP_POS_COMPARE);
     if (compareSym == NULL)
     {
-        ops_error(ctx); // builtin 未注册 / 枚举缺失 / 符号表无 Compare
+        ops_error(ctx); // builtin 未注册 / 枚举缺失 / Compare 位置非法
         return NULL;
     }
 
@@ -943,4 +959,390 @@ bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr va
     unpinGCItem(vd);
     unpinGCItem(vars);
     return true;
+}
+
+// ---- 8. 栈帧生命周期与求值栈（ops.h §8）----
+//
+// 求值栈 = 帧的临时槽（layout.md §2.5）：槽号是编译期常量（帧容量按语句内槽位峰值
+// 规划），运行期只做边界校验。错误纪律：本组函数只置不清 ctx->error（§8 说明）。
+
+// 帧内第 slot 个临时槽的位置；frame 非法 / 越界 → NULL（调用方置错）。
+static biu_ptr *ops_frame_slot(biu_ptr frame, size_t slot)
+{
+    if (frame == NULL || ((biu_object *)frame)->head.type != GC_TYPE_TUPLE)
+        return NULL;
+    biu_tuple *f = (biu_tuple *)frame;
+    if (slot > SIZE_MAX - BIU_FRAME_VAR_BASE) // 偏移溢出防护
+        return NULL;
+    size_t index = BIU_FRAME_VAR_BASE + slot;
+    if (index >= f->size)
+        return NULL;
+    return &f->value[index];
+}
+
+biu_ptr biu_frame_current(runtime_ctx *ctx)
+{
+    if (ctx == NULL)
+        return NULL;
+    return (biu_ptr)ctx->callerFrame;
+}
+
+biu_ptr biu_frame_enter(runtime_ctx *ctx, size_t extraSlots)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    if (ctx->state == NULL || ctx->callerFrame == NULL)
+    {
+        ops_error(ctx); // 无 GC 上下文 / 无调用方帧（无法挂链）
+        return NULL;
+    }
+    if (extraSlots > SIZE_MAX - BIU_FRAME_VAR_BASE)
+    {
+        ops_error(ctx); // 容量溢出
+        return NULL;
+    }
+    biu_tuple *caller = ctx->callerFrame;
+    biu_tuple *frame = biu_frame_create(ctx->state, /*pin=*/false, BIU_FRAME_VAR_BASE + extraSlots);
+    if (frame == NULL)
+    {
+        ops_error(ctx); // OOM / 状态非法
+        return NULL;
+    }
+    // 挂链：caller->value[BIU_FRAME_NEXT] = 本帧 → 经 pin 的底部帧可达（layout.md §2.3/§2.4）
+    biu_frame_link(caller, frame);
+    ctx->callerFrame = frame; // 本帧成为「当前帧」（嵌套调用在被调方继续下行）
+    return (biu_ptr)frame;
+}
+
+void biu_frame_leave(runtime_ctx *ctx, biu_ptr callerFrame)
+{
+    if (ctx == NULL)
+        return;
+    biu_tuple *caller = (biu_tuple *)callerFrame;
+    if (caller != NULL && caller->head.type == GC_TYPE_TUPLE)
+        biu_frame_unlink(caller); // 断链：本帧失去唯一可达路径 → 交 GC（layout.md §2.3）
+    ctx->callerFrame = caller;    // 还原为调用方帧
+}
+
+void biu_frame_push(runtime_ctx *ctx, biu_ptr frame, size_t slot, biu_ptr value)
+{
+    if (ctx == NULL)
+        return;
+    biu_ptr *cell = ops_frame_slot(frame, slot);
+    if (cell == NULL)
+    {
+        ops_error(ctx); // 非帧 / 槽越界（帧容量按峰值规划，越界即生成代码与规划不一致）
+        return;
+    }
+    *cell = value; // 新对象一经写入即经帧（及其可达链）可达
+}
+
+biu_ptr biu_frame_read(runtime_ctx *ctx, biu_ptr frame, size_t slot)
+{
+    if (ctx == NULL)
+        return NULL;
+    biu_ptr *cell = ops_frame_slot(frame, slot);
+    if (cell == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    return *cell; // NULL（builtin.None）是合法内容，不置错
+}
+
+biu_ptr biu_frame_pop(runtime_ctx *ctx, biu_ptr frame, size_t slot)
+{
+    if (ctx == NULL)
+        return NULL;
+    biu_ptr *cell = ops_frame_slot(frame, slot);
+    if (cell == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_ptr value = *cell;
+    *cell = NULL; // 抛出：槽立即复用、清掉的引用交 GC
+    return value;
+}
+
+// `biu_op_symbol_at` 的定义在 §6（比较协议）附近——与 `ops_cmp_kind` 共用符号表缓存。
+
+// ---- 9. 求值支撑原语（ops.h §9；契约见头注释）----
+//
+// 错误纪律同 §8（只置不清）。GC：本组会分配，返回的新对象由生成代码立即 push 进帧槽
+//（docs/runtime/layout.md §2.5），故「返回后到下一次分配前」不会再发生 GC 判定问题。
+
+biu_tuple *biu_tuple_new(runtime_ctx *ctx, size_t size)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_tuple *tuple = createGCTuple(ctx->state, /*pin=*/false, size); // 槽位全 NULL
+    if (tuple == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    return tuple;
+}
+
+void biu_tuple_set(runtime_ctx *ctx, biu_ptr tuple, size_t index, biu_ptr value)
+{
+    if (ctx == NULL)
+        return;
+    if (tuple == NULL || ((biu_object *)tuple)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 非元组
+        return;
+    }
+    biu_tuple *t = (biu_tuple *)tuple;
+    if (index >= t->size)
+    {
+        ops_error(ctx); // 越界（生成代码按元素数规划槽位，越界即生成侧缺陷）
+        return;
+    }
+    t->value[index] = value;
+}
+
+biu_ptr biu_self_type_var(runtime_ctx *ctx)
+{
+    if (ctx == NULL)
+        return NULL;
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_ptr typeVar = biu_builtin_var(ctx, "TypeVar");
+    if (typeVar == NULL || ((biu_object *)typeVar)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx); // builtin 未注册 / TypeVar 锚点缺失
+        return NULL;
+    }
+    biu_object *selfVar = createGCObject(ctx->state, /*pin=*/false, typeVar, NULL, 1);
+    if (selfVar == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    selfVar->extendType = BIU_TYPE_VAR_EXTEND_TYPE;
+    // 名字槽保持 createGCObject 的零初始化（NULL）→ 不带名字的 type_var = Self
+    //（type_sys.md §8.1；biu_is_self_type 对「无名字槽 / NULL / 空 bytes」均判真）
+    return (biu_ptr)selfVar;
+}
+
+biu_ptr biu_func_type_new(runtime_ctx *ctx, biu_ptr param_types, biu_ptr ret_type)
+{
+    if (ctx == NULL)
+        return NULL;
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_ptr funcMeta = biu_builtin_var(ctx, "Func");
+    if (funcMeta == NULL || ((biu_object *)funcMeta)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx); // builtin 未注册 / Func 锚点缺失
+        return NULL;
+    }
+    if (param_types == NULL || ((biu_object *)param_types)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 参数类型表须为元组（可为空元组）
+        return NULL;
+    }
+    biu_tuple *paramTypes = (biu_tuple *)param_types;
+    for (size_t i = 0; i < paramTypes->size; i++)
+    {
+        if (!biu_is_type_object(paramTypes->value[i]))
+        {
+            ops_error(ctx); // 参数类型不是类型对象
+            return NULL;
+        }
+    }
+    if (!biu_is_type_object(ret_type))
+    {
+        ops_error(ctx); // 返回类型不是类型对象
+        return NULL;
+    }
+    // 参数描述对象（docs/type_sys.md §4）：stride 3 = 名字 / 类型 / 默认值工厂。
+    // 参数无名称（文法层 FuncType 的参数不带名字）→ 名字槽 NULL；无默认值 → 槽 NULL。
+    size_t count = paramTypes->size;
+    biu_tuple *argDesc = createGCTuple(ctx->state, /*pin=*/false, count * BIU_PARAM_STRIDE);
+    if (argDesc == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    for (size_t i = 0; i < count; i++)
+    {
+        argDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = NULL;
+        argDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = paramTypes->value[i];
+        argDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF] = NULL;
+    }
+    // 函数描述对象（docs/type_sys.md §2）：6 槽；特化参数描述与函数指针留空 =
+    // 无泛型参数、无实现（不可调用，biu_call 报「函数指针缺失」）。
+    biu_object *desc = createGCObject(ctx->state, /*pin=*/false, funcMeta, NULL, 6);
+    if (desc == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    desc->extendType = BIU_FUNC_EXTEND_TYPE;
+    object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)argDesc, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_RET_FIELD, ret_type, FIELD_TAG_COMMON);
+    return (biu_ptr)desc;
+}
+
+biu_ptr biu_invoke(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    if (ctx->state == NULL || ctx->callerFrame == NULL)
+    {
+        ops_error(ctx); // 无法装配调用
+        return NULL;
+    }
+    if (callee == NULL)
+    {
+        ops_error(ctx); // 被调对象缺失
+        return NULL;
+    }
+    // 分派：class / class 的 type_spec → 实例化；其余 → 函数调用。
+    // biu_class_of 的判定与 biu_new 的前置校验一致（type_sys.c：class → 自身、
+    // type_spec → 其 raw class（仅 raw 为 class 时非 NULL）、其余 → NULL）。
+    if (biu_class_of(callee) != NULL)
+        return biu_new(ctx, callee, args, kwargs);
+    return biu_call(ctx, callee, args, kwargs);
+}
+
+// `builtin.Bool` 的两个符号量锚点（True / False）；锚点缺失 → 都返回 NULL。
+static void ops_bool_anchors(runtime_ctx *ctx, biu_ptr *trueSym, biu_ptr *falseSym)
+{
+    *trueSym = biu_builtin_var(ctx, "True");
+    *falseSym = biu_builtin_var(ctx, "False");
+    if (*trueSym == NULL || *falseSym == NULL)
+    {
+        *trueSym = NULL;
+        *falseSym = NULL;
+    }
+}
+
+// 严格真值化：对象须恰是 True / False 锚点 → 1 / 0；否则 -1（调用方置错）。
+static int ops_bool_truth(runtime_ctx *ctx, biu_ptr value)
+{
+    biu_ptr trueSym = NULL;
+    biu_ptr falseSym = NULL;
+    ops_bool_anchors(ctx, &trueSym, &falseSym);
+    if (trueSym == NULL)
+        return -1;
+    if (biu_slot_ptr(value) == trueSym)
+        return 1;
+    if (biu_slot_ptr(value) == falseSym)
+        return 0;
+    return -1; // 非 builtin.Bool 值（不做隐式真值化）
+}
+
+biu_ptr biu_bool_is_type(runtime_ctx *ctx, biu_ptr obj, biu_ptr type)
+{
+    if (ctx == NULL)
+        return NULL;
+    biu_ptr trueSym = NULL;
+    biu_ptr falseSym = NULL;
+    ops_bool_anchors(ctx, &trueSym, &falseSym);
+    if (trueSym == NULL)
+    {
+        ops_error(ctx); // builtin 未注册 / Bool 符号缺失
+        return NULL;
+    }
+    // 判定本身不置错（纯查询）；结果映射为符号量，不经 C bool 的返回 ABI。
+    return biu_obj_is_type(ctx, (biu_ptr)biu_slot_ptr(obj), (biu_ptr)biu_slot_ptr(type)) ? trueSym : falseSym;
+}
+
+// `biu_bool_test`：严格真值化 → C bool。短路分支的真值条件（ops.h §9）。
+bool biu_bool_test(runtime_ctx *ctx, biu_ptr value)
+{
+    if (ctx == NULL)
+        return false; // 无法置错
+    int truth = ops_bool_truth(ctx, value);
+    if (truth < 0)
+    {
+        ops_error(ctx); // 非 builtin.Bool.True / False（不做隐式真值化）
+        return false;
+    }
+    return truth != 0;
+}
+
+// `biu_bool_normalize`：确认 value 是 True / False 锚点并原样返回，否则置错返回 NULL。
+biu_ptr biu_bool_normalize(runtime_ctx *ctx, biu_ptr value)
+{
+    if (ctx == NULL)
+        return NULL;
+    if (ops_bool_truth(ctx, value) < 0)
+    {
+        ops_error(ctx); // 短路分支的「结果」必须是 builtin.Bool
+        return NULL;
+    }
+    return (biu_ptr)biu_slot_ptr(value); // 归一化掉槽位 tag（常量槽可能带 CONST）
+}
+
+// and / or / xor 的公共实现：两侧严格真值化 → 按 kind 组合 → 符号量。
+//   kind 0 = and、1 = or、2 = xor
+static biu_ptr ops_bool_logic(runtime_ctx *ctx, biu_ptr left, biu_ptr right, int kind)
+{
+    if (ctx == NULL)
+        return NULL;
+    biu_ptr trueSym = NULL;
+    biu_ptr falseSym = NULL;
+    ops_bool_anchors(ctx, &trueSym, &falseSym);
+    if (trueSym == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    int l = ops_bool_truth(ctx, left);
+    if (l < 0)
+    {
+        ops_error(ctx); // 左操作数不是 builtin.Bool.True / False
+        return NULL;
+    }
+    int r = ops_bool_truth(ctx, right);
+    if (r < 0)
+    {
+        ops_error(ctx); // 右操作数不是 builtin.Bool.True / False
+        return NULL;
+    }
+    int result = 0;
+    switch (kind)
+    {
+    case 0:
+        result = (l && r);
+        break;
+    case 1:
+        result = (l || r);
+        break;
+    default:
+        result = (l != r);
+        break;
+    }
+    return result ? trueSym : falseSym;
+}
+
+biu_ptr biu_bool_and(runtime_ctx *ctx, biu_ptr left, biu_ptr right)
+{
+    return ops_bool_logic(ctx, left, right, 0);
+}
+
+biu_ptr biu_bool_or(runtime_ctx *ctx, biu_ptr left, biu_ptr right)
+{
+    return ops_bool_logic(ctx, left, right, 1);
+}
+
+biu_ptr biu_bool_xor(runtime_ctx *ctx, biu_ptr left, biu_ptr right)
+{
+    return ops_bool_logic(ctx, left, right, 2);
 }

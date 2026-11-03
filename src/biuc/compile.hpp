@@ -19,16 +19,18 @@
 // transform 各阶段行为：语义检查阶段已拆分独立（semanticCheck，返回 import 列表；
 // import 目标由规则回调登记进 imports 成员，compile() 在语义检查后 emit+等待，
 // 见 compile_manager.cpp）；SyntaxConvert 管线机制已实现（convertNode 后序递归 +
-// 注册逆序循环，见 runTransforms），现注册三条路径：构造时先注册 builtin/moduleRoot
+// 注册逆序循环，见 runTransforms），现注册四条路径：构造时先注册 builtin/moduleRoot
 // 转换规则（最先注册 → 应用逆序最后执行，仅把根 rule 改为 $IR/module），再注册
 // builtin/commonBlock 转换规则（把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为
-// $IR/func），initMacrosStmt 为三条内置 macro 语句规则挂载 SyntaxConvert（向
-// moduleRoot 子1 追加 $IR/macro_*）；其余阶段留空。macro-import 经
-// 编译器注释 #biu:macro 触发（parseCompilerComments，docs/compile.md §6.4；支持
-// ROOT/LIBS 头，返回 ModulePath 列表；解析后 tokenizer 重置到文件开始），宏入口
-// 实际注入（JIT）未实现；AST→MLIR 降级已实现纯 $IR 部分（generateIR，mlir_gen.hpp，
-// MLIR C++ API：输入 MLIRContext&、返回 OwningOpRef<ModuleOp>），尚未接入
-// compile()（mlir 字段暂为空）；import 语句语法尚未实现
+// $IR/func），随后 builtin/pass → $IR/pass 与 builtin/expression-stmt → $IR/exp
+// （表达式语句，仅语句层，见 exp.hpp initExpStmtTransforms）；initMacrosStmt 为三条
+// 内置 macro 语句规则挂载 SyntaxConvert（向 moduleRoot 子1 追加 $IR/macro_*）；其余
+// 阶段留空。macro-import 经编译器注释 #biu:macro 触发（parseCompilerComments，
+// docs/compile.md §6.4；支持 ROOT/LIBS 头，返回 ModulePath 列表；解析后 tokenizer
+// 重置到文件开始），宏入口实际注入（JIT）未实现；AST→MLIR 降级已实现（generateIR，
+// mlir_gen.hpp + mlir_util.hpp + mlir_exp.hpp，MLIR C++ API：输入 MLIRContext&、
+// 返回 OwningOpRef<ModuleOp>），并接入 compile()；表达式语句经栈式求值降级
+//（帧即求值栈，docs/grammar/exp.md §9）；import 语句已实现
 //（docs/compile.md §6.1/§10 与 docs/roadmap.md §1）。
 
 #ifndef BIUC_COMPILE_HPP
@@ -181,6 +183,10 @@ namespace biuc
                     return {std::move(node)};
                 },
             });
+            // builtin/expression-stmt → $IR/exp（表达式语句，docs/grammar/exp.md §9）：
+            // 仅语句层（直接挂在 commonBlock 下）替换，表达式内部节点同规则但恒等返回；
+            // 晚于 builtin/commonBlock 注册 → SyntaxConvert 阶段早于其包装执行。
+            initExpStmtTransforms(transforms);
             initMacrosStmt(commonBlock, keywords, transforms);
             // import 语句（docs/grammar/import.md）：四条语句规则 + 语义检查 / 变量名
             // 注册 / 语法转换三阶段回调。最后注册 → SyntaxConvert 最先应用（就地替换为
@@ -196,18 +202,26 @@ namespace biuc
         std::optional<AST> parseTopLevel()
         {
             AST fileRoot = commonBlock->parse(lexer, 0);
+            // 文件名与位置先取副本：subNodes 初始化式里 std::move(fileRoot) 会搬走
+            // fileRoot.filename，若第二个元素再读 fileRoot.filename 就得到 NULL
+            //（聚合初始化的求值顺序；NULL 文件名会让后续错误消息 / debug() 崩溃）。
+            // 位置同理——包装节点自身没有源位置，继承文件根 block 的位置（首 token，
+            // 通常 1:1）：这是 MLIR `FileLineColLoc` / DWARF 行表的可用锚点，也让
+            // `$IR/module` 与 `biu_module$macro` 入口不再带 line 0（docs/compile.md §11）。
+            std::shared_ptr<std::string> filename = fileRoot.filename;
+            Tokenizer::CodePosition position = fileRoot.position;
             return AST{
                 .rule = RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"},
                 .subId = 0,
-                .filename = fileRoot.filename,
-                .position = {},
+                .filename = filename,
+                .position = position,
                 .subNodes = {
                     std::move(fileRoot), // 文件根block默认用于承载biu_module$init入口
                     AST{
                         .rule = RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
                         .subId = 0,
-                        .filename = fileRoot.filename,
-                        .position = {},
+                        .filename = filename,
+                        .position = position,
                         .subNodes = {},
                     }, // 增补一个节点，用于承载biu_module$macro入口
                 }
@@ -452,6 +466,12 @@ namespace biuc
                 result = converted.front();
             }
 
+            // 位置补齐（docs/compile.md §11 / grammar/parser.md §3.2）：转换阶段新建的
+            // $IR 节点（$IR/module、$IR/func、$IR/exp …）未必带源码位置，而位置是 MLIR
+            // `FileLineColLoc` 与 DWARF 行表的唯一来源。此处对最终 $IR 树做一次后序补齐
+            //（缺失处继承父节点，根兜底 {1,1}）——必须在全部 SyntaxConvert 之后，以免
+            //影响转换回调内部按位置做的比较。
+            fillMissingPositions(result);
             return result;
         }
     };

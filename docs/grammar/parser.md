@@ -54,6 +54,15 @@ AST（RuleKey + subId + 位置 + 子节点，debug() 树状打印）
 - **`linkParents(root)` 后处理**（`src/biuc/parser.hpp`）：在 **parseTopLevel 返回后的最终树**上调用一次，递归为每个子节点设置 `parent`（根节点的 `parent` 置空，其余节点指向其父节点）。此后不再移动 / 拷贝该树，否则 parent 失效。
 - **调用方**：`CompileContext::runTransforms`（[compile.md](../compile.md) §5）在 transform 管线入口调用 `linkParents`（见 §8）。
 
+### 3.2 位置补齐（`CodePosition` 与 `fillMissingPositions`）
+
+位置是 MLIR `FileLineColLoc` 与 DWARF 行表的唯一来源（[compile.md](../compile.md) §11），因此「没有位置」必须是**可判定的**、并且**能被补齐**：
+
+- **`CodePosition` 有默认成员初值**（`row = 0, col = 0`）：`struct CodePosition { int row = 0; int col = 0; };`。手工构造 `AST n;`（公开 API `generateIR` 的调用方、未来新增规则）不会读到不确定值，缺位置恒为 `{0,0}`。
+- **`parseTopLevel` 继承**：包装出的 `moduleRoot` 与增补的 macro-carrier `commonBlock` 自身没有源位置，继承文件根 block 的位置（与继承 `filename` 同一手法——先取副本再 `std::move`）。
+- **`fillMissingPositions(AST&)`（`src/biuc/parser.hpp`）**：后序遍历，位置缺失（`row`/`col` 非正）或 `filename` 缺失的节点**继承父节点**的值；根仍缺失 → `{1,1}`。由 `CompileContext::runTransforms` 在**全部 SyntaxConvert 之后**调用一次（见 [compile.md](../compile.md) §5），因此不影响转换回调内部按位置做的比较（macro 语句按位置插入、import 别名按位置匹配）；幂等。
+- 补齐后的树满足「每个 AST 节点都有非空 `filename` 且 `row/col >= 1`」，`$IR` 树里不存在 `{0,0}` 节点。
+
 ---
 
 ## 4. 节点组合子

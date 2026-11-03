@@ -1,0 +1,2 @@
+import builtin
+builtin.Int() is builtin.Int

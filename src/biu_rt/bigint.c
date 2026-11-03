@@ -239,6 +239,112 @@ biu_ptr biu_int_from_i64(runtime_ctx *ctx, int64_t value)
     return biu_int_from_u64_sign(ctx, 1, (uint64_t)value);
 }
 
+// ---- 十进制数字串 → 实例（docs/grammar/exp.md §9.3 的大整数字面量）----
+
+biu_ptr biu_int_from_decimal(runtime_ctx *ctx, const char *digits, size_t len)
+{
+    if (ctx == NULL || ctx->state == NULL)
+    {
+        biu_int_error(ctx);
+        return NULL;
+    }
+    if (digits == NULL || len == 0)
+    {
+        biu_int_error(ctx); // 空字面量
+        return NULL;
+    }
+    for (size_t i = 0; i < len; ++i)
+    {
+        if (digits[i] < '0' || digits[i] > '9')
+        {
+            biu_int_error(ctx); // 非十进制数字（符号 / 分隔符应由前端处理）
+            return NULL;
+        }
+    }
+    // 剥前导零（'0' 串 = 规范零，不需要任何 limb）
+    size_t first = 0;
+    while (first < len && digits[first] == '0')
+        ++first;
+    biu_object *cls = (biu_object *)biu_int_class(ctx);
+    if (cls == NULL)
+    {
+        biu_int_error(ctx); // builtin 未注册 → 无法确定实例类型
+        return NULL;
+    }
+    if (first == len)
+    {
+        // 全零 → 规范零（容量 0 的载荷）
+        return biu_int_new(ctx, 1, NULL, 0);
+    }
+    const size_t sig = len - first; // 有效数字位数
+    // 容量上界：每位十进制至多 4 bit（log2(10) ≈ 3.32），再留 1 个 limb 余量。
+    // 两次溢出守护：sig*4 与 capacity 都不得溢出 / 超出 int32 表示。
+    if (sig > (SIZE_MAX - 8) / 4)
+    {
+        biu_int_error(ctx); // 位数过多（容量计算会溢出）
+        return NULL;
+    }
+    const size_t capacity = sig * 4 / GMP_LIMB_BITS + 2;
+    if (capacity > (size_t)INT32_MAX)
+    {
+        biu_int_error(ctx); // 容量超出带符号 limb 计数的表示范围
+        return NULL;
+    }
+    const size_t limbSize = sizeof(mp_limb_t);
+    const size_t payloadSize = sizeof(biu_int_impl) + capacity * limbSize;
+    biu_bytes *payload = createGCBytes(ctx->state, /*pin=*/true, payloadSize);
+    if (payload == NULL)
+    {
+        biu_int_error(ctx);
+        return NULL;
+    }
+    biu_int_impl *impl = (biu_int_impl *)payload->value;
+    // 逐位 base-10 累加：value = value*10 + digit（mpn_mul_1 / mpn_add_1，rp == sp 原地）。
+    // 注：不用 mpn_set_str——它接受的是**二进制编码的数字**（每字节 0..base-1），不是
+    // ASCII 数字字符；这里直接累加既省一次 ASCII→digits 的临时缓冲，也不必按平台
+    // 判断 GMP 的 digit 约定。容量上界（4 bit/位）保证不会写出界。
+    mp_size_t written = 0;
+    for (size_t i = first; i < len; ++i)
+    {
+        const mp_limb_t digit = (mp_limb_t)(digits[i] - '0');
+        if (written == 0)
+        {
+            // 首个非零数字：0*10 + d = d。不能用 mpn_add_1(…, 0, d) —— n == 0 时
+            // 它的返回值语义是「进位」（只可能是 0/1），装不下 2..9。
+            if (digit != 0)
+            {
+                impl->limbs[0] = digit;
+                written = 1;
+            }
+            continue;
+        }
+        mp_limb_t carry = mpn_mul_1(impl->limbs, impl->limbs, written, 10);
+        if (carry != 0)
+            impl->limbs[written++] = carry;
+        carry = mpn_add_1(impl->limbs, impl->limbs, written, digit);
+        if (carry != 0)
+            impl->limbs[written++] = carry;
+    }
+    impl->size = (int32_t)written;
+    // 未用到的容量尾部清零：载荷内容确定（不变量只要求 |size| 个 limb，但与
+    // biu_int_new 的分配形态保持一致）
+    if ((size_t)written < capacity)
+        mpn_zero(impl->limbs + written, (mp_size_t)(capacity - (size_t)written));
+    // 实例：普通对象（extendType == 0），容量 1，body[0] = $impl
+    biu_object *inst = createGCObject(ctx->state, /*pin=*/true, (biu_ptr)cls, NULL, 1);
+    if (inst == NULL)
+    {
+        unpinGCItem(payload);
+        biu_int_error(ctx);
+        return NULL;
+    }
+    object_set_field(inst, BIU_INT_IMPL_SLOT, (biu_ptr)payload, FIELD_TAG_COMMON);
+    // 载荷经实例 body 槽可达；两者均为本次调用私有 → 交调用方前解除 pin
+    unpinGCItem(payload);
+    unpinGCItem(inst);
+    return (biu_ptr)inst;
+}
+
 // ---- biu_new 成员预填充：$impl 零值 ----
 
 // 预填充函数（BIU_FN）：args = (实例, 实例化用成员索引表)；按名定位 $impl 并写入

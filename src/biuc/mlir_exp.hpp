@@ -1,0 +1,857 @@
+// commonExp 求值 lowering：表达式 AST → runtime 调用序列（docs/grammar/exp.md §9）
+//
+// 输入是 `$IR/exp` 节点携带的 `builtin/expression-stmt` 表达式子树（其 subId 即
+// CommonExpId，运算符身份在文法层已完全确定，故**不再转成 $IR/exp_***，直接按
+// CommonExpId 查表降级）。
+//
+// ---- 栈式求值：帧 = 操作数栈 ----
+// 中间结果一律 push 进当前函数栈帧的临时槽、消费后 pop（docs/runtime/layout.md §2.5）：
+//   * 帧容量在编译期按「语句内槽位峰值」规划（layout.md §2.2），槽号因此是编译期
+//     常量（生成代码里是 i64 立即量），运行期只做边界校验（ops.h §8）；
+//   * 必须落进帧而不是留在 MLIR SSA 值里：SSA 值不是 GC 根，`createGC*` 产生的中途
+//     对象（builtin.Int 实例、成员读取结果、运算符结果）只被寄存器持有时会被一次显式
+//     GCCollect 回收；写进帧槽后随「底部帧 → 帧链」（layout.md §2.4）可达。
+//
+// 单一不变量：irLowerExp(node) 进入时 stack.depth == d，返回时结果位于槽 d、
+// stack.depth == d+1。峰值（irExpPeak）按同一规则推导，二者必须同步维护：
+//   原子 1 / SubExp peak(inner) / Member peak(base) / 一元 peak(operand) /
+//   二元与 Index max(peak(l), 1 + peak(r)) /
+//   FuncType Σpeak(参数) + 1（参数类型元组）+ peak(返回) /
+//   FuncCall·TypeSpec peak(callee) + Σpeak(实参) + 1（位置实参元组）(+1 命名元组)。
+//
+// ---- 逐节点状态（本轮覆盖矩阵；未覆盖者在编译期抛「表达式求值尚未实现」）----
+//   已实现：Var / Int / SubExp / Member / Index / Self / FuncType / FuncCall /
+//           TypeSpec / Neg / LogicNot / BitNot / Mul…BitOr（10 个二元）/
+//           LT LE GT GE EQ NEQ（经比较协议）/ Is / And / Xor / Or
+//   留空（含理由）：Str（builtin.Str 未定义）、Await（异步协议未定义）、
+//           Range（builtin.Range 未定义）；另见辅助限制——多下标访问、
+//           TypeSpec 具名实参、And/Or 不做短路（docs/grammar/exp.md §9.7）。
+//
+// 生成序列（`1 + 2 * 3`，peak = 3；运算符位置是常量，无符号名查找）：
+//   %frame = biu_frame_enter(%ctx, 3)
+//   push 槽0 ← biu_int_from_i64(%ctx, 1)
+//   push 槽1 ← biu_int_from_i64(%ctx, 2)
+//   push 槽2 ← biu_int_from_i64(%ctx, 3)
+//   %r   = biu_call_op_at(%ctx, 4, read 槽1, read 槽2) → push 槽1, pop 槽2   ; 4 = Mul
+//   %r2  = biu_call_op_at(%ctx, 7, read 槽0, read 槽1) → push 槽0, pop 槽1   ; 7 = Add
+//   pop 槽0                                   ; 语句收尾：丢弃值并释放槽
+//
+// 调用类节点的序列（`f(1, y = 2)`）：
+//   callee → 槽 d；实参按源码顺序求值累积；`biu_tuple_new` 装位置实参元组（占一槽、
+//   立即入帧）；有具名实参时再 `biu_tuple_new(2k)` 装 (名字, 值) 对（再占一槽）；
+//   `biu_invoke` / `biu_type_spec` 求值 → 覆写槽 d、其余出栈。
+
+#ifndef BIUC_MLIR_EXP_HPP
+#define BIUC_MLIR_EXP_HPP
+
+#include <array>
+#include <charconv>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+#include "exp.hpp"          // CommonExpId
+#include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
+#include "biu_rt/op_enum.h" // 运算符编号契约（biu_op_pos / biu_op_index，与运行时共用）
+
+#include "mlir/Dialect/SCF/IR/SCF.h" // `and` / `or` 的短路分支（scf.if）
+
+namespace biuc
+{
+    // 求值栈的编译期状态：depth = 下一个空闲槽（0 起，运行期加 BIU_FRAME_VAR_BASE）。
+    struct IrExpStack
+    {
+        size_t depth = 0;
+    };
+
+    // ---- 峰值：与降级同规则推导（帧容量 = BIU_FRAME_VAR_BASE + 语句峰值）----
+    inline size_t irExpPeak(const AST &node);
+
+    // ---- 逐节点 lowering（表驱动；契约见文件头不变量）----
+    struct IrExpEntry;
+
+    inline size_t irLowerExp(IrGenState &state, IrExpStack &stack, const AST &node);
+
+    // 表达式内部节点取子表达式（二元 2 个、一元/后缀/括号 1 个）
+    inline const AST &irExpChild(const AST &node, size_t index)
+    {
+        const std::vector<const AST *> children = irAstChildren(node);
+        if (index >= children.size())
+            throw error(*node.filename, node.position,
+                        "generateIR：表达式节点缺少操作数（" + irRuleName(node.rule) + "）");
+        return *children[index];
+    }
+
+    // 原子 / 运算符的文本（标识符原子取 token 文本）
+    inline std::u8string irExpText(const AST &node, size_t index)
+    {
+        const std::u8string text = irTokenText(node, index);
+        if (text.empty())
+            throw error(*node.filename, node.position, "generateIR：表达式节点缺少 token 文本");
+        return text;
+    }
+
+    // 子树内全部 token 文本（深度优先、按出现顺序）：后缀运算符的载荷（成员名等）
+    // 在解析引擎里是 subRule 的 SeqNode 结果——包在子 AST 内，而非节点的直接 token。
+    inline void irCollectTokens(const AST &node, std::vector<std::u8string> &out)
+    {
+        for (const auto &sub : node.subNodes)
+        {
+            if (std::holds_alternative<TokenStream::Token>(sub))
+                out.push_back(std::get<TokenStream::Token>(sub).data);
+            else if (std::holds_alternative<AST>(sub))
+                irCollectTokens(std::get<AST>(sub), out);
+        }
+    }
+
+    // 子树内最后一个 token 文本（`.Identifier` 的成员名等）
+    inline std::u8string irLastToken(const AST &node)
+    {
+        std::vector<std::u8string> tokens;
+        irCollectTokens(node, tokens);
+        if (tokens.empty() || tokens.back().empty())
+            throw error(*node.filename, node.position, "generateIR：表达式节点缺少 token 文本");
+        return tokens.back();
+    }
+
+    // ---- 括号后缀的列表载荷（FuncCall `(…)` / Index `[…]` / TypeSpec `{…}` / FuncType 参数表）----
+    //
+    // 解析引擎把列表规则的结果原样放进 SeqNode 结果里，形状（test/common_exp_test.cpp 锁定）：
+    //   list = [首项, (',' 项)* 重复, ','? 尾逗号]        ← 空列表分支 = 零子节点
+    //   重复单元 = SeqNode 结果 [token ',', 项]           ← 每个重复单元是重复节点的 1 个 AST 子节点
+    // 项本身：plain 项 = 表达式 AST（rule = builtin/expression-stmt）；
+    //         named 项 = SelectNode 的 named 分支结果 [Identifier token, '=' token, 表达式]
+    //         （该包装节点的 rule 为空——表达式节点总有 rule，故「rule 空」即 named 包装）。
+    // 注意：`irAstChildren` 只收 AST、跳过 token，故取项一律「取 AST 子节点」而非按 subNodes 下标。
+    inline std::vector<const AST *> irListItems(const AST &list)
+    {
+        std::vector<const AST *> items;
+        const std::vector<const AST *> parts = irAstChildren(list);
+        if (parts.empty())
+            return items; // 空列表分支
+        items.push_back(parts[0]); // 首项
+        if (parts.size() > 1)
+            for (const AST *separator : irAstChildren(*parts[1])) // (',' 项)*
+            {
+                const std::vector<const AST *> payload = irAstChildren(*separator);
+                if (payload.empty())
+                    throw error(*separator->filename, separator->position, "generateIR：列表分隔符缺项");
+                items.push_back(payload.back()); // 分隔符是 token，AST 子节点只有被分隔的项
+            }
+        return items; // 尾逗号（parts[2]）不是项，忽略
+    }
+
+    // 后缀节点的列表载荷：node.subNodes = {左操作数, 括号 SeqNode 结果}，取括号结果里的列表
+    inline std::vector<const AST *> irSuffixListItems(const AST &node)
+    {
+        return irListItems(irExpChild(irExpChild(node, 1), 0));
+    }
+
+    inline bool irIsNamedItem(const AST &item)
+    {
+        return std::get<0>(item.rule).empty() && std::get<1>(item.rule).empty();
+    }
+
+    // named 项 = [Identifier, '=', 表达式]
+    inline std::u8string irNamedItemName(const AST &item)
+    {
+        const std::u8string name = irTokenText(item, 0);
+        if (name.empty())
+            throw error(*item.filename, item.position, "generateIR：具名实参缺少参数名");
+        return name;
+    }
+
+    inline const AST &irNamedItemValue(const AST &item)
+    {
+        const std::vector<const AST *> payload = irAstChildren(item);
+        if (payload.empty())
+            throw error(*item.filename, item.position, "generateIR：具名实参缺少取值表达式");
+        return *payload.back(); // named 包装 = [Identifier token, '=' token, 表达式 AST]
+    }
+
+    // ---- 帧槽位访问（ops.h §8）----
+    inline void irFramePush(IrGenState &state, size_t slot, mlir::Value value)
+    {
+        irCall(state, "biu_frame_push", /*hasResult=*/false,
+               mlir::ValueRange{state.ctxArg, state.frame, irI64(state.builder, static_cast<int64_t>(slot)), value});
+    }
+
+    inline mlir::Value irFrameRead(IrGenState &state, size_t slot)
+    {
+        return irCall(state, "biu_frame_read", /*hasResult=*/true,
+                      mlir::ValueRange{state.ctxArg, state.frame, irI64(state.builder, static_cast<int64_t>(slot))});
+    }
+
+    inline mlir::Value irFramePop(IrGenState &state, size_t slot)
+    {
+        return irCall(state, "biu_frame_pop", /*hasResult=*/true,
+                      mlir::ValueRange{state.ctxArg, state.frame, irI64(state.builder, static_cast<int64_t>(slot))});
+    }
+
+    // 运算符符号量（ops.h §8）：位置是**编译期常量**（`biu_op_pos`，见 biu_rt/op_enum.h），
+    // 故按位置直取（一次 runtime 索引 + 边界校验），生成代码里不再出现运算符名字符串。
+    inline mlir::Value irOpSymbol(IrGenState &state, biu_op_pos enumPos)
+    {
+        return irCall(state, "biu_op_symbol_at", /*hasResult=*/true,
+                      mlir::ValueRange{state.ctxArg, irI64(state.builder, static_cast<int64_t>(enumPos))});
+    }
+
+    // ---- 原子：Var / Int ----
+    // Var：从当前模块的变量环境取（biu_get 对 module 先探子模块、再查变量，ops.h §2）
+    inline size_t irLowerVar(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        const std::u8string name = irExpText(node, 0);
+        mlir::Value nameBytes = irBytesLiteral(state, name);
+        mlir::Value value = irCall(state, "biu_get", /*hasResult=*/true,
+                                   mlir::ValueRange{state.ctxArg, state.calleeArg, nameBytes});
+        irFramePush(state, slot, value);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // Int：十进制字面量 → builtin.Int（runtime/bigint.md）
+    //   剥 `_` 分隔符（词法层允许 1_000）→ 校验全为十进制数字（否则编译期报错）→
+    //   能装进 i64 时走 biu_int_from_i64（常见字面量不付 GMP 代价），否则走
+    //   biu_int_from_decimal（mpn_set_str，任意精度）。两条路径结果语义相同。
+    inline size_t irLowerInt(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        const std::u8string text = irExpText(node, 0);
+        std::string digits;
+        digits.reserve(text.size());
+        for (const char8_t ch : text)
+            if (ch != u8'_')
+                digits.push_back(static_cast<char>(ch)); // 词法层允许 1_000 形式的分隔符
+        if (digits.empty())
+            throw error(*node.filename, node.position, "整数字面量缺少数字（docs/grammar/exp.md §9）");
+        for (const char ch : digits)
+            if (ch < '0' || ch > '9')
+                throw error(*node.filename, node.position, "整数字面量格式非法（只接受十进制数字与 '_' 分隔符）");
+
+        mlir::Value intObj;
+        int64_t value = 0;
+        const char *begin = digits.data();
+        const char *end = begin + digits.size();
+        auto parsed = std::from_chars(begin, end, value);
+        if (parsed.ec == std::errc{} && parsed.ptr == end)
+        {
+            intObj = irCall(state, "biu_int_from_i64", /*hasResult=*/true,
+                            mlir::ValueRange{state.ctxArg, irI64(state.builder, value)});
+        }
+        else
+        {
+            // 超出 i64（result_out_of_range）→ 任意精度构造：数字串作 module 级常量
+            const std::u8string literal(digits.begin(), digits.end());
+            mlir::Value digitsPtr = irStringPtr(state.builder, state.block, literal);
+            intObj = irCall(state, "biu_int_from_decimal", /*hasResult=*/true,
+                            mlir::ValueRange{state.ctxArg, digitsPtr,
+                                             irI64(state.builder, static_cast<int64_t>(digits.size()))});
+        }
+        irFramePush(state, slot, intObj);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // ---- 层 0：括号（透传——结果仍落同一槽，无额外槽位）----
+    inline size_t irLowerSubExp(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        return irLowerExp(state, stack, irExpChild(node, 0));
+    }
+
+    // ---- 层 1：成员访问（base 占槽 d，读取结果覆写 d）----
+    inline size_t irLowerMember(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // depth = slot + 1
+        // 成员名在 `.Identifier` 后缀的 SeqNode 结果里（子 AST 的最后一个 token）
+        const std::u8string name = irLastToken(irExpChild(node, 1));
+        mlir::Value nameBytes = irBytesLiteral(state, name);
+        mlir::Value base = irFrameRead(state, slot);
+        mlir::Value value = irCall(state, "biu_get", /*hasResult=*/true,
+                                   mlir::ValueRange{state.ctxArg, base, nameBytes});
+        irFramePush(state, slot, value); // 覆写：base 槽复用为结果槽
+        return slot;
+    }
+
+    // ---- 一元（Neg / LogicNot / BitNot）：操作数在 d，结果覆写 d；右操作数传 NULL ----
+    inline size_t irLowerUnary(IrGenState &state, IrExpStack &stack, const AST &node, biu_op_index opIndex)
+    {
+        const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // depth = slot + 1
+        mlir::Value operand = irFrameRead(state, slot);
+        mlir::Value result = irCall(state, "biu_call_op_at", /*hasResult=*/true,
+                                    mlir::ValueRange{state.ctxArg,
+                                                     irI64(state.builder, static_cast<int64_t>(opIndex)), operand,
+                                                     irNull(state.builder)});
+        irFramePush(state, slot, result);
+        return slot;
+    }
+
+    // ---- 二元（含 Index 的双操作数形态）：左在 d、右在 d+1，结果落 d、pop d+1 ----
+    // useCompare = true → 六个比较符，走比较协议（需先取符号量，语义见 §5.2）；
+    // false → 直接按 opIndex 分派（biu_call_op_at，无符号量构造）。
+    inline size_t irLowerBinaryOperands(IrGenState &state, IrExpStack &stack, const AST &node,
+                                        biu_op_pos enumPos, biu_op_index opIndex, bool useCompare)
+    {
+        const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // depth = slot + 1
+        irLowerExp(state, stack, irExpChild(node, 1));                    // depth = slot + 2
+        mlir::Value left = irFrameRead(state, slot);
+        mlir::Value right = irFrameRead(state, slot + 1);
+        mlir::Value result;
+        if (useCompare)
+        {
+            mlir::Value op = irOpSymbol(state, enumPos);
+            result = irCall(state, "biu_compare", /*hasResult=*/true,
+                            mlir::ValueRange{state.ctxArg, op, left, right});
+        }
+        else
+        {
+            result = irCall(state, "biu_call_op_at", /*hasResult=*/true,
+                            mlir::ValueRange{state.ctxArg,
+                                             irI64(state.builder, static_cast<int64_t>(opIndex)), left, right});
+        }
+        irFramePush(state, slot, result);
+        irFramePop(state, slot + 1); // 右操作数出栈（槽可复用）
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // ---- 表项（CommonExpId → handler；新增/启用一个节点 = 表加一行）----
+    using IrExpHandler = size_t (*)(IrGenState &state, IrExpStack &stack, const AST &node);
+
+    struct IrExpEntry
+    {
+        CommonExpId id;
+        const char *name;      // 运算符短名 / 节点名（错误消息与文档对照用）
+        biu_op_pos enumPos;    // builtin.Operator 符号表位置（非运算符节点 = BIU_OP_POS_COUNT）
+        biu_op_index opIndex;  // __op_table 索引（非可重载运算符 = BIU_OP_COUNT）
+        IrExpHandler handler;
+    };
+
+    // 表在下方定义（handler 们需要它反查节点名）
+    inline const IrExpEntry *irExpEntryOf(const AST &node);
+
+    // ---- 留空节点：编译期报错（覆盖矩阵见文件头）----
+    inline size_t irLowerUnsupported(IrGenState &, IrExpStack &, const AST &node)
+    {
+        const IrExpEntry *entry = irExpEntryOf(node);
+        const std::string name = entry != nullptr ? entry->name : "?";
+        throw error(*node.filename, node.position,
+                    "表达式求值尚未实现：commonExp 节点 " + name + "（docs/grammar/exp.md §9 覆盖矩阵）");
+    }
+
+    // ---- Index：对象 + 单个下标（下标列表是子规则的 SeqNode 结果，需逐层取载荷）----
+    // 语法层允许 `a[i, j, ...]`（至少 1 项，docs/grammar/exp.md 层 1），但多下标访问的
+    // 语义尚未定义（一次 Index 运算符只有 2 个操作数）→ 本轮只支持单下标，多项报错留空。
+    inline const AST &irIndexSubscript(const AST &node)
+    {
+        const std::vector<const AST *> items = irSuffixListItems(node); // `[` 列表 `]`
+        if (items.empty())
+            throw error(*node.filename, node.position, "generateIR：Index 缺少下标表达式");
+        if (items.size() > 1)
+            throw error(*node.filename, node.position,
+                        "多下标访问尚未实现（一次 Index 只接受 1 个下标，docs/grammar/exp.md §9.7）");
+        return *items[0];
+    }
+
+    inline size_t irLowerIndex(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // 对象 → 槽 d
+        irLowerExp(state, stack, irIndexSubscript(node));                  // 下标 → 槽 d+1
+        mlir::Value obj = irFrameRead(state, slot);
+        mlir::Value index = irFrameRead(state, slot + 1);
+        mlir::Value result = irCall(state, "biu_call_op_at", /*hasResult=*/true,
+                                    mlir::ValueRange{state.ctxArg,
+                                     irI64(state.builder, static_cast<int64_t>(BIU_OP_IDX_INDEX)), obj, index});
+        irFramePush(state, slot, result);
+        irFramePop(state, slot + 1);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // ---- 求值栈辅助：元组装配与批量出栈（ops.h §9）----
+    // 元组新建后**立即**存进帧槽（`biu_frame_push`）——之后创建的名字 bytes / 嵌套调用
+    // 即使分配，元组仍经帧可达（中间结果必须落进帧，docs/runtime/layout.md §2.5）。
+    inline mlir::Value irTupleNewAt(IrGenState &state, size_t slot, size_t size)
+    {
+        mlir::Value tuple = irCall(state, "biu_tuple_new", /*hasResult=*/true,
+                                   mlir::ValueRange{state.ctxArg,
+                                                    irI64(state.builder, static_cast<int64_t>(size))});
+        irFramePush(state, slot, tuple);
+        return tuple;
+    }
+
+    inline void irTupleSetFromSlot(IrGenState &state, mlir::Value tuple, size_t index, size_t slot)
+    {
+        irCall(state, "biu_tuple_set", /*hasResult=*/false,
+               mlir::ValueRange{state.ctxArg, tuple,
+                                irI64(state.builder, static_cast<int64_t>(index)),
+                                irFrameRead(state, slot)});
+    }
+
+    // 出栈区间 [from, depth)：读并清槽（引用交 GC、槽可复用）
+    inline void irPopRange(IrGenState &state, size_t from, size_t depth)
+    {
+        for (size_t slot = from; slot < depth; ++slot)
+            irFramePop(state, slot);
+    }
+
+    // =========================================================================
+    // 层 0/1/10/11 的构造与协议类节点（docs/grammar/exp.md §9.3）
+    // =========================================================================
+
+    // ---- Self（关键字原子）：不带名字的 type_var（type_sys.md §8.1）----
+    inline size_t irLowerSelf(IrGenState &state, IrExpStack &stack, const AST &)
+    {
+        const size_t slot = stack.depth;
+        mlir::Value selfVar = irCall(state, "biu_self_type_var", /*hasResult=*/true,
+                                     mlir::ValueRange{state.ctxArg});
+        irFramePush(state, slot, selfVar);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // ---- FuncType（`{ 参数… -> 返回 }`）：无实现的函数描述对象 ----
+    // 形状：subNodes = ['{', 参数列表, '->', 返回表达式, '}']（tokens 不计入 AST 子节点，
+    // 故 irExpChild(0) = 参数列表、irExpChild(1) = 返回表达式）。
+    // 栈：参数逐个求值（累积）→ 参数类型元组占一槽 → 返回类型占一槽 → 构造并覆写 d。
+    inline size_t irLowerFuncType(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        const std::vector<const AST *> params = irListItems(irExpChild(node, 0));
+        std::vector<size_t> paramSlots;
+        paramSlots.reserve(params.size());
+        for (const AST *param : params)
+            paramSlots.push_back(irLowerExp(state, stack, *param)); // 栈上累积
+        const size_t tupleSlot = stack.depth;
+        mlir::Value paramTuple = irTupleNewAt(state, tupleSlot, paramSlots.size());
+        for (size_t i = 0; i < paramSlots.size(); ++i)
+            irTupleSetFromSlot(state, paramTuple, i, paramSlots[i]);
+        stack.depth = tupleSlot + 1;
+        const size_t retSlot = irLowerExp(state, stack, irExpChild(node, 1));
+        mlir::Value funcType = irCall(state, "biu_func_type_new", /*hasResult=*/true,
+                                      mlir::ValueRange{state.ctxArg, irFrameRead(state, tupleSlot),
+                                                       irFrameRead(state, retSlot)});
+        const size_t depth = stack.depth;
+        irFramePush(state, slot, funcType); // 覆写操作数起点 = 结果槽
+        irPopRange(state, slot + 1, depth);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // ---- FuncCall / TypeSpec：callee + 实参元组（位置 / 具名）→ 调用或特化 ----
+    // 栈布局（相对 d）：callee 于 d；全部实参按**源码顺序**求值并累积；位置实参元组占
+    // 一槽；有具名实参时命名元组（成对 名字/值）再占一槽；结果覆写 d、其余全部出栈。
+    inline size_t irLowerCallLike(IrGenState &state, IrExpStack &stack, const AST &node,
+                                  const char *entry, const char *what, bool allowNamed,
+                                  bool takesKwargs)
+    {
+        const size_t slot = stack.depth;
+        irLowerExp(state, stack, irExpChild(node, 0)); // callee → 槽 d
+        const std::vector<const AST *> items = irSuffixListItems(node);
+
+        std::vector<size_t> positionalSlots;
+        std::vector<std::pair<std::u8string, size_t>> namedSlots;
+        for (const AST *item : items)
+        {
+            if (irIsNamedItem(*item))
+            {
+                const std::u8string name = irNamedItemName(*item);
+                if (!allowNamed)
+                    throw error(*item->filename, item->position,
+                                "具名类型实参尚未实现（biu_type_spec 无 kwargs 入口，docs/grammar/exp.md §9.7）");
+                namedSlots.emplace_back(name, irLowerExp(state, stack, irNamedItemValue(*item)));
+            }
+            else
+                positionalSlots.push_back(irLowerExp(state, stack, *item));
+        }
+
+        const size_t argsSlot = stack.depth;
+        mlir::Value args = irTupleNewAt(state, argsSlot, positionalSlots.size());
+        for (size_t i = 0; i < positionalSlots.size(); ++i)
+            irTupleSetFromSlot(state, args, i, positionalSlots[i]);
+        stack.depth = argsSlot + 1;
+
+        mlir::Value kwargs;
+        if (!namedSlots.empty())
+        {
+            const size_t kwargsSlot = stack.depth;
+            mlir::Value tuple = irTupleNewAt(state, kwargsSlot, namedSlots.size() * 2);
+            for (size_t i = 0; i < namedSlots.size(); ++i)
+            {
+                // 名字载体：biu_bytes_new（pin=false，写进元组后随元组可达）
+                mlir::Value nameBytes = irBytesLiteral(state, namedSlots[i].first);
+                irCall(state, "biu_tuple_set", /*hasResult=*/false,
+                       mlir::ValueRange{state.ctxArg, tuple,
+                                        irI64(state.builder, static_cast<int64_t>(i * 2)), nameBytes});
+                irTupleSetFromSlot(state, tuple, i * 2 + 1, namedSlots[i].second);
+            }
+            stack.depth = kwargsSlot + 1;
+            kwargs = irFrameRead(state, kwargsSlot);
+        }
+
+        const size_t depth = stack.depth;
+        mlir::Value callee = irFrameRead(state, slot);
+        mlir::Value argsValue = irFrameRead(state, argsSlot);
+        // biu_invoke / biu_call / biu_new 带命名实参槽；biu_type_spec 只有 (ctx, callee, args)
+        mlir::Value result = takesKwargs
+                                 ? irCall(state, entry, /*hasResult=*/true,
+                                          mlir::ValueRange{state.ctxArg, callee, argsValue,
+                                                           kwargs ? kwargs : irNull(state.builder)})
+                                 : irCall(state, entry, /*hasResult=*/true,
+                                          mlir::ValueRange{state.ctxArg, callee, argsValue});
+        if (!result)
+            throw error(*node.filename, node.position,
+                        std::string("generateIR：调用降级缺少结果（") + what + "）");
+        irFramePush(state, slot, result);
+        irPopRange(state, slot + 1, depth);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    inline size_t irLowerFuncCall(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        return irLowerCallLike(state, stack, node, "biu_invoke", "FuncCall",
+                              /*allowNamed=*/true, /*takesKwargs=*/true);
+    }
+
+    inline size_t irLowerTypeSpec(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        return irLowerCallLike(state, stack, node, "biu_type_spec", "TypeSpec",
+                              /*allowNamed=*/false, /*takesKwargs=*/false);
+    }
+
+    // ---- Is / Xor：左右操作数都求值 → 布尔原语（ops.h §9）→ True/False 符号量 ----
+    inline size_t irLowerBoolBinary(IrGenState &state, IrExpStack &stack, const AST &node, const char *entry)
+    {
+        const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // 左 → 槽 d
+        irLowerExp(state, stack, irExpChild(node, 1));                     // 右 → 槽 d+1
+        mlir::Value left = irFrameRead(state, slot);
+        mlir::Value right = irFrameRead(state, slot + 1);
+        mlir::Value result = irCall(state, entry, /*hasResult=*/true,
+                                    mlir::ValueRange{state.ctxArg, left, right});
+        irFramePush(state, slot, result);
+        irFramePop(state, slot + 1);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // ---- And / Or：**短路**——右操作数只在需要时求值 ----
+    //
+    // 生成序列（相对 d）：
+    //   slot  ← 求值左操作数                     ; depth = slot + 1
+    //   lval  = biu_frame_read(slot)
+    //   cond  = biu_bool_test(ctx, lval)         ; i1（严格真值化：非 Bool → 置错 + false）
+    //   res   = scf.if (cond) -> !llvm.ptr { A } else { B }
+    //             and：cond 真 → A 求值右、yield 归一化结果；cond 假 → B yield lval
+    //             or ：cond 真 → A yield lval；              cond 假 → B 求值右、yield 归一化结果
+    //   push slot ← res ; pop slot+1 ; depth = slot + 1
+    //
+    // 峰值与二元同形（max(peak(l), 1 + peak(r))）：右操作数在分支内仍从槽 slot+1 起算，
+    // 两个分支共用同一帧。短路未走右分支时 slot+1 是本语句范围内未使用的临时槽，
+    // 无条件清一次无害。
+    inline size_t irLowerShortCircuit(IrGenState &state, IrExpStack &stack, const AST &node, bool isAnd)
+    {
+        const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // 左 → 槽 d
+        mlir::Value left = irFrameRead(state, slot);
+
+        mlir::MLIRContext *mlirCtx = state.builder.getContext();
+        const mlir::Location loc = state.loc; // 短路分支与所在表达式同一源码位置
+        mlir::Value cond = irCallTyped(state, "biu_bool_test",
+                                       mlir::IntegerType::get(mlirCtx, 1),
+                                       mlir::ValueRange{state.ctxArg, left});
+
+        // 结果类型 = !llvm.ptr（两个分支都 yield 一个 builtin.Bool 符号量）
+        auto ifOp = state.builder.create<mlir::scf::IfOp>(
+            loc, mlir::TypeRange{irPtrType(*mlirCtx)}, cond,
+            /*addThenBlock=*/false, /*addElseBlock=*/false);
+
+        // 求值右操作数并归一化后 yield —— 只在「需要求值」的那个分支里构建
+        auto buildRight = [&](mlir::Block *block) {
+            const mlir::OpBuilder::InsertPoint saved = state.builder.saveInsertionPoint();
+            state.builder.setInsertionPointToEnd(block);
+            const size_t rslot = irLowerExp(state, stack, irExpChild(node, 1));
+            mlir::Value normalized = irCall(state, "biu_bool_normalize", /*hasResult=*/true,
+                                            mlir::ValueRange{state.ctxArg, irFrameRead(state, rslot)});
+            state.builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{normalized});
+            state.builder.restoreInsertionPoint(saved);
+        };
+        auto buildShort = [&](mlir::Block *block) { // 短路分支：结果就是左操作数
+            const mlir::OpBuilder::InsertPoint saved = state.builder.saveInsertionPoint();
+            state.builder.setInsertionPointToEnd(block);
+            state.builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{left});
+            state.builder.restoreInsertionPoint(saved);
+        };
+
+        mlir::Block *thenBlock = state.builder.createBlock(&ifOp.getThenRegion());
+        mlir::Block *elseBlock = state.builder.createBlock(&ifOp.getElseRegion());
+        // cond = 「左操作数为 True」：and 真则求值右、假则短路；or 相反
+        if (isAnd)
+        {
+            buildRight(thenBlock);
+            buildShort(elseBlock);
+        }
+        else
+        {
+            buildShort(thenBlock);
+            buildRight(elseBlock);
+        }
+
+        state.builder.setInsertionPointAfter(ifOp);
+        irFramePush(state, slot, ifOp.getResult(0));
+        irFramePop(state, slot + 1);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // ---- 表（CommonExpId → handler；表项类型见上）----
+    // 顺序与 CommonExpId 枚举一致，便于逐行对照 exp.hpp。运算符节点的 enumPos 是
+    // builtin.Operator 符号表位置（`biu_op_pos`）、opIndex 是 __op_table 索引
+    // （`biu_op_index`）——两者都是**编译期常量**，且都由 biu_rt/op_enum.h 定义
+    // （与运行时共用同一份编号，docs/grammar/exp.md §9.4），生成代码据此直取符号量 /
+    // 直接分派，不做任何名字查找。非运算符节点用哨兵：enumPos = BIU_OP_POS_COUNT、
+    // opIndex = BIU_OP_COUNT（越界值，语义即「本节点没有运算符」）；六个比较符不占
+    // __op_table 索引（opIndex = BIU_OP_COUNT），走 biu_compare。
+    inline const std::array<IrExpEntry, 35> irExpTable = {{
+        {CommonExpId::Var, "Var", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerVar},
+        {CommonExpId::Int, "Int", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerInt},
+        {CommonExpId::Str, "Str", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerUnsupported},
+        {CommonExpId::Self, "Self", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerSelf},
+        {CommonExpId::SubExp, "SubExp", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerSubExp},
+        {CommonExpId::FuncType, "FuncType", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerFuncType},
+        {CommonExpId::Member, "Member", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerMember},
+        {CommonExpId::FuncCall, "FuncCall", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerFuncCall},
+        {CommonExpId::Index, "Index", BIU_OP_POS_INDEX, BIU_OP_IDX_INDEX, &irLowerIndex},
+        {CommonExpId::TypeSpec, "TypeSpec", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerTypeSpec},
+        {CommonExpId::Neg, "Neg", BIU_OP_POS_NEG, BIU_OP_IDX_NEG,
+         [](IrGenState &s, IrExpStack &t, const AST &n) { return irLowerUnary(s, t, n, BIU_OP_IDX_NEG); }},
+        {CommonExpId::LogicNot, "LogicNot", BIU_OP_POS_LOGIC_NOT, BIU_OP_IDX_LOGIC_NOT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) { return irLowerUnary(s, t, n, BIU_OP_IDX_LOGIC_NOT); }},
+        {CommonExpId::BitNot, "BitNot", BIU_OP_POS_BIT_NOT, BIU_OP_IDX_BIT_NOT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) { return irLowerUnary(s, t, n, BIU_OP_IDX_BIT_NOT); }},
+        {CommonExpId::Mul, "Mul", BIU_OP_POS_MUL, BIU_OP_IDX_MUL,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_MUL, BIU_OP_IDX_MUL, /*useCompare=*/false);
+         }},
+        {CommonExpId::Div, "Div", BIU_OP_POS_DIV, BIU_OP_IDX_DIV,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_DIV, BIU_OP_IDX_DIV, /*useCompare=*/false);
+         }},
+        {CommonExpId::Mod, "Mod", BIU_OP_POS_MOD, BIU_OP_IDX_MOD,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_MOD, BIU_OP_IDX_MOD, /*useCompare=*/false);
+         }},
+        {CommonExpId::Add, "Add", BIU_OP_POS_ADD, BIU_OP_IDX_ADD,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_ADD, BIU_OP_IDX_ADD, /*useCompare=*/false);
+         }},
+        {CommonExpId::Sub, "Sub", BIU_OP_POS_SUB, BIU_OP_IDX_SUB,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_SUB, BIU_OP_IDX_SUB, /*useCompare=*/false);
+         }},
+        {CommonExpId::ShiftLeft, "ShiftLeft", BIU_OP_POS_SHIFT_LEFT, BIU_OP_IDX_SHIFT_LEFT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_SHIFT_LEFT, BIU_OP_IDX_SHIFT_LEFT,
+                                          /*useCompare=*/false);
+         }},
+        {CommonExpId::ShiftRight, "ShiftRight", BIU_OP_POS_SHIFT_RIGHT, BIU_OP_IDX_SHIFT_RIGHT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_SHIFT_RIGHT, BIU_OP_IDX_SHIFT_RIGHT,
+                                          /*useCompare=*/false);
+         }},
+        {CommonExpId::BitAnd, "BitAnd", BIU_OP_POS_BIT_AND, BIU_OP_IDX_BIT_AND,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_BIT_AND, BIU_OP_IDX_BIT_AND, /*useCompare=*/false);
+         }},
+        {CommonExpId::BitXor, "BitXor", BIU_OP_POS_BIT_XOR, BIU_OP_IDX_BIT_XOR,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_BIT_XOR, BIU_OP_IDX_BIT_XOR, /*useCompare=*/false);
+         }},
+        {CommonExpId::BitOr, "BitOr", BIU_OP_POS_BIT_OR, BIU_OP_IDX_BIT_OR,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_BIT_OR, BIU_OP_IDX_BIT_OR, /*useCompare=*/false);
+         }},
+        // 六个比较符统一经比较协议（ops.h §6：Compare 分派 → 符号 → True/False）
+        {CommonExpId::LT, "LT", BIU_OP_POS_LT, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_LT, BIU_OP_COUNT, /*useCompare=*/true);
+         }},
+        {CommonExpId::LE, "LE", BIU_OP_POS_LE, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_LE, BIU_OP_COUNT, /*useCompare=*/true);
+         }},
+        {CommonExpId::GT, "GT", BIU_OP_POS_GT, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_GT, BIU_OP_COUNT, /*useCompare=*/true);
+         }},
+        {CommonExpId::GE, "GE", BIU_OP_POS_GE, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_GE, BIU_OP_COUNT, /*useCompare=*/true);
+         }},
+        {CommonExpId::EQ, "EQ", BIU_OP_POS_EQ, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_EQ, BIU_OP_COUNT, /*useCompare=*/true);
+         }},
+        {CommonExpId::NEQ, "NEQ", BIU_OP_POS_NEQ, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBinaryOperands(s, t, n, BIU_OP_POS_NEQ, BIU_OP_COUNT, /*useCompare=*/true);
+         }},
+        {CommonExpId::Is, "Is", BIU_OP_POS_COUNT, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBoolBinary(s, t, n, "biu_bool_is_type");
+         }},
+        {CommonExpId::And, "And", BIU_OP_POS_COUNT, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) { return irLowerShortCircuit(s, t, n, /*isAnd=*/true); }},
+        {CommonExpId::Xor, "Xor", BIU_OP_POS_COUNT, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) {
+             return irLowerBoolBinary(s, t, n, "biu_bool_xor");
+         }},
+        {CommonExpId::Or, "Or", BIU_OP_POS_COUNT, BIU_OP_COUNT,
+         [](IrGenState &s, IrExpStack &t, const AST &n) { return irLowerShortCircuit(s, t, n, /*isAnd=*/false); }},
+        // 层 12/13：Await（异步协议未定义）/ Range（builtin.Range 未定义）
+        {CommonExpId::Await, "Await", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerUnsupported},
+        {CommonExpId::Range, "Range", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerUnsupported},
+    }};
+
+    inline const IrExpEntry *irExpEntryOf(const AST &node)
+    {
+        const auto id = static_cast<CommonExpId>(node.subId);
+        for (const auto &entry : irExpTable)
+            if (entry.id == id)
+                return &entry;
+        return nullptr;
+    }
+
+    inline size_t irLowerExp(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        if (node.rule != RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"})
+            throw error(*node.filename, node.position,
+                        "generateIR：表达式节点的规则集必须为 builtin/expression-stmt（实为 " +
+                            irRuleName(node.rule) + "）");
+        const IrExpEntry *entry = irExpEntryOf(node);
+        if (entry == nullptr)
+            throw error(*node.filename, node.position,
+                        "generateIR：未知的 commonExp 节点 subId=" + std::to_string(node.subId));
+        // 「当前生成位置」随节点收窄（docs/compile.md §11）：handler 里所有语义调用都经
+        // irCall/irCallTyped 的 state 重载取 state.loc，故一处设置覆盖全部 35 个节点。
+        // 节点缺位置（手构 AST）时保留外层位置，不把 :0:0 传给 MLIR。
+        const mlir::Location saved = state.loc;
+        const mlir::Location nodeLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
+            state.loc = nodeLoc;
+        const size_t slot = entry->handler(state, stack, node);
+        state.loc = saved;
+        return slot;
+    }
+
+    // ---- 峰值推导（与降级同规则；见文件头不变量）----
+    inline size_t irExpPeak(const AST &node)
+    {
+        const IrExpEntry *entry = irExpEntryOf(node);
+        if (entry == nullptr)
+            throw error(*node.filename, node.position,
+                        "generateIR：未知的 commonExp 节点 subId=" + std::to_string(node.subId));
+        switch (static_cast<CommonExpId>(node.subId))
+        {
+        case CommonExpId::Var:
+        case CommonExpId::Int:
+            return 1;
+        case CommonExpId::SubExp:
+            return irExpPeak(irExpChild(node, 0));
+        case CommonExpId::Member:
+            return irExpPeak(irExpChild(node, 0));
+        case CommonExpId::Neg:
+        case CommonExpId::LogicNot:
+        case CommonExpId::BitNot:
+            return irExpPeak(irExpChild(node, 0)); // 操作数在 d，结果覆写 d
+        case CommonExpId::Index:
+            return std::max(irExpPeak(irExpChild(node, 0)), 1 + irExpPeak(irIndexSubscript(node)));
+        case CommonExpId::Mul:
+        case CommonExpId::Div:
+        case CommonExpId::Mod:
+        case CommonExpId::Add:
+        case CommonExpId::Sub:
+        case CommonExpId::ShiftLeft:
+        case CommonExpId::ShiftRight:
+        case CommonExpId::BitAnd:
+        case CommonExpId::BitXor:
+        case CommonExpId::BitOr:
+        case CommonExpId::LT:
+        case CommonExpId::LE:
+        case CommonExpId::GT:
+        case CommonExpId::GE:
+        case CommonExpId::EQ:
+        case CommonExpId::NEQ:
+        case CommonExpId::Is:
+        case CommonExpId::And:
+        case CommonExpId::Xor:
+        case CommonExpId::Or:
+            // 左操作数在 d、右操作数在 d+1，结果覆写 d（Is / 逻辑三符与二元同形）
+            return std::max(irExpPeak(irExpChild(node, 0)), 1 + irExpPeak(irExpChild(node, 1)));
+        case CommonExpId::Self:
+            return 1;
+        case CommonExpId::FuncType:
+        {
+            // Σ peak(参数) + 参数类型元组一槽 + peak(返回)
+            size_t total = 1;
+            for (const AST *param : irListItems(irExpChild(node, 0)))
+                total += irExpPeak(*param);
+            return total + irExpPeak(irExpChild(node, 1));
+        }
+        case CommonExpId::FuncCall:
+        case CommonExpId::TypeSpec:
+        {
+            // peak(callee) + Σ peak(实参) + 位置实参元组一槽 + (有具名实参 ? 命名元组一槽 : 0)
+            size_t total = irExpPeak(irExpChild(node, 0));
+            bool hasNamed = false;
+            for (const AST *item : irSuffixListItems(node))
+            {
+                if (irIsNamedItem(*item))
+                {
+                    hasNamed = true;
+                    total += irExpPeak(irNamedItemValue(*item));
+                }
+                else
+                    total += irExpPeak(*item);
+            }
+            return total + 1 + (hasNamed ? 1 : 0);
+        }
+        default:
+            // 留空节点（Str / Await / Range）：峰值无定义（降级会先报「尚未实现」，
+            // 此处给 1 让峰值预扫描不额外报错）
+            return 1;
+        }
+    }
+
+    // ---- 表达式语句（`$IR/exp`）：求值 → 丢弃结果（弹出并释放结果槽）----
+    inline void irLowerExpStatement(IrGenState &state, const AST &stmt)
+    {
+        IrExpStack stack;
+        // 语句位置作为本语句的基准 loc（内层表达式节点会在 irLowerExp 里进一步收窄）；
+        // 语句级调用（如收尾的 pop）落在语句所在行，符合行表预期。
+        const mlir::Location saved = state.loc;
+        const mlir::Location stmtLoc = state.nodeLoc(stmt);
+        if (!mlir::isa<mlir::UnknownLoc>(stmtLoc))
+            state.loc = stmtLoc;
+        const AST &expression = irSingleChild(stmt);
+        const size_t slot = irLowerExp(state, stack, expression);
+        if (slot != 0 || stack.depth != 1)
+            throw error(*stmt.filename, stmt.position, "generateIR：表达式求值的栈纪律被破坏");
+        irFramePop(state, 0); // 语句值被丢弃：清槽（槽可被后续语句复用）
+        stack.depth = 0;
+        state.loc = saved;
+    }
+
+    // 一个承载 block 的全部表达式语句的槽位峰值（帧容量的编译期规划依据）。
+    // 只统计 `$IR/exp`；import / pass 等语句不使用求值栈（贡献 0）。
+    inline size_t irExpPeakOfBlock(const AST &block)
+    {
+        size_t peak = 0;
+        for (const AST *child : irAstChildren(block))
+            if (child->rule == RuleKey{IR_RULE_SET, u8"exp"})
+                peak = std::max(peak, irExpPeak(irSingleChild(*child)));
+        return peak;
+    }
+} // namespace biuc
+
+#endif // BIUC_MLIR_EXP_HPP

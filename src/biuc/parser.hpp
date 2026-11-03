@@ -79,6 +79,40 @@ namespace biuc
         linkParentsRec(root);
     }
 
+    // ---- 位置补齐（docs/grammar/parser.md §3.2 / compile.md §11）----
+    //
+    // 转换阶段会**新建**节点（$IR/module、$IR/func、$IR/exp 等），新建者未必带位置；
+    // 而位置是 MLIR `FileLineColLoc` 与 DWARF 行表的唯一来源，缺位置等于丢调试信息。
+    // 因此 transform 全部结束后做一次后序补齐：位置缺失（row/col 非正）或文件名缺失
+    // 的节点**继承父节点**的值；根仍缺失 → {1, 1}（源码第 1 行第 1 列）。
+    //
+    // 只补「缺失」，绝不改写已有的真实位置；且只在全部 SyntaxConvert 之后执行，故不影响
+    // 转换阶段内部任何按位置做的比较（macro 语句按位置插入、import 别名按位置匹配）。
+    inline void fillMissingPositionsRec(AST &node, const AST *parent)
+    {
+        if (!node.filename || node.filename->empty())
+        {
+            if (parent != nullptr)
+                node.filename = parent->filename;
+        }
+        if (node.position.row <= 0 || node.position.col <= 0)
+        {
+            if (parent != nullptr && parent->position.row > 0 && parent->position.col > 0)
+                node.position = parent->position;
+            else
+                node.position = Tokenizer::CodePosition{.row = 1, .col = 1};
+        }
+        for (auto &sub : node.subNodes)
+            if (std::holds_alternative<AST>(sub))
+                fillMissingPositionsRec(std::get<AST>(sub), &node);
+    }
+
+    // 树内全部节点都拿到可用的「文件 + 行列」；幂等。
+    inline void fillMissingPositions(AST &root)
+    {
+        fillMissingPositionsRec(root, nullptr);
+    }
+
     struct StmtRule;
 
     struct BlockRule

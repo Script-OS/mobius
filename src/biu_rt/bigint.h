@@ -36,10 +36,10 @@
 // 故 limbs 天然对齐；bigint.c 以静态断言 + 读取侧运行期检查固化该前提。
 //
 // ---- 本轮范围 ----
-// 只含：类型对象识别、载荷视图、构造（limb 数组 / u64 / i64）与 biu_new 零值预填充。
-// **不含任何算术**（cmp / add / sub / mul / div / 移位 / 位运算 / 十进制转换）；
-// 这些与 builtin.Int 的 __op_table 填充一并留下一轮，届时基于 mpn 实现
-// （mpn_cmp / mpn_add / mpn_sub / mpn_mul / mpn_set_str / mpn_get_str）。
+// 含：类型对象识别、载荷视图、构造（limb 数组 / u64 / i64 / **十进制数字串**）与
+// biu_new 零值预填充。**不含任何算术**（cmp / add / sub / mul / div / 移位 / 位运算）
+// 与十进制**输出**；这些与 builtin.Int 的 __op_table 填充一并留下一轮，届时基于 mpn
+// 实现（mpn_cmp / mpn_add / mpn_sub / mpn_mul / mpn_get_str）。
 //
 // ---- 错误与 GC 纪律（与 ops.h §4 同一惯例）----
 //   - 入口不清 ctx->error；失败置静态哨兵并返回 NULL/false；
@@ -90,6 +90,17 @@ extern "C"
     // 由无符号 / 有符号 64 位整数构造（按 GMP_LIMB_BITS 切分为若干 limb）。
     biu_ptr biu_int_from_u64(runtime_ctx *ctx, uint64_t value);
     biu_ptr biu_int_from_i64(runtime_ctx *ctx, int64_t value);
+
+    // 由**十进制数字串**构造（任意精度；docs/grammar/exp.md §9.3 的大整数字面量落地原语）：
+    //   digits  len 个 ASCII 数字（'0'..'9'，无符号前缀、无分隔符——`_` 已由前端剥掉）
+    // 实现：按上界 capacity = len*4/GMP_LIMB_BITS + 2 直接分配 $impl 载荷，再逐位
+    // `value = value*10 + digit` 累加（mpn_mul_1 / mpn_add_1，原地）；前导零被吸收、
+    // 全零 → 规范零（size == 0）。未用到的容量尾部清零。
+    // 注：不用 `mpn_set_str`——它接受**二进制编码的数字**（每字节 0..base-1）而不是
+    // ASCII 数字字符，直接喂 "12345" 会得到 49*10^4+50*10^3+… 的错误结果。
+    // 失败（ctx/state 为 NULL、digits 为 NULL 或 len == 0、含非数字字节、容量溢出 / 超
+    // INT32_MAX、builtin 未注册、分配失败）→ 置 ctx->error 并返回 NULL。
+    biu_ptr biu_int_from_decimal(runtime_ctx *ctx, const char *digits, size_t len);
 
     // builtin.Int class 的成员预填充函数安装（builtin 模块 init 时调用）：
     // 把 class body[BIU_CLASS_AST_FIELD] 置为一个内建函数对象，使

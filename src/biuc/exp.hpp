@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "parser.hpp"
+#include "transform.hpp" // TransformRule / CompileContext 前置声明（表达式语句的 $IR 转换规则）
 
 namespace biuc
 {
@@ -110,8 +111,7 @@ namespace biuc
     // 并填充 wordTypes / wordMap / 14 层 opTable。commonExp->rule 由调用方（compile.hpp）
     // 预先设为 builtin/expression-stmt；本函数不改动 rule。
     inline void initCommonExp(const Expression::Ptr &commonExp,
-                              std::shared_ptr<std::set<std::u8string>> &keywordSet)
-    {
+                              std::shared_ptr<std::set<std::u8string>> &keywordSet)    {
         // 词形运算符关键字（词法分类为 subtype-1；保留字，不可作标识符/成员名，
         // 见头注释与 docs/grammar/exp.md §终结符）
         keywordSet->insert(u8"not");
@@ -416,6 +416,73 @@ namespace biuc
                 },
             },
         };
+    }
+
+    // VarLike 节点规整（求值 lowering 的前置）：`(expr)` 括号与 `{参数 -> 返回}` 函数类型
+    // 是层 0 的 VarLike 运算符，但解析引擎对 VarLike 的处理是「把子规则的解析结果直接
+    // 入栈」（Expression::parse 的 VarLike 分支），因此这两类节点在语法树上**没有
+    // rule/subId**（rule 为空、subId 0），只有子规则结果的 token 树。
+    //
+    // 求值 lowering 需要统一的节点身份，故在转 $IR 时把它们规整成具名节点：
+    // builtin/expression-stmt + subId = SubExp / FuncType。判别依据忠实于文法——层 0 的
+    // 两个 VarLike 子规则的**首 token** 分别是 '(' 与 '{'（docs/grammar/exp.md 层 0 表格）；
+    // 其余无 rule 节点（列表载荷等）不含这两种首 token，原样返回。
+    inline void normalizeCommonExpVarLike(AST &node)
+    {
+        for (auto &sub : node.subNodes)
+            if (std::holds_alternative<AST>(sub))
+                normalizeCommonExpVarLike(std::get<AST>(sub));
+        if (!std::get<0>(node.rule).empty() || !std::get<1>(node.rule).empty())
+            return; // 已成形的节点（原子 / 后缀 / 前缀 / 二元）：无需规整
+        if (node.subNodes.empty() || !std::holds_alternative<TokenStream::Token>(node.subNodes[0]))
+            return;
+        const std::u8string &head = std::get<TokenStream::Token>(node.subNodes[0]).data;
+        CommonExpId id;
+        if (head == u8"(")
+            id = CommonExpId::SubExp;
+        else if (head == u8"{")
+            id = CommonExpId::FuncType;
+        else
+            return;
+        node.rule = RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"};
+        node.subId = static_cast<size_t>(id);
+    }
+
+    // 表达式语句的 `$IR` 转换规则（docs/compile.md §3/§5、docs/grammar/exp.md §9）：
+    // builtin/expression-stmt → $IR/exp（subNodes[0] = 原表达式子树，不做表达式层的
+    // $IR 拆分——表达式节点的 subId 已是 CommonExpId，运算符身份在文法层即确定）。
+    //
+    // 语句层 vs 表达式层的判定：语句节点与表达式节点**共用同一 RuleKey**，靠父节点
+    // 区分——只有直接挂在 builtin/commonBlock 下的才是语句（与 commonBlock 转换规则
+    // 的「仅顶层」判据同款）；表达式内部节点恒等返回。convertNode 后序遍历保证先子后父，
+    // 故语句被转换时其表达式子树已完整（且未被本规则改动）。
+    //
+    // 注册位置：compile.hpp ctor 在 builtin/pass 之后调用 —— 晚于
+    // builtin/commonBlock 的注册，故 SyntaxConvert 阶段早于 commonBlock 包装执行。
+    inline void initExpStmtTransforms(std::vector<TransformRule> &transforms)
+    {
+        transforms.push_back(TransformRule{
+            RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"},
+            std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            [](CompileContext &, AST &node) -> std::vector<AST> {
+                if (node.parent == nullptr ||
+                    node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"commonBlock"})
+                    return {std::move(node)}; // 表达式内部节点：恒等返回
+                // 语句节点本身只是一层包装（rule 与表达式相同、subId 恒 0），故把它的
+                // 表达式子树直接搬进 $IR/exp —— IR 里不留多余的一层。
+                AST stmt;
+                stmt.rule = RuleKey{IR_RULE_SET, u8"exp"};
+                stmt.subId = 0;
+                stmt.filename = node.filename;
+                stmt.position = node.position;
+                stmt.subNodes = std::move(node.subNodes); // 表达式根（builtin/expression-stmt）
+                for (auto &sub : stmt.subNodes)
+                    if (std::holds_alternative<AST>(sub))
+                        std::get<AST>(sub).parent = nullptr; // 父链由后续 linkParents 重建
+                normalizeCommonExpVarLike(std::get<AST>(stmt.subNodes.front()));
+                return {std::move(stmt)};
+            },
+        });
     }
 }
 #endif // BIUC_EXP_HPP

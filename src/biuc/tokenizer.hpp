@@ -45,10 +45,14 @@ namespace biuc
     public:
         bool replEOF = false;
 
+        // 源码位置：row / col 均 1-based（读第一行时 row += 1，col 每行重置为 1 再按 rune
+        // 累加）。默认成员初值使「未设置位置」恒为可判定的 {0, 0}——手工构造 AST（公开
+        // API generateIR 的调用方、未来新增的 transform 规则）不会再读到不确定值；
+        // 缺失值由 parser.hpp 的 fillMissingPositions 在 transform 末尾补齐。
         struct CodePosition
         {
-            int row;
-            int col;
+            int row = 0;
+            int col = 0;
         };
 
         enum class TokenType

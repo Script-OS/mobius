@@ -195,7 +195,7 @@ TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 
     REQUIRE(ctx.blocks.size() == 1);
     REQUIRE(ctx.expressions.size() == 1);
-    REQUIRE(ctx.transforms.size() == 10); // builtin/moduleRoot + builtin/commonBlock + 3 条内置 macro + builtin/pass + 4 条 import 规则
+    REQUIRE(ctx.transforms.size() == 11); // builtin/moduleRoot + builtin/commonBlock + 3 条内置 macro + builtin/pass + builtin/expression-stmt + 4 条 import 规则
     REQUIRE(ctx.publics.empty());
 
     auto ast = ctx.parseTopLevel();
@@ -231,10 +231,10 @@ TEST_CASE("Compile.TransformTableExtensible", "[Compile]")
         std::nullopt,
         [](CompileContext &, AST &ast) { return std::vector<AST>{std::move(ast)}; }, // 恒等转换（新实现：syntaxConvert 回调返回替换节点向量，docs/compile.md §5）
     });
-    // 前 10 条为构造时注册的规则（builtin/moduleRoot + builtin/commonBlock 转换规则
-    // + 三条内置 macro 语句规则 + builtin/pass + 四条 import 语句规则），第 11 条为
-    // 手动追加的 pass 规则；按规则键查找 pass 条目（不依赖下标）。
-    REQUIRE(ctx.transforms.size() == 11);
+    // 前 11 条为构造时注册的规则（builtin/moduleRoot + builtin/commonBlock 转换规则
+    // + 三条内置 macro 语句规则 + builtin/pass + builtin/expression-stmt + 四条 import
+    // 语句规则），第 12 条为手动追加的 pass 规则；按规则键查找 pass 条目（不依赖下标）。
+    REQUIRE(ctx.transforms.size() == 12);
     const TransformRule *passRule = nullptr;
     for (const auto &tr : ctx.transforms)
         if (std::get<1>(tr.rule) == u8"pass")
@@ -315,19 +315,21 @@ TEST_CASE("Compile.SemanticCheckMacroStatements", "[Compile]")
 
 TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
 {
-    // oracle: docs/compile.md §3/§5 —— 构造时在 transforms 表注册 10 条规则：
+    // oracle: docs/compile.md §3/§5 —— 构造时在 transforms 表注册 11 条规则：
     // builtin/moduleRoot 转换规则（仅 SyntaxConvert 回调，把根 rule 改为 $IR/module；
     // 最先注册 → SyntaxConvert 应用逆序最后执行）、builtin/commonBlock 转换规则
     //（仅 SyntaxConvert 回调，把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为
     // $IR/func；注册于 initMacrosStmt 之前）、三条内置 macro 语句规则
     //（builtin/macro_block、macro_block_add、macro_stmt，各设语义检查回调 +
     // SyntaxConvert 回调——SyntaxConvert 把语句转换为 $IR/macro_* 追加到 macro
-    // 入口 block 并返回空数组）、builtin/pass 转换规则（→ $IR/pass）与四条 import
-    // 语句规则（builtin/import_*，语义检查 + 变量名注册 + SyntaxConvert → $IR/import）。
+    // 入口 block 并返回空数组）、builtin/pass 转换规则（→ $IR/pass）、builtin/expression-stmt
+    // 转换规则（→ $IR/exp，仅 SyntaxConvert，docs/grammar/exp.md §9）与四条 import 语句
+    // 规则（builtin/import_*，语义检查 + 变量名注册 + SyntaxConvert → $IR/import）。
     CompileContext ctx = makeCtx("pass\n");
-    REQUIRE(ctx.transforms.size() == 10);
+    REQUIRE(ctx.transforms.size() == 11);
     std::set<std::u8string> macroNames;
     std::set<std::u8string> importNames;
+    bool expressionStmtSeen = false;
     const TransformRule *moduleRootRule = nullptr;
     const TransformRule *commonBlockRule = nullptr;
     for (const auto &tr : ctx.transforms)
@@ -347,6 +349,18 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
         if (name == u8"pass")
         {
             // builtin/pass → $IR/pass：仅 SyntaxConvert 回调
+            REQUIRE(!tr.semanticCheck.has_value());
+            REQUIRE(!tr.blockCategory.has_value());
+            REQUIRE(!tr.varRegister.has_value());
+            REQUIRE(!tr.varAnalysis.has_value());
+            REQUIRE(tr.syntaxConvert.has_value());
+            continue;
+        }
+        if (name == u8"expression-stmt")
+        {
+            // builtin/expression-stmt → $IR/exp（表达式语句，仅语句层）：
+            // 同样只有 SyntaxConvert 回调（docs/grammar/exp.md §9）
+            expressionStmtSeen = true;
             REQUIRE(!tr.semanticCheck.has_value());
             REQUIRE(!tr.blockCategory.has_value());
             REQUIRE(!tr.varRegister.has_value());
@@ -377,6 +391,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     REQUIRE(importNames == std::set<std::u8string>{
                                u8"import_mod", u8"import_mod_alias",
                                u8"import_var", u8"import_var_alias"});
+    REQUIRE(expressionStmtSeen); // builtin/expression-stmt → $IR/exp 已注册
     REQUIRE(moduleRootRule != nullptr);
     REQUIRE(!moduleRootRule->semanticCheck.has_value());
     REQUIRE(!moduleRootRule->blockCategory.has_value());
@@ -590,6 +605,37 @@ TEST_CASE("Compile.IRRuleSetModuleTransform", "[Compile]")
     REQUIRE(std::holds_alternative<AST>(irStmt.subNodes[0]));
 }
 
+TEST_CASE("Compile.ExpressionStmtToIrExp", "[Compile]")
+{
+    // oracle: docs/compile.md §3 / docs/grammar/exp.md §9 —— builtin/expression-stmt
+    // → $IR/exp：仅**语句层**（直接挂 commonBlock 下）替换，表达式内部同规则节点
+    // 原样保留（subId 仍为 CommonExpId，运算符身份由此传给代码生成）。
+    CompileContext ctx = makeCtx("1 + 2\npass\n");
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    ctx.semanticCheck(*ast);
+    auto converted = ctx.runTransforms(*ast);
+    REQUIRE(converted.rule == RuleKey{IR_RULE_SET, u8"module"});
+    REQUIRE(converted.subNodes.size() == 2);
+    const auto &initFunc = std::get<AST>(converted.subNodes[0]);
+    REQUIRE(initFunc.rule == RuleKey{IR_RULE_SET, u8"func"});
+    const auto &initBlock = std::get<AST>(initFunc.subNodes[0]);
+    REQUIRE(initBlock.subNodes.size() == 2); // $IR/exp + $IR/pass（源码顺序）
+
+    const auto &expStmt = std::get<AST>(initBlock.subNodes[0]);
+    REQUIRE(expStmt.rule == RuleKey{IR_RULE_SET, u8"exp"});
+    REQUIRE(expStmt.subId == 0);
+    REQUIRE(expStmt.subNodes.size() == 1); // subNodes[0] = 表达式子树（未拆 $IR）
+    const auto &expression = std::get<AST>(expStmt.subNodes[0]);
+    CHECK(expression.rule == RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"});
+    CHECK(expression.subId == static_cast<size_t>(CommonExpId::Add)); // 运算符身份保留
+    REQUIRE(expression.subNodes.size() == 2);                          // 左、右操作数
+    CHECK(std::get<AST>(expression.subNodes[0]).subId == static_cast<size_t>(CommonExpId::Int));
+    CHECK(std::get<AST>(expression.subNodes[1]).subId == static_cast<size_t>(CommonExpId::Int));
+
+    CHECK(std::get<AST>(initBlock.subNodes[1]).rule == RuleKey{IR_RULE_SET, u8"pass"});
+}
+
 // oracle: docs/compile.md §6.4 / docs/module.md §1 —— 编译器注释：文件开头
 //「空行 / #! 行 / #biu: 行」构成的注释段；段结束 = EOF / 非 EOL token（普通代码行）/
 // 其它 '#' 注释行；#biu:macro <qualified_name> 为宏引入指令，支持 ROOT/LIBS 头
@@ -776,5 +822,5 @@ TEST_CASE("Compile.SemanticCheckReturnsImportList", "[Compile]")
     CHECK(imports[0].parts == std::vector<std::u8string>{u8"imported"});
     // 语义检查后 runTransforms 正常进行（不再重复驱动语义检查阶段）
     REQUIRE_NOTHROW(ctx.runTransforms(ast));
-    CHECK(ctx.transforms.size() == 11); // 10 条内置规则 + 1 条自定义规则
+    CHECK(ctx.transforms.size() == 12); // 11 条内置规则 + 1 条自定义规则
 }

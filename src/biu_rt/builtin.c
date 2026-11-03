@@ -207,33 +207,53 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // 相等/左>右）+ Hash（**仅用于运算符重载**：commonExp 中没有对应语法、不参与运算
     // 优先级排序，只能经 biu_call_op 以重载方式分派）。成员符号 type → builtin.Symbol、
     // body[1] = Operator；完整类型名 builtin.Operator.<名>。其中 16 项（14 个直接可重载
-    // 运算符 + Compare + Hash）映射到连续 0..BIU_OP_COUNT-1 的索引（type_sys.h
+    // 运算符 + Compare + Hash）映射到连续 0..BIU_OP_COUNT-1 的索引（type_sys.c 的
     // biu_op_index_table），用于 class 的 __op_table 槽定位（type_sys.md §5.2.1）；
     // 六个比较符号不占索引。可重载运算符最终转换为一次类方法调用（操作数作位置实参，
     // 见 type_sys.md §5.2.2）。
-    static const char *const operatorSymbols[] = {
-        "builtin.Operator.Index", "builtin.Operator.Neg", "builtin.Operator.LogicNot",
-        "builtin.Operator.BitNot", "builtin.Operator.Mul", "builtin.Operator.Div",
-        "builtin.Operator.Mod", "builtin.Operator.Add", "builtin.Operator.Sub",
-        "builtin.Operator.ShiftLeft", "builtin.Operator.ShiftRight", "builtin.Operator.BitAnd",
-        "builtin.Operator.BitXor", "builtin.Operator.BitOr",
-        "builtin.Operator.LT", "builtin.Operator.LE", "builtin.Operator.GT",
-        "builtin.Operator.GE", "builtin.Operator.EQ", "builtin.Operator.NEQ",
-        "builtin.Operator.Compare",
-        "builtin.Operator.Hash", // 22 项：仅重载用（无 commonExp 语法），索引 15
+    //
+    // 表序 = op_enum.h 的 biu_op_pos（每行右侧注释即对应枚举名）；数组长度与循环上界
+    // 都取 BIU_OP_POS_COUNT，不再出现裸数字——顺序表改动由 op_enum.h 的 static_assert
+    // 与 [Builtin.OperatorEnum] / [TypeSys.OperatorIndexTable] 两处逐项对照共同守住。
+    static const char *const operatorSymbols[BIU_OP_POS_COUNT] = {
+        [BIU_OP_POS_INDEX] = "builtin.Operator.Index",
+        [BIU_OP_POS_NEG] = "builtin.Operator.Neg",
+        [BIU_OP_POS_LOGIC_NOT] = "builtin.Operator.LogicNot",
+        [BIU_OP_POS_BIT_NOT] = "builtin.Operator.BitNot",
+        [BIU_OP_POS_MUL] = "builtin.Operator.Mul",
+        [BIU_OP_POS_DIV] = "builtin.Operator.Div",
+        [BIU_OP_POS_MOD] = "builtin.Operator.Mod",
+        [BIU_OP_POS_ADD] = "builtin.Operator.Add",
+        [BIU_OP_POS_SUB] = "builtin.Operator.Sub",
+        [BIU_OP_POS_SHIFT_LEFT] = "builtin.Operator.ShiftLeft",
+        [BIU_OP_POS_SHIFT_RIGHT] = "builtin.Operator.ShiftRight",
+        [BIU_OP_POS_BIT_AND] = "builtin.Operator.BitAnd",
+        [BIU_OP_POS_BIT_XOR] = "builtin.Operator.BitXor",
+        [BIU_OP_POS_BIT_OR] = "builtin.Operator.BitOr",
+        [BIU_OP_POS_LT] = "builtin.Operator.LT",
+        [BIU_OP_POS_LE] = "builtin.Operator.LE",
+        [BIU_OP_POS_GT] = "builtin.Operator.GT",
+        [BIU_OP_POS_GE] = "builtin.Operator.GE",
+        [BIU_OP_POS_EQ] = "builtin.Operator.EQ",
+        [BIU_OP_POS_NEQ] = "builtin.Operator.NEQ",
+        [BIU_OP_POS_COMPARE] = "builtin.Operator.Compare",
+        [BIU_OP_POS_HASH] = "builtin.Operator.Hash", // 仅重载用（无 commonExp 语法），索引 15
     };
     biu_object *operatorObj = createGCObject(state, false, (biu_ptr)enumType, NULL, 2);
     operatorObj->extendType = BIU_ENUM_EXTEND_TYPE;
     object_set_field(operatorObj, BIU_ENUM_NAME_FIELD,
                      (biu_ptr)mkBytes(state, "builtin.Operator"), FIELD_TAG_COMMON);
-    biu_tuple *operatorSyms = createGCTuple(state, false, 22);
-    for (size_t i = 0; i < 22; ++i)
+    biu_tuple *operatorSyms = createGCTuple(state, false, BIU_OP_POS_COUNT);
+    for (size_t i = 0; i < BIU_OP_POS_COUNT; ++i)
     {
         biu_object *opSym = mkSymbol(state, operatorSymbols[i], (biu_ptr)operatorObj);
         opSym->type = (biu_ptr)symbolType;
         operatorSyms->value[i] = (biu_ptr)opSym;
     }
     object_set_field(operatorObj, BIU_ENUM_SYMBOLS_FIELD, (biu_ptr)operatorSyms, FIELD_TAG_COMMON);
+    // 符号表锚点缓存（call.h runtime_ctx.operatorSymbols）：ops 的 biu_op_symbol_at 按
+    // 编译期常量索引直取符号量，不再做名字遍历（ops.h §8 的位置表）
+    ctx->operatorSymbols = (biu_ptr)operatorSyms;
 
     // --- closure 变量环境（layout.md §3/§4）：16 个 var_desc 模块变量 ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）

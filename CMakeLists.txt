@@ -47,7 +47,10 @@ endif()
 add_library(biuc_core STATIC ${biuc_src})
 # MLIR：compile() 现在真正执行 AST→MLIR 降级（generateIR，docs/compile.md §9）——
 # biuc_core 需要 MLIR 头与实现（PUBLIC 传递到 compiler / unit_test）。
-target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR} ${MLIR_INCLUDE_DIR})
+# ${CMAKE_CURRENT_SOURCE_DIR}/src：前端与运行时**共享纯常量头**（src/biu_rt/op_enum.h 的
+# 运算符编号契约）——biuc_core 不链接 biu_rt，只包含这一份零依赖定义，避免两边各写一套
+# 数字（docs/grammar/exp.md §9.4）。
+target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src ${MLIR_INCLUDE_DIR})
 target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp argparse::argparse ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})  # argparse：CLI 接口解析（docs/cli.md §1），PUBLIC 供 unit_test 传递
 
 add_executable(compiler src/biuc/main.cpp)
@@ -93,7 +96,9 @@ add_test(NAME mlir_smoke_test COMMAND mlir_smoke_test)
 # 本用例包含该头，使用 MLIR C++ API（实现全部位于 libMLIR.so，docs/compile.md §3/§9），
 # 与 unit_test 独立。
 add_executable(mlir_gen_test test/mlir_gen_test.cpp)
-target_include_directories(mlir_gen_test PRIVATE ${MLIR_INCLUDE_DIR})
+# ${CMAKE_CURRENT_SOURCE_DIR}/src：mlir_gen.hpp → mlir_exp.hpp 包含 src/biu_rt/op_enum.h
+# （运算符编号契约，docs/grammar/exp.md §9.4）
+target_include_directories(mlir_gen_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${MLIR_INCLUDE_DIR})
 target_link_libraries(mlir_gen_test PRIVATE ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})
 add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 

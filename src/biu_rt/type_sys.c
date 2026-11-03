@@ -231,32 +231,33 @@ biu_ptr biu_self_type_of(biu_ptr source)
 
 // ---- 运算符索引表与 op_impl_list（§5.2.1 / docs/grammar/exp.md §5.1） ----
 
-// 表项顺序即索引（0..BIU_OP_COUNT-1）；enumPos = builtin.Operator 符号表位置；
+// 表项顺序即索引（biu_op_index：0..BIU_OP_COUNT-1）；enumPos = builtin.Operator
+// 符号表位置（biu_op_pos）。两套编号都由 op_enum.h 定义，本表不再出现裸数字。
 // arity = 三元素组的操作数个数：1 = 仅左操作数（右操作数必须为 None，即 Neg/LogicNot/
 // BitNot 三个单操作数运算符 + Hash）；2 = 左操作数 + 另一个操作数（含 Index 的下标
 // 操作数与全部二元运算符）。六个比较运算符经 Compare 协议实现，不在表内；Hash 在表内
-// （索引 15、arity 1）但**没有 commonExp 语法**——不参与运算优先级排序，只能由
+// （BIU_OP_IDX_HASH、arity 1）但**没有 commonExp 语法**——不参与运算优先级排序，只能由
 // biu_call_op 显式分派（docs/grammar/exp.md §5.1）。
 const biu_op_desc biu_op_index_table[BIU_OP_COUNT] = {
-    {0, "Index", 2},        // 0
-    {1, "Neg", 1},          // 1
-    {2, "LogicNot", 1},     // 2
-    {3, "BitNot", 1},       // 3
-    {4, "Mul", 2},          // 4
-    {5, "Div", 2},          // 5
-    {6, "Mod", 2},          // 6
-    {7, "Add", 2},          // 7
-    {8, "Sub", 2},          // 8
-    {9, "ShiftLeft", 2},    // 9
-    {10, "ShiftRight", 2},  // 10
-    {11, "BitAnd", 2},      // 11
-    {12, "BitXor", 2},      // 12
-    {13, "BitOr", 2},       // 13
-    {20, "Compare", 2},     // 14
-    {21, "Hash", 1},        // 15（仅重载用：无 commonExp 语法，不参与优先级排序）
+    {BIU_OP_POS_INDEX, "Index", 2},              // BIU_OP_IDX_INDEX
+    {BIU_OP_POS_NEG, "Neg", 1},                  // BIU_OP_IDX_NEG
+    {BIU_OP_POS_LOGIC_NOT, "LogicNot", 1},       // BIU_OP_IDX_LOGIC_NOT
+    {BIU_OP_POS_BIT_NOT, "BitNot", 1},           // BIU_OP_IDX_BIT_NOT
+    {BIU_OP_POS_MUL, "Mul", 2},                  // BIU_OP_IDX_MUL
+    {BIU_OP_POS_DIV, "Div", 2},                  // BIU_OP_IDX_DIV
+    {BIU_OP_POS_MOD, "Mod", 2},                  // BIU_OP_IDX_MOD
+    {BIU_OP_POS_ADD, "Add", 2},                  // BIU_OP_IDX_ADD
+    {BIU_OP_POS_SUB, "Sub", 2},                  // BIU_OP_IDX_SUB
+    {BIU_OP_POS_SHIFT_LEFT, "ShiftLeft", 2},     // BIU_OP_IDX_SHIFT_LEFT
+    {BIU_OP_POS_SHIFT_RIGHT, "ShiftRight", 2},   // BIU_OP_IDX_SHIFT_RIGHT
+    {BIU_OP_POS_BIT_AND, "BitAnd", 2},           // BIU_OP_IDX_BIT_AND
+    {BIU_OP_POS_BIT_XOR, "BitXor", 2},           // BIU_OP_IDX_BIT_XOR
+    {BIU_OP_POS_BIT_OR, "BitOr", 2},             // BIU_OP_IDX_BIT_OR
+    {BIU_OP_POS_COMPARE, "Compare", 2},          // BIU_OP_IDX_COMPARE
+    {BIU_OP_POS_HASH, "Hash", 1},                // BIU_OP_IDX_HASH（仅重载用）
 };
 
-int biu_op_index_of_enum_pos(int enumPos)
+int biu_op_index_of_enum_pos(biu_op_pos enumPos)
 {
     for (int i = 0; i < BIU_OP_COUNT; i++)
     {
@@ -506,16 +507,16 @@ static biu_ptr biu_op_match_side(runtime_ctx *ctx, biu_ptr owner, biu_ptr other,
     return NULL;
 }
 
-biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
+biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right)
 {
     if (ctx == NULL || ctx->state == NULL || ctx->callerFrame == NULL)
         return NULL; // 无法装配调用（ctx == NULL 亦无法置错，与既有函数一致）
-    int index = biu_op_index_of_symbol(op);
-    if (index < 0)
+    if (opIndex < 0 || (size_t)opIndex >= (size_t)BIU_OP_COUNT)
     {
-        biu_type_sys_error(ctx); // 非 Operator 符号量 / 六个比较符号（不占索引，§5.1）
+        biu_type_sys_error(ctx); // 索引越界（生成代码传入了非法常量）
         return NULL;
     }
+    const int index = (int)opIndex;
     int arity = biu_op_arity_of_index(index);
     if (left == NULL)
     {
@@ -582,6 +583,21 @@ biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
     if (ctx->error != NULL)
         return NULL; // 装配/执行失败（错误标志由 biu_call 置，本函数不清除）
     return result;
+}
+
+// 符号量入口（§5.2.2）：先解析出索引再委托。运算符符号量的生产方（生成代码）走
+// biu_call_op_at 直取索引；本包装保留给以符号量为入口的调用方（测试 / 反射路径）。
+biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
+{
+    if (ctx == NULL)
+        return NULL;
+    const int index = biu_op_index_of_symbol(op);
+    if (index < 0)
+    {
+        biu_type_sys_error(ctx); // 非 Operator 符号量 / 六个比较符号（不占索引，§5.1）
+        return NULL;
+    }
+    return biu_call_op_at(ctx, (biu_op_index)index, left, right);
 }
 
 // ---- 占位符消去辅助（§8.2 规则 5 复合实参递归） ----

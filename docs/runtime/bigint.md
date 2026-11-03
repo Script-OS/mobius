@@ -1,6 +1,6 @@
 # builtin.Int（大整数）参考
 
-> 状态：本轮为**实际定义的第一部分**——类型对象、`$impl` 载荷、构造原语与 `biu_new` 零值预填充；**不含任何算术**（运算符、比较、十进制转换均留下一轮，见 §8）。
+> 状态：类型对象、`$impl` 载荷、构造原语（含**任意精度十进制解析** `biu_int_from_decimal`）与 `biu_new` 零值预填充均已实现；**不含运行时算术**（运算符、比较实现、十进制输出留下一轮，见 §8）。
 > 实现位置：`src/biu_rt/bigint.h`（载荷结构与 C API 契约主文档）、`src/biu_rt/bigint.c`、`src/biu_rt/builtin.c`（class 构造与 closure 变量）。
 > 一般对象布局见 [builtin.md](../builtin.md) §2；类型系统对象见 [type_sys.md](../type_sys.md)；函数对象 / 函数描述对象见 [layout.md](layout.md) §5.1 与 [type_sys.md](../type_sys.md) §2；GC 见 [gc.md](gc.md)。
 
@@ -12,7 +12,7 @@
 
 - 它是一个**正常的 `class`**：`extendType = BIU_CLASS_EXTEND_TYPE`、`type` → `builtin.Class`，有且仅有**一个成员 `$impl`**（class 成员索引表恰 1 项）。
 - 具体数值存放在 `$impl` 的 **`biu_bytes`** 里：载荷 = 带符号 limb 数头部 + 内联 `mp_limb_t` 数组（符号 + 幅值，§3）。
-- limb 类型直接使用 **libgmp 的 `mp_limb_t`**，载荷布局与 `mpz_t` 对齐（§3.1）；本轮只把 GMP 接入构建并用于表示层复制（`mpn_copyi` / `mpn_zero`），**算术尚未实现**，下一轮由 `mpn` 低层接口承担（§8）。
+- limb 类型直接使用 **libgmp 的 `mp_limb_t`**，载荷布局与 `mpz_t` 对齐（§3.1）；GMP 目前用于表示层复制 / 清零（`mpn_copyi` / `mpn_zero`）与十进制解析的逐位累加（`mpn_mul_1` / `mpn_add_1`），**算术尚未实现**，下一轮由 `mpn` 低层接口承担（§8）。
 
 本轮交付：
 
@@ -21,8 +21,9 @@
 | `builtin.Int` class 对象 + 成员索引 `$impl` + closure 变量 `Int` | 已实现 |
 | `$impl` 载荷格式与校验（`biu_int_impl_of`） | 已实现 |
 | 构造：`biu_int_new` / `biu_int_from_u64` / `biu_int_from_i64` | 已实现 |
+| 构造：`biu_int_from_decimal`（十进制数字串 → 任意精度，大整数字面量的落地原语） | 已实现 |
 | `biu_new(builtin.Int)` 零值预填充（`Int()` = 0） | 已实现 |
-| 算术 / 比较 / 十进制转换 / `__op_table` | **未实现**（§8） |
+| 算术 / 比较实现 / 十进制**输出** / `__op_table` | **未实现**（§8） |
 
 ---
 
@@ -150,7 +151,7 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 
 `biu_rt` 源列表含 `src/biu_rt/bigint.c`；`unit_test` 同样获得 `GMP_INCLUDE_DIR`（测试包含 `bigint.h`）。产物 `libbiu_rt.so` 的 `NEEDED` 含 `libgmp.so.10`。
 
-本轮只使用 `mpn_copyi` / `mpn_zero`（表示层复制 / 清零），**不调用任何算术接口**。比较协议（`Compare` 结果→六比较符）已由 ops 的 `biu_compare` 实现，它只读载荷 `size` 的符号（§3.2 末），同样不依赖下面这些算术接口。
+目前只使用 `mpn_copyi` / `mpn_zero`（表示层复制 / 清零）与 `mpn_mul_1` / `mpn_add_1`（十进制解析的逐位 `value*10 + digit`，仍是构造而非算术运算），**不调用任何算术接口**。比较协议（`Compare` 结果→六比较符）已由 ops 的 `biu_compare` 实现，它只读载荷 `size` 的符号（§3.2 末），同样不依赖下面这些算术接口。
 
 ---
 
@@ -162,7 +163,7 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 | 加 / 减 | `mpn_add` / `mpn_sub` | 同号相加（容量 `max+1`）；异号取幅值大者减小者（容量 `max`）；减出零 → `size = 0` |
 | 乘 | `mpn_mul` | 容量 `nA+nB`，结果符号 = 两 `size` 符号之积；任一为零短路 |
 | 取负 / 绝对 | `mpn_copyi` + 改 `size` 符号 | 零保持 `size = 0` |
-| 十进制解析 / 输出 | `mpn_set_str` / `mpn_get_str` | 临时工作区用 `malloc`（不进 GC 堆）；结果落在 `biu_bytes` |
+| 十进制**输出** | `mpn_get_str` | 临时工作区用 `malloc`（不进 GC 堆）；输入解析已实现（见 §1 / `biu_int_from_decimal`） |
 
 载荷与 C API 已按上述约定设计，接入算术时**不需改动格式或已有接口**。
 
@@ -171,9 +172,9 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 ## 9. 非目标（本轮）
 
 - 任何运行时算术：`cmp` / `add` / `sub` / `mul` / `neg` / `abs` / 除法取余 / 移位 / 位运算（注：语言层比较不再受此限制——`biu_compare` 只用载荷符号推导；`builtin.Int` **自身**的 `Compare` 实现仍待 `mpn_cmp` 与 `__op_table` 填充）；
-- 十进制 / 字符串转换（`from_decimal` / `to_decimal` / `to_i64`）；
+- 十进制**输出** / 字符串转换（`to_decimal` / `to_i64`）——输入方向（`from_decimal`）已实现；
 - `builtin.Int` 的 `__op_table` 填充（含其自身的 `Compare` 实现——语言级 `+` / `==` 等；六个比较符的**求值协议**已由 ops 的 `biu_compare` 实现）；
-- `Int` 字面量的代码生成接线、语言级显式构造、`builtin.Str` 转换；
+- 语言级显式构造（`Int()` 已可用）、`builtin.Str` 转换（字面量接线已完成：`docs/grammar/exp.md` §9.3）；
 - 载荷序列化 / 跨架构契约、跨 limb 宽度兼容；
 - 实例可变性 / 别名优化与小整数缓存；`$impl` 的写保护元数据（`ops` 仍可写）。
 

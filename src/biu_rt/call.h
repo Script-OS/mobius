@@ -36,6 +36,12 @@ extern "C"
         GCState *state;
         biu_tuple *callerFrame;
         biu_ptr builtins;
+        // builtin.Operator 枚举的**符号表元组**（biu_tuple，22 项按固定枚举顺序）。
+        // builtin 模块 init 入口构造枚举后填充（与 builtins 同一模式：init 填充、
+        // 未注册时为 NULL）；ops 的 biu_op_symbol_at 据此按编译期常量索引直取符号量，
+        // 不做任何名字遍历。不是新的 GC 根——元组经 builtins → module → closure →
+        // Operator → body[1] 可达（docs/runtime/call.md §3）。
+        biu_ptr operatorSymbols;
         biu_ptr error;
         biu_object *vtableCache;
         biu_object *moduleCache;
