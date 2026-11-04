@@ -112,6 +112,8 @@
 
 **与 import 的关系**：被 import 的 module 编译完成后，其 `publics` 登记表构成该 module 对外暴露的名字集合；引用方 `from <模块> import v` 的变量存在性检查即以此为据（[grammar/import.md](grammar/import.md) §2.2/§3.2，`CompileResult::publics` 随编译结果返回）。当前 `publics` 的**唯一**来源是 import 绑定的名字（`runTransforms` 在变量名注册阶段后汇总 `ImportState::publicNames`，规则键 `builtin/import`）；变量定义语句尚未实现，故「变量名注册阶段的完整登记规则」仍留空。
 
+**与代码生成侧作用域表的关系**：`publics` 是**跨 module** 的可见名（import 校验用），代码生成侧的 `LexicalScope`（[grammar/exp.md](grammar/exp.md) §9.8）是**本 module 内**的名字 → 运行期位置映射。两者当前都由 import 绑定名驱动、顺序一致，但是两个不同层面的表：前者决定「能不能 import 这个名字」，后者决定「这个名字在第几个槽」。
+
 ---
 
 ## 5. transform 过程（五阶段）
@@ -254,6 +256,7 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 | 可执行文件生成（build 产物，默认输出名规则） | §8（[cli.md](cli.md) §3） | roadmap §1「build 产物生成（可执行文件、默认输出名）」 |
 | 编译目标配置（MLIR → 二进制） | §1 流程⑥ | roadmap §1（与「LLVM/MLIR 集成」行关联） |
 | 调试信息的深入项（变量 DIE / `DILexicalBlock` 作用域树 / `DIEmissionKind::Full` / `.debug_line` 落盘） | §11 | roadmap §1「调试信息（源码位置 / DWARF 行表）」 |
+| 变量定义 / 赋值语句（**词法作用域解析与位置分配已实现**——`src/biuc/scope.hpp` + `Var` 按槽号直取，见 [grammar/exp.md](grammar/exp.md) §9.8；缺的只是「把名字引入作用域」的语句，因此帧局部变量与函数级 closure 变量当前恒为 0） | §5（变量名注册阶段）/ [grammar/exp.md](grammar/exp.md) §9.8.4 | roadmap §1「词法作用域与编译期变量位置分配」 |
 
 ---
 

@@ -34,6 +34,7 @@
 #include <catch2/catch_all.hpp>
 
 #include <cstring>
+#include <iterator> // std::size（kVarNames 与 BIU_BUILTIN_COUNT 对表）
 #include <string>
 
 #include "../src/biu_rt/call.h" // 完整 runtime_ctx 定义（经 layout.h / gc.h 引入）
@@ -111,10 +112,14 @@ namespace
             if (varsPtr == nullptr || varsPtr->type != GC_TYPE_TUPLE)
                 return nullptr;
             biu_tuple *vars = (biu_tuple *)varsPtr;
-            for (size_t i = 0; i < vars->size; ++i)
+            // value[0] = 父 closure（layout.md §4），16 个导出变量从 BIU_CLOSURE_VAR_BASE 起
+            for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i)
             {
-                biu_tuple *vd = (biu_tuple *)vars->value[i];
-                if (vd->head.type == GC_TYPE_TUPLE && vd->size == 2 && bytesEqCStr(vd->value[0], name))
+                biu_ptr vdPtr = vars->value[i];
+                if (vdPtr == nullptr || vdPtr->type != GC_TYPE_TUPLE)
+                    continue;
+                biu_tuple *vd = (biu_tuple *)vdPtr;
+                if (vd->size == 2 && bytesEqCStr(vd->value[0], name))
                     return vd;
             }
             return nullptr;
@@ -157,11 +162,13 @@ TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
     // body[0] = biu_bytes 完整 module 名「builtin」
     CHECK(bytesEqCStr(biu_slot_ptr(mod->body[BIU_MODULE_NAME_FIELD]), "builtin"));
 
-    // body[1] = closure 变量环境：16 个 var_desc 模块变量（builtin.md §3 / layout.md §3）
+    // body[1] = closure 变量环境：[0] = 父 closure + 16 个 var_desc 模块变量
+    //（builtin.md §3 / layout.md §3/§4）
     biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
     REQUIRE(varsPtr != nullptr);
     REQUIRE(varsPtr->type == GC_TYPE_TUPLE);
-    CHECK(((biu_tuple *)varsPtr)->size == 16);
+    CHECK(((biu_tuple *)varsPtr)->size == (size_t)BIU_CLOSURE_VAR_BASE + (size_t)BIU_BUILTIN_COUNT);
+    CHECK(biu_slot_ptr(((biu_tuple *)varsPtr)->value[BIU_CLOSURE_PARENT_FIELD]) == nullptr); // 全局作用域 = 链根
 
     // type = builtin.Module（layout.md §6.1）：与 closure 中 Module 变量是同一对象
     biu_ptr moduleType = f.closureVar(mod, "Module");
@@ -175,7 +182,7 @@ TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
     CHECK(bytesEqCStr(biu_slot_ptr(mod->body[BIU_MODULE_NAME_FIELD]), "builtin"));
     biu_ptr varsAfter = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
     CHECK(varsAfter == varsPtr);
-    CHECK(((biu_tuple *)varsAfter)->size == 16);
+    CHECK(((biu_tuple *)varsAfter)->size == (size_t)BIU_CLOSURE_VAR_BASE + (size_t)BIU_BUILTIN_COUNT);
     // 两周期后每个变量名仍可解析，type 与 Module 变量仍一致
     for (const char *name : kVarNames)
         REQUIRE(f.findVar(mod, name) != nullptr);
@@ -196,7 +203,7 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     for (const char *name : kVarNames)
         REQUIRE(f.findVar(mod, name) != nullptr);
     biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
-    for (size_t i = 0; i < vars->size; ++i)
+    for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i) // 跳过父 closure 槽
     {
         REQUIRE(vars->value[i] != nullptr);
         REQUIRE(vars->value[i]->type == GC_TYPE_TUPLE);
@@ -458,4 +465,54 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
     CHECK(biu_op_index_of_symbol(syms->value[BIU_OP_POS_HASH]) == BIU_OP_IDX_HASH);
     CHECK(biu_op_arity_of_index(BIU_OP_IDX_HASH) == 1);
     CHECK(std::string(biu_op_index_name(BIU_OP_IDX_HASH)) == "Hash");
+}
+
+// ---------------------------------------------------------------------------
+// 导出下标契约（builtin_var_enum.h，docs/builtin.md §3）：
+//   closure[BIU_CLOSURE_VAR_BASE + i] 恰好是第 i 个导出变量；
+//   biu_builtin_var_at(下标) 与按名版 biu_builtin_var(名字) 给出同一对象；
+//   生成代码的「builtin 默认可见」正是经下标直取（ops.h §7，docs/grammar/exp.md §9.8）。
+// ---------------------------------------------------------------------------
+TEST_CASE("Builtin.VarIndexContract", "[builtin]")
+{
+    BuiltinTestFixture f;
+    biu_object *mod = f.makeModuleShell();
+    BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.builtins == (biu_ptr)mod);
+
+    biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    REQUIRE(vars != nullptr);
+    CHECK(vars->value[BIU_CLOSURE_PARENT_FIELD] == nullptr); // builtin 是链根（全局作用域）
+
+    // 每个下标：槽位名 == 名字表 == 测试侧 oracle（kVarNames 按枚举顺序）
+    REQUIRE(std::size(kVarNames) == (size_t)BIU_BUILTIN_COUNT);
+    for (int i = 0; i < (int)BIU_BUILTIN_COUNT; ++i)
+    {
+        INFO("index: " << i);
+        const char *expected = biu_builtin_var_name((biu_builtin_var_index)i);
+        REQUIRE(expected != nullptr);
+        CHECK(std::string(expected) == kVarNames[(size_t)i]); // 名字表与顺序表一致
+
+        biu_tuple *vd = (biu_tuple *)vars->value[BIU_CLOSURE_VAR_BASE + i];
+        REQUIRE(vd != nullptr);
+        REQUIRE(vd->head.type == GC_TYPE_TUPLE);
+        REQUIRE(vd->size == 2);
+        CHECK(bytesEqCStr(vd->value[0], expected)); // 该槽确实叫这个名字
+
+        // 下标直取 == 按名解析（同一对象；None 为 NULL）
+        CHECK(biu_builtin_var_at(&f.ctx, (biu_builtin_var_index)i) == biu_slot_ptr(vd->value[1]));
+        CHECK(biu_builtin_var_at(&f.ctx, (biu_builtin_var_index)i) == biu_builtin_var(&f.ctx, expected));
+    }
+
+    // 越界 → NULL（纯查询，不置错）
+    CHECK(biu_builtin_var_at(&f.ctx, (biu_builtin_var_index)BIU_BUILTIN_COUNT) == nullptr);
+    CHECK(biu_builtin_var_at(&f.ctx, (biu_builtin_var_index)(-1)) == nullptr);
+    CHECK(biu_builtin_var(&f.ctx, "NoSuchVar") == nullptr);
+    CHECK(biu_builtin_var(&f.ctx, nullptr) == nullptr);
+
+    // 未注册 builtin → 两条路径都 NULL（容忍态，不崩）
+    f.ctx.builtins = nullptr;
+    CHECK(biu_builtin_var_at(&f.ctx, BIU_BUILTIN_INT) == nullptr);
+    CHECK(biu_builtin_var(&f.ctx, "Int") == nullptr);
 }

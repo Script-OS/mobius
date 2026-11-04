@@ -197,7 +197,7 @@
 | 求值支撑原语（`biu_tuple_new/set`、`biu_self_type_var`、`biu_func_type_new`、`biu_invoke`、`biu_bool_is_type/and/or/xor`、短路的 `biu_bool_test/normalize`） | `src/biu_rt/ops.h` §9 / `ops.c`（`biu_type_spec` 复用 type_sys） |
 | 求值 lowering 测试组（原语 / MLIR 结构 / 编译期错误 / JIT 执行） | `test/exp_lowering_test.cpp` `TEST_CASE("ExpLowering.*", "[ExpLowering]")`（35 个用例） |
 | `$IR/exp` 转换（仅语句层；表达式子树不拆 $IR） | `test/compile_test.cpp` `Compile.ExpressionStmtToIrExp` |
-| 示例程序 | `grammar_test/exp/`（`demo_int` / `demo_nested` / `demo_group` / `demo_compare` / `demo_var_member` / `demo_stmts` / `demo_self` / `demo_func_type` / `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint`） |
+| 示例程序 | `grammar_test/exp/`（`demo_int` / `demo_nested` / `demo_group` / `demo_compare` / `demo_var_member` / `demo_stmts` / `demo_self` / `demo_func_type` / `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint` / `demo_builtin_default`） |
 
 ## 9. 求值 lowering（栈式）
 
@@ -229,7 +229,7 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 
 | 节点 | 峰值 | 生成序列 |
 |---|---|---|
-| `Var`（标识符） | 1 | `biu_get(ctx, %callee, <名 bytes>)` → push `d` |
+| `Var`（标识符） | 1 | **编译期词法作用域解析**（§9.8）→ 按位置直取：帧变量 `biu_frame_read(frame, frameVarBase+i)` / 作用域变量 `biu_callee_closure` (+ `biu_closure_parent` × depth) + `biu_closure_var_at(i)` / `builtin` 变量 `biu_builtin_var_at(i)` → push `d`。**不生成名字常量、不调用 `biu_get`** |
 | `Int`（十进制字面量） | 1 | `_` 分隔符忽略 → 装得进 i64 走 `biu_int_from_i64(ctx, <i64>)`，否则走 `biu_int_from_decimal(ctx, <数字串>, len)`（任意精度）；→ push `d` |
 | `SubExp`（`(expr)`） | `peak(inner)` | 透传：结果仍落 `d`，不占额外槽 |
 | `Member`（`.名`） | `peak(base)` | base@`d` → `biu_get(base, <名 bytes>)` → 覆写 `d` |
@@ -308,3 +308,76 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 5. **短路需要控制流**：`and` / `or` 生成 `scf.if`，因此消费方（JIT 管线）需要先 `convert-scf-to-cf` 再转 LLVM 方言（见 [compile.md](../compile.md) §3）。
 6. **错误不跨语句传播**：生成代码不在语句之间检查 `ctx->error`，出错后后续语句仍会执行（`ctx->error` 反映最后一次置错者）。
 7. **运算符符号已按位置直取**（§9.4）：每次求值只剩一次 runtime 索引，无需缓存。
+
+### 9.8 词法作用域与变量位置分配
+
+`Var` 不是「运行期按名字查」，而是**编译期解析 + 运行期按槽号直取**。位置分配在编译期
+完成，名字只活到编译期结束。
+
+#### 9.8.1 查找顺序
+
+1. **当前函数帧**的变量区（帧局部变量）；
+2. **当前作用域的 closure**（`frame[BIU_FRAME_CLOSURE]`；本函数没有自己的 closure 时就是
+   `callee.__closure`，即上层作用域）；
+3. 沿 `closure[value[0]]` **逐层向上**的父 closure；
+4. **builtin 导出变量**（全局兜底，**默认可见**，无需 `import builtin`）；
+5. 都没有 → **编译错误**：`未定义的标识符「<名>」：当前帧 / closure 链 / builtin 导出变量均未找到`。
+
+编译器保证函数级词法作用域内**不重名**：一个名字要么分配在栈帧里、要么分配在 closure 里，
+同层重复绑定被拒绝（`LexicalScope::bindFrameVar` / `bindClosureVar` 返回 false）；不同层可以
+同名，内层遮蔽外层（闭包链天然给出这个语义）。
+
+#### 9.8.2 三个位置类别
+
+编译期结果是一个三元组 `(place, index, depth)`（`src/biuc/scope.hpp` 的 `VarBinding`）：
+
+| `place` | `index` | 运行期访问（`ops.h` §7/§8） |
+|---|---|---|
+| `Frame` | 帧变量区下标 | `biu_frame_read(ctx, frame, frameVarBase + index)` |
+| `Closure` | closure 变量槽 | 从本函数 closure（或 `callee.__closure`）走 `depth` 层 `biu_closure_parent`，再 `biu_closure_var_at(index)` |
+| `Builtin` | `biu_builtin_var_index` | `biu_builtin_var_at(index)` |
+
+三者都是**常数次指针解引用 + 一次边界校验**，没有名字比较、没有哈希。
+
+#### 9.8.3 作用域表的构建（编译器侧）
+
+`generateIR` 为每个 module 建一份 `LexicalScope`：模块作用域 = 唯一的一层 closure，按**生成
+顺序**依次绑定
+
+1. 宿主预置的 `ambientVars`（`generateIR` 的尾随参数；测试 / 嵌入宿主用，真实编译路径不传）；
+2. `$IR` 树里每个 `$IR/import` 的 `import_bind` 绑定名（`irBindImportScope` 预扫描）。
+
+这个顺序与 `irGenerateImport` 生成 `biu_scope_define` 的调用顺序**逐项一致**（同一棵树、同一
+遍历顺序、同一个 `irImportBoundName` 取名字的 helper），所以「编译期下标 == 运行期追加顺序」
+是构造上成立的，不是巧合。端到端由 `ExpLowering.JitModuleVarIndex`（两次 import 读第二个绑定）
+与 `Import.*` 的 JIT 用例兜住。
+
+#### 9.8.4 closure 与「按需创建」
+
+closure 是作用域链的一节（[runtime/layout.md](../runtime/layout.md) §3）：
+`value[0] = 上层 closure`、`value[1..] = var_desc`。任意函数内，`callee` 的 `__closure` 成员
+就是**上层**作用域的 closure；函数**自己的** closure 在编译期判定「有变量分配到本函数
+closure」时才于入口创建（`biu_frame_open_closure(frame, callee.__closure, slots)`）。
+
+当前文法没有变量定义语句、也没有嵌套函数，所以：帧局部变量数恒为 0、函数级 closure 变量恒为
+0、`needsClosure()` 恒 false —— 生成代码里只有模块作用域的 closure 访问路径（`biu_callee_closure`
++ `biu_closure_var_at`）与 builtin 下标访问路径。机制、原语与判定逻辑已就位，待
+[roadmap.md](../roadmap.md) 的「变量定义语句 / 嵌套函数」两项补齐后自动生效。
+
+#### 9.8.5 `Member` 不受影响
+
+`a.b`（`Member`）仍是**成员访问**，按名走 `biu_get`——那是对象成员表查找，不是词法作用域。
+本节只改 `Var`。
+
+#### 9.8.6 测试基准
+
+- `test/scope_test.cpp`（`[Scope]`，7 用例）：帧优先、closure 链层次与 depth、builtin 兜底与
+  下标、遮蔽、未定义、`needsClosure`、同层不重名。
+- `test/exp_lowering_test.cpp`：`ExpLowering.MlirVarDirect`（`biu_closure_var_at` 的槽号立即量、
+  无 `biu_get`）、`.MlirBuiltinDefault`（`biu_builtin_var_at` 下标 = `BIU_BUILTIN_TRUE` / `FALSE`）、
+  `.VarUndefined`（编译错误）、`.JitBuiltinDefault`（不 import 取到 builtin 符号量）、
+  `.JitModuleVarIndex`（编译期下标 == `biu_scope_define` 追加顺序）。
+- `test/mlir_gen_test.cpp`：手构 `$IR` 路径的编号 / 直取 / 未定义抛错。
+- `test/ops_test.cpp`：`Ops.ClosureParentLayout` / `.ScopeDefineFromNull` / `.CalleeClosure` /
+  `.FrameOpenClosure`（运行期原语）。
+- `test/builtin_test.cpp`：`Builtin.VarIndexContract`（16 个导出变量的下标契约）。

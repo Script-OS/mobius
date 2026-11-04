@@ -194,7 +194,8 @@ namespace
         if (varsPtr == nullptr || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
             return nullptr;
         biu_tuple *vars = (biu_tuple *)varsPtr;
-        for (size_t i = 0; i < vars->size; ++i)
+        // value[0] = 父 closure（layout.md §4），变量从 BIU_CLOSURE_VAR_BASE 起
+        for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i)
         {
             biu_ptr vdPtr = vars->value[i];
             if (vdPtr == nullptr || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
@@ -206,12 +207,14 @@ namespace
         return nullptr;
     }
 
+    // 模块变量数（closure 的变量槽数，不含父槽）
     size_t moduleVarCount(biu_object *mod)
     {
         biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
         if (varsPtr == nullptr || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
             return 0;
-        return ((biu_tuple *)varsPtr)->size;
+        biu_tuple *vars = (biu_tuple *)varsPtr;
+        return vars->size > (size_t)BIU_CLOSURE_VAR_BASE ? vars->size - (size_t)BIU_CLOSURE_VAR_BASE : 0;
     }
 
     // JIT 执行夹具：GC 状态 + 虚拟栈帧 + runtime_ctx + builtin 装配
@@ -614,7 +617,7 @@ TEST_CASE("Import.SemanticsBuiltinPublics", "[import]")
     biu_ptr varsPtr = biu_slot_ptr(fixture.builtinMod->body[BIU_MODULE_VARS_FIELD]);
     REQUIRE(varsPtr != nullptr);
     biu_tuple *vars = (biu_tuple *)varsPtr;
-    for (size_t i = 0; i < vars->size; ++i)
+    for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i) // 跳过父 closure 槽
     {
         biu_tuple *vd = (biu_tuple *)vars->value[i];
         REQUIRE(vd->head.type == GC_TYPE_TUPLE);

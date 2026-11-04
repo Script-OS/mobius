@@ -96,6 +96,13 @@
   - `biu_frame_push` / `biu_frame_read` / `biu_frame_pop(ctx, frame, slot[, value])` —— 帧内临时槽的写入 / 非破坏读取 / 读取并清槽（`slot` 是编译期常量，运行期只做边界校验；**中间结果落进帧才受 GC 保护**——SSA 值不是 GC 根）；
   - `biu_op_symbol_at(ctx, biu_op_pos)` —— 运算符符号量按**枚举位置**直取（22 个 `builtin.Operator` 成员，含六个不占索引的比较符）。位置用 `src/biu_rt/op_enum.h` 的 `biu_op_pos`（`BIU_OP_POS_*`）表达、由代码生成给成编译期常量（表见 [grammar/exp.md](../grammar/exp.md) §9.4），符号表缓存在 `ctx->operatorSymbols`，**没有名字遍历**；供 `biu_compare` 作 `op` 实参（可重载运算符改用 `biu_call_op_at`，连符号量都不需要）。越界 → NULL 并置错。
   - `biu_call_op_at(ctx, biu_op_index, left, right)` —— 按 `__op_table` 索引直取（`biu_op_index`，`BIU_OP_IDX_*`），无符号量构造、无名字查找。
+  - **变量按编译期位置直取**（词法作用域，[grammar/exp.md](../grammar/exp.md) §9.8）。名字只在编译期用于解析，运行期只认槽号：
+    - `biu_callee_closure(ctx, callee)` —— `callee` 的 `__closure` 成员，即**上层作用域**的 closure（module 对象 → `body[BIU_MODULE_VARS_FIELD]`；其余 callee 种类尚无该布局 → 置错）。**每次调用都重新读取**：import 执行期间会替换 `body[1]`，不要把结果缓存后跨 import 复用。
+    - `biu_closure_var_at(ctx, closure, index)` —— `closure[BIU_CLOSURE_VAR_BASE + index]` 的 var_desc 值（`biu_slot_ptr` 归一化 tag）。越界 / 非 closure / 元素非 var_desc → NULL 并置错。
+    - `biu_closure_parent(ctx, closure)` —— `closure[BIU_CLOSURE_PARENT_FIELD]`（上层 closure；NULL = 链根，合法不置错）。
+    - `biu_frame_closure(ctx, frame)` —— `frame[BIU_FRAME_CLOSURE]`（NULL = 本函数没有自己的 closure，纯查询）。
+    - `biu_frame_open_closure(ctx, frame, parent, slots)` —— **按需创建**本函数作用域的 closure（`slots + 1` 槽、`value[0] = parent`、pin，写入 `frame[BIU_FRAME_CLOSURE]`）。编译期判定本函数有变量要分配到 closure 时才生成该调用；当前文法无变量定义语句，故运行期不会出现。
+    - `biu_builtin_var_at(ctx, biu_builtin_var_index)`（`type_sys.h`）—— builtin 导出变量按下标直取（16 个契约导出变量，顺序见 `src/biu_rt/builtin_var_enum.h`）。这是「builtin 变量默认可见」的实现路径：无需 `import builtin`，编译期解析成下标常量，运行期一次索引。按名版 `biu_builtin_var(ctx, name)` 保留（先查名字表、未命中再按名扫描 closure），供 C 侧与更宽的锚点集（Any / TypeSpec / TypeExp / Interface / Union / Intersection）使用。
   - 两套编号（位置 / 索引）的**唯一来源是 `src/biu_rt/op_enum.h`**（零依赖头：不 include 任何东西、无函数 / 宏 / extern 数据），故前端代码生成（`src/biuc/mlir_exp.hpp`，经 `biuc_core` 的 `${src}` include 目录）与运行时共用同一份；顺序表被改错会先在该头的 `static_assert`（22 / 16）上编译失败。
 - 求值支撑原语（**ops.h §9**，同样服务表达式语句的 MLIR 降级，见 [grammar/exp.md](../grammar/exp.md) §9.3/§9.5）：
   - `biu_tuple_new(ctx, size)` / `biu_tuple_set(ctx, tuple, index, value)` —— 实参元组装配（FuncCall 的位置 / 具名实参、TypeSpec 的类型实参、FuncType 的参数类型表）；返回的新元组由生成代码**立即 push 进帧槽**；
@@ -115,7 +122,7 @@
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / gmp（libgmp.so.10）/ pthread
 ```
 

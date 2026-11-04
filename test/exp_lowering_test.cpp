@@ -120,9 +120,37 @@ namespace
         return ctx;
     }
 
-    std::string generateText(const AST &finalAst, const std::string &moduleName)
+    // 宿主预置的模块变量名（按 closure 槽序）：测试夹具用 biu_scope_define 直接往模块
+    // 变量环境里放 mock 变量，这些名字就是编译期作用域表要下发的 ambientVars
+    //（docs/grammar/exp.md §9.8：编译期下标 == 运行期追加顺序）。
+    std::vector<std::u8string> moduleVarNames(biu_object *mod)
     {
-        auto module = generateIR(mlirContext(), finalAst, std::u8string(moduleName.begin(), moduleName.end()));
+        std::vector<std::u8string> names;
+        if (mod == nullptr)
+            return names;
+        biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+        if (varsPtr == nullptr || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
+            return names;
+        biu_tuple *vars = (biu_tuple *)varsPtr;
+        for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i) // 跳过父 closure 槽
+        {
+            biu_ptr vdPtr = vars->value[i];
+            if (vdPtr == nullptr || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
+                continue;
+            biu_tuple *vd = (biu_tuple *)vdPtr;
+            if (vd->size < 2 || vd->value[0] == nullptr || ((biu_object *)vd->value[0])->head.type != GC_TYPE_BYTES)
+                continue;
+            biu_bytes *b = (biu_bytes *)vd->value[0];
+            names.emplace_back(reinterpret_cast<const char8_t *>(b->value), b->size);
+        }
+        return names;
+    }
+
+    std::string generateText(const AST &finalAst, const std::string &moduleName,
+                             const std::vector<std::u8string> &ambientVars = {})
+    {
+        auto module = generateIR(mlirContext(), finalAst, std::u8string(moduleName.begin(), moduleName.end()),
+                                /*emitDebugInfo=*/true, ambientVars);
         REQUIRE(module);
         REQUIRE(mlir::succeeded(mlir::verify(*module)));
         std::string text;
@@ -206,9 +234,11 @@ namespace
     }
 
     // 生成 MLIR 并返回（结构断言用；调用方持有）
-    mlir::OwningOpRef<mlir::ModuleOp> generateModule(const AST &finalAst, const std::string &moduleName)
+    mlir::OwningOpRef<mlir::ModuleOp> generateModule(const AST &finalAst, const std::string &moduleName,
+                                                    const std::vector<std::u8string> &ambientVars = {})
     {
-        auto module = generateIR(mlirContext(), finalAst, std::u8string(moduleName.begin(), moduleName.end()));
+        auto module = generateIR(mlirContext(), finalAst, std::u8string(moduleName.begin(), moduleName.end()),
+                                /*emitDebugInfo=*/true, ambientVars);
         REQUIRE(module);
         REQUIRE(mlir::succeeded(mlir::verify(*module)));
         return module;
@@ -631,10 +661,12 @@ TEST_CASE("ExpLowering.IntLiteralBig", "[ExpLowering]")
 TEST_CASE("ExpLowering.ShortCircuitShape", "[ExpLowering]")
 {
     // `a and b` / `a or b`：右侧求值被 scf.if 包住，条件经 biu_bool_test 取
+    // T / f 是 mock 模块变量 → 作为 ambientVars 下发给编译期作用域表（§9.8）
+    const std::vector<std::u8string> shortScope{u8"T", u8"f"};
     for (const char *source : {"T and f()\n", "T or f()\n"})
     {
         INFO("source: " << source);
-        auto module = generateModule(compileSource(source), "test.short");
+        auto module = generateModule(compileSource(source), "test.short", shortScope);
         mlir::Block &body = initFuncBody(*module);
         const auto calls = collectCalls(body);
         CHECK(countCalls(calls, "biu_bool_test") == 1);
@@ -825,10 +857,11 @@ TEST_CASE("ExpLowering.JitVarAndMember", "[ExpLowering]")
     biu_object *mod = jitRunExample(f, "demo_var_member");
     CHECK(f.ctx.error == nullptr);
     CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
-    // import 绑定仍写入模块变量环境（表达式语句不改动它）
+    // import 绑定仍写入模块变量环境（表达式语句不改动它）：[0] 父 closure + 1 个变量
     biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
     REQUIRE(varsPtr != nullptr);
-    CHECK(((biu_tuple *)varsPtr)->size == 1);
+    CHECK(biu_slot_ptr(((biu_tuple *)varsPtr)->value[BIU_CLOSURE_PARENT_FIELD]) == nullptr); // 链根
+    CHECK(((biu_tuple *)varsPtr)->size == (size_t)BIU_CLOSURE_VAR_BASE + 1);
 }
 
 TEST_CASE("ExpLowering.JitOperatorDispatch", "[ExpLowering]")
@@ -845,7 +878,7 @@ TEST_CASE("ExpLowering.JitOperatorDispatch", "[ExpLowering]")
     REQUIRE(f.ctx.error == nullptr);
 
     AST finalAst = compileSource("x + x\n");
-    auto module = generateModule(finalAst, "exp_demo.op");
+    auto module = generateModule(finalAst, "exp_demo.op", moduleVarNames(mod));
     auto engine = makeEngine(module.release());
     REQUIRE(engine != nullptr);
     auto addr = engine->lookup("biu_module$init$exp_demo.op");
@@ -868,14 +901,14 @@ TEST_CASE("ExpLowering.JitOperatorWithoutImpl", "[ExpLowering]")
     ExpFixture f;
     biu_ptr callerFrameBefore = biu_frame_current(&f.ctx);
 
+    biu_object *mod = f.makeModuleShell("exp_demo.noimpl");
     AST finalAst = compileSource("1 + 2\n");
-    auto module = generateModule(finalAst, "exp_demo.noimpl");
+    auto module = generateModule(finalAst, "exp_demo.noimpl", moduleVarNames(mod));
     auto engine = makeEngine(module.release());
     REQUIRE(engine != nullptr);
     auto addr = engine->lookup("biu_module$init$exp_demo.noimpl");
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
-    biu_object *mod = f.makeModuleShell("exp_demo.noimpl");
     biu_ptr returned = fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
     CHECK(returned == (biu_ptr)mod); // init 仍返回 callee
@@ -979,7 +1012,7 @@ namespace
                          biu_object *mod)
     {
         AST finalAst = compileSource(text);
-        auto module = generateModule(finalAst, moduleName);
+        auto module = generateModule(finalAst, moduleName, moduleVarNames(mod));
         auto engine = makeEngine(module.release());
         REQUIRE(engine != nullptr);
         const std::string symbol = "biu_module$init$" + moduleName;
@@ -1272,7 +1305,9 @@ TEST_CASE("ExpLowering.MlirFuncCallAndSpec", "[ExpLowering]")
     CHECK(constI64(callsOf(specCalls, "biu_tuple_new")[0].operands[1]) == 0);
 
     // `f(x = 1)`：具名实参 → 位置元组（空）+ 命名元组（2 槽：名字 + 值）
-    auto namedModule = generateModule(compileSource("f(x = 1)\n"), "test.named");
+    // f 是 mock 模块变量 → 作为 ambientVars 下发给编译期作用域表（§9.8）
+    const std::vector<std::u8string> namedScope{u8"f"};
+    auto namedModule = generateModule(compileSource("f(x = 1)\n"), "test.named", namedScope);
     mlir::Block &namedBody = initFuncBody(*namedModule);
     const auto namedCalls = collectCalls(namedBody);
     CHECK(countCalls(namedCalls, "biu_invoke") == 1);
@@ -1842,4 +1877,139 @@ TEST_CASE("DebugInfo.Disabled", "[DebugInfo]")
     for (auto func : module->getOps<mlir::func::FuncOp>())
         CHECK(mlir::isa<mlir::UnknownLoc>(func.getLoc()));
     CHECK(llvmIrText(*module).find("!DICompileUnit(") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// 7. 词法作用域与变量位置分配（docs/grammar/exp.md §9.8）
+//
+// 编译期解析出位置，运行期按槽号 O(1) 直取——生成代码里不再出现变量名字符串，
+// 也不再调用 biu_get（那是成员访问 a.b 的路径，不是词法作用域）。
+// ---------------------------------------------------------------------------
+TEST_CASE("ExpLowering.MlirVarDirect", "[ExpLowering]")
+{
+    // `import builtin` 后 `builtin.Int`：Var 走 biu_callee_closure + biu_closure_var_at，
+    // 下标是编译期常量 0（该 import 的首个绑定占模块 closure 槽 0）
+    auto module = generateModule(compileExample("demo_var_member"), "test.vardirect");
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+
+    CHECK(countCalls(calls, "biu_callee_closure") == 1);  // builtin = 槽 0，无父跳转
+    CHECK(countCalls(calls, "biu_closure_var_at") == 1);
+    CHECK(countCalls(calls, "biu_closure_parent") == 0);   // depth 0，无需走父链
+    // 名字只在编译期：Var 不再构造名字 bytes、不再按名查（Member 仍走 biu_get）
+    CHECK(countCalls(calls, "biu_get") == 1);              // 仅 `builtin.Int` 的成员读取
+    REQUIRE(callsOf(calls, "biu_closure_var_at").size() == 1);
+    CHECK(constI64(callsOf(calls, "biu_closure_var_at")[0].operands[2]) == 0); // 槽号立即量
+    // 文本层确认：没有任何变量名字符串出现在调用实参里
+    const std::string text = generateText(compileExample("demo_var_member"), "test.vardirect");
+    CHECK(text.find("biu_closure_var_at") != std::string::npos);
+    CHECK(text.find("biu_get") != std::string::npos); // 仅成员读取
+}
+
+TEST_CASE("ExpLowering.MlirBuiltinDefault", "[ExpLowering]")
+{
+    // 不 import：`True and False` 直接引用 builtin 导出变量（默认可见，§9.8）
+    // → biu_builtin_var_at(下标)，下标即 biu_builtin_var_index 常量
+    auto module = generateModule(compileExample("demo_builtin_default"), "test.btdefault");
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+
+    CHECK(countCalls(calls, "biu_callee_closure") == 0); // 未走 closure 链
+    CHECK(countCalls(calls, "biu_closure_var_at") == 0);
+    CHECK(countCalls(calls, "biu_get") == 0);            // 也无名字查找
+    const auto at = callsOf(calls, "biu_builtin_var_at");
+    REQUIRE(at.size() == 2);
+    CHECK(constI64(at[0].operands[1]) == (int64_t)BIU_BUILTIN_TRUE);
+    CHECK(constI64(at[1].operands[1]) == (int64_t)BIU_BUILTIN_FALSE);
+    CHECK(countCalls(calls, "biu_bool_and") == 0);       // and 走短路（scf.if），非急切入口
+}
+
+TEST_CASE("ExpLowering.VarUndefined", "[ExpLowering]")
+{
+    // 三级查找全部未命中 → 编译期报错（不再拖到运行期置 ctx->error）
+    const AST tree = compileSource("undefined_name\n");
+    CHECK_THROWS_WITH(generateText(tree, "test.undef"),
+                      Catch::Matchers::ContainsSubstring("未定义的标识符「undefined_name」"));
+    // 未产出 MLIR：错误在 generateIR 内部抛出（调用方拿不到 ModuleOp）
+    CHECK_THROWS_AS(generateModule(compileSource("undefined_name\n"), "test.undef"), std::runtime_error);
+
+    // builtin 名字默认可见 → 不报错；模块作用域变量名（ambientVars）→ 不报错
+    CHECK_NOTHROW(generateText(compileSource("True\n"), "test.undef"));
+    CHECK_NOTHROW(generateText(compileSource("cap\n"), "test.undef", {u8"cap"}));
+    CHECK_THROWS_WITH(generateText(compileSource("cap\n"), "test.undef"),
+                      Catch::Matchers::ContainsSubstring("未定义的标识符「cap」"));
+}
+
+TEST_CASE("ExpLowering.JitBuiltinDefault", "[ExpLowering]")
+{
+    // 不 import 也能取到 builtin 对象：`True` 就是 builtin.Bool.True 那一个符号量
+    ExpFixture f;
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    biu_object *mod = f.makeModuleShell("exp_demo.btdefault");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+    // cap 是宿主预置的模块变量 → 作为 ambientVars 下发（§9.8）
+    const std::vector<std::u8string> ambient = moduleVarNames(mod);
+
+    AST tree = compileSource("cap(True)\n");
+    auto module = generateModule(tree, "exp_demo.btdefault", ambient);
+    auto engine = makeEngine(module.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$exp_demo.btdefault");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    REQUIRE(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
+
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 1);
+    CHECK(g_captured == f.builtinVar("True")); // 未 import，直接是 builtin 的符号量
+}
+
+TEST_CASE("ExpLowering.JitModuleVarIndex", "[ExpLowering]")
+{
+    // 两次 import 绑定同序排列：编译期下标必须与运行期 biu_scope_define 追加顺序一致
+    // → 读第二个绑定 `B.Int` 拿到 B 那个模块对象的成员
+    ExpFixture f;
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    biu_object *mod = f.makeModuleShell("exp_demo.idx");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "A"),
+                             (biu_ptr)createGCObject(f.state, true, nullptr, nullptr, 2) /* 假模块 */,
+                             /*isConst=*/false));
+    biu_object *second = createGCObject(f.state, true, nullptr, nullptr, 2);
+    second->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(second, BIU_MODULE_NAME_FIELD, (biu_ptr)mkBytes(f.state, "exp_demo.B"),
+                     FIELD_TAG_COMMON);
+    // 第二个绑定自己也有一份变量环境（提供成员 `Int`）
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)second, (biu_ptr)mkBytes(f.state, "Int"),
+                             (biu_ptr)f.builtinVar("Int"), /*isConst=*/false));
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "B"),
+                             (biu_ptr)second, /*isConst=*/false));
+    const std::vector<std::u8string> ambient = moduleVarNames(mod);
+    REQUIRE(ambient.size() == 3); // cap / A / B
+
+    // `B.Int`：B 是槽 2 → 取到 second 的 Int
+    AST tree = compileSource("cap(B.Int)\n");
+    auto module = generateModule(tree, "exp_demo.idx", ambient);
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+    // 两个 Var：`cap`（槽 0）与 `B`（槽 2）——都是编译期常量下标
+    const auto varAt = callsOf(calls, "biu_closure_var_at");
+    REQUIRE(varAt.size() == 2);
+    CHECK(constI64(varAt[0].operands[2]) == 0); // cap
+    CHECK(constI64(varAt[1].operands[2]) == 2); // B
+
+    auto engine = makeEngine(module.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$exp_demo.idx");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    REQUIRE(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captured == f.builtinVar("Int")); // 第二个绑定的成员，不是第一个
 }

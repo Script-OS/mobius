@@ -109,17 +109,21 @@ namespace
             builtinMod = mod;
         }
 
-        // 在 closure 变量环境中按名查找 var_desc（找不到返回 nullptr）
+        // 在 closure 变量环境中按名查找 var_desc（找不到返回 nullptr）。
+        // closure 布局：value[0] = 父 closure（不是 var_desc），变量从 BIU_CLOSURE_VAR_BASE 起。
         biu_tuple *findVar(biu_object *mod, const char *name)
         {
             biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
             if (varsPtr == nullptr || varsPtr->type != GC_TYPE_TUPLE)
                 return nullptr;
             biu_tuple *vars = (biu_tuple *)varsPtr;
-            for (size_t i = 0; i < vars->size; ++i)
+            for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i)
             {
-                biu_tuple *vd = (biu_tuple *)vars->value[i];
-                if (vd->head.type == GC_TYPE_TUPLE && vd->size >= 2 && bytesEqCStr(vd->value[0], name))
+                biu_ptr vdPtr = vars->value[i];
+                if (vdPtr == nullptr || vdPtr->type != GC_TYPE_TUPLE)
+                    continue;
+                biu_tuple *vd = (biu_tuple *)vdPtr;
+                if (vd->size >= 2 && bytesEqCStr(vd->value[0], name))
                     return vd;
             }
             return nullptr;
@@ -133,13 +137,14 @@ namespace
             return vd->value[1];
         }
 
-        // module 变量数（body[1] closure 元素数）
+        // module 变量数（body[1] closure 的变量槽数，不含父槽）
         size_t moduleVarCount(biu_object *mod)
         {
             biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
             if (varsPtr == nullptr || varsPtr->type != GC_TYPE_TUPLE)
                 return 0;
-            return ((biu_tuple *)varsPtr)->size;
+            biu_tuple *vars = (biu_tuple *)varsPtr;
+            return vars->size > (size_t)BIU_CLOSURE_VAR_BASE ? vars->size - (size_t)BIU_CLOSURE_VAR_BASE : 0;
         }
 
         // 合成 class 对象（type_sys_test makeClass 模式）：extendType = CLASS、
@@ -1717,4 +1722,171 @@ TEST_CASE("Ops.ScopeDefine", "[ops]")
     CHECK(biu_get(&f.ctx, (biu_ptr)mod, nameA) == (biu_ptr)valueA);
     CHECK(f.ctx.error == nullptr);
     CHECK(f.moduleVarCount(mod) == 2);
+}
+
+// ---------------------------------------------------------------------------
+// 变量按编译期位置直取（ops.h §7.1，docs/grammar/exp.md §9.8 词法作用域）
+//
+// closure 布局：value[0] = 父 closure（作用域链；NULL = 链根）、
+// value[BIU_CLOSURE_VAR_BASE + i] = 第 i 个 var_desc。名字只在编译期用于解析，
+// 运行期只认槽号。
+// ---------------------------------------------------------------------------
+TEST_CASE("Ops.ClosureParentLayout", "[ops]")
+{
+    OpsTestFixture f;
+
+    // biu_closure_create：slots = 变量槽数 → 尺寸 slots + 父槽；父槽 = NULL = 链根
+    biu_tuple *root = biu_closure_create(f.state, true, 2);
+    REQUIRE(root != nullptr);
+    CHECK(root->size == (size_t)BIU_CLOSURE_VAR_BASE + 2);
+    CHECK(root->value[BIU_CLOSURE_PARENT_FIELD] == nullptr);
+    CHECK(biu_closure_parent(&f.ctx, (biu_ptr)root) == nullptr); // 链根合法，不置错
+    CHECK(f.ctx.error == nullptr);
+
+    // with_parent：value[0] 指向父 closure
+    biu_tuple *child = biu_closure_create_with_parent(f.state, true, 1, (biu_ptr)root);
+    REQUIRE(child != nullptr);
+    CHECK(child->size == (size_t)BIU_CLOSURE_VAR_BASE + 1);
+    CHECK(biu_closure_parent(&f.ctx, (biu_ptr)child) == (biu_ptr)root);
+
+    // 槽内容 = var_desc [名字, 值] → biu_closure_var_at 取 index 槽的值
+    biu_object *val0 = createGCObject(f.state, true, nullptr, nullptr, 1);
+    biu_tuple *vd = biu_var_create(f.state, true, 2);
+    vd->value[0] = (biu_ptr)makeBytes(f.state, "x");
+    vd->value[1] = (biu_ptr)biu_field_create((biu_ptr)val0, FIELD_TAG_COMMON); // 带 tag → 归一化
+    root->value[BIU_CLOSURE_VAR_BASE] = (biu_ptr)vd;
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)root, 0) == (biu_ptr)val0);
+    CHECK(f.ctx.error == nullptr);
+
+    // 越界（1 未填充 / 大下标）与非 closure → NULL + error
+    f.ctx.error = nullptr;
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)root, 1) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)root, SIZE_MAX) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)val0, 0) == nullptr); // 非 tuple
+    CHECK(f.ctx.error != nullptr);
+
+    // 元素不是 var_desc（size < 2）→ error
+    biu_tuple *bad = biu_closure_create(f.state, true, 1);
+    bad->value[BIU_CLOSURE_VAR_BASE] = (biu_ptr)biu_var_create(f.state, true, 1);
+    f.ctx.error = nullptr;
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)bad, 0) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // biu_closure_parent 对非 closure → NULL + error
+    f.ctx.error = nullptr;
+    CHECK(biu_closure_parent(&f.ctx, (biu_ptr)val0) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Ops.ScopeDefineFromNull", "[ops]")
+{
+    // body[1] == NULL 起步（模块刚建、尚未定义任何变量）→ 变量必须落在
+    // BIU_CLOSURE_VAR_BASE（1）而不是踩掉父槽 0（layout.md §4）
+    OpsTestFixture f;
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "demo"), FIELD_TAG_COMMON);
+    REQUIRE(biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]) == nullptr);
+
+    biu_bytes *nameA = makeBytes(f.state, "A");
+    biu_bytes *nameB = makeBytes(f.state, "B");
+    biu_object *valueA = createGCObject(f.state, true, nullptr, nullptr, 1);
+    biu_object *valueB = createGCObject(f.state, true, nullptr, nullptr, 1);
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)nameA, (biu_ptr)valueA, false));
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)nameB, (biu_ptr)valueB, false));
+    CHECK(f.ctx.error == nullptr);
+
+    biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    REQUIRE(vars != nullptr);
+    CHECK(vars->size == (size_t)BIU_CLOSURE_VAR_BASE + 2);
+    CHECK(vars->value[BIU_CLOSURE_PARENT_FIELD] == nullptr); // 父槽未被占用（= 链根）
+    CHECK(f.findVar(mod, "A") != nullptr);
+    CHECK(f.findVar(mod, "B") != nullptr);
+    // 槽号即编译期分配的 closure 下标
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)vars, 0) == (biu_ptr)valueA);
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)vars, 1) == (biu_ptr)valueB);
+
+    // 已有父 closure 的环境：追加变量时父槽原样保留（作用域链不被破坏）
+    biu_tuple *parent = biu_closure_create(f.state, true, 0);
+    biu_object *mod2 = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod2->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod2, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "demo2"), FIELD_TAG_COMMON);
+    biu_tuple *withParent = biu_closure_create_with_parent(f.state, true, 0, (biu_ptr)parent);
+    object_set_field(mod2, BIU_MODULE_VARS_FIELD, (biu_ptr)withParent, FIELD_TAG_COMMON);
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod2, (biu_ptr)nameA, (biu_ptr)valueA, false));
+    biu_tuple *vars2 = (biu_tuple *)biu_slot_ptr(mod2->body[BIU_MODULE_VARS_FIELD]);
+    REQUIRE(vars2 != nullptr);
+    CHECK(vars2->value[BIU_CLOSURE_PARENT_FIELD] == (biu_ptr)parent);
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)vars2, 0) == (biu_ptr)valueA);
+}
+
+TEST_CASE("Ops.CalleeClosure", "[ops]")
+{
+    OpsTestFixture f;
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "demo"), FIELD_TAG_COMMON);
+
+    // 尚未定义变量 → 模块作用域 closure 为 NULL（合法，调用方按未命中处理）
+    CHECK(biu_callee_closure(&f.ctx, (biu_ptr)mod) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // 定义变量后 → callee.__closure == body[1]，且每次重新读取（import 会替换该槽）
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)makeBytes(f.state, "A"),
+                             (biu_ptr)createGCObject(f.state, true, nullptr, nullptr, 1), false));
+    biu_ptr first = biu_callee_closure(&f.ctx, (biu_ptr)mod);
+    REQUIRE(first != nullptr);
+    CHECK(first == biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]));
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)makeBytes(f.state, "B"),
+                             (biu_ptr)createGCObject(f.state, true, nullptr, nullptr, 1), false));
+    biu_ptr second = biu_callee_closure(&f.ctx, (biu_ptr)mod);
+    CHECK(second != first); // 新元组（biu_scope_define 整体替换 body[1]，旧元组作废）
+    CHECK(second == biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]));
+
+    // 非 module 目标（函数对象 / 实例尚无 __closure 布局）→ NULL + error
+    biu_object *plain = createGCObject(f.state, true, nullptr, nullptr, 2);
+    f.ctx.error = nullptr;
+    CHECK(biu_callee_closure(&f.ctx, (biu_ptr)plain) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_callee_closure(&f.ctx, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Ops.FrameOpenClosure", "[ops]")
+{
+    OpsTestFixture f;
+
+    // 帧的 closure 槽初值为 NULL（本函数没有自己的 closure）
+    CHECK(biu_frame_closure(&f.ctx, (biu_ptr)f.frame) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // 按需创建：slots = 2、父 = 给定上层 closure（模拟 callee.__closure）
+    biu_tuple *parent = biu_closure_create(f.state, true, 0);
+    biu_ptr opened = biu_frame_open_closure(&f.ctx, (biu_ptr)f.frame, (biu_ptr)parent, 2);
+    REQUIRE(opened != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    biu_tuple *closure = (biu_tuple *)opened;
+    CHECK(closure->size == (size_t)BIU_CLOSURE_VAR_BASE + 2);
+    CHECK(closure->value[BIU_CLOSURE_PARENT_FIELD] == (biu_ptr)parent); // 作用域链
+    CHECK(biu_frame_closure(&f.ctx, (biu_ptr)f.frame) == (biu_ptr)closure); // 已挂到帧
+
+    // GC 两周期：closure 经帧（pin 的底部帧）可达，不被回收
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(biu_frame_closure(&f.ctx, (biu_ptr)f.frame) == (biu_ptr)closure);
+    CHECK(closure->value[BIU_CLOSURE_PARENT_FIELD] == (biu_ptr)parent);
+
+    // 非法帧 → NULL + error
+    f.ctx.error = nullptr;
+    CHECK(biu_frame_open_closure(&f.ctx, nullptr, nullptr, 0) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    biu_object *plain = createGCObject(f.state, true, nullptr, nullptr, 1);
+    f.ctx.error = nullptr;
+    CHECK(biu_frame_closure(&f.ctx, (biu_ptr)plain) == nullptr); // 非 tuple
+    CHECK(f.ctx.error != nullptr);
 }

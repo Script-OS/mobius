@@ -116,6 +116,31 @@ namespace
         return module;
     }
 
+    // 手构 `$IR/exp`（表达式语句）：subNodes = [表达式子树]。
+    // 表达式子树为 commonExp 节点（subId = CommonExpId::Var，第 0 个 token = 标识符）。
+    AST makeExpVar(const std::string &filename, const std::string &name)
+    {
+        AST var;
+        var.rule = RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"}; // 表达式节点与语句共用 RuleKey
+        var.subId = static_cast<size_t>(CommonExpId::Var);
+        var.filename = std::make_shared<std::string>(filename);
+        var.position = Tokenizer::CodePosition{1, 1};
+        TokenStream::Token tok;
+        tok.type = Tokenizer::Tokenizer::TokenType::Word;
+        tok.subtype = IdentifierTokenId;
+        tok.position = Tokenizer::CodePosition{1, 1};
+        tok.data = std::u8string(name.begin(), name.end());
+        var.subNodes.push_back(std::move(tok));
+
+        AST exp;
+        exp.rule = RuleKey{IR_RULE_SET, u8"exp"};
+        exp.subId = 0;
+        exp.filename = var.filename;
+        exp.position = Tokenizer::CodePosition{1, 1};
+        exp.subNodes = {std::move(var)};
+        return exp;
+    }
+
     // 统计函数体内指定 callee 的 llvm.call 数量
     unsigned countCalls(mlir::Block &body, llvm::StringRef callee)
     {
@@ -474,6 +499,97 @@ int main()
         if (body != nullptr)
             for (auto call : body->getOps<mlir::LLVM::CallOp>())
                 CHECK(mlir::isa<mlir::UnknownLoc>(call.getLoc()));
+    }
+
+    // 词法作用域与变量位置分配（docs/grammar/exp.md §9.8）：
+    // 1) 标识符经编译期解析 → 按槽号直取（biu_closure_var_at / biu_builtin_var_at），
+    //    不再生成名字常量与 biu_get。
+    {
+        // ambientVars = {"x"} → x 占模块 closure 槽 0 → `x` 生成 biu_callee_closure +
+        // biu_closure_var_at(槽 0)
+        const std::vector<std::u8string> ambient{u8"x"};
+        auto scoped = generateIR(ctx, makeModuleWith({makeExpVar("test.biu", "x")}), u8"test.mod",
+                                /*emitDebugInfo=*/false, ambient);
+        CHECK(scoped);
+        CHECK(mlir::succeeded(scoped->verify()));
+        mlir::Block *fnBody = firstFuncBody(scoped->getBodyRegion().front());
+        CHECK(fnBody != nullptr);
+        if (fnBody != nullptr)
+        {
+            CHECK(countCalls(*fnBody, "biu_callee_closure") == 1);
+            CHECK(countCalls(*fnBody, "biu_closure_var_at") == 1);
+            CHECK(countCalls(*fnBody, "biu_closure_parent") == 0); // depth 0
+            CHECK(countCalls(*fnBody, "biu_get") == 0);            // 无运行期名字查找
+        }
+    }
+    // 2) builtin 导出变量默认可见：`Int` → biu_builtin_var_at(BIU_BUILTIN_INT)
+    {
+        auto scoped = generateIR(ctx, makeModuleWith({makeExpVar("test.biu", "Int")}), u8"test.mod",
+                                /*emitDebugInfo=*/false);
+        CHECK(scoped);
+        CHECK(mlir::succeeded(scoped->verify()));
+        mlir::Block *fnBody = firstFuncBody(scoped->getBodyRegion().front());
+        CHECK(fnBody != nullptr);
+        if (fnBody != nullptr)
+        {
+            CHECK(countCalls(*fnBody, "biu_builtin_var_at") == 1);
+            CHECK(countCalls(*fnBody, "biu_callee_closure") == 0);
+            // 下标立即量 == BIU_BUILTIN_INT
+            for (auto call : fnBody->getOps<mlir::LLVM::CallOp>())
+            {
+                auto attr = call.getCalleeAttr();
+                if (!attr || attr.getValue() != "biu_builtin_var_at")
+                    continue;
+                auto cst = call.getOperand(1).getDefiningOp<mlir::LLVM::ConstantOp>();
+                CHECK(cst != nullptr);
+                if (cst)
+                    CHECK(mlir::cast<mlir::IntegerAttr>(cst.getValue()).getInt() ==
+                          static_cast<int64_t>(BIU_BUILTIN_INT));
+            }
+        }
+    }
+    // 3) 三级查找全未命中 → 编译期抛错（不产出 MLIR）
+    {
+        bool threw = false;
+        try
+        {
+            auto bad = generateIR(ctx, makeModuleWith({makeExpVar("test.biu", "no_such_var")}), u8"test.mod");
+            (void)bad;
+        }
+        catch (const std::runtime_error &e)
+        {
+            threw = true;
+            CHECK(std::string(e.what()).find("未定义的标识符") != std::string::npos);
+            CHECK(std::string(e.what()).find("no_such_var") != std::string::npos);
+        }
+        CHECK(threw);
+    }
+    // 4) import 绑定经预扫描编号：`import a as C` 的绑定 C 占槽 0 → `C` 取槽 0
+    {
+        auto stmts = std::vector<AST>{
+            makeImport("test.biu", {{"a", true}}, /*bindSubId=*/1, {"C"}),
+            makeExpVar("test.biu", "C"),
+        };
+        auto scoped = generateIR(ctx, makeModuleWith(stmts), u8"test.mod", /*emitDebugInfo=*/false);
+        CHECK(scoped);
+        CHECK(mlir::succeeded(scoped->verify()));
+        mlir::Block *fnBody = firstFuncBody(scoped->getBodyRegion().front());
+        CHECK(fnBody != nullptr);
+        if (fnBody != nullptr)
+        {
+            CHECK(countCalls(*fnBody, "biu_scope_define") == 1);
+            CHECK(countCalls(*fnBody, "biu_closure_var_at") == 1); // 读 C
+            for (auto call : fnBody->getOps<mlir::LLVM::CallOp>())
+            {
+                auto attr = call.getCalleeAttr();
+                if (!attr || attr.getValue() != "biu_closure_var_at")
+                    continue;
+                auto cst = call.getOperand(2).getDefiningOp<mlir::LLVM::ConstantOp>();
+                CHECK(cst != nullptr);
+                if (cst)
+                    CHECK(mlir::cast<mlir::IntegerAttr>(cst.getValue()).getInt() == 0); // 首个绑定
+            }
+        }
     }
 
     // 结尾：module（OwningOpRef）先于 ctx 析构；MLIRContext 析构自动清理。

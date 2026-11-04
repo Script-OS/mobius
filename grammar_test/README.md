@@ -52,6 +52,7 @@ exp/
   demo_group.biu           # (1 + 2) * (3 - 4)                    （括号透传，子树峰值复用）
   demo_compare.biu         # 1 < 2                                （走比较协议 biu_compare）
   demo_var_member.biu      # import builtin / builtin.Int         （Var 取值 + Member 读成员）
+  demo_builtin_default.biu # True and False                       （builtin 变量默认可见，无需 import）
   demo_stmts.biu           # 1 / 2 / 1 + 2 / pass                 （多语句复用槽位，帧容量取峰值）
   demo_self.biu            # Self                                  （当前类型 → 不带名字的 TypeVar）
   demo_func_type.biu       # import builtin / {builtin.Int -> builtin.Int}   （函数类型表达式）

@@ -79,18 +79,29 @@ TEST_CASE("Layout.FrameLinkUnlink", "[layout]")
 }
 
 // ---------------------------------------------------------------------------
-// closure 对象：biu_tuple，槽位清零
+// closure 对象：biu_tuple，[0] = 父 closure（链根 = NULL），[1..] = 变量槽，槽位清零
 // ---------------------------------------------------------------------------
 TEST_CASE("Layout.ClosureCreate", "[layout]")
 {
     LayoutTestFixture f;
 
+    // slots = 变量槽个数 → 实际尺寸 slots + BIU_CLOSURE_VAR_BASE（父槽）
     biu_tuple *closure = biu_closure_create(f.state, false, 2);
     REQUIRE(closure != nullptr);
     CHECK(closure->head.type == GC_TYPE_TUPLE);
-    CHECK(closure->size == 2);
-    CHECK(closure->value[0] == nullptr);
-    CHECK(closure->value[1] == nullptr);
+    CHECK(closure->size == (size_t)BIU_CLOSURE_VAR_BASE + 2);
+    for (size_t i = 0; i < closure->size; ++i)
+        CHECK(closure->value[i] == nullptr); // 含父槽（NULL = 链根）与两个空变量槽
+
+    // 带父：value[0] 指向上层 closure（作用域链，docs/runtime/layout.md §4）
+    biu_tuple *parent = biu_closure_create(f.state, false, 0);
+    REQUIRE(parent != nullptr);
+    CHECK(parent->size == (size_t)BIU_CLOSURE_VAR_BASE);
+    biu_tuple *child = biu_closure_create_with_parent(f.state, false, 1, (biu_ptr)parent);
+    REQUIRE(child != nullptr);
+    CHECK(child->size == (size_t)BIU_CLOSURE_VAR_BASE + 1);
+    CHECK(child->value[BIU_CLOSURE_PARENT_FIELD] == (biu_ptr)parent);
+    CHECK(child->value[BIU_CLOSURE_VAR_BASE] == nullptr);
 }
 
 // ---------------------------------------------------------------------------

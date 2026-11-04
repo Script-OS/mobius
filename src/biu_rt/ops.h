@@ -301,6 +301,22 @@ extern "C"
     //（重建更长的 closure 元组，旧元素原样保留），并返回 true；失败返回 false 并置 ctx->error。
     bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst);
 
+    // 变量按**编译期位置**直取（§7，docs/grammar/exp.md §9.8 词法作用域）：
+    // 名字只用于编译期解析，运行期只认槽号——生成代码里没有任何运算符/变量名字符串。
+    //
+    //   biu_callee_closure(callee) —— callee 的 __closure 成员，即**上层作用域**的 closure：
+    //     module 对象 → body[BIU_MODULE_VARS_FIELD]（模块作用域 closure；尚无变量时可为 NULL）
+    //     其余 callee 种类 → 目前无 __closure 布局 → NULL 并置错（随嵌套函数落地）
+    //     **每次调用都重新读取**：import 执行期间会替换 body[1]，调用方不得跨 import 缓存。
+    //   biu_closure_var_at(closure, index) —— closure[BIU_CLOSURE_VAR_BASE + index]
+    //     → var_desc.value[1]（biu_slot_ptr 归一化 tag）。越界 / 非 closure / 元素非
+    //     var_desc → NULL 并置错。
+    //   biu_closure_parent(closure) —— closure[BIU_CLOSURE_PARENT_FIELD]（上层 closure；
+    //     NULL = 链根，合法，不置错）。
+    biu_ptr biu_callee_closure(runtime_ctx *ctx, biu_ptr callee);
+    biu_ptr biu_closure_var_at(runtime_ctx *ctx, biu_ptr closure, size_t index);
+    biu_ptr biu_closure_parent(runtime_ctx *ctx, biu_ptr closure);
+
     // ---- §8：栈帧生命周期与求值栈（契约见上 §8）----
 
     // 当前帧（= ctx->callerFrame；纯查询）。ctx 为 NULL → NULL。
@@ -321,6 +337,16 @@ extern "C"
 
     // 求值栈：读取并清槽（抛出值后槽可复用，清掉的引用交 GC），返回原值。
     biu_ptr biu_frame_pop(runtime_ctx *ctx, biu_ptr frame, size_t slot);
+
+    // 本函数作用域的 closure（frame[BIU_FRAME_CLOSURE]；NULL = 本函数没有自己的 closure，
+    // 变量解析直接走上层 = callee.__closure）。纯查询，不置错。
+    biu_ptr biu_frame_closure(runtime_ctx *ctx, biu_ptr frame);
+
+    // 「按需创建当前作用域的 closure」（§8）：编译期判定本函数有任何变量需要分配在
+    // closure 中才调用。分配 slots+1 项（[0] = parent，其余 NULL）、pin，
+    // 写入 frame[BIU_FRAME_CLOSURE] 并返回（经帧可达，不会中途被回收）。
+    // parent 传 callee.__closure（上层作用域 closure）；frame 非法 / OOM → NULL 并置错。
+    biu_ptr biu_frame_open_closure(runtime_ctx *ctx, biu_ptr frame, biu_ptr parent, size_t slots);
 
     // 运算符符号量按**枚举位置**直取（builtin.Operator 的顺序是固定约定：
     //   Index 0 · Neg 1 · LogicNot 2 · BitNot 3 · Mul 4 · Div 5 · Mod 6 · Add 7 ·

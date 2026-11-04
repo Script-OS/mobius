@@ -212,13 +212,14 @@ namespace
             biu_object *mod = createGCObject(state, true, nullptr, nullptr, 2);
             mod->extendType = BIU_MODULE_EXTEND_TYPE;
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(state, "builtin"), FIELD_TAG_COMMON);
-            biu_tuple *vars = createGCTuple(state, true, 6);
-            vars->value[0] = (biu_ptr)mkVarDesc("Any", (biu_ptr)any);
-            vars->value[1] = (biu_ptr)mkVarDesc("TypeSpec", (biu_ptr)typeSpecType);
-            vars->value[2] = (biu_ptr)mkVarDesc("TypeExp", (biu_ptr)typeExpType);
-            vars->value[3] = (biu_ptr)mkVarDesc("Interface", (biu_ptr)interfaceType);
-            vars->value[4] = (biu_ptr)mkVarDesc("Union", (biu_ptr)unionSym);
-            vars->value[5] = (biu_ptr)mkVarDesc("Intersection", (biu_ptr)interSym);
+            // closure 布局（layout.md §4）：[0] = 父 closure，变量从 BIU_CLOSURE_VAR_BASE 起
+            biu_tuple *vars = createGCTuple(state, true, 6 + BIU_CLOSURE_VAR_BASE);
+            vars->value[BIU_CLOSURE_VAR_BASE + 0] = (biu_ptr)mkVarDesc("Any", (biu_ptr)any);
+            vars->value[BIU_CLOSURE_VAR_BASE + 1] = (biu_ptr)mkVarDesc("TypeSpec", (biu_ptr)typeSpecType);
+            vars->value[BIU_CLOSURE_VAR_BASE + 2] = (biu_ptr)mkVarDesc("TypeExp", (biu_ptr)typeExpType);
+            vars->value[BIU_CLOSURE_VAR_BASE + 3] = (biu_ptr)mkVarDesc("Interface", (biu_ptr)interfaceType);
+            vars->value[BIU_CLOSURE_VAR_BASE + 4] = (biu_ptr)mkVarDesc("Union", (biu_ptr)unionSym);
+            vars->value[BIU_CLOSURE_VAR_BASE + 5] = (biu_ptr)mkVarDesc("Intersection", (biu_ptr)interSym);
             object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
             ctx.builtins = (biu_ptr)mod;
 

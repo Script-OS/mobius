@@ -117,7 +117,8 @@ static biu_tuple *ops_module_var_find(biu_object *mod, biu_ptr name)
     if (varsPtr == NULL || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
         return NULL;
     biu_tuple *vars = (biu_tuple *)varsPtr;
-    for (size_t i = 0; i < vars->size; i++)
+    // value[0] 是父 closure（不是 var_desc），从 BIU_CLOSURE_VAR_BASE 起扫
+    for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; i++)
     {
         biu_ptr vdPtr = vars->value[i];
         if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
@@ -145,14 +146,14 @@ static biu_ptr ops_builtin_module_type(runtime_ctx *ctx)
     if (varsPtr == NULL || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
         return NULL;
     biu_tuple *vars = (biu_tuple *)varsPtr;
-    for (size_t i = 0; i < vars->size; i++)
+    for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; i++)
     {
         biu_ptr vdPtr = vars->value[i];
         if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
             continue;
         biu_tuple *vd = (biu_tuple *)vdPtr;
         if (vd->size >= 2 && ops_bytes_eq_cstr(vd->value[0], "Module"))
-            return vd->value[1];
+            return biu_slot_ptr(vd->value[1]);
     }
     return NULL;
 }
@@ -657,9 +658,10 @@ biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN m
     }
     else
     {
-        // 目录型空白 module（mod_init == NULL）：body[1] = 空 closure、type =
-        // builtin.Module 锚点（缺失 → NULL 防御容忍）
-        biu_tuple *empty = createGCTuple(ctx->state, /*pin=*/true, 0);
+        // 目录型空白 module（mod_init == NULL）：body[1] = 空 closure（[0] = 父 closure
+        // = NULL：模块作用域是链根，builtin 是链外静态兜底）、type = builtin.Module
+        // 锚点（缺失 → NULL 防御容忍）
+        biu_tuple *empty = biu_closure_create(ctx->state, /*pin=*/true, /*slots=*/0);
         if (empty == NULL)
         {
             unpinGCItem(mod);
@@ -936,8 +938,12 @@ bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr va
         old = (biu_tuple *)oldPtr;
     }
     const size_t oldSize = old != NULL ? old->size : 0;
-    // 新变量环境：旧元素逐个保留（槽位原样搬运，含已有 tag），末尾追加新 var_desc
-    biu_tuple *vars = createGCTuple(ctx->state, /*pin=*/true, oldSize + 1);
+    // 新变量环境：旧元素逐个保留（槽位原样搬运，含已有 tag 与 value[0] 的父 closure），
+    // 末尾追加新 var_desc。closure 布局见 layout.h：value[0] = 父 closure、
+    // value[BIU_CLOSURE_VAR_BASE..] = var_desc —— 故变量追加位置恒 >= BIU_CLOSURE_VAR_BASE
+    //（旧环境缺失或过短时补到基准位，绝不写进父槽）。
+    const size_t baseSize = oldSize > (size_t)BIU_CLOSURE_VAR_BASE ? oldSize : (size_t)BIU_CLOSURE_VAR_BASE;
+    biu_tuple *vars = createGCTuple(ctx->state, /*pin=*/true, baseSize + 1);
     if (vars == NULL)
     {
         ops_error(ctx); // OOM
@@ -951,14 +957,98 @@ bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr va
         return false;
     }
     for (size_t i = 0; i < oldSize; i++)
-        vars->value[i] = old->value[i];
+        vars->value[i] = old->value[i]; // 含 value[0]（父 closure）原样搬运
     vd->value[0] = name; // var_desc = [名字, 值]；名字写入即相互保活（layout.md §4）
     vd->value[1] = (biu_ptr)biu_field_create(value, isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
-    vars->value[oldSize] = (biu_ptr)vd;
+    vars->value[baseSize] = (biu_ptr)vd;
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON); // 挂接 → 模块可达
     unpinGCItem(vd);
     unpinGCItem(vars);
     return true;
+}
+
+// ---- 7.1 变量按编译期位置直取（ops.h §7，docs/grammar/exp.md §9.8）----
+//
+// 词法作用域的运行期形态 = closure 链：closure[0] 指向上层作用域的 closure
+//（layout.h）。名字只在编译期用于解析，运行期只认槽号。
+
+biu_ptr biu_callee_closure(runtime_ctx *ctx, biu_ptr callee)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    if (callee == NULL || ((biu_object *)callee)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx); // 非对象
+        return NULL;
+    }
+    if (!ops_is_module(callee))
+    {
+        // 函数对象 / 实例的 __closure 槽随嵌套函数（闭包捕获）落地，当前无此布局
+        ops_error(ctx);
+        return NULL;
+    }
+    // module 的 __closure = 模块作用域 closure（import 执行期间会被替换 → 每次重新读）
+    return biu_slot_ptr(((biu_object *)callee)->body[BIU_MODULE_VARS_FIELD]);
+}
+
+// closure 结构校验（biu_tuple）；失败置错并返回 NULL。
+static biu_tuple *ops_closure_tuple(runtime_ctx *ctx, biu_ptr closure)
+{
+    if (closure == NULL || ((biu_object *)closure)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_tuple *t = (biu_tuple *)closure;
+    if (t->size < (size_t)BIU_CLOSURE_VAR_BASE)
+    {
+        ops_error(ctx); // 至少含父槽
+        return NULL;
+    }
+    return t;
+}
+
+biu_ptr biu_closure_var_at(runtime_ctx *ctx, biu_ptr closure, size_t index)
+{
+    if (ctx == NULL)
+        return NULL;
+    biu_tuple *t = ops_closure_tuple(ctx, closure);
+    if (t == NULL)
+        return NULL;
+    if (index > SIZE_MAX - (size_t)BIU_CLOSURE_VAR_BASE)
+    {
+        ops_error(ctx); // 偏移溢出防护
+        return NULL;
+    }
+    const size_t slot = (size_t)BIU_CLOSURE_VAR_BASE + index;
+    if (slot >= t->size)
+    {
+        ops_error(ctx); // 槽越界（生成代码与编译期分配不一致）
+        return NULL;
+    }
+    biu_ptr vdPtr = t->value[slot];
+    if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 槽未填充 / 非 var_desc
+        return NULL;
+    }
+    biu_tuple *vd = (biu_tuple *)vdPtr;
+    if (vd->size < 2)
+    {
+        ops_error(ctx); // var_desc 畸形（约定 [名字, 值]）
+        return NULL;
+    }
+    return biu_slot_ptr(vd->value[1]); // 值槽可能带 field tag（const 绑定），此处归一化
+}
+
+biu_ptr biu_closure_parent(runtime_ctx *ctx, biu_ptr closure)
+{
+    if (ctx == NULL)
+        return NULL;
+    biu_tuple *t = ops_closure_tuple(ctx, closure);
+    if (t == NULL)
+        return NULL;
+    return t->value[BIU_CLOSURE_PARENT_FIELD]; // NULL = 链根，合法
 }
 
 // ---- 8. 栈帧生命周期与求值栈（ops.h §8）----
@@ -1063,6 +1153,56 @@ biu_ptr biu_frame_pop(runtime_ctx *ctx, biu_ptr frame, size_t slot)
     biu_ptr value = *cell;
     *cell = NULL; // 抛出：槽立即复用、清掉的引用交 GC
     return value;
+}
+
+biu_ptr biu_frame_closure(runtime_ctx *ctx, biu_ptr frame)
+{
+    if (ctx == NULL)
+        return NULL;
+    if (frame == NULL || ((biu_object *)frame)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_tuple *f = (biu_tuple *)frame;
+    if (f->size <= (size_t)BIU_FRAME_CLOSURE)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    return f->value[BIU_FRAME_CLOSURE]; // NULL = 本函数未创建自己的 closure（合法）
+}
+
+biu_ptr biu_frame_open_closure(runtime_ctx *ctx, biu_ptr frame, biu_ptr parent, size_t slots)
+{
+    if (ctx == NULL)
+        return NULL;
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    if (frame == NULL || ((biu_object *)frame)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_tuple *f = (biu_tuple *)frame;
+    if (f->size <= (size_t)BIU_FRAME_CLOSURE)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    // pin：创建后到写入帧之间不持有别的引用（本函数内无分配，但 pin 保证契约不依赖该细节）
+    biu_tuple *closure = biu_closure_create_with_parent(ctx->state, /*pin=*/true, slots, parent);
+    if (closure == NULL)
+    {
+        ops_error(ctx); // OOM / 容量溢出
+        return NULL;
+    }
+    f->value[BIU_FRAME_CLOSURE] = (biu_ptr)closure; // 挂到帧 → 经帧链可达
+    unpinGCItem(closure);
+    return (biu_ptr)closure;
 }
 
 // `biu_op_symbol_at` 的定义在 §6（比较协议）附近——与 `ops_cmp_kind` 共用符号表缓存。

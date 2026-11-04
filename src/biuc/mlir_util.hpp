@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "llvm/BinaryFormat/Dwarf.h"         // DW_LANG_*（DICompileUnit 的语言码）
 
 #include "parser.hpp"    // AST / error()
+#include "scope.hpp"     // LexicalScope（编译期词法作用域解析，docs/grammar/exp.md §9.8）
 #include "transform.hpp" // IR_RULE_SET / BUILTIN_RULE_SET
 #include "base64.hpp"    // base64Encode（模块名非标识符段的符号名安全序列化）
 
@@ -99,11 +101,13 @@ namespace biuc
         mlir::Value frame;                // 本函数帧（biu_frame_enter 的结果）
         IrDebugInfo const *debug = nullptr; // 每 module 一份（generateIR 建立、逐层转发）
         mlir::Location loc;               // 「当前生成位置」，默认 UnknownLoc
+        LexicalScope const *scope = nullptr; // 编译期词法作用域（generateIR 建立、逐层转发）
+        size_t frameVarBase = 0;          // 帧内局部变量起始槽（= 本函数的求值栈峰值）
 
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
-                   IrDebugInfo const *debugInfo = nullptr)
+                   IrDebugInfo const *debugInfo = nullptr, LexicalScope const *lexicalScope = nullptr)
             : ctx(context), block(target), moduleName(name), builder(&context), debug(debugInfo),
-              loc(mlir::UnknownLoc::get(&context))
+              loc(mlir::UnknownLoc::get(&context)), scope(lexicalScope)
         {
             builder.setInsertionPointToEnd(target);
         }
@@ -267,6 +271,9 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_frame_push", voidTy, {ptr, ptr, i64, ptr});
         irEnsureDecl(moduleBody, "biu_frame_read", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_frame_pop", ptr, {ptr, ptr, i64});
+        // §8 函数作用域 closure（按需创建）与读取
+        irEnsureDecl(moduleBody, "biu_frame_closure", ptr, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_frame_open_closure", ptr, {ptr, ptr, ptr, i64});
         // 运算符符号量：builtin.Operator 枚举位置是**编译期常量**（docs/grammar/exp.md §9.4
         // 「枚举位置表」），故按索引直取——不再传名字做遍历查找。
         irEnsureDecl(moduleBody, "biu_op_symbol_at", ptr, {ptr, i64});
@@ -275,6 +282,12 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_int_from_decimal", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_call_op_at", ptr, {ptr, i64, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_compare", ptr, {ptr, ptr, ptr, ptr});
+        // §7 变量按编译期位置直取（docs/grammar/exp.md §9.8 词法作用域）：
+        // callee.__closure（上层作用域 closure）/ closure 槽直取 / 父 closure / builtin 下标
+        irEnsureDecl(moduleBody, "biu_callee_closure", ptr, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_closure_var_at", ptr, {ptr, ptr, i64});
+        irEnsureDecl(moduleBody, "biu_closure_parent", ptr, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_builtin_var_at", ptr, {ptr, i64});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});
         irEnsureDecl(moduleBody, "biu_tuple_set", voidTy, {ptr, ptr, i64, ptr});

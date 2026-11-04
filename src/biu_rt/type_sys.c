@@ -48,15 +48,17 @@ static bool biu_bytes_eq_cstr(biu_ptr p, const char *s)
     return b->size == len && memcmp(b->value, s, len) == 0;
 }
 
-// builtin 锚点解析（docs/builtin.md §4；type_sys.h 公开声明）：经 ctx->builtins
-//（指向 builtin module 对象）的 closure 变量环境按名解析模块变量
-//（layout.md §4 var_desc 约定 [name, value]）。
-// ctx == NULL / builtins == NULL / 非 module 对象 / 变量不存在 → NULL（锚点未注册 →
-// 对应分支保守降级）。规范变量名：Any / TypeSpec / TypeExp / Interface / Union /
-// Intersection；另供 bigint.c 解析类型对象 Int（docs/runtime/bigint.md）。
-biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name)
+// builtin 锚点解析（docs/builtin.md §3/§4；type_sys.h 公开声明）：
+//   - biu_builtin_var_at：按**导出下标**直取（下标契约见 builtin_var_enum.h），
+//     closure 布局见 layout.h §closure（[0] = 父 closure，[1..] = var_desc）；
+//   - biu_builtin_var：按名字表查下标后委托前者（C 侧按名使用，行为与旧实现一致）。
+// ctx == NULL / builtins == NULL / 非 module 对象 / 越界 / 变量不存在 → NULL
+// （锚点未注册 → 对应分支保守降级；纯查询，不置错）。
+biu_ptr biu_builtin_var_at(runtime_ctx *ctx, biu_builtin_var_index index)
 {
     if (ctx == NULL || ctx->builtins == NULL)
+        return NULL;
+    if ((int)index < 0 || index >= BIU_BUILTIN_COUNT)
         return NULL;
     biu_ptr modPtr = ctx->builtins;
     if (((biu_object *)modPtr)->head.type != GC_TYPE_OBJECT ||
@@ -67,14 +69,73 @@ biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name)
     if (varsPtr == NULL || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
         return NULL;
     biu_tuple *vars = (biu_tuple *)varsPtr;
-    for (size_t i = 0; i < vars->size; i++)
+    const size_t slot = (size_t)BIU_CLOSURE_VAR_BASE + (size_t)index;
+    if (slot >= vars->size)
+        return NULL; // closure 尚未填充到该下标（builtin init 未完成）
+    biu_ptr vdPtr = vars->value[slot];
+    if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
+        return NULL;
+    biu_tuple *vd = (biu_tuple *)vdPtr;
+    if (vd->size < 2)
+        return NULL;
+    return biu_slot_ptr(vd->value[1]);
+}
+
+// 按名解析（C 侧使用；生成代码不走这条路径）：
+//   1. 先查 builtin_var_enum.h 的名字表（16 个契约导出变量）→ 命中则走下标直取；
+//   2. 未命中再按名扫描 closure（**行为与旧实现一致**）——锚点集比 16 个导出变量更宽，
+//      包含 Any / TypeSpec / TypeExp / Interface / Union / Intersection 等
+//      （docs/builtin.md §4：Union / Intersection 当前未在 builtin init 中定义，消费点
+//      保守降级；测试夹具也会按名注入这些锚点）。
+biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name)
+{
+    if (name == NULL)
+        return NULL;
+    for (int i = 0; i < (int)BIU_BUILTIN_COUNT; i++)
+    {
+        const char *candidate = biu_builtin_var_name((biu_builtin_var_index)i);
+        if (candidate == NULL || strcmp(candidate, name) != 0)
+            continue;
+        // 下标直取前先确认该槽确实是这个名字的 var_desc：真实 builtin 严格按契约顺序
+        // 填充，故恒命中；合成 / 部分填充的 closure（测试夹具、未来子集模块）不会命中，
+        // 落到下面的按名扫描——两条路径给出的对象始终是「closure 里同名的那个变量」。
+        biu_ptr modPtr = ctx != NULL ? ctx->builtins : NULL;
+        if (modPtr != NULL && ((biu_object *)modPtr)->head.type == GC_TYPE_OBJECT &&
+            ((biu_object *)modPtr)->extendType == BIU_MODULE_EXTEND_TYPE)
+        {
+            biu_ptr varsPtr = biu_slot_ptr(((biu_object *)modPtr)->body[BIU_MODULE_VARS_FIELD]);
+            if (varsPtr != NULL && ((biu_object *)varsPtr)->head.type == GC_TYPE_TUPLE)
+            {
+                biu_tuple *vars = (biu_tuple *)varsPtr;
+                const size_t slot = (size_t)BIU_CLOSURE_VAR_BASE + (size_t)i;
+                if (slot < vars->size && vars->value[slot] != NULL &&
+                    ((biu_object *)vars->value[slot])->head.type == GC_TYPE_TUPLE &&
+                    ((biu_tuple *)vars->value[slot])->size >= 2 &&
+                    biu_bytes_eq_cstr(((biu_tuple *)vars->value[slot])->value[0], name))
+                    return biu_builtin_var_at(ctx, (biu_builtin_var_index)i);
+            }
+        }
+        break; // 名字命中但槽位不是它 → 交给按名扫描
+    }
+    // 名字表未覆盖的锚点：按名扫描（closure[0] 是父 closure，从基准位起）
+    if (ctx == NULL || ctx->builtins == NULL)
+        return NULL;
+    biu_ptr modPtr = ctx->builtins;
+    if (((biu_object *)modPtr)->head.type != GC_TYPE_OBJECT ||
+        ((biu_object *)modPtr)->extendType != BIU_MODULE_EXTEND_TYPE)
+        return NULL;
+    biu_ptr varsPtr = biu_slot_ptr(((biu_object *)modPtr)->body[BIU_MODULE_VARS_FIELD]);
+    if (varsPtr == NULL || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
+        return NULL;
+    biu_tuple *vars = (biu_tuple *)varsPtr;
+    for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; i++)
     {
         biu_ptr vdPtr = vars->value[i];
         if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
             continue;
         biu_tuple *vd = (biu_tuple *)vdPtr;
         if (vd->size >= 2 && biu_bytes_eq_cstr(vd->value[0], name))
-            return vd->value[1];
+            return biu_slot_ptr(vd->value[1]);
     }
     return NULL;
 }

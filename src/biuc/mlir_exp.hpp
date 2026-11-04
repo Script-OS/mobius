@@ -198,14 +198,75 @@ namespace biuc
     }
 
     // ---- 原子：Var / Int ----
-    // Var：从当前模块的变量环境取（biu_get 对 module 先探子模块、再查变量，ops.h §2）
+
+    // 词法作用域解析失败 → 编译错误（docs/grammar/exp.md §9.8）。
+    // 顺序固定为：当前帧 → 当前 closure → 逐层父 closure → builtin → 报错。
+    [[noreturn]] inline void irUndefinedVar(const AST &node, const std::u8string &name)
+    {
+        throw error(*node.filename, node.position,
+                    "未定义的标识符「" + std::string(reinterpret_cast<const char *>(name.data()), name.size()) +
+                        "」：当前帧 / closure 链 / builtin 导出变量均未找到"
+                        "（docs/grammar/exp.md §9.8）");
+    }
+
+    // Var：**编译期解析出位置，运行期按槽号 O(1) 直取**（docs/grammar/exp.md §9.8）。
+    //   名字只用于编译期查表——生成代码里既无名字字符串、也无运行期名字比较：
+    //   Frame   → biu_frame_read(frame, frameVarBase + index)
+    //   Closure → 从本函数 closure（或上层 = callee.__closure）走 depth 层，再取 index 槽
+    //   Builtin → biu_builtin_var_at(index)（下标是 biu_builtin_var_index 常量）
     inline size_t irLowerVar(IrGenState &state, IrExpStack &stack, const AST &node)
     {
         const size_t slot = stack.depth;
         const std::u8string name = irExpText(node, 0);
-        mlir::Value nameBytes = irBytesLiteral(state, name);
-        mlir::Value value = irCall(state, "biu_get", /*hasResult=*/true,
-                                   mlir::ValueRange{state.ctxArg, state.calleeArg, nameBytes});
+        if (state.scope == nullptr)
+            throw error(*node.filename, node.position,
+                        "generateIR：变量求值缺少编译期作用域表（docs/grammar/exp.md §9.8）");
+        const std::optional<VarBinding> binding = state.scope->resolve(name);
+        if (!binding)
+            irUndefinedVar(node, name);
+
+        mlir::Value value;
+        switch (binding->place)
+        {
+        case VarPlace::Frame:
+            value = irCall(state, "biu_frame_read", /*hasResult=*/true,
+                           mlir::ValueRange{state.ctxArg, state.frame,
+                                            irI64(state.builder,
+                                                  static_cast<int64_t>(state.frameVarBase + binding->index))});
+            break;
+        case VarPlace::Builtin:
+            value = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                           mlir::ValueRange{state.ctxArg,
+                                            irI64(state.builder, static_cast<int64_t>(binding->index))});
+            break;
+        case VarPlace::Closure:
+        {
+            // 起点：本函数自己建了 closure（有函数级 closure 变量）→ 从帧里取；
+            // 否则当前作用域就是上层 = callee.__closure（不可缓存：import 会替换该槽）。
+            const bool hasOwn = state.scope->needsClosure();
+            size_t hops = binding->depth;
+            mlir::Value closure;
+            if (hasOwn)
+            {
+                closure = irCall(state, "biu_frame_closure", /*hasResult=*/true,
+                                 mlir::ValueRange{state.ctxArg, state.frame});
+            }
+            else
+            {
+                closure = irCall(state, "biu_callee_closure", /*hasResult=*/true,
+                                 mlir::ValueRange{state.ctxArg, state.calleeArg});
+                if (hops > 0)
+                    --hops; // 起点已是上一层
+            }
+            for (size_t i = 0; i < hops; ++i)
+                closure = irCall(state, "biu_closure_parent", /*hasResult=*/true,
+                                 mlir::ValueRange{state.ctxArg, closure});
+            value = irCall(state, "biu_closure_var_at", /*hasResult=*/true,
+                           mlir::ValueRange{state.ctxArg, closure,
+                                            irI64(state.builder, static_cast<int64_t>(binding->index))});
+            break;
+        }
+        }
         irFramePush(state, slot, value);
         stack.depth = slot + 1;
         return slot;
@@ -356,8 +417,11 @@ namespace biuc
 
     inline size_t irLowerIndex(IrGenState &state, IrExpStack &stack, const AST &node)
     {
+        // 形态检查**先于**子节点降级：多下标是「留空项」而不是「未定义标识符」，
+        // 先把下标表取出来校验，错误优先级与检查前移前一致（docs/grammar/exp.md §9.7）。
+        const AST &subscript = irIndexSubscript(node);
         const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // 对象 → 槽 d
-        irLowerExp(state, stack, irIndexSubscript(node));                  // 下标 → 槽 d+1
+        irLowerExp(state, stack, subscript);                              // 下标 → 槽 d+1
         mlir::Value obj = irFrameRead(state, slot);
         mlir::Value index = irFrameRead(state, slot + 1);
         mlir::Value result = irCall(state, "biu_call_op_at", /*hasResult=*/true,
@@ -447,21 +511,23 @@ namespace biuc
                                   bool takesKwargs)
     {
         const size_t slot = stack.depth;
-        irLowerExp(state, stack, irExpChild(node, 0)); // callee → 槽 d
         const std::vector<const AST *> items = irSuffixListItems(node);
+        // 形态检查**先于**子节点降级（含 callee）：具名类型实参是「留空项」而不是
+        // 「未定义标识符」——错误优先级与检查前移前一致（docs/grammar/exp.md §9.7）。
+        if (!allowNamed)
+            for (const AST *item : items)
+                if (irIsNamedItem(*item))
+                    throw error(*item->filename, item->position,
+                                "具名类型实参尚未实现（biu_type_spec 无 kwargs 入口，docs/grammar/exp.md §9.7）");
+
+        irLowerExp(state, stack, irExpChild(node, 0)); // callee → 槽 d
 
         std::vector<size_t> positionalSlots;
         std::vector<std::pair<std::u8string, size_t>> namedSlots;
         for (const AST *item : items)
         {
             if (irIsNamedItem(*item))
-            {
-                const std::u8string name = irNamedItemName(*item);
-                if (!allowNamed)
-                    throw error(*item->filename, item->position,
-                                "具名类型实参尚未实现（biu_type_spec 无 kwargs 入口，docs/grammar/exp.md §9.7）");
-                namedSlots.emplace_back(name, irLowerExp(state, stack, irNamedItemValue(*item)));
-            }
+                namedSlots.emplace_back(irNamedItemName(*item), irLowerExp(state, stack, irNamedItemValue(*item)));
             else
                 positionalSlots.push_back(irLowerExp(state, stack, *item));
         }

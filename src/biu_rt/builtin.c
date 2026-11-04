@@ -255,27 +255,48 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // 编译期常量索引直取符号量，不再做名字遍历（ops.h §8 的位置表）
     ctx->operatorSymbols = (biu_ptr)operatorSyms;
 
-    // --- closure 变量环境（layout.md §3/§4）：16 个 var_desc 模块变量 ---
+    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 16 个 var_desc ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
-    biu_tuple *vars = biu_closure_create(state, false, 16);
-    vars->value[0] = (biu_ptr)mkVarDesc(state, "None", NULL);
-    vars->value[1] = (biu_ptr)mkVarDesc(state, "Any", (biu_ptr)anyObj);
-    vars->value[2] = (biu_ptr)mkVarDesc(state, "Class", (biu_ptr)classObj);
-    vars->value[3] = (biu_ptr)mkVarDesc(state, "Func", (biu_ptr)funcType);
-    vars->value[4] = (biu_ptr)mkVarDesc(state, "TypeSpec", (biu_ptr)typeSpecType);
-    vars->value[5] = (biu_ptr)mkVarDesc(state, "TypeVar", (biu_ptr)typeVarType);
-    vars->value[6] = (biu_ptr)mkVarDesc(state, "Enum", (biu_ptr)enumType);
-    vars->value[7] = (biu_ptr)mkVarDesc(state, "Symbol", (biu_ptr)symbolType);
-    vars->value[8] = (biu_ptr)mkVarDesc(state, "Interface", (biu_ptr)interfaceType);
-    vars->value[9] = (biu_ptr)mkVarDesc(state, "TypeExp", (biu_ptr)typeExpType);
-    vars->value[10] = (biu_ptr)mkVarDesc(state, "Module", (biu_ptr)moduleType);
-    vars->value[11] = (biu_ptr)mkVarDesc(state, "Bool", (biu_ptr)boolObj);
-    vars->value[12] = (biu_ptr)mkVarDesc(state, "False", (biu_ptr)falseSym);
-    vars->value[13] = (biu_ptr)mkVarDesc(state, "True", (biu_ptr)trueSym);
+    // closure 布局（layout.h）：[0] = 父 closure（builtin 是模块作用域之外的全局
+    // 作用域 → 链根，父 = NULL）、[BIU_CLOSURE_VAR_BASE + i] = 第 i 个导出变量。
+    // 名字与顺序的唯一来源是 builtin_var_enum.h（biu_builtin_var_index / _name）。
+    biu_tuple *vars = biu_closure_create_with_parent(state, false, BIU_BUILTIN_COUNT, NULL);
+    if (vars == NULL)
+        return callee; // OOM：保持 callee 原样（与既有失败路径一致，调用方可观察到锚点缺失）
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_NONE] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_NONE), NULL);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_ANY] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_ANY), (biu_ptr)anyObj);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_CLASS] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_CLASS), (biu_ptr)classObj);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_FUNC] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_FUNC), (biu_ptr)funcType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_TYPE_SPEC] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_TYPE_SPEC), (biu_ptr)typeSpecType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_TYPE_VAR] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_TYPE_VAR), (biu_ptr)typeVarType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_ENUM] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_ENUM), (biu_ptr)enumType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_SYMBOL] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_SYMBOL), (biu_ptr)symbolType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_INTERFACE] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_INTERFACE), (biu_ptr)interfaceType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_TYPE_EXP] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_TYPE_EXP), (biu_ptr)typeExpType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_MODULE] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_MODULE), (biu_ptr)moduleType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_BOOL] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_BOOL), (biu_ptr)boolObj);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_FALSE] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_FALSE), (biu_ptr)falseSym);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_TRUE] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_TRUE), (biu_ptr)trueSym);
     // Operator：枚举对象本身进 closure（成员符号不进，见上 operatorObj 注释与 builtin.md §3）
-    vars->value[14] = (biu_ptr)mkVarDesc(state, "Operator", (biu_ptr)operatorObj);
-    // Int：大整数 class 对象（docs/runtime/bigint.md；追加于末尾，既有变量下标不变）
-    vars->value[15] = (biu_ptr)mkVarDesc(state, "Int", (biu_ptr)intType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_OPERATOR] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_OPERATOR), (biu_ptr)operatorObj);
+    // Int：大整数 class 对象（docs/runtime/bigint.md）
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_INT] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_INT), (biu_ptr)intType);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
     // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为

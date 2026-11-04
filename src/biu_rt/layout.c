@@ -21,9 +21,20 @@ void biu_frame_unlink(biu_tuple *caller)
     caller->value[BIU_FRAME_NEXT] = NULL;
 }
 
-biu_tuple *biu_closure_create(GCState *state, bool pin, size_t size)
+biu_tuple *biu_closure_create(GCState *state, bool pin, size_t slots)
 {
-    return createGCTuple(state, pin, size);
+    return biu_closure_create_with_parent(state, pin, slots, NULL);
+}
+
+biu_tuple *biu_closure_create_with_parent(GCState *state, bool pin, size_t slots, biu_ptr parent)
+{
+    if (slots > SIZE_MAX - BIU_CLOSURE_VAR_BASE)
+        return NULL; // 容量溢出
+    biu_tuple *closure = createGCTuple(state, pin, slots + BIU_CLOSURE_VAR_BASE);
+    if (closure == NULL)
+        return NULL;
+    closure->value[BIU_CLOSURE_PARENT_FIELD] = parent; // 作用域链：指向上层 closure
+    return closure;
 }
 
 biu_tuple *biu_var_create(GCState *state, bool pin, size_t size)

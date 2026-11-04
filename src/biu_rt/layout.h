@@ -24,14 +24,26 @@ extern "C"
     //   对象容量 1。self 槽由调用方 / 代码生成按本节约定写入（GC 自动标记）。
 #define BIU_FUNC_OBJ_SELF_FIELD 0
 
+    // closure 对象布局（docs/runtime/layout.md §4）：作用域链的一节——biu_tuple，
+    //   value[0]            上层（父）closure；NULL = 链根（模块作用域 / builtin 全局作用域）
+    //   value[1..1+slots)   var_desc 对象，下标即编译期分配的 closure 变量槽
+    // 「当前 frame 的 closure」由函数入口按需创建（ops.h §8 biu_frame_open_closure：
+    // 编译期判定本函数有变量需要分配到 closure 时才建），其 value[0] 指向 callee 的
+    // __closure（上层作用域）。名字只用于编译期解析，运行期只按槽号直取。
+#define BIU_CLOSURE_PARENT_FIELD 0
+#define BIU_CLOSURE_VAR_BASE     1
+
     // 创建虚拟栈帧（固定大小，size >= BIU_FRAME_VAR_BASE；小于则返回 NULL）
     biu_tuple *biu_frame_create(GCState *state, bool pin, size_t size);
     // 挂链：caller->value[0] = callee（调用期间由被调用方执行）
     void biu_frame_link(biu_tuple *caller, biu_tuple *callee);
     // 断链：caller->value[0] = NULL（函数结束后由被调用方执行）
     void biu_frame_unlink(biu_tuple *caller);
-    // 创建 closure 对象（biu_tuple，value 每个元素均为 var_desc 对象）
-    biu_tuple *biu_closure_create(GCState *state, bool pin, size_t size);
+    // 创建 closure 对象（biu_tuple：[0] = 上层 closure（NULL = 链根）、[1..] = var_desc）。
+    // slots = **变量槽个数**，实际分配 slots + BIU_CLOSURE_VAR_BASE 项，其余槽为零值。
+    biu_tuple *biu_closure_create(GCState *state, bool pin, size_t slots);
+    // 同上，但 value[0] 直接置为 parent（上层作用域的 closure；NULL = 链根）。
+    biu_tuple *biu_closure_create_with_parent(GCState *state, bool pin, size_t slots, biu_ptr parent);
     // 创建 var_desc 对象（biu_tuple；具体定义细节暂时保留）
     biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);
 

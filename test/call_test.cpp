@@ -213,13 +213,14 @@ namespace
             biu_object *mod = createGCObject(state, true, nullptr, nullptr, 2);
             mod->extendType = BIU_MODULE_EXTEND_TYPE;
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(state, "builtin"), FIELD_TAG_COMMON);
-            biu_tuple *vars = createGCTuple(state, true, 2);
+            // closure 布局（layout.md §4）：[0] = 父 closure，变量从 BIU_CLOSURE_VAR_BASE 起
+            biu_tuple *vars = createGCTuple(state, true, 2 + BIU_CLOSURE_VAR_BASE);
             for (size_t i = 0; i < 2; ++i)
             {
                 biu_tuple *vd = createGCTuple(state, true, 2);
                 vd->value[0] = (biu_ptr)makeBytes(state, i == 0 ? "Any" : "TypeSpec");
                 vd->value[1] = i == 0 ? (biu_ptr)any : (biu_ptr)typeSpecType;
-                vars->value[i] = (biu_ptr)vd;
+                vars->value[BIU_CLOSURE_VAR_BASE + i] = (biu_ptr)vd;
             }
             object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
             ctx.builtins = (biu_ptr)mod;

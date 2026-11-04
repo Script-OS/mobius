@@ -7,7 +7,8 @@
 // 函数对象不属于类型系统（见 docs/runtime/layout.md §5.1）。
 
 #include "layout.h"
-#include "op_enum.h" // 运算符编号（biu_op_pos / biu_op_index，与前端共用）
+#include "op_enum.h"          // 运算符编号（biu_op_pos / biu_op_index，与前端共用）
+#include "builtin_var_enum.h" // builtin 导出变量下标（biu_builtin_var_index，与前端共用）
 
 // 槽位取值：全 F 无意义值（BIU_PTR_UNFILLED）→ NULL；否则掩码低 2 位（biu_field tag）。
 // 必须先判全 F 再掩码：0xFF..FF & ~0b11 = 0xFF..FFFC 既非 NULL 也非哨兵（gc.md §3.4 同一顺序）。
@@ -182,7 +183,16 @@ extern "C"
     // module 对象）的 closure 变量环境（layout.md §4 var_desc [name, value]）查规范
     // 变量名。ctx == NULL / builtins == NULL / 非 module 对象 / 变量不存在 → NULL
     // （锚点未注册 → 消费点保守降级；纯查询，不置错）。
+    // 实现 = 「名字表查下标 → 委托 biu_builtin_var_at」，供 C 侧按名使用。
     biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name);
+
+    // builtin 锚点按**导出下标**直取（docs/builtin.md §3、op_enum.h 同款契约）：
+    // ctx->builtins 的 closure[BIU_CLOSURE_VAR_BASE + index] → var_desc.value[1]
+    // （biu_slot_ptr 归一化 tag）。生成代码用它实现「builtin 变量默认可见」：
+    // 下标是编译期常量（biu_builtin_var_index），运行期 O(1)、无名字比较。
+    // ctx / builtins 未注册 / 越界 / 元素非 var_desc → NULL（不置错——builtin 未注册
+    // 是容忍态，与按名版一致）。
+    biu_ptr biu_builtin_var_at(runtime_ctx *ctx, biu_builtin_var_index index);
 
     // 类实例化（docs/type_sys.md §5.6）：签名同 biu_call（call.md §4）；
     // callee = 类或类型特化的类；args / kwargs 透传给 __init__。
