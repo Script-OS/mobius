@@ -201,7 +201,7 @@ namespace
             if (vdPtr == nullptr || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
                 continue;
             biu_tuple *vd = (biu_tuple *)vdPtr;
-            if (vd->size >= 2 && bytesEqCStr(vd->value[0], name))
+            if (vd->size == BIU_VAR_SIZE && bytesEqCStr(vd->value[BIU_VAR_NAME_FIELD], name))
                 return vd;
         }
         return nullptr;
@@ -363,7 +363,7 @@ TEST_CASE("Import.ParseMod", "[import]")
     REQUIRE(ast.has_value());
     auto stmts = topLevelStatements(*ast);
     REQUIRE(stmts.size() == 1);
-    CHECK(ruleOf(*stmts[0]) == "builtin/import_mod");
+    CHECK(ruleOf(*stmts[0]) == "builtin/importMod");
 
     auto info = biuc::importStmtInfo(*stmts[0]);
     REQUIRE(info.has_value());
@@ -381,7 +381,7 @@ TEST_CASE("Import.ParseModAlias", "[import]")
     REQUIRE(ast.has_value());
     auto stmts = topLevelStatements(*ast);
     REQUIRE(stmts.size() == 1);
-    CHECK(ruleOf(*stmts[0]) == "builtin/import_mod_alias");
+    CHECK(ruleOf(*stmts[0]) == "builtin/importModAlias");
 
     auto info = biuc::importStmtInfo(*stmts[0]);
     REQUIRE(info.has_value());
@@ -399,7 +399,7 @@ TEST_CASE("Import.ParseVar", "[import]")
     REQUIRE(ast.has_value());
     auto stmts = topLevelStatements(*ast);
     REQUIRE(stmts.size() == 1);
-    CHECK(ruleOf(*stmts[0]) == "builtin/import_var");
+    CHECK(ruleOf(*stmts[0]) == "builtin/importVar");
 
     auto info = biuc::importStmtInfo(*stmts[0]);
     REQUIRE(info.has_value());
@@ -418,7 +418,7 @@ TEST_CASE("Import.ParseVarAlias", "[import]")
     REQUIRE(ast.has_value());
     auto stmts = topLevelStatements(*ast);
     REQUIRE(stmts.size() == 1);
-    CHECK(ruleOf(*stmts[0]) == "builtin/import_var_alias");
+    CHECK(ruleOf(*stmts[0]) == "builtin/importVarAlias");
 
     auto info = biuc::importStmtInfo(*stmts[0]);
     REQUIRE(info.has_value());
@@ -437,10 +437,10 @@ TEST_CASE("Import.ParseAllForm", "[import]")
     REQUIRE(ast.has_value());
     auto stmts = topLevelStatements(*ast);
     REQUIRE(stmts.size() == 5);
-    CHECK(ruleOf(*stmts[0]) == "builtin/import_mod");
-    CHECK(ruleOf(*stmts[1]) == "builtin/import_mod_alias");
-    CHECK(ruleOf(*stmts[2]) == "builtin/import_var");
-    CHECK(ruleOf(*stmts[3]) == "builtin/import_var_alias");
+    CHECK(ruleOf(*stmts[0]) == "builtin/importMod");
+    CHECK(ruleOf(*stmts[1]) == "builtin/importModAlias");
+    CHECK(ruleOf(*stmts[2]) == "builtin/importVar");
+    CHECK(ruleOf(*stmts[3]) == "builtin/importVarAlias");
     CHECK(ruleOf(*stmts[4]) == "builtin/pass");
 }
 
@@ -452,7 +452,7 @@ TEST_CASE("Import.ParseMultiVar", "[import]")
     REQUIRE(ast.has_value());
     auto stmts = topLevelStatements(*ast);
     REQUIRE(stmts.size() == 1);
-    CHECK(ruleOf(*stmts[0]) == "builtin/import_var");
+    CHECK(ruleOf(*stmts[0]) == "builtin/importVar");
     auto info = biuc::importStmtInfo(*stmts[0]);
     REQUIRE(info.has_value());
     REQUIRE(info->vars.size() == 3);
@@ -621,7 +621,7 @@ TEST_CASE("Import.SemanticsBuiltinPublics", "[import]")
     {
         biu_tuple *vd = (biu_tuple *)vars->value[i];
         REQUIRE(vd->head.type == GC_TYPE_TUPLE);
-        biu_bytes *name = (biu_bytes *)vd->value[0];
+        biu_bytes *name = (biu_bytes *)vd->value[BIU_VAR_NAME_FIELD];
         actual.emplace_back(std::u8string(reinterpret_cast<const char8_t *>(name->value), name->size));
     }
     CHECK(actual == biuc::importBuiltinPublics());
@@ -765,7 +765,7 @@ TEST_CASE("Import.Transform", "[import]")
     const AST *bind0 = biuc::subAst(import0, 1);
     REQUIRE(bind0 != nullptr);
     CHECK(bind0->rule == RuleKey{IR_RULE_SET, u8"import_bind"});
-    CHECK(bind0->subId == 0); // import_mod → 绑首段（根模块）
+    CHECK(bind0->subId == 0); // importMod → 绑首段（根模块）
     CHECK(biuc::irTokenText(*bind0, 0) == u8"builtin");
 
     // import builtin as B → bind subId = 1（末段模块）+ 绑定名 B
@@ -964,7 +964,7 @@ TEST_CASE("Import.MlirImportChain", "[import]")
     REQUIRE(fnBody != nullptr);
     CHECK(countCalls(*fnBody, "biu_import") == 2); // package 段 + 规范段
     CHECK(countCalls(*fnBody, "biu_scope_define") == 1);
-    CHECK(countCalls(*fnBody, "biu_get") == 0); // import_mod 不取成员
+    CHECK(countCalls(*fnBody, "biu_get") == 0); // importMod 不取成员
     // llvm.mlir.zero：package 段的 base 实参 1 + package 段 initFn（包根无实现文件）1 = 2
     unsigned zeroCount = 0;
     for ([[maybe_unused]] auto z : fnBody->getOps<mlir::LLVM::ZeroOp>())
@@ -1216,8 +1216,8 @@ TEST_CASE("Import.JitImportMod", "[import]")
     REQUIRE(moduleVarCount(mod) == 1);
     biu_tuple *vd = findVar(mod, "builtin");
     REQUIRE(vd != nullptr);
-    CHECK(biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST); // import 绑定为 const
-    CHECK((biu_ptr)biu_slot_ptr(vd->value[1]) == (biu_ptr)expectedBuiltin);
+    CHECK(biu_field_get_tag(vd->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST); // import 绑定为 const
+    CHECK((biu_ptr)biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)expectedBuiltin);
 
     // biu_get 读回同一对象（tag 归一化）
     biu_bytes *name = makeBytes(fixture.state, "builtin");
@@ -1228,7 +1228,7 @@ TEST_CASE("Import.JitImportMod", "[import]")
     // const 不可覆盖：biu_set 拒绝
     biu_set(&fixture.ctx, (biu_ptr)mod, name, nullptr);
     CHECK(fixture.ctx.error != nullptr);
-    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "builtin")->value[1]) == (biu_ptr)expectedBuiltin);
+    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "builtin")->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)expectedBuiltin);
 }
 
 TEST_CASE("Import.JitImportModAlias", "[import]")
@@ -1241,8 +1241,8 @@ TEST_CASE("Import.JitImportModAlias", "[import]")
     REQUIRE(moduleVarCount(mod) == 1);
     biu_tuple *vd = findVar(mod, "B");
     REQUIRE(vd != nullptr);
-    CHECK(biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST);
-    CHECK((biu_ptr)biu_slot_ptr(vd->value[1]) == (biu_ptr)expectedBuiltin);
+    CHECK(biu_field_get_tag(vd->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST);
+    CHECK((biu_ptr)biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)expectedBuiltin);
     CHECK(findVar(mod, "builtin") == nullptr); // 别名形式不绑原名
 }
 
@@ -1255,8 +1255,8 @@ TEST_CASE("Import.JitImportVar", "[import]")
     REQUIRE(moduleVarCount(mod) == 1);
     biu_tuple *vd = findVar(mod, "Int");
     REQUIRE(vd != nullptr);
-    CHECK(biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST);
-    CHECK((biu_ptr)biu_slot_ptr(vd->value[1]) == fixture.builtinVar("Int"));
+    CHECK(biu_field_get_tag(vd->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST);
+    CHECK((biu_ptr)biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]) == fixture.builtinVar("Int"));
 }
 
 TEST_CASE("Import.JitImportVarAlias", "[import]")
@@ -1268,9 +1268,9 @@ TEST_CASE("Import.JitImportVarAlias", "[import]")
     REQUIRE(moduleVarCount(mod) == 1);
     biu_tuple *vd = findVar(mod, "MyInt");
     REQUIRE(vd != nullptr);
-    CHECK(biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST);
+    CHECK(biu_field_get_tag(vd->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST);
     CHECK(findVar(mod, "Int") == nullptr);
-    CHECK((biu_ptr)biu_slot_ptr(vd->value[1]) == fixture.builtinVar("Int"));
+    CHECK((biu_ptr)biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]) == fixture.builtinVar("Int"));
 }
 
 TEST_CASE("Import.JitAll", "[import]")
@@ -1285,12 +1285,12 @@ TEST_CASE("Import.JitAll", "[import]")
     {
         biu_tuple *vd = findVar(mod, name);
         REQUIRE(vd != nullptr);
-        CHECK(biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST);
+        CHECK(biu_field_get_tag(vd->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST);
     }
-    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "builtin")->value[1]) == (biu_ptr)expectedBuiltin);
-    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "B")->value[1]) == (biu_ptr)expectedBuiltin);
+    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "builtin")->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)expectedBuiltin);
+    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "B")->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)expectedBuiltin);
 
     biu_ptr expectedInt = fixture.builtinVar("Int");
-    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "Int")->value[1]) == expectedInt);
-    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "MyInt")->value[1]) == expectedInt);
+    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "Int")->value[BIU_VAR_VALUE_FIELD]) == expectedInt);
+    CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "MyInt")->value[BIU_VAR_VALUE_FIELD]) == expectedInt);
 }

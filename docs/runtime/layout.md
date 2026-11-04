@@ -41,14 +41,15 @@
 | `value[0]` | `BIU_FRAME_NEXT` | **下一个栈帧**（更深的帧） | 函数调用期间有效：入口由被调用方挂链，函数结束复位为 NULL |
 | `value[1]` | `BIU_FRAME_CLOSURE` | 本函数作用域的 closure（§3） | 编译期判定有 closure 变量时才按需创建（`biu_frame_open_closure`），否则 NULL |
 | `value[2]` | `BIU_FRAME_ARGS` | 用于调用功能的 args 临时对象 | 自装配开始由 `biu_call` 挂载（见 [call.md](call.md) §4），不用时保持 NULL |
-| `value[3]` 起 | `BIU_FRAME_VAR_BASE` | 求值栈临时槽（§2.5）→ 之后是**帧局部变量区**（纯值，不套 var_desc） | 函数运行期按需使用 |
-| `value[3 + peak]` 起 | `frameVarBase` | 帧局部变量（编译期分配的帧槽，`biu_frame_read(frame, frameVarBase + i)`） | 当前文法尚无「变量定义语句」，故为空 |
+| `value[3]` 起 | `BIU_FRAME_VAR_BASE` | 求值栈临时槽（§2.5）：**裸值** | 函数运行期按需使用 |
+| `value[3 + peak]` 起 | `frameVarBase` | **帧局部变量区**（`let` / `const`）：槽内是 **var_desc**（§4），按槽号直取（`biu_frame_var_value(frame, frameVarBase + i)`） | 槽数 = 本函数 `$IR/var_def` 语句数（编译期常量） |
 
 ### 2.2 固定大小
 
 - 帧的容量在编译期预先规划（如变量数量 + 临时对象峰值 + 3 个固定头槽位），运行时**不做动态调整**。
 - 最小合法帧为 `size == BIU_FRAME_VAR_BASE`（3 槽，仅含三个头槽位）；`size < BIU_FRAME_VAR_BASE` 为非法，创建返回 NULL。
-- **「临时对象峰值」= 该函数体内单条表达式语句的求值栈峰值**（§2.5）：代码生成先对承载 block 的 `$IR/exp` 语句做峰值预扫描，再以 `BIU_FRAME_VAR_BASE + peak + 帧局部变量数` 建帧（`biu_frame_enter`）。因此「栈指针」是编译期常量，运行期只做边界校验。
+- **「临时对象峰值」= 该函数体内单条语句的求值栈峰值**（§2.5）：代码生成先对承载 block 的 `$IR/exp` / `$IR/var_def` 语句做峰值预扫描，再以 `BIU_FRAME_VAR_BASE + peak + 帧局部变量数` 建帧（`biu_frame_enter` 收的是**额外槽数** `peak + 帧变量数`，内部再加 `BIU_FRAME_VAR_BASE`）。因此「栈指针」是编译期常量，运行期只做边界校验。
+- **两段的分界是 `frameVarBase`（= `peak`）**：`[0, peak)` 是求值暂存（裸值，用完即弹），`[peak, peak + 帧变量数)` 是变量（var_desc，存活到函数返回）。两者共用同一次槽号编码——运行期原语 `biu_frame_push/read/pop/var_value` 收的都是「帧内偏移」（`ops.c` 的 `ops_frame_slot` 内部再加 `BIU_FRAME_VAR_BASE`）。
 - **分区**：`[3, 3+peak)` 是求值栈临时槽（每次求值都可复用），`[3+peak, …)` 是帧局部变量区
   （变量各占一个固定槽、跨语句存活）。两者不重叠，所以表达式求值不会踩到局部变量。帧局部
   变量数当前恒为 0（文法还没有变量定义语句，[roadmap.md](../roadmap.md)），故建帧尺寸与引入
@@ -115,7 +116,11 @@ closure 对象是一个 `biu_tuple`，是**作用域链的一节**（词法作�
   变量环境（链根，父槽 NULL），元素同样为 var_desc（§4）——builtin module 的 init 入口已
   按此填充 16 个模块变量（`None` … `Int` 于 `BIU_CLOSURE_VAR_BASE + 0..15`，见
   [builtin.md](../builtin.md) §3 变量表）。
-- **变量追加**：`biu_scope_define`（`ops.h` §7）整体替换 `body[1]` 为新元组（旧元组作废），
+- **谁住在这里**：模块 closure 同时承载 **import 绑定**（`biu_scope_define`）与
+  **模块级 `let` / `const`**（`biu_scope_var_def`）——两者都是「模块根 scope 的名字」，共用
+  同一条追加序（[grammar/var.md](../grammar/var.md) §2）。嵌套 block 内的变量**不在这里**，
+  它们落函数栈帧的变量区（§2.4）。
+- **变量追加**：两条原语都整体替换 `body[1]` 为新元组（旧元组作废），
   旧元素原样搬运（含 `value[0]` 的父槽），新变量恒追加在 `BIU_CLOSURE_VAR_BASE + 已有变量数`
   ——所以「编译期槽号 == 运行期追加顺序」由同一次追加语义保证。也正因为该替换，
   **不要把 `callee.__closure` 缓存进寄存器后跨 import 复用**：变量访问每次重新取
@@ -123,9 +128,9 @@ closure 对象是一个 `biu_tuple`，是**作用域链的一节**（词法作�
 - **已知约束（当前不可达）**：`biu_frame_open_closure` 的 `parent` 在函数入口取一次。
   若某天出现「同一个 module init 函数既有自己的 closure 变量、又在 import 之后再读
   模块作用域变量」的组合，入口取到的父会是 import 之前的旧元组（`biu_scope_define`
-  会整体替换 `body[1]`）。今天这条路径不可达（`needsClosure()` 恒 false），实现「变量
-  定义语句 / 嵌套函数」时需要把父改为**在使用点重新取**（[roadmap.md](../roadmap.md)
-  §1「词法作用域与编译期变量位置分配」留空项）。
+  会整体替换 `body[1]`）。`let` / `const` 定义的变量落的是**帧**（不是函数级 closure），
+  故今天这条路径仍不可达（`needsClosure()` 恒 false）；实现「嵌套函数 / 变量捕获」时需要
+  把父改为**在使用点重新取**（[roadmap.md](../roadmap.md) §1「变量定义与初始化语句」留空项）。
 
 ## 4. var_desc 对象
 
@@ -238,7 +243,7 @@ biu_ptr BIU_MODULE_INIT_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
 #define BIU_FRAME_NEXT     0   // value[0]: 下一个栈帧（调用期间有效，由被调用方挂链/复位）
 #define BIU_FRAME_CLOSURE  1   // value[1]: closure 对象（函数作用域，按需创建）
 #define BIU_FRAME_ARGS     2   // value[2]: 调用 args 临时对象（不用时保持 NULL）
-#define BIU_FRAME_VAR_BASE 3   // value[3] 起: var_desc 变量存储
+#define BIU_FRAME_VAR_BASE 3   // value[3] 起：求值栈暂存槽（裸值）+ 帧局部变量区（var_desc）
 #define BIU_FUNC_OBJ_SELF_FIELD 0 // 函数对象 body[0]: self（成员方法时有效，否则 NULL，见 §5.1）
 
 biu_tuple *biu_frame_create(GCState *state, bool pin, size_t size); // 创建虚拟栈帧（size >= BIU_FRAME_VAR_BASE，否则 NULL）
@@ -248,7 +253,14 @@ void biu_frame_unlink(biu_tuple *caller);                           // 断链：
 #define BIU_CLOSURE_VAR_BASE     1  // value[1..]: var_desc（下标 = 编译期 closure 槽）
 biu_tuple *biu_closure_create(GCState *state, bool pin, size_t slots); // slots = 变量槽数 → 尺寸 slots + 1
 biu_tuple *biu_closure_create_with_parent(GCState *state, bool pin, size_t slots, biu_ptr parent);
-biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);     // 创建 var_desc 对象（biu_tuple；定义细节保留）
+#define BIU_VAR_NAME_FIELD  0  // value[0]: biu_bytes 变量名（非 NULL；仅诊断 / 内省）
+#define BIU_VAR_TYPE_FIELD  1  // value[1]: 类型约束（NULL = builtin.None，不是 Any，见 §4）
+#define BIU_VAR_VALUE_FIELD 2  // value[2]: 值（NULL = builtin.None；可带 FIELD_TAG_CONST）
+#define BIU_VAR_SIZE        3
+biu_tuple *biu_var_create(GCState *state, bool pin);                  // 恒 3 槽（名 / 类型约束 / 值）
+bool  biu_var_def(runtime_ctx *ctx, biu_ptr frame, size_t slot,
+                  biu_ptr name, biu_ptr type, biu_ptr value, bool isConst); // §4 / ops.h §7.2
+biu_ptr biu_frame_var_value(runtime_ctx *ctx, biu_ptr frame, size_t slot);  // 帧变量槽 → 值
 ```
 
 - 全部经 `createGCTuple` 分配（不触碰 mm 层）；`pin` 参数语义与 GC 构造协议一致（[gc.md](gc.md) §4.3）。

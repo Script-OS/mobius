@@ -50,6 +50,7 @@
 #include "macro.hpp"
 #include "exp.hpp"
 #include "import.hpp"
+#include "var.hpp"
 #include "transform.hpp"
 #include "package.hpp"
 
@@ -191,6 +192,11 @@ namespace biuc
             // import 语句（docs/grammar/import.md）：四条语句规则 + 语义检查 / 变量名
             // 注册 / 语法转换三阶段回调。最后注册 → SyntaxConvert 最先应用（就地替换为
             // $IR/import，早于 commonBlock 包装）。
+            // 变量定义与初始化语句（docs/grammar/var.md）：let / const 两条语句规则 +
+            // 语义检查 / 变量名查重（当前控制流级词法作用域）/ 语法转换三阶段回调。
+            // 注册于 initImportsStmt 之前（import 保持「最后注册 → SyntaxConvert 最先
+            // 应用」的既有约定）。需要 commonExp 作为类型约束与初始化子表达式的语法。
+            initVarsStmt(commonBlock, commonExp, keywords, transforms);
             initImportsStmt(commonBlock, keywords, transforms);
 
             blocks.push_back(commonBlock);

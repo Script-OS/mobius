@@ -105,17 +105,21 @@ TEST_CASE("Layout.ClosureCreate", "[layout]")
 }
 
 // ---------------------------------------------------------------------------
-// var_desc 对象：biu_tuple（定义细节暂时保留），槽位清零
+// var_desc 对象：恒 3 槽（变量名 / 类型约束 / 值），槽位清零。
+// 无 size 参数——「任何时候都是 3 部分」由签名保证（layout.h）。
 // ---------------------------------------------------------------------------
 TEST_CASE("Layout.VarCreate", "[layout]")
 {
     LayoutTestFixture f;
 
-    biu_tuple *var = biu_var_create(f.state, false, 3);
+    biu_tuple *var = biu_var_create(f.state, false);
     REQUIRE(var != nullptr);
     CHECK(var->head.type == GC_TYPE_TUPLE);
-    CHECK(var->size == 3);
-    for (size_t i = 0; i < 3; ++i)
+    CHECK(var->size == BIU_VAR_SIZE);
+    CHECK(BIU_VAR_NAME_FIELD == 0);
+    CHECK(BIU_VAR_TYPE_FIELD == 1);
+    CHECK(BIU_VAR_VALUE_FIELD == 2);
+    for (size_t i = 0; i < BIU_VAR_SIZE; ++i)
     {
         CHECK(var->value[i] == nullptr);
     }

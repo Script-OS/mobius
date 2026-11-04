@@ -119,7 +119,7 @@ namespace
                 if (vdPtr == nullptr || vdPtr->type != GC_TYPE_TUPLE)
                     continue;
                 biu_tuple *vd = (biu_tuple *)vdPtr;
-                if (vd->size == 2 && bytesEqCStr(vd->value[0], name))
+                if (vd->size == BIU_VAR_SIZE && bytesEqCStr(vd->value[BIU_VAR_NAME_FIELD], name))
                     return vd;
             }
             return nullptr;
@@ -130,7 +130,7 @@ namespace
         {
             biu_tuple *vd = findVar(mod, name);
             REQUIRE(vd != nullptr);
-            return vd->value[1];
+            return vd->value[BIU_VAR_VALUE_FIELD];
         }
     };
 }
@@ -199,7 +199,7 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     biu_object *mod = f.makeModuleShell();
     BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
-    // 16 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 2：名 + 值）
+    // 16 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 3：名 / 类型约束 / 值）
     for (const char *name : kVarNames)
         REQUIRE(f.findVar(mod, name) != nullptr);
     biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
@@ -207,7 +207,9 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     {
         REQUIRE(vars->value[i] != nullptr);
         REQUIRE(vars->value[i]->type == GC_TYPE_TUPLE);
-        CHECK(((biu_tuple *)vars->value[i])->size == 2);
+        CHECK(((biu_tuple *)vars->value[i])->size == BIU_VAR_SIZE);
+        // 类型约束槽 = builtin.Any 对象（构造器自填，**非 NULL**——NULL 恒为 builtin.None）
+        CHECK(((biu_tuple *)vars->value[i])->value[BIU_VAR_TYPE_FIELD] == f.closureVar(mod, "Any"));
     }
 
     // None 无实体对象 → 变量值为 NULL（C NULL 实现 = 语言层 builtin.None，builtin.md §3）
@@ -497,11 +499,14 @@ TEST_CASE("Builtin.VarIndexContract", "[builtin]")
         biu_tuple *vd = (biu_tuple *)vars->value[BIU_CLOSURE_VAR_BASE + i];
         REQUIRE(vd != nullptr);
         REQUIRE(vd->head.type == GC_TYPE_TUPLE);
-        REQUIRE(vd->size == 2);
-        CHECK(bytesEqCStr(vd->value[0], expected)); // 该槽确实叫这个名字
+        REQUIRE(vd->size == BIU_VAR_SIZE); // 恒 3 槽：名 / 类型约束 / 值（layout.md §4）
+        CHECK(bytesEqCStr(vd->value[BIU_VAR_NAME_FIELD], expected)); // 该槽确实叫这个名字
+        // 类型约束槽 = builtin.Any 对象（由 builtin 构造器显式填入；**不是** NULL——
+        // NULL 在类型槽里恒为 builtin.None，见 layout.h / docs/builtin.md §3）
+        CHECK(vd->value[BIU_VAR_TYPE_FIELD] == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_ANY));
 
         // 下标直取 == 按名解析（同一对象；None 为 NULL）
-        CHECK(biu_builtin_var_at(&f.ctx, (biu_builtin_var_index)i) == biu_slot_ptr(vd->value[1]));
+        CHECK(biu_builtin_var_at(&f.ctx, (biu_builtin_var_index)i) == biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]));
         CHECK(biu_builtin_var_at(&f.ctx, (biu_builtin_var_index)i) == biu_builtin_var(&f.ctx, expected));
     }
 

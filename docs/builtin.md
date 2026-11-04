@@ -74,6 +74,11 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 | `BIU_BUILTIN_OPERATOR` (14) | `Operator` | builtin.Operator | 可重载运算符枚举对象（22 个成员符号仅存于枚举符号表 `body[1]`、**不进 closure**，见 [grammar/exp.md](grammar/exp.md) §5；末尾 `Hash` 仅重载用） |
 | `BIU_BUILTIN_INT` (15) | `Int` | builtin.Int | 基础大整数 class 对象（唯一成员 `$impl`；见 [runtime/bigint.md](runtime/bigint.md)） |
 
+每个导出变量都是一个 **var_desc**（恒 3 槽：变量名 / 类型约束 / 值，见
+[runtime/layout.md](runtime/layout.md) §4）。类型约束槽由 builtin init 入口**显式填
+`builtin.Any` 对象**——builtin 的导出变量没有源码级约束声明，这是构造器自己声明的默认值；
+**不是**把类型槽的 `NULL` 重解释成 `Any`（`NULL` 在 var_desc 的类型槽里恒为 `builtin.None`）。
+
 **这 16 个变量默认可见**：源码里**无需 `import builtin`** 就能直接写 `Int` / `True` / `Operator` 等——编译器把它们解析成 `BIU_BUILTIN_*` 下标，生成 `biu_builtin_var_at(ctx, 下标)`（O(1) 索引，无名字比较）；模块作用域的同名绑定会遮蔽它们（[grammar/exp.md](grammar/exp.md) §9.8）。表序即代码生成用的下标序。
 
 **元类型规则**：类型对象是其实例元类型（metatype）的实例——类对象 `type` 指向 `builtin.Class`，故 `biu_type_is_type(类对象, builtin.Class)` 为真；符号量对象 `type` 指向 `builtin.Symbol` 同理；函数描述对象 / type_spec / type_var / 枚举 / 接口 / type_exp 各自的 metatype 判定同理（[type_sys.md](type_sys.md) §16.1 步骤 5b）。

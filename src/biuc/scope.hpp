@@ -1,11 +1,20 @@
 #ifndef BIUC_SCOPE_HPP
 #define BIUC_SCOPE_HPP
 
-// 编译期词法作用域（docs/grammar/exp.md §9.8）：把标识符解析成**运行期位置**。
+// 编译期词法作用域（docs/grammar/exp.md §9.8、docs/grammar/var.md §4）：把标识符解析成
+// **运行期位置**。
 //
-// 查找顺序（与运行期 closure 链一致）：
-//   1. 当前函数帧（帧变量区）—— 局部变量
-//   2. 当前 closure → 逐层父 closure —— 函数 / 模块作用域的变量
+// 两层作用域，对应两种运行期载体：
+//   * **函数级词法作用域**——运行期有实体（栈帧 / closure）。closure 层是一串按「外 → 内」
+//     排列的 closure（closures[0] = 最外层 = 模块作用域，back() = 最内层）。
+//   * **控制流级词法作用域**——**仅编译期存在，运行期无实体**。它可嵌套：内层可见外层、
+//     外层不可见内层（与 C++ 的 if-block 一致）。所有控制流级作用域的变量**统一由函数级
+//     作用域承载**（`let` / `const` 的变量都落进本函数栈帧的变量区），所以名字的可见性由
+//     块栈决定，而槽号是**函数级**的连续序数——两个不同块里的同名变量拿到不同槽号。
+//
+// 查找顺序（与运行期载体一致）：
+//   1. 当前函数帧变量区——块作用域栈**由内向外**（内层遮蔽外层）
+//   2. 当前 closure → 逐层父 closure —— 函数 / 模块作用域变量
 //   3. builtin 导出变量（链外的全局兜底，默认可见，无需 import）
 //   4. 都没有 → 解析失败（调用方报编译错误）
 //
@@ -13,9 +22,13 @@
 // `biu_rt/builtin_var_enum.h` 取 builtin 名字表），因此可独立单元测试。
 //
 // 位置（VarPlace）与运行期对应关系（见 ops.h §7）：
-//   Frame   → biu_frame_read(ctx, frame, frameVarBase + index)
-//   Closure → biu_closure_var_at(parent^depth(closure), index)
+//   Frame   → biu_frame_var_value(ctx, frame, frameVarBase + index)（嵌套 block 内的变量）
+//   Closure → biu_closure_var_at(parent^depth(closure), index)（模块级 let / const、
+//             import 绑定、函数级 closure 变量）
 //   Builtin → biu_builtin_var_at(ctx, index)
+//
+// 谁是 Frame、谁是 Closure 由**声明所在词法层**决定（docs/grammar/var.md §2）：模块级
+// 变量进模块 closure（随 module 存活），嵌套 block 内的变量进本函数栈帧。
 
 #include <cstddef>
 #include <optional>
@@ -42,23 +55,40 @@ namespace biuc
         size_t depth = 0; // Closure：0 = 本函数作用域，1 = 上一层，…（其余类别恒 0）
     };
 
-    // 一个编译单元（module）的作用域表。帧作用域只有一份（当前正在降级的函数）；
-    // closure 作用域按「外 → 内」入栈（closures[0] = 最外层 = 模块作用域，
-    // closures.back() = 最内层 = 当前作用域），解析时从最内层向外走。
+    // 一个编译单元（module）的作用域表。
+    //   closures —— 函数级作用域的 closure 层，按「外 → 内」入栈；
+    //   blocks   —— 控制流级作用域栈（**只对本函数有效**：函数入口 push、出口 pop）。
     class LexicalScope
     {
     public:
-        // ---- 构建 ----
+        // ---- 构建：closure 层 ----
 
         // 压入一层 closure 作用域：先 push 的在外层，后 push 的更内层。
         // 模块作用域是最外层，故 generateIR 开头 push 一次即可（当前也只有这一层）。
         void pushClosureScope() { closures.emplace_back(); }
 
-        // 绑定名字到当前帧（局部变量）。已存在 → false（同层不重名，由调用方保证）。
-        bool bindFrameVar(std::u8string name, size_t index)
+        // ---- 构建：控制流级作用域（帧变量）----
+
+        // 进入一个控制流级词法作用域（函数体 / 嵌套 block）。必须先 push 才能 bindFrameVar。
+        void pushBlockScope() { blocks.emplace_back(); }
+
+        // 离开当前控制流级词法作用域：其中的名字随之不可见（外层不可访问内层变量）。
+        void popBlockScope()
         {
-            return frameVars.emplace(std::move(name), index).second;
+            if (!blocks.empty())
+                blocks.pop_back();
         }
+
+        // 绑定名字到**最内层块作用域**的帧变量槽。无块作用域 / 同块已存在 → false。
+        // slot 是**函数级**槽号（control-flow 级作用域在运行期无实体，故不重新编号）。
+        bool bindFrameVar(std::u8string name, size_t slot)
+        {
+            if (blocks.empty())
+                return false;
+            return blocks.back().emplace(std::move(name), slot).second;
+        }
+
+        // ---- 构建：closure 变量 ----
 
         // 绑定名字到最内层 closure 作用域。已存在 → false。
         bool bindClosureVar(std::u8string name, size_t index)
@@ -75,23 +105,49 @@ namespace biuc
         // 最内层 closure 已绑定的变量个数（import 下标续接用）。
         size_t closureVarCount() const { return closures.empty() ? 0 : closures.back().size(); }
 
-        // 当前帧已绑定的局部变量个数（帧容量 = 求值栈峰值 + 本数）。
-        size_t frameVarCount() const { return frameVars.size(); }
+        // 名字在**最内层 closure** 的槽号；未绑定 → nullopt。
+        // 只查 closure 层（不经帧层与 builtin 兜底）：模块级 `let` / `const` 的槽号由
+        // generateIR 的预扫描（irBindModuleScope）按源码顺序算好，生成该语句时据此取值
+        // （docs/grammar/var.md §2）。
+        std::optional<size_t> closureVarIndexOf(std::u8string_view name) const
+        {
+            if (closures.empty())
+                return std::nullopt;
+            const auto it = closures.back().find(std::u8string(name));
+            if (it == closures.back().end())
+                return std::nullopt;
+            return it->second;
+        }
+
+        // 当前函数全部块作用域的帧变量总数（帧容量 / 槽号上界；诊断与测试用）。
+        size_t frameVarCount() const
+        {
+            size_t total = 0;
+            for (const auto &layer : blocks)
+                total += layer.size();
+            return total;
+        }
 
         size_t closureDepth() const { return closures.size(); }
+        size_t blockDepth() const { return blocks.size(); }
 
         // ---- 解析 ----
 
         std::optional<VarBinding> resolve(std::u8string_view name) const
         {
-            // 1. 当前帧
-            if (auto it = frameVars.find(std::u8string(name)); it != frameVars.end())
-                return VarBinding{VarPlace::Frame, it->second, 0};
+            // 1. 当前函数帧：块内 → 块外（内层遮蔽外层；外层看不到内层）
+            const std::u8string key(name);
+            for (size_t depth = 0; depth < blocks.size(); ++depth)
+            {
+                const auto &layer = blocks[blocks.size() - 1 - depth];
+                if (auto it = layer.find(key); it != layer.end())
+                    return VarBinding{VarPlace::Frame, it->second, 0};
+            }
             // 2. closure 链（最内层 → 最外层；depth = 距离最内层的层数）
             for (size_t depth = 0; depth < closures.size(); ++depth)
             {
                 const auto &layer = closures[closures.size() - 1 - depth];
-                if (auto it = layer.find(std::u8string(name)); it != layer.end())
+                if (auto it = layer.find(key); it != layer.end())
                     return VarBinding{VarPlace::Closure, it->second, depth};
             }
             // 3. builtin 导出变量（链外静态兜底：下标即 biu_builtin_var_index）
@@ -114,8 +170,8 @@ namespace biuc
         }
 
     private:
-        std::unordered_map<std::u8string, size_t> frameVars;              // 当前函数帧
-        std::vector<std::unordered_map<std::u8string, size_t>> closures;  // [0] = 最外层
+        std::vector<std::unordered_map<std::u8string, size_t>> blocks;    // 帧：控制流级作用域栈
+        std::vector<std::unordered_map<std::u8string, size_t>> closures;  // closure：[0] = 最外层
         bool ownsClosure = false;
     };
 } // namespace biuc

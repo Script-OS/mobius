@@ -88,7 +88,8 @@
 - 比较 `biu_compare(ctx, op, left, right)`（**ops.h §6**）——六个比较运算符（`builtin.Operator.LT/LE/GT/GE/EQ/NEQ` 符号量）的求值入口：识别 `op` → 经 `ctx->builtins` 解析 `builtin.Operator.Compare` → `biu_call_op` 分派（左表优先 / 逆序匹配 / 反射右表 / 类方法调用，操作数作位置实参）→ 结果须为 `builtin.Int`，判定量取其载荷 `size` 的**符号**（负 / 零 / 正，无需大整数算术，见 [bigint.md](bigint.md) §3）→ 按运算符映射为 **`builtin.Bool.True` / `False`** 符号量返回；`Compare` 自身与其它运算符符号、非符号量 `op`、NULL 操作数、`Compare` 返回非 Int 或载荷非法、builtin 未注册均置错返回 NULL；
 - scope 定义与字符串字面量（**ops.h §7**，代码生成支撑，消费方 = import 语句的 MLIR 降级，见 [grammar/import.md](../grammar/import.md) §5/§6）：
   - `biu_bytes_new(ctx, data, len, pin)` —— 把裸字节（MLIR 的 global 常量）转成 `biu_bytes`（名字载体）；`data` 可为 NULL（`len == 0`）；失败返回 NULL 并置错；
-  - `biu_scope_define(ctx, module, name, value, isConst)` —— 把 `[name, 带 tag 的 value]` 追加进 module 的变量环境（重建更长的 closure，旧元素原样保留），这是**新增模块变量**的唯一入口（`biu_set` 对 module 只可覆盖既有变量）；同名已存在 → 失败；`isConst` 写 `FIELD_TAG_CONST`（读路径 `biu_get` 归一化、写路径 `biu_set` 拒绝覆盖）；
+  - `biu_scope_define(ctx, module, name, value, isConst)` —— 把 `[name, builtin.Any, 带 tag 的 value]` 追加进 module 的变量环境（重建更长的 closure，旧元素原样保留），这是**新增模块变量**的入口之一（`biu_set` 对 module 只可覆盖既有变量）；同名已存在 → 失败；`isConst` 写 `FIELD_TAG_CONST`（读路径 `biu_get` 归一化、写路径 `biu_set` 拒绝覆盖）。类型槽固定填 `builtin.Any` 且**不做**约束检查——import 绑定没有源码级约束语法，且值可为任意对象。
+  - `biu_scope_var_def(ctx, module, name, type, value, isConst)` —— 同上，但类型约束槽由调用方给出，并**执行** `biu_obj_is_type(ctx, value, type)`（不满足 → 置错 + 失败，不写 closure）。`type == NULL` **不**被特判成 `Any`：`NULL` 保持本义 = `builtin.None`（「只允许 None」），省略约束时由生成代码显式传 `biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)`（编译期义务）。这是模块级 `let` / `const` 的落地原语（[grammar/var.md](../grammar/var.md) §2/§5.1）。
   - 两函数遵循 ops 的「入口清 `ctx->error`、失败置哨兵」纪律，失败出口不遗留 pin 对象；
 - 栈帧生命周期与求值栈（**ops.h §8**，代码生成支撑，消费方 = 表达式语句的 MLIR 降级，见 [grammar/exp.md](../grammar/exp.md) §9 与 [layout.md](layout.md) §2.5）：
   - `biu_frame_current(ctx)` —— 返回 `ctx->callerFrame`（生成代码在函数入口先存下调用方帧）；
@@ -100,6 +101,16 @@
     - `biu_callee_closure(ctx, callee)` —— `callee` 的 `__closure` 成员，即**上层作用域**的 closure（module 对象 → `body[BIU_MODULE_VARS_FIELD]`；其余 callee 种类尚无该布局 → 置错）。**每次调用都重新读取**：import 执行期间会替换 `body[1]`，不要把结果缓存后跨 import 复用。
     - `biu_closure_var_at(ctx, closure, index)` —— `closure[BIU_CLOSURE_VAR_BASE + index]` 的 var_desc 值（`biu_slot_ptr` 归一化 tag）。越界 / 非 closure / 元素非 var_desc → NULL 并置错。
     - `biu_closure_parent(ctx, closure)` —— `closure[BIU_CLOSURE_PARENT_FIELD]`（上层 closure；NULL = 链根，合法不置错）。
+  - **§7.2 变量定义与按槽读取**（[grammar/var.md](../grammar/var.md) §5/§6）：
+    - `biu_var_def(ctx, frame, slot, name, type, value, isConst)` —— 建 var_desc（恒 3 槽：名 /
+      类型约束 / 值）并写入帧变量槽。类型约束一律走 `biu_obj_is_type(ctx, value, type)`，
+      **没有 `type == NULL → Any` 特判**：`NULL` 保持本义 = `builtin.None`（只允许 None），
+      省略约束时由**生成代码**显式传 `biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)`。`isConst`
+      给值槽打 `FIELD_TAG_CONST`（此后 `biu_set` 拒绝覆盖）。非法帧 / 槽越界 / 名字不是
+      `biu_bytes` / 约束不满足 → 置错 + `false`。
+    - `biu_frame_var_value(ctx, frame, slot)` —— 帧变量槽 → var_desc →
+      `value[BIU_VAR_VALUE_FIELD]`（`biu_slot_ptr` 归一化 tag）；槽越界 / 槽内不是 var_desc
+      → NULL + 置错；值为 NULL（`builtin.None`）是合法内容，不置错。
     - `biu_frame_closure(ctx, frame)` —— `frame[BIU_FRAME_CLOSURE]`（NULL = 本函数没有自己的 closure，纯查询）。
     - `biu_frame_open_closure(ctx, frame, parent, slots)` —— **按需创建**本函数作用域的 closure（`slots + 1` 槽、`value[0] = parent`、pin，写入 `frame[BIU_FRAME_CLOSURE]`）。编译期判定本函数有变量要分配到 closure 时才生成该调用；当前文法无变量定义语句，故运行期不会出现。
     - `biu_builtin_var_at(ctx, biu_builtin_var_index)`（`type_sys.h`）—— builtin 导出变量按下标直取（16 个契约导出变量，顺序见 `src/biu_rt/builtin_var_enum.h`）。这是「builtin 变量默认可见」的实现路径：无需 `import builtin`，编译期解析成下标常量，运行期一次索引。按名版 `biu_builtin_var(ctx, name)` 保留（先查名字表、未命中再按名扫描 closure），供 C 侧与更宽的锚点集（Any / TypeSpec / TypeExp / Interface / Union / Intersection）使用。
@@ -122,7 +133,7 @@
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_scope_var_def / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_var_def / biu_frame_var_value / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / gmp（libgmp.so.10）/ pthread
 ```
 

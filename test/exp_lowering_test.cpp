@@ -138,9 +138,10 @@ namespace
             if (vdPtr == nullptr || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
                 continue;
             biu_tuple *vd = (biu_tuple *)vdPtr;
-            if (vd->size < 2 || vd->value[0] == nullptr || ((biu_object *)vd->value[0])->head.type != GC_TYPE_BYTES)
+            if (vd->size != BIU_VAR_SIZE || vd->value[BIU_VAR_NAME_FIELD] == nullptr ||
+                ((biu_object *)vd->value[BIU_VAR_NAME_FIELD])->head.type != GC_TYPE_BYTES)
                 continue;
-            biu_bytes *b = (biu_bytes *)vd->value[0];
+            biu_bytes *b = (biu_bytes *)vd->value[BIU_VAR_NAME_FIELD];
             names.emplace_back(reinterpret_cast<const char8_t *>(b->value), b->size);
         }
         return names;
@@ -726,6 +727,9 @@ namespace
             {"biu_frame_closure", reinterpret_cast<void *>(&biu_frame_closure)},
             {"biu_frame_open_closure", reinterpret_cast<void *>(&biu_frame_open_closure)},
             {"biu_builtin_var_at", reinterpret_cast<void *>(&biu_builtin_var_at)},
+            // §7.2 变量定义与按槽读取（let / const，docs/grammar/var.md）
+            {"biu_var_def", reinterpret_cast<void *>(&biu_var_def)},
+            {"biu_frame_var_value", reinterpret_cast<void *>(&biu_frame_var_value)},
             // 求值入口
             {"biu_op_symbol_at", reinterpret_cast<void *>(&biu_op_symbol_at)},
             {"biu_call_op_at", reinterpret_cast<void *>(&biu_call_op_at)},
@@ -2013,4 +2017,249 @@ TEST_CASE("ExpLowering.JitModuleVarIndex", "[ExpLowering]")
     REQUIRE(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     CHECK(g_captured == f.builtinVar("Int")); // 第二个绑定的成员，不是第一个
+}
+
+// ---------------------------------------------------------------------------
+// 变量定义与初始化语句（docs/grammar/var.md §5/§6）——代码生成与真实执行
+// 文法 / 语义 / $IR 结构 / 运行期原语的单元测试见 test/var_test.cpp（`[var]`）。
+// ---------------------------------------------------------------------------
+TEST_CASE("ExpLowering.MlirVarDef", "[ExpLowering][var]")
+{
+    // 文件根 block 的 `let` / `const` 是**模块级**变量 → 落模块 closure
+    // （biu_scope_var_def），**不占帧槽**（docs/grammar/var.md §2/§6）。
+    // 无约束 → 类型实参必须是 **biu_builtin_var_at(BIU_BUILTIN_ANY)**，绝不是 NULL
+    //（NULL 在 var_desc 类型槽里恒为 builtin.None，见 layout.h）。
+    {
+        auto module = generateModule(compileSource("let a = 1\n"), "test.vardef");
+        mlir::Block &body = initFuncBody(*module);
+        const auto calls = collectCalls(body);
+
+        // 帧容量 = 求值栈峰值 1 + 帧变量 0（模块级变量不进帧）
+        REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
+        CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(1 + 0));
+        CHECK(countCalls(calls, "biu_var_def") == 0); // 帧路径不用
+
+        const auto defs = callsOf(calls, "biu_scope_var_def");
+        REQUIRE(defs.size() == 1);
+        // 实参：(ctx, callee=模块对象, name, type, value, isConst)
+        CHECK(defs[0].operands[1] == body.getArgument(1));                          // callee
+        CHECK(defs[0].operands[2].getDefiningOp<mlir::LLVM::CallOp>() != nullptr);  // 名字 bytes
+        auto isConstOp = defs[0].operands[5].getDefiningOp<mlir::LLVM::ConstantOp>();
+        REQUIRE(isConstOp != nullptr);
+        CHECK(mlir::cast<mlir::IntegerAttr>(isConstOp->getAttr("value")).getUInt() == 0); // let
+
+        // 类型实参 = biu_builtin_var_at(Any)（编译期义务：缺省约束显式填 Any）
+        auto typeCall = defs[0].operands[3].getDefiningOp<mlir::LLVM::CallOp>();
+        REQUIRE(typeCall != nullptr);
+        CHECK(typeCall.getCalleeAttr().getValue() == "biu_builtin_var_at");
+        CHECK(constI64(typeCall.getOperands()[1]) == (int64_t)BIU_BUILTIN_ANY);
+
+        // 值实参 = 初始化表达式的结果（来自求值栈槽）
+        auto valueCall = defs[0].operands[4].getDefiningOp<mlir::LLVM::CallOp>();
+        REQUIRE(valueCall != nullptr);
+        CHECK(valueCall.getCalleeAttr().getValue() == "biu_frame_read");
+    }
+
+    // `let b`：无初始化 → 值实参是 NULL（llvm.mlir.zero），类型仍是 Any
+    {
+        auto module = generateModule(compileSource("let b\n"), "test.vardef");
+        mlir::Block &body = initFuncBody(*module);
+        const auto calls = collectCalls(body);
+        CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(0 + 0));
+        const auto defs = callsOf(calls, "biu_scope_var_def");
+        REQUIRE(defs.size() == 1);
+        CHECK(defs[0].operands[4].getDefiningOp<mlir::LLVM::ZeroOp>() != nullptr); // value = NULL
+        auto typeCall = defs[0].operands[3].getDefiningOp<mlir::LLVM::CallOp>();
+        REQUIRE(typeCall != nullptr);
+        CHECK(constI64(typeCall.getOperands()[1]) == (int64_t)BIU_BUILTIN_ANY);
+    }
+
+    // `const k: Int = 1`：isConst = true；类型实参来自源码（求值栈读回），不是 Any
+    {
+        auto module = generateModule(compileSource("const k: Int = 1\n"), "test.vardef");
+        mlir::Block &body = initFuncBody(*module);
+        const auto calls = collectCalls(body);
+        // 类型峰值 1 → 占 1 槽；初始化再从下一槽起 → 峰值 2；帧变量 0
+        CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(2 + 0));
+        const auto defs = callsOf(calls, "biu_scope_var_def");
+        REQUIRE(defs.size() == 1);
+        auto isConstOp = defs[0].operands[5].getDefiningOp<mlir::LLVM::ConstantOp>();
+        REQUIRE(isConstOp != nullptr);
+        // i1 常量按无符号读（IntegerAttr::getInt() 会符号扩展成 -1）
+        CHECK(mlir::cast<mlir::IntegerAttr>(isConstOp->getAttr("value")).getUInt() == 1); // const
+        auto typeCall = defs[0].operands[3].getDefiningOp<mlir::LLVM::CallOp>();
+        REQUIRE(typeCall != nullptr);
+        CHECK(typeCall.getCalleeAttr().getValue() == "biu_frame_read"); // 源码写的 Int，非 Any
+        // 临时槽（类型 0、初始化 1）在语句末尾弹出
+        CHECK(slotsOf(callsOf(calls, "biu_frame_pop")) == std::vector<int64_t>{1, 0});
+    }
+}
+
+TEST_CASE("ExpLowering.MlirVarExamples", "[ExpLowering][var]")
+{
+    // 示例程序（grammar_test/exp/）：demo_let 覆盖 let 的三种写法（初始化 / 仅约束 /
+    // 显式 Any 约束），demo_const 覆盖 const。两者都**只依赖 builtin 导出变量**。
+    {
+        auto module = generateModule(compileExample("demo_let"), "exp_demo.demo_let");
+        CHECK(countCalls(collectCalls(initFuncBody(*module)), "biu_scope_var_def") == 3);
+    }
+    {
+        auto module = generateModule(compileExample("demo_const"), "exp_demo.demo_const");
+        CHECK(countCalls(collectCalls(initFuncBody(*module)), "biu_scope_var_def") == 1);
+    }
+
+    // JIT 真实执行：三条 let + 一条 const 全部定义成功、无运行期错误
+    ExpFixture f;
+    (void)jitRunExample(f, "demo_let");
+    CHECK(f.ctx.error == nullptr);
+    (void)jitRunExample(f, "demo_const");
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
+{
+    ExpFixture f;
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    biu_object *mod = f.makeModuleShell("exp_demo.vardef");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+
+    // let 有初始化：值真的落进帧变量槽，按槽号读回
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "let a = 1\ncap(a)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(g_captureCalls == 1);
+    const biu_int_impl *aImpl = biu_int_impl_of(&f.ctx, g_captured);
+    REQUIRE(aImpl != nullptr);
+    CHECK(aImpl->limbs[0] == 1);
+
+    // let 无初始化：缺省值 = builtin.None（NULL）
+    g_captured = f.builtinVar("Int"); // 先置非 NULL，确认真的被改写成 NULL
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "let b\ncap(b)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(g_captureCalls == 1);
+    CHECK(g_captured == nullptr);
+
+    // const 有初始化 + 类型约束 = Int
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "const k: Int = 42\ncap(k)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(g_captureCalls == 1);
+    const biu_int_impl *kImpl = biu_int_impl_of(&f.ctx, g_captured);
+    REQUIRE(kImpl != nullptr);
+    CHECK(kImpl->limbs[0] == 42);
+
+    // 约束 Any：任何值都通过（取自 builtin 导出变量 True）
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "let c: Any = True\ncap(c)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captured == f.builtinVar("True"));
+
+    // 约束不满足 → 运行期置错（biu_var_def 内部的 biu_obj_is_type 判定）
+    f.ctx.error = nullptr;
+    REQUIRE(jitRunSource(f, "let d: Int = True\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error != nullptr);
+
+    // **NULL 在类型槽里是 builtin.None，不是 Any**：
+    //   `let e: None = 1` → 类型槽 NULL 且值非 NULL → 置错
+    f.ctx.error = nullptr;
+    REQUIRE(jitRunSource(f, "let e: None = 1\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error != nullptr);
+    //   `let e: None`（值为 None）→ 通过
+    f.ctx.error = nullptr;
+    g_captured = f.builtinVar("Int");
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "let e: None\ncap(e)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captured == nullptr);
+
+    // 帧仍已断链（栈帧纪律与其它语句一致）
+    CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 模块级变量落模块 closure（docs/grammar/var.md §2）——槽号、持久性、非导出、const
+// ---------------------------------------------------------------------------
+TEST_CASE("ExpLowering.MlirModuleScopeSlots", "[ExpLowering][var]")
+{
+    // 编译期槽号 = 模块 closure 的追加顺序，两类名字共用同一序列：
+    //   let a = 1       → 槽 0
+    //   import builtin  → 槽 1（绑定名 builtin）
+    //   let b = 2       → 槽 2
+    // 读 `a` / `b` 生成 biu_closure_var_at（**不是** frame 路径），下标即上表——这条
+    // 断言同时验证「预扫描顺序 == 生成顺序」。
+    auto module = generateModule(compileSource("let a = 1\nimport builtin\nlet b = 2\na\nb\n"),
+                                 "test.modscope");
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+
+    // 变量定义走模块 closure 原语 + import 走原语，顺序与源码一致
+    std::vector<std::string> order;
+    for (const auto &call : calls)
+        if (call.callee == "biu_scope_var_def" || call.callee == "biu_scope_define")
+            order.push_back(call.callee);
+    CHECK(order == std::vector<std::string>{"biu_scope_var_def", "biu_scope_define", "biu_scope_var_def"});
+    CHECK(countCalls(calls, "biu_var_def") == 0); // 帧路径不参与
+
+    // 读 a / b：闭包槽号 0 / 2（builtin 占 1）
+    const auto varAt = callsOf(calls, "biu_closure_var_at");
+    REQUIRE(varAt.size() == 2);
+    CHECK(constI64(varAt[0].operands[2]) == 0);
+    CHECK(constI64(varAt[1].operands[2]) == 2);
+
+    // 模块级变量不占帧槽：帧容量 = 求值栈峰值 1 + 帧变量 0
+    REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
+    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(1 + 0));
+}
+
+TEST_CASE("ExpLowering.JitModuleScopeVars", "[ExpLowering][var]")
+{
+    // **本轮修复的核心行为**：模块级 let / const 落模块 closure，init 返回后变量仍在。
+    // （此前它们落在 init 栈帧里，随 biu_frame_leave 断链一起失联。）
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.modscope");
+    REQUIRE(jitRunSource(f, "let a = 1\nconst k: Int = 42\nlet _p = 7\n", "exp_demo.modscope", mod) ==
+            (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+
+    // 闭包变量序 = 源码顺序，且**非导出**（下划线）变量同样分配
+    const std::vector<std::u8string> names = moduleVarNames(mod);
+    REQUIRE(names.size() == 3);
+    CHECK(names[0] == u8"a");
+    CHECK(names[1] == u8"k");
+    CHECK(names[2] == u8"_p");
+
+    // init 返回之后仍可取回值 → 变量确实存在模块 closure 里
+    biu_ptr a = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "a"));
+    REQUIRE(a != nullptr);
+    const biu_int_impl *aImpl = biu_int_impl_of(&f.ctx, a);
+    REQUIRE(aImpl != nullptr);
+    CHECK(aImpl->limbs[0] == 1);
+
+    biu_ptr k = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "k"));
+    REQUIRE(k != nullptr);
+    const biu_int_impl *kImpl = biu_int_impl_of(&f.ctx, k);
+    REQUIRE(kImpl != nullptr);
+    CHECK(kImpl->limbs[0] == 42);
+
+    biu_ptr p = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "_p"));
+    REQUIRE(p != nullptr);
+    const biu_int_impl *pImpl = biu_int_impl_of(&f.ctx, p);
+    REQUIRE(pImpl != nullptr);
+    CHECK(pImpl->limbs[0] == 7);
+
+    // const 的值槽带 FIELD_TAG_CONST → biu_set 拒绝覆盖；let 仍可写
+    f.ctx.error = nullptr;
+    biu_set(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "k"), f.builtinVar("Int"));
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    biu_set(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "a"), f.builtinVar("Int"));
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "a")) == f.builtinVar("Int"));
 }

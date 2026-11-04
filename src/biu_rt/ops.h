@@ -297,9 +297,28 @@ extern "C"
     //   name    须为非空 biu_bytes（写入 var_desc 后与值相互保活）
     //   value   变量值（可为 NULL = builtin.None）
     //   isConst true → 值槽以 FIELD_TAG_CONST 标记（biu_get 读时归一化、biu_set 拒绝覆盖）
-    // 同名已存在 → 失败。成功把 [name, 带 tag 的 value] 作为新 var_desc 追加到变量环境
-    //（重建更长的 closure 元组，旧元素原样保留），并返回 true；失败返回 false 并置 ctx->error。
+    // 同名已存在 → 失败。成功把 [name, Any, 带 tag 的 value] 作为新 var_desc 追加到变量
+    // 环境（重建更长的 closure 元组，旧元素原样保留），并返回 true；失败返回 false 并置
+    // ctx->error。类型约束槽填 builtin.Any（import 绑定没有源码级约束语法，由本构造器
+    // 自己声明该默认值——**不是**把 var_desc 类型槽的 NULL 重解释成 Any：NULL 恒为
+    // builtin.None，见 layout.h）；builtin 锚点不可用时留 NULL（降级，无人依赖该内容）。
     bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst);
+
+    // 同上，但**带类型约束**的变量定义原语（docs/grammar/var.md §2/§6）：把模块级
+    // `let` / `const` 的 var_desc 追加进 module 的变量环境。
+    //   type  类型约束对象。`NULL` 保持本义 = builtin.None（「只允许 None」）；省略约束时
+    //         由**生成代码**显式传 biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)（编译期义务）。
+    //         本函数**不做** `type == NULL → Any` 的特判。
+    //   value 变量值（可为 NULL = builtin.None）；**执行** biu_obj_is_type(ctx, value, type)
+    //         约束检查，不满足 → 置错 + false（不写 closure）。
+    // 其余（目标须为 module、name 须为非空 biu_bytes、同名已存在 → 失败、值槽按 isConst
+    // 打 FIELD_TAG_CONST、无 pin 泄漏）与 biu_scope_define 完全一致。
+    //
+    // 与 biu_scope_define 的**唯一**差别 = 类型槽由调用方给出 + 执行约束检查：
+    // import 绑定的值可为任意对象、且 builtin 锚点缺失时须能降级，故那条路径只填 Any
+    // 且不检查（见上）。
+    bool biu_scope_var_def(runtime_ctx *ctx, biu_ptr module, biu_ptr name,
+                           biu_ptr type, biu_ptr value, bool isConst);
 
     // 变量按**编译期位置**直取（§7，docs/grammar/exp.md §9.8 词法作用域）：
     // 名字只用于编译期解析，运行期只认槽号——生成代码里没有任何运算符/变量名字符串。
@@ -309,13 +328,44 @@ extern "C"
     //     其余 callee 种类 → 目前无 __closure 布局 → NULL 并置错（随嵌套函数落地）
     //     **每次调用都重新读取**：import 执行期间会替换 body[1]，调用方不得跨 import 缓存。
     //   biu_closure_var_at(closure, index) —— closure[BIU_CLOSURE_VAR_BASE + index]
-    //     → var_desc.value[1]（biu_slot_ptr 归一化 tag）。越界 / 非 closure / 元素非
-    //     var_desc → NULL 并置错。
+    //     → var_desc.value[BIU_VAR_VALUE_FIELD]（biu_slot_ptr 归一化 tag）。越界 /
+    //     非 closure / 元素非 var_desc → NULL 并置错。
     //   biu_closure_parent(closure) —— closure[BIU_CLOSURE_PARENT_FIELD]（上层 closure；
     //     NULL = 链根，合法，不置错）。
     biu_ptr biu_callee_closure(runtime_ctx *ctx, biu_ptr callee);
     biu_ptr biu_closure_var_at(runtime_ctx *ctx, biu_ptr closure, size_t index);
     biu_ptr biu_closure_parent(runtime_ctx *ctx, biu_ptr closure);
+
+    // ---- §7.2 变量定义与按槽读取（docs/grammar/var.md §5/§6）----
+    //
+    // 帧内局部变量的运行期形态：**帧变量槽放 var_desc**（`frame` 的
+    // [BIU_FRAME_VAR_BASE + frameVarBase, …) 段），求值栈暂存槽放裸值——两段以编译期
+    // 常量 frameVarBase 分界（layout.md §2.5）。名字 / 类型约束都随 var_desc 存放，但
+    // 变量**查找**只按槽号，名字从不参与运行期查表。
+    //
+    //   biu_var_def(frame, slot, name, type, value, isConst) —— 变量定义：
+    //     * frame 须为帧（biu_tuple，size >= BIU_FRAME_VAR_BASE）、slot 在其容量内；
+    //     * name 须为非 NULL 的 biu_bytes（写入 var_desc 后与值相互保活）；
+    //     * type 是**类型约束对象**；`NULL` 保持本义 = builtin.None（「只允许 None」），
+    //       本函数**不**把 NULL 当 Any。省略约束时由**生成代码**显式传
+    //       biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)（编译期义务，var.md §5）。
+    //       约束检查一律 biu_obj_is_type(ctx, value, type)：
+    //         - value == NULL（None）→ 真（type_sys.h §14）：`let x: Int` 合法；
+    //         - type == NULL（None 约束）→ 仅 value == NULL 为真：`let x: None = 1` 置错；
+    //         - type == builtin.Any → 恒真。
+    //       检查失败 → 置错 + false（不写槽）。
+    //     * isConst → 值槽打 FIELD_TAG_CONST（const 语义：**仅本次初始化可写**，此后
+    //       biu_set 一律拒绝；赋值语句落地时直接生效，见 var.md §7）。
+    //     * 重复定义同一槽 = 允许（覆盖原有 var_desc），供将来循环体复位使用。
+    //     * 成功返回 true；ctx/frame/slot/name 非法、类型约束不满足、OOM → false + 置错。
+    //
+    //   biu_frame_var_value(frame, slot) —— 按槽读变量值：
+    //     帧变量槽 → var_desc → value[BIU_VAR_VALUE_FIELD]（biu_slot_ptr 归一化 tag）。
+    //     槽位越界 / 槽内不是 var_desc（GC_TYPE_TUPLE 且 size == BIU_VAR_SIZE）→ NULL
+    //     并置错。返回值 NULL（builtin.None）是合法内容，不置错。
+    bool biu_var_def(runtime_ctx *ctx, biu_ptr frame, size_t slot,
+                     biu_ptr name, biu_ptr type, biu_ptr value, bool isConst);
+    biu_ptr biu_frame_var_value(runtime_ctx *ctx, biu_ptr frame, size_t slot);
 
     // ---- §8：栈帧生命周期与求值栈（契约见上 §8）----
 

@@ -217,9 +217,9 @@ namespace
             biu_tuple *vars = createGCTuple(state, true, 2 + BIU_CLOSURE_VAR_BASE);
             for (size_t i = 0; i < 2; ++i)
             {
-                biu_tuple *vd = createGCTuple(state, true, 2);
-                vd->value[0] = (biu_ptr)makeBytes(state, i == 0 ? "Any" : "TypeSpec");
-                vd->value[1] = i == 0 ? (biu_ptr)any : (biu_ptr)typeSpecType;
+                biu_tuple *vd = biu_var_create(state, true); // 恒 3 槽（layout.md §4）
+                vd->value[BIU_VAR_NAME_FIELD] = (biu_ptr)makeBytes(state, i == 0 ? "Any" : "TypeSpec");
+                vd->value[BIU_VAR_VALUE_FIELD] = i == 0 ? (biu_ptr)any : (biu_ptr)typeSpecType;
                 vars->value[BIU_CLOSURE_VAR_BASE + i] = (biu_ptr)vd;
             }
             object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);

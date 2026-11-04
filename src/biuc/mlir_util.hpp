@@ -101,11 +101,17 @@ namespace biuc
         mlir::Value frame;                // 本函数帧（biu_frame_enter 的结果）
         IrDebugInfo const *debug = nullptr; // 每 module 一份（generateIR 建立、逐层转发）
         mlir::Location loc;               // 「当前生成位置」，默认 UnknownLoc
-        LexicalScope const *scope = nullptr; // 编译期词法作用域（generateIR 建立、逐层转发）
+        LexicalScope *scope = nullptr; // 编译期词法作用域（generateIR 建立、逐层转发；
+                                       // 生成期按源码顺序绑定变量名 → 非 const）
         size_t frameVarBase = 0;          // 帧内局部变量起始槽（= 本函数的求值栈峰值）
+        size_t nextVarSlot = 0;           // 本函数**下一个**帧变量槽（函数级序数，源码顺序递增；
+                                          // 控制流级作用域在运行期无实体，不重新编号）
+        bool moduleScope = false;         // 当前承载 block 是否为**模块作用域**（$IR/func subId 0）：
+                                          // true → 变量定义落模块 closure（biu_scope_var_def），
+                                          // false → 落本函数栈帧（biu_var_def，嵌套 block 用）
 
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
-                   IrDebugInfo const *debugInfo = nullptr, LexicalScope const *lexicalScope = nullptr)
+                   IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr)
             : ctx(context), block(target), moduleName(name), builder(&context), debug(debugInfo),
               loc(mlir::UnknownLoc::get(&context)), scope(lexicalScope)
         {
@@ -264,6 +270,8 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_import", ptr, {ptr, ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_get", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_scope_define", voidTy, {ptr, ptr, ptr, ptr, i1});
+        // §7 模块级变量定义（docs/grammar/var.md §2/§6）：带类型约束，返回 bool（丢弃）
+        irEnsureDecl(moduleBody, "biu_scope_var_def", i1, {ptr, ptr, ptr, ptr, ptr, i1});
         // §8：栈帧生命周期与求值栈（docs/grammar/exp.md §9）
         irEnsureDecl(moduleBody, "biu_frame_current", ptr, {ptr});
         irEnsureDecl(moduleBody, "biu_frame_enter", ptr, {ptr, i64});
@@ -288,6 +296,12 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_closure_var_at", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_closure_parent", ptr, {ptr, ptr});
         irEnsureDecl(moduleBody, "biu_builtin_var_at", ptr, {ptr, i64});
+        // §7.2 变量定义与按槽读取（docs/grammar/var.md §5/§6）：
+        //   biu_var_def(frame, slot, name, type, value, isConst) → bool（丢弃结果，错误经
+        //     ctx->error 反映；name/type/value 均为 ptr，isConst 为 i1）
+        //   biu_frame_var_value(frame, slot) → 变量值（帧变量槽 → var_desc → value）
+        irEnsureDecl(moduleBody, "biu_var_def", i1, {ptr, ptr, i64, ptr, ptr, ptr, i1});
+        irEnsureDecl(moduleBody, "biu_frame_var_value", ptr, {ptr, ptr, i64});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});
         irEnsureDecl(moduleBody, "biu_tuple_set", voidTy, {ptr, ptr, i64, ptr});

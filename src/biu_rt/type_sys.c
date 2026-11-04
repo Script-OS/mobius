@@ -76,9 +76,9 @@ biu_ptr biu_builtin_var_at(runtime_ctx *ctx, biu_builtin_var_index index)
     if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
         return NULL;
     biu_tuple *vd = (biu_tuple *)vdPtr;
-    if (vd->size < 2)
-        return NULL;
-    return biu_slot_ptr(vd->value[1]);
+    if (vd->size != BIU_VAR_SIZE)
+        return NULL; // var_desc 畸形（约定恒 3 槽：名 / 类型约束 / 值）
+    return biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]);
 }
 
 // 按名解析（C 侧使用；生成代码不走这条路径）：
@@ -110,8 +110,8 @@ biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name)
                 const size_t slot = (size_t)BIU_CLOSURE_VAR_BASE + (size_t)i;
                 if (slot < vars->size && vars->value[slot] != NULL &&
                     ((biu_object *)vars->value[slot])->head.type == GC_TYPE_TUPLE &&
-                    ((biu_tuple *)vars->value[slot])->size >= 2 &&
-                    biu_bytes_eq_cstr(((biu_tuple *)vars->value[slot])->value[0], name))
+                    ((biu_tuple *)vars->value[slot])->size == BIU_VAR_SIZE &&
+                    biu_bytes_eq_cstr(((biu_tuple *)vars->value[slot])->value[BIU_VAR_NAME_FIELD], name))
                     return biu_builtin_var_at(ctx, (biu_builtin_var_index)i);
             }
         }
@@ -134,8 +134,8 @@ biu_ptr biu_builtin_var(runtime_ctx *ctx, const char *name)
         if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
             continue;
         biu_tuple *vd = (biu_tuple *)vdPtr;
-        if (vd->size >= 2 && biu_bytes_eq_cstr(vd->value[0], name))
-            return biu_slot_ptr(vd->value[1]);
+        if (vd->size == BIU_VAR_SIZE && biu_bytes_eq_cstr(vd->value[BIU_VAR_NAME_FIELD], name))
+            return biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]);
     }
     return NULL;
 }

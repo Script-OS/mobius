@@ -60,8 +60,14 @@ exp/
   demo_type_spec.biu       # Int{}                                 （类型特化）
   demo_is.biu              # Int() is Int                          （→ builtin.Bool.True）
   demo_logic.biu           # True and False / True xor True / False or True （逻辑三符）
+  demo_bigint.biu          # 123456789012345678901234567890        （大整数字面量，十进制慢路径）
+  demo_let.biu             # let a = 1 / let b: Int / let c: Any = True  （变量定义三种写法）
+  demo_const.biu           # const k: Int = 42                      （const：只读 + 必须初始化）
 ```
 
+- `demo_let.biu` / `demo_const.biu` 是**变量定义语句**（`let` / `const`）的示例：
+  变量名在当前控制流级词法作用域内不重复、类型约束缺省为 `builtin.Any`、`const` 必须初始化
+  且此后只读、`let` 无初始化时取 `builtin.None`（[docs/grammar/var.md](../docs/grammar/var.md)）。
 - 全部示例**自包含**，可经 MLIR JIT 真实执行；`test/exp_lowering_test.cpp`
   既断言生成的 MLIR 结构（帧容量 = `BIU_FRAME_VAR_BASE` + 槽位峰值、`biu_frame_push` /
   `read` / `pop` 的槽位序列、`biu_op_symbol_at` 的运算符位置常量），也断言执行后 `ctx->error`

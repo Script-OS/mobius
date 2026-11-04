@@ -124,7 +124,7 @@ static biu_tuple *ops_module_var_find(biu_object *mod, biu_ptr name)
         if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
             continue;
         biu_tuple *vd = (biu_tuple *)vdPtr;
-        if (vd->size >= 2 && ops_bytes_equal(vd->value[0], name))
+        if (vd->size == BIU_VAR_SIZE && ops_bytes_equal(vd->value[BIU_VAR_NAME_FIELD], name))
             return vd;
     }
     return NULL;
@@ -152,8 +152,8 @@ static biu_ptr ops_builtin_module_type(runtime_ctx *ctx)
         if (vdPtr == NULL || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
             continue;
         biu_tuple *vd = (biu_tuple *)vdPtr;
-        if (vd->size >= 2 && ops_bytes_eq_cstr(vd->value[0], "Module"))
-            return biu_slot_ptr(vd->value[1]);
+        if (vd->size == BIU_VAR_SIZE && ops_bytes_eq_cstr(vd->value[BIU_VAR_NAME_FIELD], "Module"))
+            return biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]);
     }
     return NULL;
 }
@@ -339,11 +339,12 @@ biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
         biu_object *child = ops_module_probe_child(ctx, o, name);
         if (child != NULL)
             return (biu_ptr)child;
-        // 模块变量：命中 → value[1]（NULL = builtin.None，不置错）——值可带 field tag
-        //（如 import 定义的 const 变量为 FIELD_TAG_CONST，见 ops.h §7），此处归一化后再返回
+        // 模块变量：命中 → value[BIU_VAR_VALUE_FIELD]（NULL = builtin.None，不置错）——
+        // 值可带 field tag（如 import 定义的 const 变量为 FIELD_TAG_CONST，见 ops.h §7），
+        // 此处归一化后再返回
         biu_tuple *vd = ops_module_var_find(o, (biu_ptr)name);
         if (vd != NULL)
-            return biu_slot_ptr(vd->value[1]);
+            return biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]);
         ops_error(ctx); // 变量未命中
         return NULL;
     }
@@ -450,12 +451,12 @@ void biu_set(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name, biu_ptr value)
             ops_error(ctx); // 不可新增模块变量（新增经 biu_scope_define，ops.h §7）
             return;
         }
-        if (biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST)
+        if (biu_field_get_tag(vd->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST)
         {
-            ops_error(ctx); // const 变量只读（import 定义的绑定，ops.h §7）
+            ops_error(ctx); // const 变量只读（import 绑定 / const 定义的变量，ops.h §7）
             return;
         }
-        vd->value[1] = value; // 覆盖已存在变量（含置 NULL = None）；tuple 槽裸指针
+        vd->value[BIU_VAR_VALUE_FIELD] = value; // 覆盖已存在变量（含置 NULL = None）；槽裸指针
         return;
     }
     if (o->extendType != 0)
@@ -897,7 +898,13 @@ biu_bytes *biu_bytes_new(runtime_ctx *ctx, const char *data, size_t len, bool pi
     return bytes;
 }
 
-bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst)
+// ---- 变量环境追加的公共实现（ops.h §7）----
+//
+// biu_scope_define（import 绑定）与 biu_scope_var_def（模块级 let / const）共用：
+// 校验目标 / 名字 / 同名冲突 → 重建更长的 closure 元组 → 追加新 var_desc → 挂回
+// module.body[1]。两者只在「类型槽来源 + 是否执行约束检查」上不同（checkType）。
+static bool ops_scope_append(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr type,
+                             biu_ptr value, bool isConst, bool checkType)
 {
     if (ctx == NULL)
         return false;
@@ -919,7 +926,15 @@ bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr va
         return false;
     }
     biu_object *mod = (biu_object *)module;
-    // 同名已定义 → 拒绝（const 绑定不可重复定义；ops.h §7）
+    // 类型约束检查（仅变量定义路径）：一律 biu_obj_is_type，**不做** type == NULL → Any
+    // 的特判——NULL 保持本义 = builtin.None（只允许 None），省略约束时由生成代码显式传
+    // builtin.Any（layout.h / docs/grammar/var.md §5）。
+    if (checkType && !biu_obj_is_type(ctx, value, type))
+    {
+        ops_error(ctx); // 初始化值不满足类型约束
+        return false;
+    }
+    // 同名已定义 → 拒绝（模块 closure 内一个名字只能有一条 var_desc；ops.h §7）
     if (ops_module_var_find(mod, name) != NULL)
     {
         ops_error(ctx);
@@ -949,7 +964,7 @@ bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr va
         ops_error(ctx); // OOM
         return false;
     }
-    biu_tuple *vd = biu_var_create(ctx->state, /*pin=*/true, 2);
+    biu_tuple *vd = biu_var_create(ctx->state, /*pin=*/true);
     if (vd == NULL)
     {
         unpinGCItem(vars);
@@ -958,13 +973,35 @@ bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr va
     }
     for (size_t i = 0; i < oldSize; i++)
         vars->value[i] = old->value[i]; // 含 value[0]（父 closure）原样搬运
-    vd->value[0] = name; // var_desc = [名字, 值]；名字写入即相互保活（layout.md §4）
-    vd->value[1] = (biu_ptr)biu_field_create(value, isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
+    // var_desc 三槽（layout.h）：名字写入即相互保活（layout.md §4）
+    vd->value[BIU_VAR_NAME_FIELD] = name;
+    // 类型约束槽：由调用方给出（变量定义 = 源码约束或生成代码显式填的 Any；import 绑定 =
+    // 该路径自己取的 builtin.Any）。**不是**把 NULL 当 Any——NULL 恒为 builtin.None。
+    vd->value[BIU_VAR_TYPE_FIELD] = type;
+    vd->value[BIU_VAR_VALUE_FIELD] =
+        (biu_ptr)biu_field_create(value, isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
     vars->value[baseSize] = (biu_ptr)vd;
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON); // 挂接 → 模块可达
     unpinGCItem(vd);
     unpinGCItem(vars);
     return true;
+}
+
+// import 绑定（ops.h §7）：无源码级约束语法 → 类型槽填 builtin.Any，且**不做**约束检查。
+// 理由：绑定值可为任意对象（module / 变量值），且 builtin 锚点缺失时须能降级（该路径
+// 不产生可诊断的语义错误）。锚点不可用时类型槽留 NULL（= builtin.None，无人依赖）。
+bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst)
+{
+    return ops_scope_append(ctx, module, name, biu_builtin_var_at(ctx, BIU_BUILTIN_ANY), value,
+                            isConst, /*checkType=*/false);
+}
+
+// 变量定义（ops.h §7 / docs/grammar/var.md §2）：模块级 `let` / `const` 落模块 closure，
+// 类型约束槽由调用方给出并**执行**检查（省略约束时调用方已显式传 builtin.Any）。
+bool biu_scope_var_def(runtime_ctx *ctx, biu_ptr module, biu_ptr name,
+                       biu_ptr type, biu_ptr value, bool isConst)
+{
+    return ops_scope_append(ctx, module, name, type, value, isConst, /*checkType=*/true);
 }
 
 // ---- 7.1 变量按编译期位置直取（ops.h §7，docs/grammar/exp.md §9.8）----
@@ -1033,12 +1070,13 @@ biu_ptr biu_closure_var_at(runtime_ctx *ctx, biu_ptr closure, size_t index)
         return NULL;
     }
     biu_tuple *vd = (biu_tuple *)vdPtr;
-    if (vd->size < 2)
+    if (vd->size != BIU_VAR_SIZE)
     {
-        ops_error(ctx); // var_desc 畸形（约定 [名字, 值]）
+        ops_error(ctx); // var_desc 畸形（约定恒 3 槽：名 / 类型约束 / 值）
         return NULL;
     }
-    return biu_slot_ptr(vd->value[1]); // 值槽可能带 field tag（const 绑定），此处归一化
+    // 值槽可能带 field tag（const 绑定），此处归一化
+    return biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]);
 }
 
 biu_ptr biu_closure_parent(runtime_ctx *ctx, biu_ptr closure)
@@ -1153,6 +1191,84 @@ biu_ptr biu_frame_pop(runtime_ctx *ctx, biu_ptr frame, size_t slot)
     biu_ptr value = *cell;
     *cell = NULL; // 抛出：槽立即复用、清掉的引用交 GC
     return value;
+}
+
+// ---- 8.1 变量定义与按槽读取（ops.h §7.2，docs/grammar/var.md §5/§6）----
+//
+// 帧变量槽（[frameVarBase, …) 段）放 var_desc 指针；求值栈暂存槽放裸值。两段以编译期
+// 常量 frameVarBase 分界，运行期不区分、只按槽号访问（编译期已规划好，此处只做边界校验）。
+
+// 槽内 var_desc 校验：非 NULL、biu_tuple、且恒 3 槽（名 / 类型约束 / 值）；失败返回 NULL。
+static biu_tuple *ops_var_desc_of(runtime_ctx *ctx, biu_ptr raw)
+{
+    if (raw == NULL || ((biu_object *)raw)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 槽未填充 / 非 var_desc
+        return NULL;
+    }
+    biu_tuple *vd = (biu_tuple *)raw;
+    if (vd->size != BIU_VAR_SIZE)
+    {
+        ops_error(ctx); // var_desc 畸形（约定恒 3 槽）
+        return NULL;
+    }
+    return vd;
+}
+
+bool biu_var_def(runtime_ctx *ctx, biu_ptr frame, size_t slot,
+                 biu_ptr name, biu_ptr type, biu_ptr value, bool isConst)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return false; // 无法置错
+    biu_ptr *cell = ops_frame_slot(frame, slot);
+    if (cell == NULL)
+    {
+        ops_error(ctx); // 非帧 / 槽越界（帧容量按编译期规划，越界即生成代码与规划不一致）
+        return false;
+    }
+    if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES)
+    {
+        ops_error(ctx); // 变量名须为 biu_bytes
+        return false;
+    }
+    // 类型约束：**不做 type == NULL → Any 的特判**。NULL 保持本义 = builtin.None
+    //（「只允许 None」的约束）；省略约束时由生成代码显式传 builtin.Any（layout.h /
+    // var.md §5）。值 NULL（None）对任意 type 恒真（type_sys.h §14），故 `let x: Int`
+    // 合法；type NULL 时仅值为 NULL 才通过，故 `let x: None = 1` 置错。
+    if (!biu_obj_is_type(ctx, value, type))
+    {
+        ops_error(ctx); // 初始化值不满足类型约束
+        return false;
+    }
+    biu_tuple *vd = biu_var_create(ctx->state, /*pin=*/true);
+    if (vd == NULL)
+    {
+        ops_error(ctx); // OOM
+        return false;
+    }
+    vd->value[BIU_VAR_NAME_FIELD] = name;
+    vd->value[BIU_VAR_TYPE_FIELD] = type;
+    vd->value[BIU_VAR_VALUE_FIELD] =
+        (biu_ptr)biu_field_create(value, isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
+    *cell = (biu_ptr)vd; // 写入帧槽即经帧（及 ctx->callerFrame 可达链）保活
+    unpinGCItem(vd);
+    return true;
+}
+
+biu_ptr biu_frame_var_value(runtime_ctx *ctx, biu_ptr frame, size_t slot)
+{
+    if (ctx == NULL)
+        return NULL;
+    biu_ptr *cell = ops_frame_slot(frame, slot);
+    if (cell == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_tuple *vd = ops_var_desc_of(ctx, *cell);
+    if (vd == NULL)
+        return NULL; // error 已置
+    return biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]); // 值槽可能带 tag，此处归一化
 }
 
 biu_ptr biu_frame_closure(runtime_ctx *ctx, biu_ptr frame)

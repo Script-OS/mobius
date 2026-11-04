@@ -44,8 +44,27 @@ extern "C"
     biu_tuple *biu_closure_create(GCState *state, bool pin, size_t slots);
     // 同上，但 value[0] 直接置为 parent（上层作用域的 closure；NULL = 链根）。
     biu_tuple *biu_closure_create_with_parent(GCState *state, bool pin, size_t slots, biu_ptr parent);
-    // 创建 var_desc 对象（biu_tuple；具体定义细节暂时保留）
-    biu_tuple *biu_var_create(GCState *state, bool pin, size_t size);
+
+    // var_desc 对象布局（docs/runtime/layout.md §4）——**恒为 3 槽**的 biu_tuple，任何
+    // 时候都包含「变量名 / 类型约束 / 值存储」三部分（三者的 NULL 语义一律不新增解释）：
+    //   value[BIU_VAR_NAME_FIELD]   biu_bytes 变量名。仅诊断 / 内省用，**绝不用于运行期
+    //                               查找**——槽号由编译期解析确定（exp.md §9.8）。
+    //   value[BIU_VAR_TYPE_FIELD]   类型约束对象。**NULL 就是 builtin.None**（= 「只允许
+    //                               None」的约束，交给 biu_obj_is_type 的既有语义，见
+    //                               type_sys.h §16.1）；它**不承担「Any」的含义**。「无约
+    //                               束 = Any」纯粹是编译期义务：源码省略 `:` 时由生成代码
+    //                               显式产出 biu_builtin_var_at(ctx, BIU_BUILTIN_ANY) 填
+    //                               入（grammar/var.md §5）；biu_scope_define 与 builtin
+    //                               构造器各自显式填 Any，也不重解释 NULL。
+    //   value[BIU_VAR_VALUE_FIELD]  值。**NULL 就是 builtin.None**（缺省未初始化即此值）；
+    //                               可带 field tag（FIELD_TAG_CONST = const 绑定只读）。
+#define BIU_VAR_NAME_FIELD  0
+#define BIU_VAR_TYPE_FIELD  1
+#define BIU_VAR_VALUE_FIELD 2
+#define BIU_VAR_SIZE        3
+    // 创建 var_desc 对象：恒分配 BIU_VAR_SIZE 项（槽位全零 = 无名 / None 约束 / None 值）。
+    // 无 size 参数——「任何时候都是 3 部分」由签名保证，调用方无法造出 2 槽或 4 槽的版本。
+    biu_tuple *biu_var_create(GCState *state, bool pin);
 
     // module 对象布局与编译产物入口（docs/runtime/layout.md §6）：
     //   运行时 module 对象 = biu_object：extendType = BIU_MODULE_EXTEND_TYPE（非 0，

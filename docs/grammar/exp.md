@@ -197,7 +197,7 @@
 | 求值支撑原语（`biu_tuple_new/set`、`biu_self_type_var`、`biu_func_type_new`、`biu_invoke`、`biu_bool_is_type/and/or/xor`、短路的 `biu_bool_test/normalize`） | `src/biu_rt/ops.h` §9 / `ops.c`（`biu_type_spec` 复用 type_sys） |
 | 求值 lowering 测试组（原语 / MLIR 结构 / 编译期错误 / JIT 执行） | `test/exp_lowering_test.cpp` `TEST_CASE("ExpLowering.*", "[ExpLowering]")`（35 个用例） |
 | `$IR/exp` 转换（仅语句层；表达式子树不拆 $IR） | `test/compile_test.cpp` `Compile.ExpressionStmtToIrExp` |
-| 示例程序 | `grammar_test/exp/`（`demo_int` / `demo_nested` / `demo_group` / `demo_compare` / `demo_var_member` / `demo_stmts` / `demo_self` / `demo_func_type` / `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint` / `demo_builtin_default`） |
+| 示例程序 | `grammar_test/exp/`（`demo_int` / `demo_nested` / `demo_group` / `demo_compare` / `demo_var_member` / `demo_stmts` / `demo_self` / `demo_func_type` / `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint` / `demo_builtin_default` / `demo_let` / `demo_const`） |
 
 ## 9. 求值 lowering（栈式）
 
@@ -308,6 +308,9 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 5. **短路需要控制流**：`and` / `or` 生成 `scf.if`，因此消费方（JIT 管线）需要先 `convert-scf-to-cf` 再转 LLVM 方言（见 [compile.md](../compile.md) §3）。
 6. **错误不跨语句传播**：生成代码不在语句之间检查 `ctx->error`，出错后后续语句仍会执行（`ctx->error` 反映最后一次置错者）。
 7. **运算符符号已按位置直取**（§9.4）：每次求值只剩一次 runtime 索引，无需缓存。
+8. **变量定义语句已落地、赋值语句仍留空**：`let` / `const` 已在 §9.8 的槽位机制上实现
+   （[var.md](var.md)）；`x = …` 尚无语法，`const` 的写保护已由值槽的 `FIELD_TAG_CONST`
+   提前就位（赋值语句走 `biu_set` 即自然生效）。
 
 ### 9.8 词法作用域与变量位置分配
 
@@ -316,7 +319,8 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 
 #### 9.8.1 查找顺序
 
-1. **当前函数帧**的变量区（帧局部变量）；
+1. **当前函数帧**的变量区（帧局部变量）——先按**控制流级词法作用域**由内向外（内层遮蔽
+   外层；该层只在编译期存在，运行期无实体，见 [var.md](var.md) §4）；
 2. **当前作用域的 closure**（`frame[BIU_FRAME_CLOSURE]`；本函数没有自己的 closure 时就是
    `callee.__closure`，即上层作用域）；
 3. 沿 `closure[value[0]]` **逐层向上**的父 closure；
@@ -333,8 +337,8 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 
 | `place` | `index` | 运行期访问（`ops.h` §7/§8） |
 |---|---|---|
-| `Frame` | 帧变量区下标 | `biu_frame_read(ctx, frame, frameVarBase + index)` |
-| `Closure` | closure 变量槽 | 从本函数 closure（或 `callee.__closure`）走 `depth` 层 `biu_closure_parent`，再 `biu_closure_var_at(index)` |
+| `Frame` | 帧变量区下标（**函数级**序数） | `biu_frame_var_value(ctx, frame, frameVarBase + index)`（帧变量槽内是 var_desc，原语内部解出值并归一化 tag） |
+| `Closure` | closure 变量槽 | 从本函数 closure（或 `callee.__closure`）走 `depth` 层 `biu_closure_parent`，再 `biu_closure_var_at(index)`。`depth 0` 覆盖**模块级 `let` / `const`** 与 import 绑定（[var.md](var.md) §2） |
 | `Builtin` | `biu_builtin_var_index` | `biu_builtin_var_at(index)` |
 
 三者都是**常数次指针解引用 + 一次边界校验**，没有名字比较、没有哈希。
@@ -345,11 +349,12 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 顺序**依次绑定
 
 1. 宿主预置的 `ambientVars`（`generateIR` 的尾随参数；测试 / 嵌入宿主用，真实编译路径不传）；
-2. `$IR` 树里每个 `$IR/import` 的 `import_bind` 绑定名（`irBindImportScope` 预扫描）。
+2. `$IR` 树里每个 `$IR/import` 的 `import_bind` 绑定名与每个 `$IR/var_def` 的 `$IR/var_name`
+   名字，**按源码顺序混合**（`irBindModuleScope` 预扫描）。
 
-这个顺序与 `irGenerateImport` 生成 `biu_scope_define` 的调用顺序**逐项一致**（同一棵树、同一
-遍历顺序、同一个 `irImportBoundName` 取名字的 helper），所以「编译期下标 == 运行期追加顺序」
-是构造上成立的，不是巧合。端到端由 `ExpLowering.JitModuleVarIndex`（两次 import 读第二个绑定）
+这个顺序与 `irGenerateImport` / `irGenerateVarDef` 生成 `biu_scope_define` /
+`biu_scope_var_def` 的调用顺序**逐项一致**（同一棵树、同一遍历顺序、同一批取名字的 helper），
+所以「编译期下标 == 运行期追加顺序」是构造上成立的，不是巧合。端到端由 `ExpLowering.JitModuleVarIndex`（两次 import 读第二个绑定）
 与 `Import.*` 的 JIT 用例兜住。
 
 #### 9.8.4 closure 与「按需创建」

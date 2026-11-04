@@ -8,18 +8,42 @@
 
 ## 1. 四种语句形式
 
-`import`、`from`、`as` 均为**保留关键字**（`KeywordTokenId`）。四条语句规则的规则键归属内置规则集 `builtin`（[compile.md](../compile.md) §3）：
+`import`、`from`、`as` 均为**保留关键字**（`KeywordTokenId`）。四条语句规则的规则键归属内置规则集 `builtin`（[compile.md](../compile.md) §3），用与 [macro.md](macro.md) §2.3–§2.5 **同一表示法**（`macro stmt <规则名> <子块槽位> <根节点文法>`）描述：
 
-| 规则键 | 形式 | 根节点（`SeqNode`） | 含义 |
+```
+macro stmt importMod       None Keyword("import") + qualifiedName
+macro stmt importModAlias  None Keyword("import") + qualifiedName + Keyword("as") + Identifier()
+macro stmt importVar       None Keyword("from") + qualifiedName + Keyword("import") + Identifier() + (Symbol(",") + Identifier())(0, inf)
+macro stmt importVarAlias  None Keyword("from") + qualifiedName + Keyword("import") + Identifier() + Keyword("as") + Identifier()
+```
+
+共享派生规则 `qualifiedName`（**不单独注册**为规则键；`import.hpp` / `macro.hpp` 各自持有一份同构的 `SeqNode` 局部构造）：
+
+```
+qualifiedName = (Identifier() + Symbol("."))(0, inf) + Identifier()
+```
+
+**记号约定**（完整图例见 [macro.md](macro.md) §2.1 / §2.6 与 [var.md](var.md) §1）：
+
+1. **表示法** `macro stmt <规则名> <子块槽位> <根节点文法>`（定义见 [macro.md](macro.md) §2.5）；`None` = **无子块**（`StmtRule` 的 `subBlock` 为空）→ 语句必须直接以行尾 `EOL` 结束。
+2. **根节点文法**：`+` = **Seq** 顺序拼接（`SeqNode`）；`( … )(min, max)` = **Repeat** 重复（`RepeatNode{…, min, max}`，与 [macro.md](macro.md) §2.2 同一写法）——本文只用 `(0, inf)` = 零或多次（上限 `std::string::npos`）；未写 `(min, max)` 的元素即必需恰好 1 次。
+3. **原子**：`Keyword("…")` / `Identifier()` / `Symbol("…")` = `TokenNode` 的三种词法分类（`Word + KeywordTokenId` / `Word + IdentifierTokenId` / `Symbol`）。
+4. **产生式名 = 规则键第二段**：`importMod` ↔ `builtin/importMod` 等（与 `macro.md` 的 `macro_stmt` ↔ `builtin/macro_stmt` 同构）；`qualifiedName` 是派生规则，无规则键。
+
+> 两处命名对账：
+> - `Symbol(".")` 与 [macro.md](macro.md) §2.2 的裸字面 `"."` 是同一个 `TokenNode{Symbol, "."}`（该文件说明行本就写作 `Symbol/"."`）。
+> - `macro.md` 自身仍写作 `qualified_name` / `macro_stmt`（snake_case）——本文按统一命名使用小驼峰，两处命名**待后续统一**。
+
+四种形式与含义：
+
+| 规则键 | 形式 | 根节点文法 | 含义 |
 |---|---|---|---|
-| `builtin/import_mod` | `import a.b.c` | `Keyword(import) + qualified_name` | 引入 1 个模块；绑定**首段**名（根模块） |
-| `builtin/import_mod_alias` | `import a.b.c as x` | `Keyword(import) + qualified_name + Keyword(as) + Identifier` | 引入 1 个模块；以别名绑定**末段**模块 |
-| `builtin/import_var` | `from a.b import v1, v2` | `Keyword(from) + qualified_name + Keyword(import) + Identifier (',' Identifier){0,inf}` | 引入 1 个模块中的 1..N 个变量（同名绑定） |
-| `builtin/import_var_alias` | `from a.b import v as x` | `Keyword(from) + qualified_name + Keyword(import) + Identifier + Keyword(as) + Identifier` | 引入 1 个变量，以别名绑定 |
+| `builtin/importMod` | `import a.b.c` | `Keyword("import") + qualifiedName` | 引入 1 个模块；绑定**首段**名（根模块） |
+| `builtin/importModAlias` | `import a.b.c as x` | `Keyword("import") + qualifiedName + Keyword("as") + Identifier()` | 引入 1 个模块；以别名绑定**末段**模块 |
+| `builtin/importVar` | `from a.b import v1, v2` | `Keyword("from") + qualifiedName + Keyword("import") + Identifier() + (Symbol(",") + Identifier())(0, inf)` | 引入 1 个模块中的 1..N 个变量（同名绑定） |
+| `builtin/importVarAlias` | `from a.b import v as x` | `Keyword("from") + qualifiedName + Keyword("import") + Identifier() + Keyword("as") + Identifier()` | 引入 1 个变量，以别名绑定 |
 
-`qualified_name` = `Identifier ('.' Identifier)*`（与 `macro.hpp` 的同名构造同构，各头自行构建一份）。
-
-**装配**：`initImportsStmt(commonBlock, keywords, transforms)` 在 `CompileContext` 构造时于 `initMacrosStmt` **之后**调用——`BlockRule::parse` 按子规则**逆序**匹配，后注册者优先，`import` / `from` 为关键字 token，`expression-stmt` 不会误吃；`test/grammar_test_util.hpp` 的 `makeStandardBlock` 同步调用（装配双点纪律，见 [exp.md](exp.md) §8 同款约定）。
+**装配**：`initImportsStmt(commonBlock, keywords, transforms)` 在 `CompileContext` 构造时**最后**调用（`initExpStmtTransforms` → `initMacrosStmt` → `initVarsStmt` → `initImportsStmt`）——`BlockRule::parse` 按子规则**逆序**匹配，后注册者优先，`import` / `from` / `as` 为关键字 token，`expression-stmt` 不会误吃；`test/grammar_test_util.hpp` 的 `makeStandardBlock` 同步调用（装配双点纪律，见 [exp.md](exp.md) §8 同款约定）。
 
 **行结构**：与其他语句一致——语句必须在一行内结束（行尾 `EOL`），不支持续行；`import a,` 换行续写、`from m import` 缺变量名、`import a as` 缺别名等一律在解析期失败（`block parse failed.`）。
 
@@ -27,7 +51,7 @@
 
 ### 2.1 模块名
 
-- 形如 `identifier ( "." identifier )*`，每段都是普通标识符（关键字不能作段：`import a.as` 在解析期失败）。
+- 形如 §1 的共享派生规则 `qualifiedName`（`(Identifier() + Symbol("."))(0, inf) + Identifier()`），每段都是普通标识符（关键字不能作段：`import a.as` 在解析期失败）。
 - **首段可以是 `ROOT` / `LIBS`**（[module.md](../module.md) §1）：首段恰为 `ROOT` → `Prefix::ROOT`；恰为 `LIBS` → `Prefix::LIBS`；其余（含非首段的 `ROOT`/`LIBS`）为普通段、按 `Prefix::UNKNOWN` 解析。
 - **模块名不能只是 `LIBS` / `ROOT`**（裸头）→ 语义检查期报错「import 语句的模块名不能只是 LIBS/ROOT」。
 - 除首段头部外，各段按 `ModuleResolver::resolveModule` 的既有规则解析（每段须全段匹配 `IdentifierRE`，[module.md](../module.md) §5）。
@@ -76,13 +100,18 @@
 
 把 §2.3 的绑定名登记进 `ImportState::rootScope`（`{名字, isConst}`）并做重复检查；同时把公开名记入 `ImportState::publicNames`。`runTransforms` 在 VarRegister 阶段之后把这些名字汇总进 `CompileContext::publics`（规则键 `builtin/import`），使本模块的 import 绑定对下游模块可见。
 
+`rootScope` 的语义是「**模块根 scope 已定义的名字**」——不限于 import 绑定：模块级 `let` /
+`const` 与 import 绑定共用同一个模块 closure（[var.md](var.md) §2），因此变量定义的
+VarRegister 也会查这张表并把自己的名字登记进去，两边互为对方的查重来源（两种源码顺序都能
+查出重名）。`let` / `const` 的名字**只进 `rootScope`、不进 `publicNames`**——它们不是导出。
+
 ### 3.4 语法转换（`SyntaxConvert`）
 
 语句节点**就地替换**为 `$IR/import`（回调返回恰 1 个节点）。相关规则最后注册 → SyntaxConvert 阶段**最先应用**，先于 `builtin/commonBlock` 的 `$IR/func` 包装与 `builtin/moduleRoot` 的 `$IR/module` 收根。
 
 ## 4. scope 与 const
 
-- 绑定在运行期表现为**模块变量环境中的 var_desc**（[runtime/layout.md](../runtime/layout.md) §4）：`[名字 bytes, 值]`。
+- 绑定在运行期表现为**模块变量环境中的 var_desc**（[runtime/layout.md](../runtime/layout.md) §4）：`[名字 bytes, 类型约束, 值]`（类型槽恒 `builtin.Any`——import 没有源码级约束语法，由 `biu_scope_define` 自己声明该默认值，且**不做**约束检查）。
 - **const 表达**：值槽写为 `biu_field_create(value, FIELD_TAG_CONST)`。读路径 `biu_get` 用 `biu_slot_ptr` 归一化（对非 const 的裸指针零影响）；写路径 `biu_set` 遇到 `FIELD_TAG_CONST` 拒绝覆盖。GC 对 tuple 槽位本就按 tag 掩码（[runtime/gc.md](../runtime/gc.md) §3.4），带 tag 的值安全。
 - 新增变量只能经 `biu_scope_define`（§6.1）——`biu_set` 对 module 仍只允许覆盖既有变量、不可新增。
 
@@ -134,7 +163,7 @@ llvm.return %arg1 : !llvm.ptr                                     ; init 返回�
 - `%arg0 / %arg1 / %arg2` = `$IR/func` 函数体的三个入口参数（`ctx` / `callee` / `args`，BIU_FN 契约，[runtime/layout.md](../runtime/layout.md) §6.2）；`biu_scope_define` 的目标模块就是 `callee`。
 - **链从 package 层起**：`biu_import(NULL, "pkg", NULL)` 构造 package 段（目录型空白 module——包根 module 恒无实现文件），随后逐规范段下行；`moduleCache` 的 trie 首层即 package 名，故跨 package 的同名 module 落在不同子树（[call.md](../runtime/call.md) §3.1）。`builtin` 无 package 段（runtime 内置全局名），链根直接是 `builtin`。
 - **init 符号**：第 j 段的 init 符号 = `biu_module$init$` + mangle(package 名 + 段…段 j)——与编译该 module 时 `moduleFullName` 生成的符号一致（`compile_manager.cpp`）。
-- 绑定值：`import_mod` → 首段模块（下标由 `$IR/import_pkg.subId` 给出）；`import_mod_alias` → 末段模块；`import_var*` → `llvm.call @biu_get(ctx, 末段模块, 变量名bytes)`。
+- 绑定值：`importMod` → 首段模块（下标由 `$IR/import_pkg.subId` 给出）；`importModAlias` → 末段模块；`importVar*` → `llvm.call @biu_get(ctx, 末段模块, 变量名bytes)`。
 - **LLVM 方言的符号可见性**：被 `llvm.call` / `llvm.mlir.addressof` 引用的符号必须在 module 作用域可见，故生成前先写 `llvm.func` 外部声明（`irEnsureDecl`，已存在则跳过）。
 - **名称 bytes 的 pin**：`biu_bytes_new` 以 `pin=false` 创建——名称在同一次调用内即被消费（`biu_import` 复制进完整名、`biu_scope_define` 写进 var_desc 后由模块可达）；本 runtime 的 GC 不在分配路径触发（只有显式 `GCCollect` / `GCLoop`），故安全。`unpinGCItem` 是 `gc.h` 的宏（无符号），因此生成代码不调用它。
 

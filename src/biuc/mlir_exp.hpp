@@ -44,6 +44,7 @@
 #ifndef BIUC_MLIR_EXP_HPP
 #define BIUC_MLIR_EXP_HPP
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <optional>
@@ -211,7 +212,8 @@ namespace biuc
 
     // Var：**编译期解析出位置，运行期按槽号 O(1) 直取**（docs/grammar/exp.md §9.8）。
     //   名字只用于编译期查表——生成代码里既无名字字符串、也无运行期名字比较：
-    //   Frame   → biu_frame_read(frame, frameVarBase + index)
+    //   Frame   → biu_frame_var_value(frame, frameVarBase + index)（帧变量槽放 var_desc，
+    //             该原语内部解出 value 并归一化 tag，docs/grammar/var.md §6）
     //   Closure → 从本函数 closure（或上层 = callee.__closure）走 depth 层，再取 index 槽
     //   Builtin → biu_builtin_var_at(index)（下标是 biu_builtin_var_index 常量）
     inline size_t irLowerVar(IrGenState &state, IrExpStack &stack, const AST &node)
@@ -229,7 +231,9 @@ namespace biuc
         switch (binding->place)
         {
         case VarPlace::Frame:
-            value = irCall(state, "biu_frame_read", /*hasResult=*/true,
+            // 帧变量槽内是 var_desc（名 / 类型约束 / 值）；biu_frame_var_value 按槽直取并
+            // 解出值。槽号 = frameVarBase（求值栈峰值）+ 函数级变量序数（编译期常量）。
+            value = irCall(state, "biu_frame_var_value", /*hasResult=*/true,
                            mlir::ValueRange{state.ctxArg, state.frame,
                                             irI64(state.builder,
                                                   static_cast<int64_t>(state.frameVarBase + binding->index))});
@@ -908,14 +912,77 @@ namespace biuc
         state.loc = saved;
     }
 
+    // ---- 变量定义语句（`$IR/var_def`）：槽位峰值与变量槽计数（docs/grammar/var.md §5/§6）----
+    //
+    // $IR/var_def 的三个载荷子节点（顺序固定，可选者缺席时**没有节点**）：
+    //   [0] $IR/var_name（变量名 token）
+    //   [?] $IR/var_type（类型约束表达式）
+    //   [?] $IR/var_init（初始化表达式）
+    inline bool irIsVarDef(const AST &node)
+    {
+        return node.rule == RuleKey{IR_RULE_SET, u8"var_def"};
+    }
+
+    inline const AST *irVarDefPayload(const AST &node, std::u8string_view ruleName)
+    {
+        for (const AST *child : irAstChildren(node))
+            if (std::get<1>(child->rule) == ruleName)
+                return child;
+        return nullptr;
+    }
+
+    // 类型约束 / 初始化表达式节点（$IR/var_type / $IR/var_init 的唯一 AST 子节点）；
+    // 载荷缺失 → nullptr。
+    inline const AST *irVarDefExpression(const AST &node, std::u8string_view ruleName)
+    {
+        const AST *payload = irVarDefPayload(node, ruleName);
+        if (payload == nullptr)
+            return nullptr;
+        return &irSingleChild(*payload);
+    }
+
+    // 一条变量定义的求值栈峰值：类型与初始化是两个**顺序**求值的子表达式，但结果槽在
+    // 调用 biu_var_def 之前必须同时在栈上（类型占 1 槽，初始化再从下一槽起算）：
+    //   peak = max(类型峰值, 1 + 初始化峰值)；只有其一 → 该子表达式自己的峰值。
+    inline size_t irVarDefPeak(const AST &node)
+    {
+        size_t peak = 0;
+        size_t base = 0; // 已被占用的槽数（结果槽留在栈上）
+        if (const AST *typeExpr = irVarDefExpression(node, u8"var_type"))
+        {
+            peak = std::max(peak, base + irExpPeak(*typeExpr));
+            base += 1; // 类型约束结果占 1 槽
+        }
+        if (const AST *initExpr = irVarDefExpression(node, u8"var_init"))
+            peak = std::max(peak, base + irExpPeak(*initExpr));
+        return peak;
+    }
+
+    // 一个承载 block 内 `$IR/var_def` 语句的数量 = 本函数需要的帧变量槽数。
+    // 与 irGenerateVarDef 的 nextVarSlot 计数同源（同一批节点、同一前序顺序），两者必须
+    // 相等——否则运行期 biu_var_def 的槽位边界校验会置错。
+    inline size_t irVarDefCountOfBlock(const AST &block)
+    {
+        size_t count = 0;
+        for (const AST *child : irAstChildren(block))
+            if (irIsVarDef(*child))
+                ++count;
+        return count;
+    }
+
     // 一个承载 block 的全部表达式语句的槽位峰值（帧容量的编译期规划依据）。
-    // 只统计 `$IR/exp`；import / pass 等语句不使用求值栈（贡献 0）。
+    // 统计 `$IR/exp`（表达式语句）与 `$IR/var_def`（变量定义的类型 / 初始化子表达式）；
+    // import / pass 等语句不使用求值栈（贡献 0）。
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
         for (const AST *child : irAstChildren(block))
+        {
             if (child->rule == RuleKey{IR_RULE_SET, u8"exp"})
                 peak = std::max(peak, irExpPeak(irSingleChild(*child)));
+            else if (irIsVarDef(*child))
+                peak = std::max(peak, irVarDefPeak(*child));
+        }
         return peak;
     }
 } // namespace biuc

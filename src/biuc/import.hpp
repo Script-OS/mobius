@@ -3,16 +3,20 @@
 
 // import 语句（docs/grammar/import.md）：语法装配 + 三阶段 transform 回调 + $IR 节点构造。
 //
-// 四种语句形式（规则键均为 builtin/*，与 docs/grammar/import.md §1 一一对应）：
-//   import_mod        import qualified_name
-//   import_mod_alias  import qualified_name as Identifier
-//   import_var        from qualified_name import Identifier (',' Identifier){0,inf}
-//   import_var_alias  from qualified_name import Identifier as Identifier
+// 四种语句形式（macro stmt 表示法，见 docs/grammar/import.md §1 与 macro.md §2.2–§2.5；
+// RuleKey 第二段 == 产生式名）：
+//   macro stmt importMod       None Keyword("import") + qualifiedName
+//   macro stmt importModAlias  None Keyword("import") + qualifiedName + Keyword("as") + Identifier()
+//   macro stmt importVar       None Keyword("from") + qualifiedName + Keyword("import") + Identifier()
+//                                   + (Symbol(",") + Identifier())(0, inf)
+//   macro stmt importVarAlias  None Keyword("from") + qualifiedName + Keyword("import") + Identifier()
+//                                   + Keyword("as") + Identifier()
 //
 // 装配入口 initImportsStmt（与 macro.hpp 的 initMacrosStmt 同款签名）在
-// CompileContext::CompileContext 中于 initMacrosStmt **之后**调用：BlockRule::parse 按
-// 子规则**逆序**匹配，后注册者优先（`import` / `from` 为关键字 token，expression-stmt
-// 不会误吃）。test/grammar_test_util.hpp 的 makeStandardBlock 同步调用（装配双点纪律）。
+// CompileContext::CompileContext 中最后调用（initExpStmtTransforms → initMacrosStmt →
+// initVarsStmt → initImportsStmt）：BlockRule::parse 按子规则**逆序**匹配，后注册者优先
+//（`import` / `from` / `as` 为关键字 token，expression-stmt 不会误吃）。
+// test/grammar_test_util.hpp 的 makeStandardBlock 同步调用（装配双点纪律）。
 //
 // 三阶段职责（docs/compile.md §5 / docs/grammar/import.md §3）：
 //   * SemanticCheck —— 放置检查（文件根 block 下）+ 模块名解析（ROOT/LIBS 头、裸头拒绝、
@@ -154,13 +158,13 @@ namespace biuc
         importCollectWords(stmt, words);
         ImportStmtInfo info;
         const std::u8string &ruleName = std::get<1>(stmt.rule);
-        if (ruleName == u8"import_mod")
+        if (ruleName == u8"importMod")
         {
             info.kind = ImportKind::Mod;
             for (size_t i = 1; i < words.size(); ++i) // words[0] = import
                 info.segments.push_back(words[i]->data);
         }
-        else if (ruleName == u8"import_mod_alias")
+        else if (ruleName == u8"importModAlias")
         {
             info.kind = ImportKind::ModAlias;
             if (words.size() < 4) // import + ≥1 段 + as + 别名
@@ -169,9 +173,9 @@ namespace biuc
             for (size_t i = 1; i + 2 < words.size(); ++i) // 去掉首 import 与尾 as + 别名
                 info.segments.push_back(words[i]->data);
         }
-        else if (ruleName == u8"import_var" || ruleName == u8"import_var_alias")
+        else if (ruleName == u8"importVar" || ruleName == u8"importVarAlias")
         {
-            const bool withAlias = ruleName == u8"import_var_alias";
+            const bool withAlias = ruleName == u8"importVarAlias";
             info.kind = withAlias ? ImportKind::VarAlias : ImportKind::Var;
             size_t importPos = words.size();
             for (size_t i = 1; i < words.size(); ++i)
@@ -315,7 +319,8 @@ namespace biuc
         keywords->insert(u8"from");
         keywords->insert(u8"as");
 
-        // qualified_name = Identifier ('.' Identifier)*（与 macro.hpp 的局部构造同构）
+        // qualifiedName = (Identifier() + Symbol("."))(0, inf) + Identifier()
+        //（与 macro.hpp 的局部构造同构；文档见 docs/grammar/import.md §1）
         auto qualifiedName = SeqNode{{
             RepeatNode{
                 SeqNode{{
@@ -326,9 +331,9 @@ namespace biuc
             TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
         }};
 
-        // import qualified_name
+        // macro stmt importMod None Keyword("import") + qualifiedName
         commonBlock->subRules.push_back(std::make_shared<StmtRule>(
-            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import_mod"},
+            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"importMod"},
             0,
             SeqNode{{
                 TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"import"},
@@ -336,9 +341,9 @@ namespace biuc
             }},
             nullptr));
 
-        // import qualified_name as Identifier
+        // macro stmt importModAlias None Keyword("import") + qualifiedName + Keyword("as") + Identifier()
         commonBlock->subRules.push_back(std::make_shared<StmtRule>(
-            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import_mod_alias"},
+            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"importModAlias"},
             0,
             SeqNode{{
                 TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"import"},
@@ -348,9 +353,10 @@ namespace biuc
             }},
             nullptr));
 
-        // from qualified_name import Identifier (',' Identifier){0,inf}
+        // macro stmt importVar None Keyword("from") + qualifiedName + Keyword("import")
+        //     + Identifier() + (Symbol(",") + Identifier())(0, inf)
         commonBlock->subRules.push_back(std::make_shared<StmtRule>(
-            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import_var"},
+            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"importVar"},
             0,
             SeqNode{{
                 TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"from"},
@@ -366,9 +372,10 @@ namespace biuc
             }},
             nullptr));
 
-        // from qualified_name import Identifier as Identifier
+        // macro stmt importVarAlias None Keyword("from") + qualifiedName + Keyword("import")
+        //     + Identifier() + Keyword("as") + Identifier()
         commonBlock->subRules.push_back(std::make_shared<StmtRule>(
-            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import_var_alias"},
+            RuleKey{std::u8string(BUILTIN_RULE_SET), u8"importVarAlias"},
             0,
             SeqNode{{
                 TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"from"},
@@ -605,7 +612,7 @@ namespace biuc
         };
 
         static constexpr std::array<std::u8string_view, 4> importRuleNames{
-            u8"import_mod", u8"import_mod_alias", u8"import_var", u8"import_var_alias"};
+            u8"importMod", u8"importModAlias", u8"importVar", u8"importVarAlias"};
         for (const auto &ruleName : importRuleNames)
         {
             transforms.push_back(TransformRule{

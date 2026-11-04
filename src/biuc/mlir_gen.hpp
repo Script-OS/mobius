@@ -217,6 +217,122 @@ namespace biuc
     // docs/compile.md §6.2）。
     inline void irGenerateNoop(IrGenState &, const AST &) {}
 
+    // $IR/var_def（变量定义与初始化，docs/grammar/var.md §5/§6）：let / const 语句。
+    //
+    // 公共前半段（两条路径共用）：
+    //   ① 类型约束子表达式（有 $IR/var_type 时）降到求值栈槽 0
+    //   ② 初始化子表达式（有 $IR/var_init 时）降到下一槽
+    //   ③ name = biu_bytes_new(变量名)；type = ①的结果 或 biu_builtin_var_at(Any)；
+    //      value = ②的结果 或 NULL（builtin.None）；读完弹出 ①② 的临时槽
+    //
+    // 存放位置按 `state.moduleScope` 二分（var.md §2）：
+    //   * **模块作用域**（$IR/func subId 0 的承载 block 顶层）→ 模块 closure：
+    //     biu_scope_var_def(ctx, callee, name, type, value, isConst)。callee 就是模块对象，
+    //     与 irGenerateImport 取同一个 state.calleeArg。closure 槽号由 generateIR 的
+    //     预扫描（irBindModuleScope）按源码顺序算好，此处只查不建。**不占帧槽。**
+    //   * **函数作用域**（嵌套 block，控制流语句落地后启用）→ 本函数栈帧：
+    //     biu_var_def(frame, frameVarBase + nextVarSlot, …)，并 bindFrameVar 记录函数级
+    //     相对序数（后续语句的 Var 解析靠它）。
+    //
+    // **「无约束 = Any」是编译期义务**：源省略 `:` 时这里显式生成
+    // biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)，绝不把 NULL 当 Any 传给运行时
+    //（NULL 在 var_desc 类型槽里恒为 builtin.None，见 layout.h / var.md §5）。
+    inline void irGenerateVarDef(IrGenState &state, const AST &node)
+    {
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position, "generateIR：$IR/var_def 必须位于 $IR/func 的函数体内");
+        if (node.subId > 1)
+            throw error(*node.filename, node.position, "generateIR：$IR/var_def 的 subId 必须为 0（let）或 1（const）");
+        const AST *nameNode = irVarDefPayload(node, u8"var_name");
+        if (nameNode == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/var_def 缺少 $IR/var_name 子节点");
+        const std::u8string name = irTokenText(*nameNode, 0);
+        if (name.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/var_def 缺少变量名 token");
+
+        const mlir::Location saved = state.loc;
+        const mlir::Location stmtLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(stmtLoc))
+            state.loc = stmtLoc;
+
+        IrExpStack stack;
+        bool hasType = false;
+        bool hasInit = false;
+        if (const AST *typeExpr = irVarDefExpression(node, u8"var_type"))
+        {
+            irLowerExp(state, stack, *typeExpr); // 结果 → 槽 0
+            hasType = true;
+        }
+        if (const AST *initExpr = irVarDefExpression(node, u8"var_init"))
+        {
+            irLowerExp(state, stack, *initExpr); // 结果 → 下一槽
+            hasInit = true;
+        }
+        // 类型与初始化共占 hasType + hasInit 个槽（顺序求值、结果都留在栈上）
+        const size_t typeSlot = 0;
+        const size_t initSlot = hasType ? 1 : 0;
+
+        mlir::Value typeValue;
+        if (hasType)
+        {
+            typeValue = irFrameRead(state, typeSlot);
+        }
+        else
+        {
+            // 编译期义务：省略约束 → 显式取 builtin.Any 对象（不是 NULL）
+            typeValue = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                               mlir::ValueRange{state.ctxArg,
+                                                irI64(state.builder, static_cast<int64_t>(BIU_BUILTIN_ANY))});
+        }
+        mlir::Value valueValue = hasInit ? irFrameRead(state, initSlot) : irNull(state.builder);
+        mlir::Value nameValue = irBytesLiteral(state, name);
+        const bool isConst = node.subId == 1;
+
+        // 弹出临时槽（先弹高槽），结果已由 var_desc 持有
+        if (hasInit)
+            irFramePop(state, initSlot);
+        if (hasType)
+            irFramePop(state, typeSlot);
+
+        mlir::Type i1 = mlir::IntegerType::get(&state.ctx, 1);
+        if (state.moduleScope)
+        {
+            // 模块级：落模块 closure（persistent，随 module 存活）。槽号由预扫描确定，
+            // 这里只校验它在册（不在册 = 预扫描与生成顺序不一致 → 生成代码与规划不符）。
+            if (state.scope != nullptr && !state.scope->closureVarIndexOf(name).has_value())
+                throw error(*node.filename, node.position,
+                            "generateIR：模块级变量「" + std::string(name.begin(), name.end()) +
+                                "」未在预扫描（irBindModuleScope）中登记");
+            // 声明的返回类型是 bool（i1），用带类型的调用并丢弃结果；失败经 ctx->error 反映
+            irCallTyped(state.builder, "biu_scope_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.calleeArg, nameValue, typeValue, valueValue,
+                                         irBool(state.builder, isConst)},
+                        state.loc);
+        }
+        else
+        {
+            const size_t frameSlot = state.frameVarBase + state.nextVarSlot;
+            irCallTyped(state.builder, "biu_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.frame,
+                                         irI64(state.builder, static_cast<int64_t>(frameSlot)), nameValue,
+                                         typeValue, valueValue, irBool(state.builder, isConst)},
+                        state.loc);
+            // 名字绑定：**定义之后**才可见（`let x = x` 的右侧仍解析到外层）。
+            // 绑定的是**函数级相对序数**（nextVarSlot），不是已加 frameVarBase 的槽号——
+            // VarBinding::index 的语义是「帧变量区下标」，irLowerVar 会在其上加 frameVarBase。
+            if (state.scope != nullptr)
+            {
+                const bool bound = state.scope->bindFrameVar(name, state.nextVarSlot);
+                if (!bound)
+                    throw error(*node.filename, node.position,
+                                "generateIR：变量「" + std::string(name.begin(), name.end()) +
+                                    "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
+            }
+            ++state.nextVarSlot;
+        }
+        state.loc = saved;
+    }
+
     // $IR/func → func.func：sym_name 按 subId 区分入口，function_type 符合 BIU_FN。
     // 函数体：3 个 !llvm.ptr 块参数（ctx / callee / args）；入口处建帧（容量按承载 block
     // 的表达式槽位峰值规划）、按表降级语句、出口断链并还原 ctx->callerFrame，末尾
@@ -283,8 +399,12 @@ namespace biuc
         // 帧容量 = BIU_FRAME_VAR_BASE（固定头槽）+ 表达式槽位峰值（= 帧变量区基址）
         // + 本函数的帧局部变量数（docs/grammar/exp.md §9.8：编译期规划，运行期不扩容）。
         // 先取调用方帧存下，再建本帧并切换 ctx->callerFrame。
+        // 承载 block 的**模块作用域**判定：subId 0 = biu_module$init$ 入口——文件根 block
+        // 的语句就是模块初始化语句，其中的 `let` / `const` 落**模块 closure**（var.md §2）；
+        // 因此它们**不占帧槽**。嵌套 block 内的变量定义（控制流语句落地后）才计入帧。
+        const bool moduleScope = (node.subId == 0);
         const size_t peak = irExpPeakOfBlock(carrier);
-        const size_t frameVars = (state.scope != nullptr) ? state.scope->frameVarCount() : 0;
+        const size_t frameVars = moduleScope ? 0 : irVarDefCountOfBlock(carrier);
         mlir::OpBuilder entryBuilder(&ctx);
         entryBuilder.setInsertionPointToStart(body);
         mlir::Value callerFrame = irCall(entryBuilder, "biu_frame_current", /*hasResult=*/true,
@@ -315,8 +435,16 @@ namespace biuc
         // ---- 函数体：按表降级承载 block 的子语句 ----
         IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope);
         bodyState.frameVarBase = peak; // 帧局部变量从求值栈峰值之后开始
+        bodyState.moduleScope = moduleScope;
         bodyState.setFuncArgs(body->getArgument(0), body->getArgument(1), frame);
+        // 函数级词法作用域下的第一个控制流级作用域 = 函数体块；变量定义在降级过程中按
+        // 源码顺序绑定名字（docs/grammar/var.md §4）。嵌套 block 落地时在其入口/出口
+        // 各加一次 push/popBlockScope 即可。
+        if (bodyState.scope != nullptr)
+            bodyState.scope->pushBlockScope();
         irDispatch(bodyState, carrier);
+        if (bodyState.scope != nullptr)
+            bodyState.scope->popBlockScope();
 
         // ---- 出口：断链 + 还原调用方帧，然后返回被构造的 module 对象（callee）----
         mlir::OpBuilder &exitBuilder = bodyState.builder;
@@ -342,12 +470,16 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 10> irGenTable = {{
+    inline const std::array<IrRuleEntry, 14> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
         {RuleKey{IR_RULE_SET, u8"import_seg"}, &irGenerateNoop},   // 同上
         {RuleKey{IR_RULE_SET, u8"import_bind"}, &irGenerateNoop},  // 同上
+        {RuleKey{IR_RULE_SET, u8"var_def"}, &irGenerateVarDef},    // 变量定义语句（let / const）
+        {RuleKey{IR_RULE_SET, u8"var_name"}, &irGenerateNoop},     // 仅作 $IR/var_def 的载荷
+        {RuleKey{IR_RULE_SET, u8"var_type"}, &irGenerateNoop},     // 同上
+        {RuleKey{IR_RULE_SET, u8"var_init"}, &irGenerateNoop},     // 同上
         {RuleKey{IR_RULE_SET, u8"exp"}, &irGenerateExp},
         {RuleKey{IR_RULE_SET, u8"pass"}, &irGenerateNoop},
         {RuleKey{IR_RULE_SET, u8"macro_block"}, &irGenerateNoop},     // $IR/macro_* 运行期注册留空
@@ -373,10 +505,17 @@ namespace biuc
         }
     }
 
-    // 预扫描 $IR 树，把每个 $IR/import 的绑定名按**生成顺序**绑定到模块作用域。
-    // 生成顺序 = 模块子节点顺序（init 入口在前、macro 入口在后）；bind 的顺序 = 子节点
-    // 顺序——与 irGenerateImport 里 biu_scope_define 的调用顺序完全一致。
-    inline void irBindImportScope(LexicalScope &scope, const AST &root)
+    // 预扫描 $IR 树，把**模块作用域**的名字按**生成顺序**绑定到最内层 closure。
+    //
+    // 两条来源共用同一个模块 closure（docs/grammar/var.md §2）——顺序即源码顺序：
+    //   $IR/import  → 逐个 import_bind 的绑定名（irGenerateImport 调 biu_scope_define）
+    //   $IR/var_def → $IR/var_name 的名字（irGenerateVarDef 调 biu_scope_var_def）
+    // `biu_scope_define` / `biu_scope_var_def` 都是「追加到 closure 末尾」，故只要本函数
+    // 的绑定顺序与生成顺序逐项一致，「编译期槽号 == 运行期槽号」即成立。
+    //
+    // 遍历顺序 = 模块子节点顺序（init 入口在前、macro 入口在后）→ 承载 block 的子语句顺序，
+    // 与 irGenerateFunc / irDispatch 完全一致。
+    inline void irBindModuleScope(LexicalScope &scope, const AST &root)
     {
         std::vector<std::u8string> bound;
         for (const AST *func : irAstChildren(root))
@@ -384,20 +523,39 @@ namespace biuc
             if (func->rule != RuleKey{IR_RULE_SET, u8"func"})
                 continue;
             // 语句挂在 $IR/func 的承载 block（subNodes[0]，builtin/commonBlock）下
-            //（与 irGenerateFunc / irDispatch 的遍历一致）
             if (func->subNodes.empty() || !std::holds_alternative<AST>(func->subNodes[0]))
                 continue;
             for (const AST *stmt : irAstChildren(std::get<AST>(func->subNodes[0])))
             {
-                if (stmt->rule != RuleKey{IR_RULE_SET, u8"import"})
-                    continue;
-                for (const AST *sub : irAstChildren(*stmt))
-                    if (std::get<1>(sub->rule) == u8"import_bind")
-                        bound.push_back(irImportBoundName(*sub));
+                if (stmt->rule == RuleKey{IR_RULE_SET, u8"import"})
+                {
+                    for (const AST *sub : irAstChildren(*stmt))
+                        if (std::get<1>(sub->rule) == u8"import_bind")
+                            bound.push_back(irImportBoundName(*sub));
+                }
+                else if (irIsVarDef(*stmt))
+                {
+                    const AST *nameNode = irVarDefPayload(*stmt, u8"var_name");
+                    if (nameNode == nullptr)
+                        throw error(*stmt->filename, stmt->position,
+                                    "generateIR：$IR/var_def 缺少 $IR/var_name 子节点");
+                    const std::u8string name = irTokenText(*nameNode, 0);
+                    if (name.empty())
+                        throw error(*stmt->filename, stmt->position,
+                                    "generateIR：$IR/var_def 缺少变量名 token");
+                    bound.push_back(name);
+                }
             }
         }
         for (const auto &name : bound)
-            scope.bindClosureVar(name, scope.closureVarCount());
+        {
+            // 重名：模块 closure 一个名字只能有一条 var_desc（运行期 biu_scope_var_def /
+            // biu_scope_define 同样拒绝）。VarRegister 已按 rootScope 双向查重，这里是
+            // 生成期的兜底（例如嵌入宿主绕过 transform 直接喂 $IR 树）。
+            if (!scope.bindClosureVar(name, scope.closureVarCount()))
+                throw error(*root.filename, root.position,
+                            "generateIR：模块作用域变量名重复（" + std::string(name.begin(), name.end()) + "）");
+        }
     }
 
     // 纯 $IR 规则集 AST → MLIR（docs/compile.md §1 流程⑤ / §3）：
@@ -460,7 +618,7 @@ namespace biuc
         scope.pushClosureScope();
         for (size_t i = 0; i < ambientVars.size(); ++i)
             scope.bindClosureVar(std::u8string(ambientVars[i]), i);
-        irBindImportScope(scope, root);
+        irBindModuleScope(scope, root);
 
         // $IR/module 的子节点 → MLIR 节点，按表分派并追加到 module body
         IrGenState state(ctx, body, moduleName, &debugInfo, &scope);

@@ -162,12 +162,14 @@ namespace
         biu_object *unionSym;     // type_exp union 标记（独立符号量）
         biu_object *interSym;     // type_exp intersection 标记（独立符号量）
 
-        // var_desc（layout.md §4）：[变量名 bytes, 值] 二元组——builtin 锚点按名解析载体
+        // var_desc（layout.md §4）：恒 3 槽 [变量名 bytes, 类型约束, 值]——builtin 锚点
+        // 按名解析载体。测试夹具注入的锚点无约束 → 类型槽留 NULL（= builtin.None，
+        // 本夹具不消费该槽）。
         biu_tuple *mkVarDesc(const char *name, biu_ptr value)
         {
-            biu_tuple *vd = createGCTuple(state, true, 2);
-            vd->value[0] = (biu_ptr)makeBytes(state, name);
-            vd->value[1] = value;
+            biu_tuple *vd = biu_var_create(state, true);
+            vd->value[BIU_VAR_NAME_FIELD] = (biu_ptr)makeBytes(state, name);
+            vd->value[BIU_VAR_VALUE_FIELD] = value;
             return vd;
         }
 

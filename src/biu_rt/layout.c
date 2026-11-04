@@ -37,7 +37,9 @@ biu_tuple *biu_closure_create_with_parent(GCState *state, bool pin, size_t slots
     return closure;
 }
 
-biu_tuple *biu_var_create(GCState *state, bool pin, size_t size)
+biu_tuple *biu_var_create(GCState *state, bool pin)
 {
-    return createGCTuple(state, pin, size);
+    // 恒 3 槽（名 / 类型约束 / 值），见 layout.h 的 var_desc 布局约定；
+    // createGCTuple 已把槽位清零 → 初始为「无名 / None 约束 / None 值」。
+    return createGCTuple(state, pin, BIU_VAR_SIZE);
 }

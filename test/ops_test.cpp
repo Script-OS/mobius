@@ -123,7 +123,7 @@ namespace
                 if (vdPtr == nullptr || vdPtr->type != GC_TYPE_TUPLE)
                     continue;
                 biu_tuple *vd = (biu_tuple *)vdPtr;
-                if (vd->size >= 2 && bytesEqCStr(vd->value[0], name))
+                if (vd->size == BIU_VAR_SIZE && bytesEqCStr(vd->value[BIU_VAR_NAME_FIELD], name))
                     return vd;
             }
             return nullptr;
@@ -134,7 +134,7 @@ namespace
         {
             biu_tuple *vd = findVar(mod, name);
             REQUIRE(vd != nullptr);
-            return vd->value[1];
+            return vd->value[BIU_VAR_VALUE_FIELD];
         }
 
         // module 变量数（body[1] closure 的变量槽数，不含父槽）
@@ -649,19 +649,19 @@ TEST_CASE("Set.ModuleVars", "[ops]")
     biu_object *mod = f.builtinMod;
     biu_tuple *boolVd = f.findVar(mod, "Bool");
     REQUIRE(boolVd != nullptr);
-    biu_ptr origBool = boolVd->value[1];
+    biu_ptr origBool = boolVd->value[BIU_VAR_VALUE_FIELD];
 
     // 覆盖已存在变量（新值对象）
     biu_bytes *nv = makeBytes(f.state, "not-an-enum");
     biu_set(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "Bool"), (biu_ptr)nv);
     CHECK(f.ctx.error == nullptr);
-    CHECK(boolVd->value[1] == (biu_ptr)nv); // 直写 var_desc value[1]
+    CHECK(boolVd->value[BIU_VAR_VALUE_FIELD] == (biu_ptr)nv); // 直写 var_desc 值槽
     CHECK(biu_get(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "Bool")) == (biu_ptr)nv);
 
     // 覆盖为 NULL（= None）无错
     biu_set(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "Bool"), nullptr);
     CHECK(f.ctx.error == nullptr);
-    CHECK(boolVd->value[1] == nullptr);
+    CHECK(boolVd->value[BIU_VAR_VALUE_FIELD] == nullptr);
 
     // 恢复（避免影响后续断言——经 set 再次覆盖）
     biu_set(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "Bool"), origBool);
@@ -752,11 +752,11 @@ TEST_CASE("Set.IfaceWriteThrough", "[ops]")
 
     // data 为 module → 穿透后按模块变量规则：已存在变量可覆盖
     biu_object *mod = f.builtinMod;
-    biu_ptr origAny = f.findVar(mod, "Any")->value[1];
+    biu_ptr origAny = f.findVar(mod, "Any")->value[BIU_VAR_VALUE_FIELD];
     biu_iface *ivMod = f.mkIface(mod, {0});
     biu_set(&f.ctx, (biu_ptr)ivMod, makeBytes(f.state, "Any"), (biu_ptr)v1);
     CHECK(f.ctx.error == nullptr);
-    CHECK(f.findVar(mod, "Any")->value[1] == (biu_ptr)v1);
+    CHECK(f.findVar(mod, "Any")->value[BIU_VAR_VALUE_FIELD] == (biu_ptr)v1);
     biu_set(&f.ctx, (biu_ptr)ivMod, makeBytes(f.state, "Any"), origAny); // 恢复锚点
     CHECK(f.ctx.error == nullptr);
 }
@@ -1671,15 +1671,15 @@ TEST_CASE("Ops.ScopeDefine", "[ops]")
     CHECK(f.ctx.error == nullptr);
     biu_tuple *vd = f.findVar(mod, "A");
     REQUIRE(vd != nullptr);
-    CHECK(biu_field_get_tag(vd->value[1]) == FIELD_TAG_CONST);
-    CHECK((biu_ptr)biu_slot_ptr(vd->value[1]) == (biu_ptr)valueA);
+    CHECK(biu_field_get_tag(vd->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST);
+    CHECK((biu_ptr)biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)valueA);
 
     // 非 const：tag 为 COMMON（裸指针）
     biu_bytes *nameB = makeBytes(f.state, "B");
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)nameB, nullptr, false));
     biu_tuple *vdB = f.findVar(mod, "B");
     REQUIRE(vdB != nullptr);
-    CHECK(biu_field_get_tag(vdB->value[1]) == FIELD_TAG_COMMON);
+    CHECK(biu_field_get_tag(vdB->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_COMMON);
     CHECK(f.closureVar(mod, "B") == nullptr); // NULL = builtin.None
 
     // 同名重复定义 → 失败
@@ -1709,12 +1709,12 @@ TEST_CASE("Ops.ScopeDefine", "[ops]")
     CHECK(f.ctx.error == nullptr);
     biu_set(&f.ctx, (biu_ptr)mod, nameA, nullptr);
     CHECK(f.ctx.error != nullptr); // const 只读
-    CHECK((biu_ptr)biu_slot_ptr(f.findVar(mod, "A")->value[1]) == (biu_ptr)valueA);
+    CHECK((biu_ptr)biu_slot_ptr(f.findVar(mod, "A")->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)valueA);
 
     // 非 const 变量仍可覆盖（既有行为不变）
     biu_set(&f.ctx, (biu_ptr)mod, nameB, (biu_ptr)valueA);
     CHECK(f.ctx.error == nullptr);
-    CHECK((biu_ptr)biu_slot_ptr(f.findVar(mod, "B")->value[1]) == (biu_ptr)valueA);
+    CHECK((biu_ptr)biu_slot_ptr(f.findVar(mod, "B")->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)valueA);
 
     // GC 两周期：变量环境与 var_desc 均由 module（pin）可达，读回仍一致
     GCCollect(f.state, nullptr);
@@ -1749,11 +1749,11 @@ TEST_CASE("Ops.ClosureParentLayout", "[ops]")
     CHECK(child->size == (size_t)BIU_CLOSURE_VAR_BASE + 1);
     CHECK(biu_closure_parent(&f.ctx, (biu_ptr)child) == (biu_ptr)root);
 
-    // 槽内容 = var_desc [名字, 值] → biu_closure_var_at 取 index 槽的值
+    // 槽内容 = var_desc [名字, 类型约束, 值] → biu_closure_var_at 取 index 槽的值
     biu_object *val0 = createGCObject(f.state, true, nullptr, nullptr, 1);
-    biu_tuple *vd = biu_var_create(f.state, true, 2);
-    vd->value[0] = (biu_ptr)makeBytes(f.state, "x");
-    vd->value[1] = (biu_ptr)biu_field_create((biu_ptr)val0, FIELD_TAG_COMMON); // 带 tag → 归一化
+    biu_tuple *vd = biu_var_create(f.state, true);
+    vd->value[BIU_VAR_NAME_FIELD] = (biu_ptr)makeBytes(f.state, "x");
+    vd->value[BIU_VAR_VALUE_FIELD] = (biu_ptr)biu_field_create((biu_ptr)val0, FIELD_TAG_COMMON); // 带 tag → 归一化
     root->value[BIU_CLOSURE_VAR_BASE] = (biu_ptr)vd;
     CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)root, 0) == (biu_ptr)val0);
     CHECK(f.ctx.error == nullptr);
@@ -1769,9 +1769,9 @@ TEST_CASE("Ops.ClosureParentLayout", "[ops]")
     CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)val0, 0) == nullptr); // 非 tuple
     CHECK(f.ctx.error != nullptr);
 
-    // 元素不是 var_desc（size < 2）→ error
+    // 元素不是 var_desc（size != BIU_VAR_SIZE）→ error
     biu_tuple *bad = biu_closure_create(f.state, true, 1);
-    bad->value[BIU_CLOSURE_VAR_BASE] = (biu_ptr)biu_var_create(f.state, true, 1);
+    bad->value[BIU_CLOSURE_VAR_BASE] = (biu_ptr)createGCTuple(f.state, true, 2);
     f.ctx.error = nullptr;
     CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)bad, 0) == nullptr);
     CHECK(f.ctx.error != nullptr);
@@ -1888,5 +1888,133 @@ TEST_CASE("Ops.FrameOpenClosure", "[ops]")
     biu_object *plain = createGCObject(f.state, true, nullptr, nullptr, 1);
     f.ctx.error = nullptr;
     CHECK(biu_frame_closure(&f.ctx, (biu_ptr)plain) == nullptr); // 非 tuple
+    CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// biu_scope_var_def（ops.h §7，docs/grammar/var.md §2）：模块级 let / const 的定义原语。
+// 与 biu_scope_define 的差别只有两点——类型约束槽由调用方给出、**执行**约束检查。
+// ---------------------------------------------------------------------------
+TEST_CASE("Ops.ScopeVarDef", "[ops]")
+{
+    OpsTestFixture f;
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "demo"),
+                     FIELD_TAG_COMMON);
+
+    biu_ptr anyT = f.closureVar(f.builtinMod, "Any");
+    biu_ptr intT = f.closureVar(f.builtinMod, "Int");
+    biu_ptr trueV = f.closureVar(f.builtinMod, "True");
+    REQUIRE(anyT != nullptr);
+    REQUIRE(intT != nullptr);
+    REQUIRE(trueV != nullptr);
+
+    // let a: Any = True → 三槽全部就位（名 / 约束 / 值），值槽 COMMON
+    biu_bytes *nameA = makeBytes(f.state, "a");
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameA, anyT, trueV, /*isConst=*/false));
+    CHECK(f.ctx.error == nullptr);
+    biu_tuple *vdA = f.findVar(mod, "a");
+    REQUIRE(vdA != nullptr);
+    REQUIRE(vdA->size == (size_t)BIU_VAR_SIZE);
+    CHECK(vdA->value[BIU_VAR_NAME_FIELD] == (biu_ptr)nameA);
+    CHECK(vdA->value[BIU_VAR_TYPE_FIELD] == anyT); // 类型槽 = 调用方给的约束，不是 NULL
+    CHECK(biu_field_get_tag(vdA->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_COMMON);
+    CHECK((biu_ptr)biu_slot_ptr(vdA->value[BIU_VAR_VALUE_FIELD]) == trueV);
+
+    // const k: Int 无初始化 → 值 = NULL（builtin.None），值槽带 FIELD_TAG_CONST
+    biu_bytes *nameK = makeBytes(f.state, "k");
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameK, intT, nullptr, /*isConst=*/true));
+    CHECK(f.ctx.error == nullptr);
+    biu_tuple *vdK = f.findVar(mod, "k");
+    REQUIRE(vdK != nullptr);
+    CHECK(vdK->value[BIU_VAR_TYPE_FIELD] == intT);
+    CHECK(biu_field_get_tag(vdK->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST);
+    CHECK(biu_slot_ptr(vdK->value[BIU_VAR_VALUE_FIELD]) == nullptr);
+
+    // **约束真的执行**：let bad: Int = True → 失败 + 置错，且不写 closure
+    biu_bytes *nameBad = makeBytes(f.state, "bad");
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameBad, intT, trueV,
+                                  /*isConst=*/false));
+    CHECK(f.ctx.error != nullptr);
+    CHECK(f.findVar(mod, "bad") == nullptr); // 未落地
+
+    // NULL 类型槽保持本义 = builtin.None（「只允许 None」）——**不是** Any：
+    // 值为 True 时被拒绝，值为 NULL 时通过。这就是「不把 NULL 当 Any」的直接证据。
+    biu_bytes *nameN = makeBytes(f.state, "n");
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameN, nullptr, trueV,
+                                  /*isConst=*/false));
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameN, nullptr, nullptr,
+                              /*isConst=*/false));
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(f.findVar(mod, "n") != nullptr);
+    CHECK(f.findVar(mod, "n")->value[BIU_VAR_TYPE_FIELD] == nullptr);
+
+    // 同名重复 → 失败（模块 closure 内一个名字只能有一条 var_desc）
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameA, anyT, intT, false));
+    CHECK(f.ctx.error != nullptr);
+
+    // 非法入参：非 module / 空名 / 非 bytes 名
+    biu_object *plain = createGCObject(f.state, true, nullptr, nullptr, 2);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)plain, (biu_ptr)nameA, anyT, nullptr, false));
+    CHECK(f.ctx.error != nullptr);
+    biu_bytes *emptyName = makeBytes(f.state, "");
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)emptyName, anyT, nullptr, false));
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)plain, anyT, nullptr, false));
+    CHECK(f.ctx.error != nullptr);
+
+    // 读路径 tag 归一化；const 拒绝覆盖、let 可写（与 biu_scope_define 同机制）
+    CHECK(biu_get(&f.ctx, (biu_ptr)mod, nameK) == nullptr); // const 且值为 None
+    CHECK(f.ctx.error == nullptr);
+    f.ctx.error = nullptr;
+    biu_set(&f.ctx, (biu_ptr)mod, nameK, intT);
+    CHECK(f.ctx.error != nullptr); // const 只读
+    biu_set(&f.ctx, (biu_ptr)mod, nameA, intT);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)mod, nameA) == intT); // 已改写成 intT
+
+    // GC 两周期后变量仍可达（模块 closure 由 module 保活）
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(f.findVar(mod, "a") != nullptr);
+    CHECK(f.findVar(mod, "k") != nullptr);
+}
+
+TEST_CASE("Ops.ScopeVarDefVsScopeDefine", "[ops]")
+{
+    // 两条原语的关键差别：biu_scope_define 忽略类型约束（填 Any、不检查），
+    // biu_scope_var_def 使用调用方给的约束并检查。此处把该不对称钉死。
+    OpsTestFixture f;
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "demo"),
+                     FIELD_TAG_COMMON);
+
+    biu_ptr anyT = f.closureVar(f.builtinMod, "Any");
+    biu_ptr intT = f.closureVar(f.builtinMod, "Int");
+    biu_ptr trueV = f.closureVar(f.builtinMod, "True");
+    REQUIRE(anyT != nullptr);
+    REQUIRE(intT != nullptr);
+    REQUIRE(trueV != nullptr);
+
+    // import 绑定路径：值 True 挂 Int 约束也不报错，类型槽固定 Any
+    biu_bytes *importName = makeBytes(f.state, "imported");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)importName, trueV, false));
+    CHECK(f.ctx.error == nullptr);
+    CHECK(f.findVar(mod, "imported")->value[BIU_VAR_TYPE_FIELD] == anyT);
+
+    // 变量定义路径：同一组实参 → 约束检查失败
+    biu_bytes *varName = makeBytes(f.state, "declared");
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)varName, intT, trueV, false));
     CHECK(f.ctx.error != nullptr);
 }
