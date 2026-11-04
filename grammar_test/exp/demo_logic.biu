@@ -1,4 +1,3 @@
-import builtin
-builtin.True and builtin.False
-builtin.True xor builtin.True
-builtin.False or builtin.True
+True and False
+True xor True
+False or True

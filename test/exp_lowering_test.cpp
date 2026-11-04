@@ -719,6 +719,13 @@ namespace
             {"biu_frame_push", reinterpret_cast<void *>(&biu_frame_push)},
             {"biu_frame_read", reinterpret_cast<void *>(&biu_frame_read)},
             {"biu_frame_pop", reinterpret_cast<void *>(&biu_frame_pop)},
+            // §9.8 变量按编译期位置直取（词法作用域）：closure 链 / 槽号直取 / builtin 下标
+            {"biu_callee_closure", reinterpret_cast<void *>(&biu_callee_closure)},
+            {"biu_closure_var_at", reinterpret_cast<void *>(&biu_closure_var_at)},
+            {"biu_closure_parent", reinterpret_cast<void *>(&biu_closure_parent)},
+            {"biu_frame_closure", reinterpret_cast<void *>(&biu_frame_closure)},
+            {"biu_frame_open_closure", reinterpret_cast<void *>(&biu_frame_open_closure)},
+            {"biu_builtin_var_at", reinterpret_cast<void *>(&biu_builtin_var_at)},
             // 求值入口
             {"biu_op_symbol_at", reinterpret_cast<void *>(&biu_op_symbol_at)},
             {"biu_call_op_at", reinterpret_cast<void *>(&biu_call_op_at)},
@@ -747,7 +754,8 @@ namespace
         REQUIRE(static_cast<bool>(engine));
         if (!engine)
             return nullptr;
-        engine.get()->registerSymbols([&symbols](llvm::orc::MangleAndInterner interner) {
+        // symbols 是 static 存储：不捕获（捕获它反而不必要且触发 C++20 警告）
+        engine.get()->registerSymbols([](llvm::orc::MangleAndInterner interner) {
             llvm::orc::SymbolMap map;
             for (const auto &[name, addr] : symbols)
                 map[interner(name)] = llvm::orc::ExecutorSymbolDef(llvm::orc::ExecutorAddr::fromPtr(addr),
@@ -1273,7 +1281,8 @@ TEST_CASE("ExpLowering.MlirSelfAndFuncType", "[ExpLowering]")
     CHECK(slotsOf(callsOf(selfCalls, "biu_frame_push")) == std::vector<int64_t>{0});
     CHECK(slotsOf(callsOf(selfCalls, "biu_frame_pop")) == std::vector<int64_t>{0});
 
-    // `{builtin.Int -> builtin.Int}`：容量 = peak(参数)=1 + 1（参数类型元组）+ peak(返回)=1 = 3
+    // `{Int -> Int}`：容量 = peak(参数)=1 + 1（参数类型元组）+ peak(返回)=1 = 3
+    //（`Int` 是 builtin 导出变量，默认可见，无需 `import builtin`，见 §9.8）
     auto funcTypeModule = generateModule(compileExample("demo_func_type"), "exp_demo.demo_func_type");
     mlir::Block &funcTypeBody = initFuncBody(*funcTypeModule);
     const auto funcTypeCalls = collectCalls(funcTypeBody);
@@ -1285,7 +1294,7 @@ TEST_CASE("ExpLowering.MlirSelfAndFuncType", "[ExpLowering]")
 
 TEST_CASE("ExpLowering.MlirFuncCallAndSpec", "[ExpLowering]")
 {
-    // `builtin.Int()`：callee 占 1 槽 + 空位置实参元组 1 槽 → 容量 2
+    // `Int()`：callee 占 1 槽 + 空位置实参元组 1 槽 → 容量 2
     auto callModule = generateModule(compileExample("demo_func_call"), "exp_demo.demo_func_call");
     mlir::Block &callBody = initFuncBody(*callModule);
     const auto callCalls = collectCalls(callBody);
@@ -1296,7 +1305,7 @@ TEST_CASE("ExpLowering.MlirFuncCallAndSpec", "[ExpLowering]")
     CHECK(constI64(callsOf(callCalls, "biu_tuple_new")[0].operands[1]) == 0); // 空实参表
     CHECK(countCalls(callCalls, "biu_tuple_set") == 0);
 
-    // `builtin.Int{}`：TypeSpec → biu_type_spec（空实参元组）
+    // `Int{}`：TypeSpec → biu_type_spec（空实参元组）
     auto specModule = generateModule(compileExample("demo_type_spec"), "exp_demo.demo_type_spec");
     mlir::Block &specBody = initFuncBody(*specModule);
     const auto specCalls = collectCalls(specBody);
@@ -1338,7 +1347,7 @@ TEST_CASE("ExpLowering.MlirIsAndLogic", "[ExpLowering]")
     CHECK(countCalls(logicCalls, "biu_bool_and") == 0);       // 短路不再走急切入口
     CHECK(countCalls(logicCalls, "biu_bool_or") == 0);
     CHECK(countCalls(logicCalls, "biu_bool_xor") == 1);
-    // 三条语句各自把结果弹出：帧容量取峰值 = max(每句) = 2（Member 复合的 Var 占 1 槽，
+    // 三条语句各自把结果弹出：帧容量取峰值 = max(每句) = 2（builtin 变量占 1 槽，
     // 右操作数再占 1 槽）
     CHECK(constI64(callsOf(logicCalls, "biu_frame_enter")[0].operands[1]) == 2);
 }
@@ -1373,12 +1382,8 @@ TEST_CASE("ExpLowering.JitFuncType", "[ExpLowering]")
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
                              (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
                              /*isConst=*/false));
-    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "I"),
-                             f.builtinVar("Int"), /*isConst=*/false));
-
-    // 源码里用模块变量 I（= builtin.Int class）而非 `builtin.Int`：本测试不跑 import，
-    // `builtin` 并非模块变量（示例程序里由 `import builtin` 绑定）。
-    biu_ptr returned = jitRunSource(f, "cap({I -> I})\n", "exp_demo.ftype", mod);
+    // `Int` 是 builtin 的导出变量，默认可见（§9.8）——不需要 import，也不需要 mock 变量
+    biu_ptr returned = jitRunSource(f, "cap({Int -> Int})\n", "exp_demo.ftype", mod);
     CHECK(returned == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     REQUIRE(g_captured != nullptr);
@@ -1402,11 +1407,8 @@ TEST_CASE("ExpLowering.JitFuncCallClass", "[ExpLowering]")
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
                              (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
                              /*isConst=*/false));
-    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "I"),
-                             f.builtinVar("Int"), /*isConst=*/false));
-
-    // `I()` → biu_invoke 走实例化分支：结果是 builtin.Int 实例、$impl 零值
-    biu_ptr returned = jitRunSource(f, "cap(I())\n", "exp_demo.new", mod);
+    // `Int()` → biu_invoke 走实例化分支：结果是 builtin.Int 实例、$impl 零值
+    biu_ptr returned = jitRunSource(f, "cap(Int())\n", "exp_demo.new", mod);
     CHECK(returned == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     REQUIRE(g_captured != nullptr);
@@ -1489,11 +1491,8 @@ TEST_CASE("ExpLowering.JitTypeSpecGeneric", "[ExpLowering]")
     biu_object *generic = makeGenericClass(f, "exp_demo.G{T}");
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "G"),
                              (biu_ptr)generic, /*isConst=*/false));
-    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "I"),
-                             f.builtinVar("Int"), /*isConst=*/false));
-
-    // `cap(G{I})`：泛型类 + 类型实参 → type_spec（层 0 实参 = Int）
-    biu_ptr returned = jitRunSource(f, "cap(G{I})\n", "exp_demo.spec", mod);
+    // `cap(G{Int})`：泛型类 + 类型实参 → type_spec（层 0 实参 = Int，builtin 默认可见）
+    biu_ptr returned = jitRunSource(f, "cap(G{Int})\n", "exp_demo.spec", mod);
     CHECK(returned == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     REQUIRE(g_captured != nullptr);
@@ -1519,37 +1518,33 @@ TEST_CASE("ExpLowering.JitIsAndLogic", "[ExpLowering]")
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
                              (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
                              /*isConst=*/false));
-    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "I"),
-                             f.builtinVar("Int"), /*isConst=*/false));
-    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "T"),
-                             f.builtinVar("True"), /*isConst=*/true));
-    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "F"),
-                             f.builtinVar("False"), /*isConst=*/true));
+    // `Int` / `True` / `False` 都是 builtin 的导出变量，默认可见（§9.8）：不需要 import、
+    // 也不需要把它们先定义成 mock 模块变量。
 
     // `is`：实例 is 其 class → builtin.Bool.True 符号量
-    REQUIRE(jitRunSource(f, "cap(I() is I)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "cap(Int() is Int)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     CHECK(g_captured == f.builtinVar("True"));
 
     // `is` 假：class 对象不是它自己实例的实例（右操作数是实例，不是类型）
     g_captured = nullptr;
-    REQUIRE(jitRunSource(f, "cap(I is I())\n", "exp_demo.bool", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "cap(Int is Int())\n", "exp_demo.bool", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     CHECK(g_captured == f.builtinVar("False"));
 
     // and / or / xor 真值（每条语句独立编译执行）
     g_captured = nullptr;
-    REQUIRE(jitRunSource(f, "cap(T and F)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "cap(True and False)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     CHECK(g_captured == f.builtinVar("False"));
 
     g_captured = nullptr;
-    REQUIRE(jitRunSource(f, "cap(T xor T)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "cap(True xor True)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     CHECK(g_captured == f.builtinVar("False"));
 
     g_captured = nullptr;
-    REQUIRE(jitRunSource(f, "cap(F or T)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "cap(False or True)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     CHECK(g_captured == f.builtinVar("True"));
 
@@ -1742,6 +1737,9 @@ TEST_CASE("DebugInfo.PositionsFilled", "[DebugInfo]")
 {
     // 位置补齐（parser.hpp 的 fillMissingPositions + parseTopLevel 的继承）：最终 $IR 树
     // 里不存在 {0,0} 节点——$IR/module 与两个 $IR/func 过去都没有位置。
+    // 这里刻意用一条 `import builtin`：`$IR/import` 及其 import_pkg/seg/bind 载荷也是需要
+    // 位置的节点，被本用例的整树遍历覆盖（不是「必须 import 才能用 builtin」——builtin
+    // 导出变量默认可见，见 §9.8）。
     ExpFixture f;
     const AST tree = compileSource("import builtin\n1\n");
 
@@ -1887,8 +1885,11 @@ TEST_CASE("DebugInfo.Disabled", "[DebugInfo]")
 // ---------------------------------------------------------------------------
 TEST_CASE("ExpLowering.MlirVarDirect", "[ExpLowering]")
 {
-    // `import builtin` 后 `builtin.Int`：Var 走 biu_callee_closure + biu_closure_var_at，
-    // 下标是编译期常量 0（该 import 的首个绑定占模块 closure 槽 0）
+    // demo_var_member 是 `grammar_test/exp/` 里**唯一保留 `import builtin` 的示例**——它
+    // 演示的正是「导入的模块按名绑定为模块变量」+ 成员读取，import 在这里是主题而非噪声
+    // （其余示例只用到 builtin 导出变量，已改为默认可见的直接引用，见 §9.8）。
+    // `builtin.Int`：Var 走 biu_callee_closure + biu_closure_var_at，下标是编译期常量 0
+    //（该 import 的首个绑定占模块 closure 槽 0）
     auto module = generateModule(compileExample("demo_var_member"), "test.vardirect");
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);

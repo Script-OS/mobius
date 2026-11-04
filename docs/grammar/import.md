@@ -167,10 +167,16 @@ demo_root.biu           # import ROOT.sub_module / from ROOT.sub_module import b
 demo_libs.biu           # import LIBS.grammarlib.mod
 demo_cross_pkg.biu      # import LIBS.grammarlib.mod as A / import LIBS.other_lib.mod as B（跨包同名）
 libs/grammarlib/package.yaml  # name: grammarlib（依赖库根 = import/libs）
-libs/grammarlib/mod.biu       # import builtin
+libs/grammarlib/mod.biu       # pass（只作依赖目标，无实际内容）
 libs/other_lib/package.yaml   # name: other_lib
-libs/other_lib/mod.biu        # import builtin（与 grammarlib/mod.biu 同名不同包）
+libs/other_lib/mod.biu        # pass（与 grammarlib/mod.biu 叶段同名、不同包）
 ```
+
+> 注：示例里的 `import builtin` 都是**被演示的语句本身**（`import` 四种形式、`sub_module` 的
+> `publics = {builtin}` 供 `demo_root` 导入）。builtin 的导出变量本身**默认可见**、不需要
+> `import builtin`（[exp.md](exp.md) §9.8），故与 import 语义无关的示例都不写这一行
+> （`grammar_test/exp/` 只有 `demo_var_member.biu` 保留，因为它演示的正是「导入的模块按名
+> 绑定为模块变量」）。
 
 `test/import_test.cpp`（`[import]`）分八组：解析（四形式 / 多变量 / 多段名）、解析负例、语义正例（builtin 特例、ROOT、LIBS、publics）、语义负例（裸头、模块不存在、缺 resolver、变量不存在、非公开名、名字冲突、**跨 package 边界**）、transform（`$IR/import` + `$IR/import_pkg` + `$IR/import_seg` 结构、`$IR/pass`）、MLIR 结构（`biu_import` / `biu_get` / `biu_scope_define` / `biu_bytes_new` 计数、全局常量数、规范名符号、`verify()`）、`CompileManager` 全流程（依赖编译 + `CompileResult::mlir` 文本，符号为规范全名）、**JIT 真实执行**（`convert-to-llvm` → `mlir::ExecutionEngine` → 调用 `biu_module$init$<规范名>`，断言模块变量环境真的多出 const 绑定且 `biu_set` 拒绝覆盖）。跨包唯一性由 `Import.CrossPackageSymbols`（两个 init 符号不同）与运行期用例 `ModuleCache.PackageIsolation` / `Import.PackageLevelChain` 守护。
 

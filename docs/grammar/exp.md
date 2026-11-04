@@ -381,3 +381,10 @@ closure」时才于入口创建（`biu_frame_open_closure(frame, callee.__closur
 - `test/ops_test.cpp`：`Ops.ClosureParentLayout` / `.ScopeDefineFromNull` / `.CalleeClosure` /
   `.FrameOpenClosure`（运行期原语）。
 - `test/builtin_test.cpp`：`Builtin.VarIndexContract`（16 个导出变量的下标契约）。
+
+**夹具纪律**：`grammar_test/exp/` 的示例除 `demo_var_member`（演示「导入的模块按名绑定为模块
+变量」+ 成员读取，import 即主题）之外**都不写 `import builtin`**，直接引用 `Int` / `True` /
+`False`；JIT 夹具同理——凡是要用 builtin 类型/符号的地方就直接写 `Int` / `True` / `False`，
+不再先把它们定义成 mock 模块变量。mock 模块变量（`generateIR` 的 `ambientVars`）只用于
+**测试自己造的对象**（`cap` / `f` / `x` / `G` / `truthy` / `A` / `B`），因为这些才是必须由宿主
+预置的模块作用域名字。
