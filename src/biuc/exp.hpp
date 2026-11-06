@@ -105,6 +105,11 @@ namespace biuc
 
         // 层 13：Binary（构造 builtin.Range，未定义）
         Range,
+
+        // refExp 组件节点（docs/grammar/ref.md）：**不在**本表达式的 wordMap / opTable
+        // 里——它由 ref.hpp 的 makeRefExp 独立装配，经 normalizeRefExp 规整后带此
+        // subId 进入求值。追加在末尾以保证既有 id 数值稳定。
+        Ref,
     };
 
     // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字与 Self 关键字，

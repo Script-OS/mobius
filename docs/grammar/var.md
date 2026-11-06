@@ -10,29 +10,52 @@
 
 ## 1. 语法
 
-本节用与 [macro.md](macro.md) §2.3–§2.5 **同一表示法**描述这两条内置语句规则
-（`macro stmt <规则名> <子块槽位> <根节点文法>`）：
+本节用与 [macro.md](macro.md) **§2.5 的 `macro stmt` 格式 + §2.6 的运算符与 Repeat 记法**
+同一表示法描述这两条内置语句规则（`macro stmt <规则名> <子块槽位> <根节点文法>`；EBNF 层
+记号见 §2.1、原子词形见 §2.7）：
 
 ```
-macro stmt letStmt   None Keyword("let")   + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + commonExp)(0, 1)
-macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + commonExp)(1, 1)
+macro stmt letStmt   None Keyword("let") + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + (refExp | commonExp))(0, 1)
+macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + (refExp | commonExp))(1, 1)
 ```
+
+**内层括号必需**：`+` 的优先级**高于** `|`（[macro.md](macro.md) §2.6 的优先级 2 vs 3），
+所以 `refExp | commonExp` 必须用 `( … )` 分组（SubExp，优先级 0），否则会被读成
+`(Symbol("=") + refExp) | commonExp`。
 
 **记号约定**：
 
 1. **表示法** `macro stmt <规则名> <子块槽位> <根节点文法>`（定义见 [macro.md](macro.md) §2.5）。
    第二段 = 根节点文法；`None` = **无子块**（`StmtRule` 的 `subBlock` 为空）→ 语句必须直接
    以行尾 `EOL` 结束。
-2. **根节点文法**：`+` = **Seq** 顺序拼接（`SeqNode`）；`( … )(min, max)` = **Repeat** 重复
-   （`RepeatNode{…, min, max}`，与 [macro.md](macro.md) §2.2 的 `(Identifier() + "." )(0, inf)`
-   同一写法）。本文用到两种：`(0, 1)` = 可选 0 或 1 次、`(1, 1)` = 必需恰好 1 次；未写
-   `(min, max)` 的元素即必需 1 次。
-3. **原子**：`Keyword("…")` / `Identifier()` / `Symbol("…")` = `TokenNode` 的三种词法分类
-   （`Word + KeywordTokenId` / `Word + IdentifierTokenId` / `Symbol`）；`commonExp` =
-   一般表达式文法（[exp.md](exp.md)）。引号形式本文统一用双引号（`exp.md` 里 `Symbol(…)`
-   用单引号，同一记号、仅排版差异）。
+2. **macro 格式层**（本文两条产生式所在的层）：`+` = **Seq** 顺序拼接（`SeqNode`，优先级 2）；
+   `|` = **选择**（`SelectNode`，优先级 3，**低于 `+`**——需要时用 `( … )` 分组，即 SubExp）；
+   `( … )(min, max)` = **Repeat 后缀**（`RepeatNode{…, min, max}`，优先级 1；与
+   [macro.md](macro.md) §2.2 的 `(Identifier() + "." )(0, inf)` 同一写法）。本文用到两种：
+   `(0, 1)` = 可选 0 或 1 次、`(1, 1)` = 必需恰好 1 次；未写 `(min, max)` 的元素即必需 1 次。
+   运算符与优先级的出处：[macro.md](macro.md) §2.6。
+3. **原子与外部规则引用**：`Keyword("…")` / `Identifier()` / `Symbol("…")` = `TokenNode` 的三种
+   词法分类（`Word + KeywordTokenId` / `Word + IdentifierTokenId` / `Symbol`，见
+   [macro.md](macro.md) §2.7）；`commonExp` = 一般表达式文法（[exp.md](exp.md)）、
+   `refExp` = ref 表达式组件（[ref.md](ref.md)）——它们是**外部规则引用**，本文不重复定义。
+   [macro.md](macro.md) 的 `qualified_name` 一类派生规则名同样可出现在位置 4。
 4. **产生式名 = 规则键第二段**：`letStmt` ↔ `builtin/letStmt`、`constStmt` ↔
    `builtin/constStmt`（与 `macro.md` 的 `macro_stmt` ↔ `builtin/macro_stmt` 同构）。
+
+**与 [macro.md](macro.md) 的对账**（三处写法差异，均非矛盾）：
+
+- **两层记号**：§2.1 的 `A / B` 是 **EBNF 层**（`X := …` 行）的选择记法；本文两条产生式属
+  **macro 格式层**，故选择写作 `|`（§2.5 自己的宏格式行同样是 `( Identifier("None") | qualified_name )`）。
+  其他文档里散文式的 `refExp / commonExp`（[ref.md](ref.md) §1.1、[compile.md](../compile.md) §3 等）
+  读作「`refExp` 优先、否则 `commonExp`」，与本文的 `refExp | commonExp` 同一含义。
+- **`Keyword("let")` 与 `Identifier("block")`**：[macro.md](macro.md) §2.3–§2.5 把 `block` / `stmt` /
+  `None` 写作 `Identifier("…")`，因为它们是**普通标识符**（§2.7 末段明示 `Identifier("someText")`
+  只匹配 `<Word,0>` 且值为该词）；`let` / `const` 是**真关键字**（`initVarsStmt` 里
+  `keywordSet->insert`），故写作 `Keyword("let")` / `Keyword("const")`——两者是**不同原子**，
+  不可互换。
+- **裸字面与 `Symbol`**：§2.2 的裸字面 `"."` 与本文的 `Symbol(".")` 是同一个
+  `TokenNode{Symbol, 0, "."}`（§2.7 的「派生记法」）；本文统一写 `Symbol(…)` 并统一用双引号
+  （[exp.md](exp.md) 里 `Symbol(…)` 用单引号，同一记号、仅排版差异）。
 
 四个部分与含义：
 
@@ -41,7 +64,7 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
 | ① 种类 | `Keyword("let")` / `Keyword("const")` | `let` = 一般可读写变量；`const` = read-only 变量，**仅在本次初始化过程中可写** |
 | ② 变量名 | `Identifier()` | 在当前**控制流级词法作用域**内不得重复；模块级还与模块根 scope 查重（§4） |
 | ③ 类型约束 | `(Symbol(":") + commonExp)(0, 1)` | 可选。描述变量的具体约束；**省略时按编译期义务填 `builtin.Any`**（§5.2） |
-| ④ 初始化 | `(Symbol("=") + commonExp)(0, 1)`（`letStmt`）/ `(Symbol("=") + commonExp)(1, 1)`（`constStmt`） | `let` 可选（省略 → 值 = `builtin.None`）；`const` **必需** |
+| ④ 初始化 | `(Symbol("=") + (refExp \| commonExp))(0, 1)`（`letStmt`）/ `(Symbol("=") + (refExp \| commonExp))(1, 1)`（`constStmt`） | `let` 可选（省略 → 值 = `builtin.None`）；`const` **必需**。值为 **`refExp` 组件优先**（`ref(...)`），否则回退 `commonExp`，见 [ref.md](ref.md) §7 |
 
 规则键：`builtin/letStmt`、`builtin/constStmt`（与 `builtin/import*`、`builtin/pass` 同级）。
 两条语句都以 EOL 结束（`StmtRule` 无 `subBlock`，即上面第二段的 `None`），与 `pass` / `import` 一致。
@@ -62,6 +85,8 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
   `RepeatNode{…, 0, 1}`、`constStmt` 为 `RepeatNode{…, 1, 1}`。两条语句因此具有**相同的
   AST 形状**（SeqNode 的 4 个子节点：种类 token / 名 token / 类型组 / 初始化组），语义提取
   与 `$IR` 构造共用一套代码。
+- `ref` 注册为**保留关键字**（由 `makeRefExp` 完成，装配双点自动同步），因此 `ref` 不能作
+  变量名 / 成员名；初始化槽的两条分支（`refExp` 与 `commonExp`）互斥，与顺序无关。
 
 ---
 

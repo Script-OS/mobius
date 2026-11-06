@@ -164,7 +164,7 @@
 1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare + Hash）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，16 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、`builtin.Int` 自身的 `Compare` 实现与其算术（表示与构造已定义，算术待下一轮）。
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
 3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示与构造已定义**（普通 class + `$impl` 载荷 + 构造原语，见 [runtime/bigint.md](../runtime/bigint.md)），比较协议求值已实现（`biu_compare`，§5.2），但**算术 / 十进制转换**、`builtin.Int` 自身的 `Compare` 实现与 `builtin.Str` / `builtin.Range` 的类型定义仍留空。
-4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），**前端 / 代码生成侧的求值 lowering 已实现 32/35 个节点**（§9：全部原子与后缀、三个一元、10 个二元、六个比较符、`Self` / `FuncType` / `FuncCall` / `TypeSpec` / `is` / `and` / `xor` / `or` → 栈式 runtime 调用）；仍未实现：`Str`（`builtin.Str` 未定义）、`await`（异步协议未定义）、`:`（Range，`builtin.Range` 未定义）；另有语法允许但语义留空的形态（多下标访问、`TypeSpec` 具名类型实参）；`and`/`or` **已短路**（§9.5）。赋值语句仍留空（`=` 非 commonExp 运算符，属语句层）。覆盖矩阵与生成序列见 §9。
+4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），**前端 / 代码生成侧的求值 lowering 已实现 33/36 个节点**（多出的一个是 `Ref`：ref 表达式组件节点，见 [ref.md](ref.md)）（§9：全部原子与后缀、三个一元、10 个二元、六个比较符、`Self` / `FuncType` / `FuncCall` / `TypeSpec` / `is` / `and` / `xor` / `or` → 栈式 runtime 调用）；仍未实现：`Str`（`builtin.Str` 未定义）、`await`（异步协议未定义）、`:`（Range，`builtin.Range` 未定义）；另有语法允许但语义留空的形态（多下标访问、`TypeSpec` 具名类型实参）；`and`/`or` **已短路**（§9.5）。赋值语句仍留空（`=` 非 commonExp 运算符，属语句层）。覆盖矩阵与生成序列见 §9。
 5. **`Self` 原子的语义化**：**已实现**——文法层可书写 `Self`（§4，AST `subId = CommonExpId::Self`），求值经 `biu_self_type_var(ctx)` 构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL，`biu_is_self_type` 恒真，[type_sys.md](../type_sys.md) §8.1）；消解继续由 `biu_call` / `biu_resolve_param_constraint_self` / `biu_fill_type_var` 承担。`Self` 作为**类型实参**（如 `G{Self}`）或参数约束的闭环，仍取决于「重载声明语法」与「泛型类型语法」这两个留空项。
 6. **`Hash` 运算符的重载闭环**：枚举值（位置 21）、`__op_table` 槽位（索引 15）、`arity = 1` 与 `biu_call_op` 分派链路均已就绪；留空的是**重载声明语法**（前端，与其它运算符共用同一留空项）、**返回值协议**（是否必须 `builtin.Int` / 位宽语义）、以及**消费方接线**（`hash_map` 键哈希、对象哈希缓存等）。它**不属于 `commonExp`**，因此没有、也不会有词形 / 优先级 / AST 节点。
 
@@ -195,7 +195,7 @@
 | 求值 lowering：峰值 `irExpPeak` / 栈式降级 `irLowerExp` / `irExpTable` / `$IR/exp` handler | `src/biuc/mlir_exp.hpp`；语句调用点 `src/biuc/mlir_gen.hpp`（`irGenerateFunc` 的帧生命周期 + `irGenerateExp`） |
 | 帧原语与运算符符号按位置直取（`biu_frame_current/enter/leave/push/read/pop`、`biu_op_symbol_at`） | `src/biu_rt/ops.h` §8 / `ops.c` |
 | 求值支撑原语（`biu_tuple_new/set`、`biu_self_type_var`、`biu_func_type_new`、`biu_invoke`、`biu_bool_is_type/and/or/xor`、短路的 `biu_bool_test/normalize`） | `src/biu_rt/ops.h` §9 / `ops.c`（`biu_type_spec` 复用 type_sys） |
-| 求值 lowering 测试组（原语 / MLIR 结构 / 编译期错误 / JIT 执行） | `test/exp_lowering_test.cpp` `TEST_CASE("ExpLowering.*", "[ExpLowering]")`（35 个用例） |
+| 求值 lowering 测试组（原语 / MLIR 结构 / 编译期错误 / JIT 执行） | `test/exp_lowering_test.cpp` `TEST_CASE("ExpLowering.*", "[ExpLowering]")`（52 个用例，其中 7 个带 `[ref]`） |
 | `$IR/exp` 转换（仅语句层；表达式子树不拆 $IR） | `test/compile_test.cpp` `Compile.ExpressionStmtToIrExp` |
 | 示例程序 | `grammar_test/exp/`（`demo_int` / `demo_nested` / `demo_group` / `demo_compare` / `demo_var_member` / `demo_stmts` / `demo_self` / `demo_func_type` / `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint` / `demo_builtin_default` / `demo_let` / `demo_const`） |
 
@@ -250,7 +250,7 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 
 **本轮覆盖矩阵**（未覆盖者在**编译期**抛 `表达式求值尚未实现：commonExp 节点 <名>（docs/grammar/exp.md §9 覆盖矩阵）`）：
 
-- ✔ 已实现（**32 / 35**）：`Var`、`Int`、`SubExp`、`Member`、`Index`（单下标）、`Self`、`FuncType`、`FuncCall`、`TypeSpec`、`Neg`/`LogicNot`/`BitNot`、`Mul`/`Div`/`Mod`/`Add`/`Sub`/`ShiftLeft`/`ShiftRight`/`BitAnd`/`BitXor`/`BitOr`、`LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ`、`Is`、`And`/`Xor`/`Or`。
+- ✔ 已实现（**33 / 36**）：`Var`、`Int`、`SubExp`、`Member`、`Index`（单下标）、`Self`、`FuncType`、`FuncCall`、`TypeSpec`、`Neg`/`LogicNot`/`BitNot`、`Mul`/`Div`/`Mod`/`Add`/`Sub`/`ShiftLeft`/`ShiftRight`/`BitAnd`/`BitXor`/`BitOr`、`LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ`、`Is`、`And`/`Xor`/`Or`，以及 **`Ref`**（ref 表达式组件节点，[ref.md](ref.md)——它**不在** `commonExp` 的文法里，由 `ref.hpp` 的 `makeRefExp` 装配、`normalizeRefExp` 打上 `subId`）。
 - 留空（附理由）：`Str`（`builtin.Str` 未定义）、`Await`（异步协议未定义）、`Range`（`builtin.Range` 未定义）。
 - 语法允许但语义留空（报错而非静默）：多下标访问、`TypeSpec` 的**具名类型实参**（`biu_type_spec` 无 kwargs 入口）——见 §9.7。
 

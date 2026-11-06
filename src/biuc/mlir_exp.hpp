@@ -72,7 +72,13 @@ namespace biuc
     // ---- 逐节点 lowering（表驱动；契约见文件头不变量）----
     struct IrExpEntry;
 
-    inline size_t irLowerExp(IrGenState &state, IrExpStack &stack, const AST &node);
+    // keepRef = true → **不解 ref**（refExp 单参数形式的内层表达式求值，ref.md §4.2）。
+    // 只有可能产出 ref 的节点形态允许走这条路，详见定义处。
+    inline size_t irLowerExp(IrGenState &state, IrExpStack &stack, const AST &node,
+                             bool keepRef = false);
+
+    // 「保持 ref」求值（irLowerExp 的 keepRef 便捷包装，ref.md §4.2）。
+    inline size_t irLowerExpKeepRef(IrGenState &state, IrExpStack &stack, const AST &node);
 
     // 表达式内部节点取子表达式（二元 2 个、一元/后缀/括号 1 个）
     inline const AST &irExpChild(const AST &node, size_t index)
@@ -326,6 +332,8 @@ namespace biuc
     }
 
     // ---- 层 1：成员访问（base 占槽 d，读取结果覆写 d）----
+    // 只走 `biu_get`（**默认解 ref**，docs/grammar/ref.md §6）——成员读没有「保持 ref」
+    // 变体：`biu_get` 的解 ref 不可撤销，且成员槽里不可能存在 ref（ops.h §10）。
     inline size_t irLowerMember(IrGenState &state, IrExpStack &stack, const AST &node)
     {
         const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // depth = slot + 1
@@ -579,10 +587,48 @@ namespace biuc
         return slot;
     }
 
+    // keepRef = true → `biu_invoke_keep_ref`（不解 ref）；false → `biu_invoke`（默认解 ref）。
+    inline size_t irLowerFuncCallImpl(IrGenState &state, IrExpStack &stack, const AST &node, bool keepRef)
+    {
+        return irLowerCallLike(state, stack, node, keepRef ? "biu_invoke_keep_ref" : "biu_invoke",
+                               "FuncCall", /*allowNamed=*/true, /*takesKwargs=*/true);
+    }
+
     inline size_t irLowerFuncCall(IrGenState &state, IrExpStack &stack, const AST &node)
     {
-        return irLowerCallLike(state, stack, node, "biu_invoke", "FuncCall",
-                              /*allowNamed=*/true, /*takesKwargs=*/true);
+        return irLowerFuncCallImpl(state, stack, node, /*keepRef=*/false);
+    }
+
+    // ---- Ref（refExp 组件节点，docs/grammar/ref.md §4.1）----
+    // 规整后 subNodes = [getter, setter?]（标点与可选组包装已剥掉，见 ref.hpp）。
+    //   2 参数：getter → 槽 d、setter → 槽 d+1、`biu_ref_new` 覆写 d、pop d+1。
+    //   1 参数：内层表达式按「**保持 ref**」求值 → 槽 d，再经 `biu_ref_check` 校验
+    //           结果确实是 biu_ref（否则运行期置错）→ 覆写 d。
+    inline size_t irLowerRef(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        if (node.subNodes.size() == 2)
+        {
+            irLowerExp(state, stack, irExpChild(node, 0)); // getter → 槽 d
+            irLowerExp(state, stack, irExpChild(node, 1)); // setter → 槽 d+1
+            mlir::Value ref = irCall(state, "biu_ref_new", /*hasResult=*/true,
+                                     mlir::ValueRange{state.ctxArg, irFrameRead(state, slot),
+                                                      irFrameRead(state, slot + 1)});
+            irFramePush(state, slot, ref); // 覆写：getter 槽复用为结果槽
+            irFramePop(state, slot + 1);
+            stack.depth = slot + 1;
+            return slot;
+        }
+        if (node.subNodes.size() == 1)
+        {
+            irLowerExpKeepRef(state, stack, irExpChild(node, 0)); // 裸 ref → 槽 d
+            mlir::Value checked = irCall(state, "biu_ref_check", /*hasResult=*/true,
+                                        mlir::ValueRange{state.ctxArg, irFrameRead(state, slot)});
+            irFramePush(state, slot, checked);
+            return slot;
+        }
+        throw error(*node.filename, node.position,
+                    "refExp 必须有 1 或 2 个参数（docs/grammar/ref.md §1）");
     }
 
     inline size_t irLowerTypeSpec(IrGenState &state, IrExpStack &stack, const AST &node)
@@ -682,7 +728,7 @@ namespace biuc
     // 直接分派，不做任何名字查找。非运算符节点用哨兵：enumPos = BIU_OP_POS_COUNT、
     // opIndex = BIU_OP_COUNT（越界值，语义即「本节点没有运算符」）；六个比较符不占
     // __op_table 索引（opIndex = BIU_OP_COUNT），走 biu_compare。
-    inline const std::array<IrExpEntry, 35> irExpTable = {{
+    inline const std::array<IrExpEntry, 36> irExpTable = {{
         {CommonExpId::Var, "Var", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerVar},
         {CommonExpId::Int, "Int", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerInt},
         {CommonExpId::Str, "Str", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerUnsupported},
@@ -781,6 +827,9 @@ namespace biuc
         // 层 12/13：Await（异步协议未定义）/ Range（builtin.Range 未定义）
         {CommonExpId::Await, "Await", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerUnsupported},
         {CommonExpId::Range, "Range", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerUnsupported},
+        // refExp 组件节点（docs/grammar/ref.md）：不在 commonExp 的 wordMap / opTable 里，
+        // 由 ref.hpp 的 normalizeRefExp 打上 subId 后进入本表。
+        {CommonExpId::Ref, "Ref", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerRef},
     }};
 
     inline const IrExpEntry *irExpEntryOf(const AST &node)
@@ -792,7 +841,7 @@ namespace biuc
         return nullptr;
     }
 
-    inline size_t irLowerExp(IrGenState &state, IrExpStack &stack, const AST &node)
+    inline size_t irLowerExp(IrGenState &state, IrExpStack &stack, const AST &node, bool keepRef)
     {
         if (node.rule != RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"})
             throw error(*node.filename, node.position,
@@ -803,15 +852,67 @@ namespace biuc
             throw error(*node.filename, node.position,
                         "generateIR：未知的 commonExp 节点 subId=" + std::to_string(node.subId));
         // 「当前生成位置」随节点收窄（docs/compile.md §11）：handler 里所有语义调用都经
-        // irCall/irCallTyped 的 state 重载取 state.loc，故一处设置覆盖全部 35 个节点。
+        // irCall/irCallTyped 的 state 重载取 state.loc，故一处设置覆盖全部 36 个节点。
         // 节点缺位置（手构 AST）时保留外层位置，不把 :0:0 传给 MLIR。
         const mlir::Location saved = state.loc;
         const mlir::Location nodeLoc = state.nodeLoc(node);
         if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
             state.loc = nodeLoc;
-        const size_t slot = entry->handler(state, stack, node);
+        const auto id = static_cast<CommonExpId>(node.subId);
+        size_t slot;
+        if (keepRef)
+        {
+            // 「保持 ref」求值（docs/grammar/ref.md §4.2）：只接受**可能产出 ref** 的形态。
+            //   SubExp   → 递归（括号透传）
+            //   Var      → 槽原语本就返回裸值，无需额外动作
+            //   Ref      → 本身就是 ref
+            //   FuncCall → biu_invoke_keep_ref
+            // Member **不在**其中：成员读只走 `biu_get`（默认解 ref，且不可撤销；成员槽
+            // 里也不可能存在 ref，见 ops.h §10）→ 与其它形态一样在编译期报错，不静默降级。
+            switch (id)
+            {
+            case CommonExpId::SubExp:
+                slot = irLowerExp(state, stack, irExpChild(node, 0), /*keepRef=*/true);
+                break;
+            case CommonExpId::Var:
+            case CommonExpId::Ref:
+                slot = entry->handler(state, stack, node);
+                break;
+            case CommonExpId::Member:
+                // 形态检查**先于**子节点降级（同 irLowerIndex 的惯例）：错误不取决于 base
+                // 是否可见，消息与顺序都确定。
+                throw error(*node.filename, node.position,
+                            "ref(...) 的内层表达式不能是成员访问：成员读按语言规则解 ref，"
+                            "而 biu_get 的解 ref 不可撤销（docs/grammar/ref.md §4.2/§6）");
+            case CommonExpId::FuncCall:
+                slot = irLowerFuncCallImpl(state, stack, node, /*keepRef=*/true);
+                break;
+            default:
+                throw error(*node.filename, node.position,
+                            "refExp 的内层表达式必须可能产出 ref（只接受 Var / FuncCall / "
+                            "括号 / ref），实为 " + std::string(entry->name) +
+                                "（docs/grammar/ref.md §4.2）");
+            }
+        }
+        else
+        {
+            slot = entry->handler(state, stack, node);
+            // `Var` 求值**默认解 ref**（ref.md §6）：槽原语保持裸值语义不变，解 ref 在
+            // 生成侧插入——这样 `biu_frame_var_value` / `biu_closure_var_at` /
+            // `biu_builtin_var_at` 仍然是「按槽直取」的低层访问器。
+            if (id == CommonExpId::Var)
+                irFramePush(state, slot, irCall(state, "biu_ref_resolve", /*hasResult=*/true,
+                                                mlir::ValueRange{state.ctxArg,
+                                                                 irFrameRead(state, slot)}));
+        }
         state.loc = saved;
         return slot;
+    }
+
+    // 「保持 ref」求值的便捷包装（docs/grammar/ref.md §4.2）。
+    inline size_t irLowerExpKeepRef(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        return irLowerExp(state, stack, node, /*keepRef=*/true);
     }
 
     // ---- 峰值推导（与降级同规则；见文件头不变量）----
@@ -860,6 +961,15 @@ namespace biuc
             return std::max(irExpPeak(irExpChild(node, 0)), 1 + irExpPeak(irExpChild(node, 1)));
         case CommonExpId::Self:
             return 1;
+        case CommonExpId::Ref:
+            // 2 参数：getter 于 d、setter 于 d+1，结果覆写 d；1 参数：内层占 d，
+            // biu_ref_check 在原槽上覆写（同 ref.md §4.1，无额外槽位）。
+            if (node.subNodes.size() == 2)
+                return std::max(irExpPeak(irExpChild(node, 0)), 1 + irExpPeak(irExpChild(node, 1)));
+            if (node.subNodes.size() == 1)
+                return irExpPeak(irExpChild(node, 0));
+            throw error(*node.filename, node.position,
+                        "refExp 必须有 1 或 2 个参数（docs/grammar/ref.md §1）");
         case CommonExpId::FuncType:
         {
             // Σ peak(参数) + 参数类型元组一槽 + peak(返回)

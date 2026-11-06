@@ -147,6 +147,37 @@ namespace
         return names;
     }
 
+    // 模块 closure 里某变量的**裸值槽**（`var_desc` 第 3 槽，**不解 ref**）。
+    // 用途仅限断言**存储形态**（与 moduleVarNames 同类，测试侧直接读布局）：运行期刻意
+    // 不提供"不解 ref 的成员/变量读取"API——成员读默认解 ref 且不可撤销，`biu_get_keep_ref`
+    // 已因此删除（ops.h §10）；变量槽的裸读在这里直接做，不新增运行期入口。
+    biu_ptr moduleVarRaw(biu_object *mod, const char *name)
+    {
+        if (mod == nullptr)
+            return nullptr;
+        biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+        if (varsPtr == nullptr || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
+            return nullptr;
+        const size_t len = std::strlen(name);
+        biu_tuple *vars = (biu_tuple *)varsPtr;
+        for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i) // 跳过父 closure 槽
+        {
+            biu_ptr vdPtr = vars->value[i];
+            if (vdPtr == nullptr || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
+                continue;
+            biu_tuple *vd = (biu_tuple *)vdPtr;
+            if (vd->size != BIU_VAR_SIZE)
+                continue;
+            biu_ptr namePtr = vd->value[BIU_VAR_NAME_FIELD];
+            if (namePtr == nullptr || ((biu_object *)namePtr)->head.type != GC_TYPE_BYTES)
+                continue;
+            biu_bytes *b = (biu_bytes *)namePtr;
+            if (b->size == len && std::memcmp(b->value, name, len) == 0)
+                return biu_slot_ptr(vd->value[BIU_VAR_VALUE_FIELD]);
+        }
+        return nullptr;
+    }
+
     std::string generateText(const AST &finalAst, const std::string &moduleName,
                              const std::vector<std::u8string> &ambientVars = {})
     {
@@ -624,6 +655,18 @@ TEST_CASE("ExpLowering.UnsupportedForms", "[ExpLowering]")
                       Catch::Matchers::ContainsSubstring("具名类型实参尚未实现"));
 }
 
+TEST_CASE("ExpLowering.MlirRefMemberRejected", "[ExpLowering][ref]")
+{
+    // `ref(a.b)`：**编译期**报错（ref.md §4.2/§8）。理由——成员读只走 `biu_get`，其解 ref
+    // 不可撤销，且成员槽里不可能存在 ref（`biu_set` 拒绝 REF 槽、代码生成不发射 `biu_set`、
+    // ref 只来自 ref(...) 因而只进变量槽）；运行期因此没有 `biu_get_keep_ref` 这种东西。
+    //
+    // 错误优先级：形态检查**先于**子节点降级 → 即使 `a` 未定义（此例 ambientVars 为空），
+    // 报的也是「不能是成员访问」而不是「未定义标识符」。
+    CHECK_THROWS_WITH(generateText(compileSource("let r = ref(a.b)\n"), "test.refmember"),
+                      Catch::Matchers::ContainsSubstring("不能是成员访问"));
+}
+
 TEST_CASE("ExpLowering.IntLiteralBig", "[ExpLowering]")
 {
     // 超出 i64 的字面量不再是编译错误：走 biu_int_from_decimal（任意精度，§9.3）
@@ -981,6 +1024,12 @@ namespace
         g_twoArg.arg1 = (a != nullptr && a->size > 1) ? a->value[1] : nullptr;
         return biu_int_from_i64(ctx, 42);
     }
+
+    // ---- 0 参数 mock：ref 测试用（docs/grammar/ref.md §5/§6）----
+    //   mockInt42     → builtin.Int(42)（典型 getter）
+    //   mockReturnNone → NULL（builtin.None；语义上「这个 ref 目前没有可写目标」）
+    biu_ptr mockInt42(runtime_ctx *ctx, biu_ptr, biu_ptr) { return biu_int_from_i64(ctx, 42); }
+    biu_ptr mockReturnNone(runtime_ctx *, biu_ptr, biu_ptr) { return nullptr; }
 
     // 函数对象（layout.md §5.1）：type → 函数描述对象（参数约束一律 Any），self 槽 NULL。
     // paramNames 的元素为 std::nullopt → 该参数无名字（位置实参）。
@@ -2262,4 +2311,188 @@ TEST_CASE("ExpLowering.JitModuleScopeVars", "[ExpLowering][var]")
     biu_set(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "a"), f.builtinVar("Int"));
     CHECK(f.ctx.error == nullptr);
     CHECK(biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "a")) == f.builtinVar("Int"));
+}
+
+// ---------------------------------------------------------------------------
+// 5.10 ref 表达式组件（docs/grammar/ref.md §4/§6）
+// ---------------------------------------------------------------------------
+
+TEST_CASE("ExpLowering.MlirRef", "[ExpLowering][ref]")
+{
+    // `let r = ref(getter, setter)`：getter → 槽 0、setter → 槽 1，
+    // biu_ref_new(ctx, read 0, read 1) 覆写槽 0，随后 pop 槽 1（ref.md §4.1）。
+    auto module = generateModule(compileSource("let r = ref(getter, setter)\n"), "exp_demo.ref",
+                                 {u8"getter", u8"setter"});
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+
+    const auto newCalls = callsOf(calls, "biu_ref_new");
+    REQUIRE(newCalls.size() == 1);
+    REQUIRE(newCalls[0].operands.size() == 3); // ctx + getter + setter
+    // 两个实参都来自求值栈（帧读）
+    CHECK(newCalls[0].operands[1].getDefiningOp() != nullptr);
+    CHECK(newCalls[0].operands[2].getDefiningOp() != nullptr);
+
+    // 结果覆写槽 0、setter 槽 1 随即出栈：biu_ref_new 之后紧跟 push(0) + pop(1)
+    // （biu_frame_push/pop(ctx, frame, slot, ...) —— 槽号在实参 2）
+    size_t newIdx = calls.size();
+    for (size_t i = 0; i < calls.size(); ++i)
+        if (calls[i].callee == "biu_ref_new")
+            newIdx = i;
+    REQUIRE(newIdx + 2 < calls.size());
+    CHECK(calls[newIdx + 1].callee == "biu_frame_push");
+    CHECK(constI64(calls[newIdx + 1].operands[2]) == 0);
+    CHECK(calls[newIdx + 2].callee == "biu_frame_pop");
+    CHECK(constI64(calls[newIdx + 2].operands[2]) == 1);
+
+    // 帧容量 = 语句峰值（getter 于 0、setter 于 1 → 峰值 2）+ 帧变量 0
+    REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
+    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(2 + 0));
+
+    // 2 参数形式**不**做校验（不需要 biu_ref_check）；两个实参都是 Var 读，故各带
+    // 一次 biu_ref_resolve（默认解 ref，ref.md §6）——ref 对象本身不被解。
+    CHECK(countCalls(calls, "biu_ref_check") == 0);
+    CHECK(countCalls(calls, "biu_ref_resolve") == 2);
+}
+
+TEST_CASE("ExpLowering.MlirRefKeepRef", "[ExpLowering][ref]")
+{
+    // `let r = ref(mk())`：内层 FuncCall 走 **keep_ref** 变体，再经 biu_ref_check
+    // 校验结果确实是 ref（ref.md §4.2）。
+    auto module = generateModule(compileSource("let r = ref(mk())\n"), "exp_demo.refkeep", {u8"mk"});
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+
+    CHECK(countCalls(calls, "biu_invoke_keep_ref") == 1);
+    CHECK(countCalls(calls, "biu_invoke") == 0); // 常规入口（会解 ref）不出现
+    CHECK(countCalls(calls, "biu_ref_check") == 1);
+    CHECK(countCalls(calls, "biu_ref_new") == 0); // 1 参数形式不新建对象
+
+    // 峰值 = 内层 FuncCall 的峰值（callee 1 槽 + 位置实参元组 1 槽 = 2；校验在同槽
+    // 覆写，不额外占槽）→ 容量 = 2 + 帧变量 0
+    REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
+    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(2 + 0));
+}
+
+TEST_CASE("ExpLowering.MlirRefKeepRefVar", "[ExpLowering][ref]")
+{
+    // `let r = ref(a)`：内层是 Var → 槽原语本就给裸值，**不**插入 biu_ref_resolve；
+    // 而普通 Var 读（`a` 作表达式语句）一定插入 biu_ref_resolve（ref.md §4.3）。
+    auto module = generateModule(compileSource("let r = ref(a)\n"), "exp_demo.refvar", {u8"a"});
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+    CHECK(countCalls(calls, "biu_closure_var_at") == 1); // 读 a（裸值）
+    CHECK(countCalls(calls, "biu_ref_resolve") == 0);
+    CHECK(countCalls(calls, "biu_ref_check") == 1);
+
+    // 对照：普通 Var 读 → 槽原语 + biu_ref_resolve（默认解 ref）
+    auto module2 = generateModule(compileSource("a\n"), "exp_demo.refvar2", {u8"a"});
+    mlir::Block &body2 = initFuncBody(*module2);
+    const auto calls2 = collectCalls(body2);
+    REQUIRE(countCalls(calls2, "biu_closure_var_at") == 1);
+    const auto resolve = callsOf(calls2, "biu_ref_resolve");
+    REQUIRE(resolve.size() == 1);
+    CHECK(resolve[0].operands.size() == 2); // ctx + 值
+}
+
+TEST_CASE("ExpLowering.JitRef", "[ExpLowering][ref]")
+{
+    // 端到端（JIT 真实执行）：
+    //   r = ref(getter, setter)  → 模块变量 r 里是 GC_TYPE_REF
+    //   c = ref(r)               → 保持 ref：c 就是 r 那个对象（不新建）
+    //   读 r 的值（biu_get，默认解 ref）→ getter 的结果（builtin.Int 42）
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.ref");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "getter"),
+                             (biu_ptr)makeFuncObject(f, "getter", {}, &mockInt42), /*isConst=*/false));
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "setter"),
+                             (biu_ptr)makeFuncObject(f, "setter", {}, &mockReturnNone), /*isConst=*/false));
+
+    REQUIRE(jitRunSource(f, "let r = ref(getter, setter)\nconst c = ref(r)\n", "exp_demo.ref", mod) ==
+            (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+
+    // 存储形态：r / c 都是 ref 对象，且**同一个**（ref(r) 保持结构，不新建）。
+    // 裸读走测试侧 moduleVarRaw（var_desc 第 3 槽）——运行期没有"不解 ref 的读取"API，
+    // 因为成员读默认解 ref 且不可撤销（ops.h §10）。
+    biu_ptr rawR = moduleVarRaw(mod, "r");
+    REQUIRE(rawR != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(((biu_object *)rawR)->head.type == GC_TYPE_REF);
+    CHECK(moduleVarRaw(mod, "c") == rawR);
+    CHECK(((biu_ref *)rawR)->setter == moduleVarRaw(mod, "setter"));
+
+    // 读取路径默认解 ref：biu_get 拿到 42（= getter 的返回值），不是 ref
+    biu_ptr value = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "r"));
+    REQUIRE(value != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(((biu_object *)value)->head.type != GC_TYPE_REF);
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, value);
+    REQUIRE(impl != nullptr);
+    CHECK(impl->limbs[0] == 42);
+}
+
+TEST_CASE("ExpLowering.JitRefCheckFails", "[ExpLowering][ref]")
+{
+    // `ref(x)` 的内层表达式结果不是 ref → **运行期**被 biu_ref_check 拒绝（ref.md §2/§6）。
+    // 编译期仍合法（Var 属于「可能产出 ref」的形态），拒绝发生在运行期：n 是 builtin.Int
+    // （非 ref）→ biu_ref_check 置错并返回 NULL → 落入变量槽的是 builtin.None。
+    // 注：错误置位遵循 runtime 既有纪律（ops 入口清错，见 ops.h §9）——`let` 随后的
+    // biu_scope_var_def 会清掉 ctx->error，故此处以**可观察的拒绝效果**为准；
+    // 「biu_ref_check 置位 ctx->error」的契约由 [ops][ref] 的 Ref.Check 直接断言。
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.refbad");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "n"),
+                             f.builtinVar("Int"), /*isConst=*/false));
+
+    REQUIRE(jitRunSource(f, "let bad = ref(n)\n", "exp_demo.refbad", mod) == (biu_ptr)mod);
+    // 被拒绝 → 存进槽里的是 builtin.None（NULL），而不是 n 那个 Int 对象
+    CHECK(moduleVarRaw(mod, "bad") == nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "n")) == f.builtinVar("Int"));
+}
+
+TEST_CASE("ExpLowering.MlirRefExamples", "[ExpLowering][ref]")
+{
+    // 示例程序 grammar_test/exp/demo_ref.biu（ref.md §9）：
+    //   let r = ref(getter, setter)  → biu_ref_new
+    //   const c = ref(r)             → biu_ref_check（保持结构）
+    //   let n = 42                   → 初始化槽的回退分支（普通表达式）
+    auto module = generateModule(compileExample("demo_ref"), "exp_demo.demo_ref",
+                                 {u8"getter", u8"setter"});
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+    CHECK(countCalls(calls, "biu_scope_var_def") == 3); // 三个模块级变量
+    CHECK(countCalls(calls, "biu_ref_new") == 1);       // 2 参数形式
+    CHECK(countCalls(calls, "biu_ref_check") == 1);     // 1 参数形式
+    CHECK(countCalls(calls, "biu_ref_resolve") == 2);   // getter / setter 两次 Var 读
+    CHECK(countCalls(calls, "biu_int_from_i64") == 1);  // n = 42
+
+    // JIT 真实执行：模块 closure 预置 getter / setter（示例的外部依赖，由夹具注入）
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.demo_ref");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "getter"),
+                             (biu_ptr)makeFuncObject(f, "getter", {}, &mockInt42), /*isConst=*/false));
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "setter"),
+                             (biu_ptr)makeFuncObject(f, "setter", {}, &mockReturnNone), /*isConst=*/false));
+
+    AST finalAst = compileExample("demo_ref");
+    auto module2 = generateModule(finalAst, "exp_demo.demo_ref", moduleVarNames(mod));
+    auto engine = makeEngine(module2.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$exp_demo.demo_ref");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    CHECK(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+
+    // r 与 c 是同一个 ref 对象；读 r 解 ref → 42（getter 的结果）
+    biu_ptr rawR = moduleVarRaw(mod, "r");
+    REQUIRE(rawR != nullptr);
+    REQUIRE(((biu_object *)rawR)->head.type == GC_TYPE_REF);
+    CHECK(moduleVarRaw(mod, "c") == rawR);
+    biu_ptr resolved = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "r"));
+    REQUIRE(resolved != nullptr);
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, resolved);
+    REQUIRE(impl != nullptr);
+    CHECK(impl->limbs[0] == 42);
 }

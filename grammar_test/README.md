@@ -14,6 +14,7 @@
 |---|---|---|---|
 | `import/` | `import` 语句四种形式（`import m`、`import m as x`、`from m import v…`、`from m import v as x`） | [docs/grammar/import.md](../docs/grammar/import.md) | `test/import_test.cpp`（`[import]`） |
 | `exp/` | 表达式语句（`commonExp`：原子 / 括号 / 成员 / 下标 / 一元 / 二元 / 比较） | [docs/grammar/exp.md](../docs/grammar/exp.md) §9 | `test/exp_lowering_test.cpp`（`[ExpLowering]`） |
+| `exp/`（组件） | ref 表达式组件 `refExp`（`ref(getter, setter)` / `ref(x)`），接在 `let` / `const` 的初始化槽 | [docs/grammar/ref.md](../docs/grammar/ref.md) | `test/ref_test.cpp`（`[ref]`） |
 
 ## `import/` 的目录结构
 
@@ -63,8 +64,15 @@ exp/
   demo_bigint.biu          # 123456789012345678901234567890        （大整数字面量，十进制慢路径）
   demo_let.biu             # let a = 1 / let b: Int / let c: Any = True  （变量定义三种写法）
   demo_const.biu           # const k: Int = 42                      （const：只读 + 必须初始化）
+  demo_ref.biu             # let r = ref(getter, setter) / const c = ref(r) / let n = 42 （ref 表达式组件）
 ```
 
+- `demo_ref.biu` 是 **ref 表达式组件**（`refExp`，[docs/grammar/ref.md](../docs/grammar/ref.md)）的示例：
+  2 参数形式构造 `biu_ref`（getter + setter）、1 参数形式**保持 ref 结构**（内层按 keep-ref 求值，
+  非 ref 则运行期报错）、`let n = 42` 覆盖初始化槽的 `commonExp` 回退分支。它的 `getter` / `setter`
+  是外部注入的 0 参数 mock（语言层还写不出函数定义），由 `test/exp_lowering_test.cpp` 的
+  `ExpLowering.MlirRefExamples` 夹具注入模块 closure 后再 JIT 执行，因此与其他示例的
+  「完全自包含」略有不同。
 - `demo_let.biu` / `demo_const.biu` 是**变量定义语句**（`let` / `const`）的示例：
   变量名在当前控制流级词法作用域内不重复、类型约束缺省为 `builtin.Any`、`const` 必须初始化
   且此后只读、`let` 无初始化时取 `builtin.None`（[docs/grammar/var.md](../docs/grammar/var.md)）。
@@ -86,4 +94,4 @@ exp/
 - `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint` 只依赖 `builtin`，求值链路完整
   （`biu_invoke` / `biu_type_spec` / `biu_bool_*` / `biu_int_from_decimal`，见 `docs/grammar/exp.md` §9.3 / §9.5）；它们的
   **结果对象**由 `test/exp_lowering_test.cpp` 的 `cap(...)` 夹具（把子表达式作为实参传给 mock
-  函数后在 C 侧断言）验证，而不是写回变量——语言还没有变量定义 / 赋值语句。
+  函数后在 C 侧断言）验证；变量定义已落地（`demo_let` / `demo_const` / `demo_ref`），赋值语句仍留空。

@@ -6,14 +6,15 @@
 //
 // 两条语句（macro stmt 表示法，见 docs/grammar/var.md §1 与 macro.md §2.2–§2.5；
 // RuleKey 第二段 == 产生式名）：
-//   macro stmt letStmt   None Keyword("let")   + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + commonExp)(0, 1)
-//   macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + commonExp)(1, 1)
+//   macro stmt letStmt   None Keyword("let")   + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + (refExp / commonExp))(0, 1)
+//   macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + (refExp / commonExp))(1, 1)
 //
 // 四个部分（var.md §1）：
 //   ① let / const —— const = read-only（值槽打 FIELD_TAG_CONST，仅本次初始化可写）
 //   ② 变量名 —— 在当前**控制流级词法作用域**内不得重名；模块级还与模块根 scope 查重（var.md §4）
 //   ③ 可选类型约束 —— 省略时由**生成代码**显式填 builtin.Any（编译期义务，var.md §5）
-//   ④ 初始化 —— let 可省（缺省 builtin.None）；const 必备
+//   ④ 初始化 —— let 可省（缺省 builtin.None）；const 必备。值为 refExp 组件优先：
+//      `ref(...)` 构造 / 传递 ref，否则回退 commonExp（docs/grammar/ref.md §7）
 //
 // 装配入口 initVarsStmt（与 macro.hpp 的 initMacrosStmt、import.hpp 的 initImportsStmt
 // 同款签名，多一个 commonExp 参数——类型约束与初始化都是 commonExp 子表达式）在
@@ -38,6 +39,7 @@
 // 在运行期没有实体。
 
 #include "exp.hpp"    // normalizeCommonExpVarLike（VarLike 节点规整）
+#include "ref.hpp"    // makeRefExp / normalizeRefExp（refExp 组件，docs/grammar/ref.md）
 #include "import.hpp"  // ImportState / ScopeEntry / importStateOf（模块根 scope 查重）
 #include "parser.hpp"
 #include "transform.hpp"
@@ -157,6 +159,7 @@ namespace biuc
         node.subNodes.push_back(expression); // 拷贝子树
         std::get<AST>(node.subNodes[0]).parent = nullptr; // 父链由后续 linkParents 重建
         normalizeCommonExpVarLike(std::get<AST>(node.subNodes[0]));
+        normalizeRefExp(std::get<AST>(node.subNodes[0])); // refExp 组件节点（ref.hpp）
         return node;
     }
 
@@ -181,11 +184,16 @@ namespace biuc
                 }},
                 0, 1};
         };
-        auto initGroup = [&commonExp](size_t min) {
+        // 初始化槽 = `refExp / commonExp`（docs/grammar/ref.md §7）：makeRefExp 返回的
+        // SelectNode 第一分支是 ref(...)，第二分支回退到 commonExp——`let r = ref(a, b)`
+        // 与 `let a = 1` 都解析。makeRefExp 同时把 `ref` 登记为保留关键字。
+        // **类型约束槽仍用 commonExp**（ref 只涉及初始化值）。
+        auto refExp = makeRefExp(commonExp, keywords);
+        auto initGroup = [&refExp](size_t min) {
             return RepeatNode{
                 SeqNode{{
                     TokenNode{Tokenizer::TokenType::Symbol, 0, u8"="},
-                    commonExp,
+                    refExp,
                 }},
                 min, 1};
         };

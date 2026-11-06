@@ -300,7 +300,7 @@ static bool ops_resolve_spec_target(runtime_ctx *ctx, biu_object **o)
 
 // ---- 取成员 ----
 
-biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
+static biu_ptr biu_get_impl(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
 {
     if (ctx == NULL)
         return NULL;
@@ -319,7 +319,7 @@ biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
             ops_error(ctx);
             return NULL;
         }
-        return biu_get(ctx, (biu_ptr)iv->data, name);
+        return biu_get_impl(ctx, (biu_ptr)iv->data, name);
     }
     if (((biu_object *)obj)->head.type != GC_TYPE_OBJECT)
     {
@@ -1454,7 +1454,10 @@ biu_ptr biu_func_type_new(runtime_ctx *ctx, biu_ptr param_types, biu_ptr ret_typ
     return (biu_ptr)desc;
 }
 
-biu_ptr biu_invoke(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+// keepRef = true → 走 `biu_call_keep_ref`（**不解 ref**）；false → `biu_call`（解）。
+// class / type_spec 分支走 `biu_new`（实例化产物不是 ref，两条路径一致）。
+static biu_ptr biu_invoke_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs,
+                               bool keepRef)
 {
     if (ctx == NULL)
         return NULL; // 无法置错
@@ -1473,7 +1476,18 @@ biu_ptr biu_invoke(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwarg
     // type_spec → 其 raw class（仅 raw 为 class 时非 NULL）、其余 → NULL）。
     if (biu_class_of(callee) != NULL)
         return biu_new(ctx, callee, args, kwargs);
-    return biu_call(ctx, callee, args, kwargs);
+    return keepRef ? biu_call_keep_ref(ctx, callee, args, kwargs)
+                   : biu_call(ctx, callee, args, kwargs);
+}
+
+biu_ptr biu_invoke(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+{
+    return biu_invoke_impl(ctx, callee, args, kwargs, /*keepRef=*/false);
+}
+
+biu_ptr biu_invoke_keep_ref(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+{
+    return biu_invoke_impl(ctx, callee, args, kwargs, /*keepRef=*/true);
 }
 
 // `builtin.Bool` 的两个符号量锚点（True / False）；锚点缺失 → 都返回 NULL。
@@ -1601,4 +1615,92 @@ biu_ptr biu_bool_or(runtime_ctx *ctx, biu_ptr left, biu_ptr right)
 biu_ptr biu_bool_xor(runtime_ctx *ctx, biu_ptr left, biu_ptr right)
 {
     return ops_bool_logic(ctx, left, right, 2);
+}
+
+// ---- §10：ref 对象（ops.h §10，docs/grammar/ref.md）----
+//
+// ref 是**值代理**：取值路径默认解 ref（调 getter），「保持 ref」由 refExp 的单参数
+// 形式显式要求。解 ref 的产物必须是**值**——getter 再交出 ref 就是代理链无终点，
+// 一律置错（ref.md §6 的不变量）。
+
+biu_ptr biu_ref_new(runtime_ctx *ctx, biu_ptr getter, biu_ptr setter)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    ctx->error = NULL; // ops 入口清错（ops.h §4）
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    // pin=false：与 biu_tuple_new 同一纪律——调用方（生成代码）立即存进帧槽保活。
+    biu_ref *ref = createGCRef(ctx->state, /*pin=*/false, getter, setter);
+    if (ref == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    return (biu_ptr)ref;
+}
+
+biu_ptr biu_ref_resolve(runtime_ctx *ctx, biu_ptr value)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    ctx->error = NULL;
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    // 非 ref → 原样返回（幂等：解 ref 是取值路径的常规动作，不是「必须是 ref」的断言）
+    if (value == NULL || ((biu_object *)value)->head.type != GC_TYPE_REF)
+        return value;
+
+    biu_ref *ref = (biu_ref *)value;
+    if (ref->getter == NULL)
+    {
+        ops_error(ctx); // ref 没有 getter，无法取值
+        return NULL;
+    }
+    // **keep_ref 变体**调用 getter：这样「getter 返回 ref」能被下面的检查显式捕获，
+    // 而不会被 biu_call 自己的解 ref 静默穿透（只解一层，不递归）。
+    biu_ptr result = biu_call_keep_ref(ctx, ref->getter, (biu_ptr)ctx->state->emptyTuple, NULL);
+    if (ctx->error != NULL)
+        return NULL; // 调用失败，错误已置
+    // 不变量：getter 不允许返回 ref 对象（代理链必须有终点）。
+    // NULL（builtin.None）是合法结果——None 不是 ref。
+    if (result != NULL && ((biu_object *)result)->head.type == GC_TYPE_REF)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    return result;
+}
+
+biu_ptr biu_ref_check(runtime_ctx *ctx, biu_ptr value)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    ctx->error = NULL;
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    if (value == NULL || ((biu_object *)value)->head.type != GC_TYPE_REF)
+    {
+        ops_error(ctx); // ref(...) 的单参数形式要求内层表达式的结果确实是一个 ref
+        return NULL;
+    }
+    return value;
+}
+
+// 常规成员读取：先取裸值，再按「默认解 ref」纪律归一（见 ops.h §10）。
+biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
+{
+    biu_ptr value = biu_get_impl(ctx, obj, name);
+    if (ctx == NULL || ctx->error != NULL)
+        return value; // 失败：错误已置，不覆盖
+    return biu_ref_resolve(ctx, value);
 }

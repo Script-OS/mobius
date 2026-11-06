@@ -272,6 +272,13 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_scope_define", voidTy, {ptr, ptr, ptr, ptr, i1});
         // §7 模块级变量定义（docs/grammar/var.md §2/§6）：带类型约束，返回 bool（丢弃）
         irEnsureDecl(moduleBody, "biu_scope_var_def", i1, {ptr, ptr, ptr, ptr, ptr, i1});
+        // §10：ref 对象（docs/grammar/ref.md §5）——构造 / 解 ref / 保持 ref 校验，
+        // 以及三个「不解 ref」的变体（refExp 单参数形式的内层表达式用，ref.md §6）
+        irEnsureDecl(moduleBody, "biu_ref_new", ptr, {ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_ref_resolve", ptr, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_ref_check", ptr, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_call_keep_ref", ptr, {ptr, ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_invoke_keep_ref", ptr, {ptr, ptr, ptr, ptr});
         // §8：栈帧生命周期与求值栈（docs/grammar/exp.md §9）
         irEnsureDecl(moduleBody, "biu_frame_current", ptr, {ptr});
         irEnsureDecl(moduleBody, "biu_frame_enter", ptr, {ptr, i64});

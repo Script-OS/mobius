@@ -236,7 +236,41 @@ namespace
         {
             return createGCIface(state, true, nullptr, data);
         }
+
+        // 可调用对象（0 参数 native 函数；docs/grammar/ref.md §5 的 getter / setter
+        // 就用它）：函数描述对象（6 槽，extendType = BIU_FUNC_EXTEND_TYPE、函数指针、
+        // 空参数描述）+ 函数对象（type → desc）。布局见 docs/type_sys.md §2。
+        biu_object *mkCallable(BIU_FN fn, const std::string &name = "stub")
+        {
+            biu_object *desc = createGCObject(state, true, (biu_ptr)closureVar(builtinMod, "Func"),
+                                             nullptr, 6);
+            desc->extendType = BIU_FUNC_EXTEND_TYPE;
+            object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)makeBytes(state, name), FIELD_TAG_COMMON);
+            biu_native *nativeFn = createGCNative(state, true, reinterpret_cast<uintptr_t>(fn));
+            object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)nativeFn, FIELD_TAG_COMMON);
+            object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)createGCTuple(state, true, 0),
+                             FIELD_TAG_COMMON);
+            return createGCObject(state, true, (biu_ptr)desc, nullptr, 1);
+        }
     };
+
+    // ---------------------------------------------------------------------
+    // ref 桩（ops.h §10，docs/grammar/ref.md）——native 函数只能拿到 ctx / callee / args，
+    // 返回什么由文件级桩状态决定；桩值一律 pin=true 建出，故 GC 不会回收它们。
+    // ---------------------------------------------------------------------
+    // 两个独立桩「返回值单元」——需要区分「ref 自己的 getter 返回什么」与「被调函数
+    // 返回什么」时（Ref.CallDefaultResolve / Ref.InvokeKeepRef）互不串味。
+    static biu_ptr g_refStubValue = nullptr; // refStubGetter 的返回值
+    static biu_ptr g_refReturnValue = nullptr; // refReturnStub 的返回值（模拟函数返回值）
+    static int g_refSetterCalls = 0;         // 桩 setter 的调用计数
+
+    static biu_ptr refStubGetter(runtime_ctx *, biu_ptr, biu_ptr) { return g_refStubValue; }
+    static biu_ptr refReturnStub(runtime_ctx *, biu_ptr, biu_ptr) { return g_refReturnValue; }
+    static biu_ptr refStubSetter(runtime_ctx *, biu_ptr, biu_ptr)
+    {
+        ++g_refSetterCalls;
+        return nullptr;
+    }
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -2017,4 +2051,230 @@ TEST_CASE("Ops.ScopeVarDefVsScopeDefine", "[ops]")
     f.ctx.error = nullptr;
     CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)varName, intT, trueV, false));
     CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Ref.New：biu_ref_new 建立 GC_TYPE_REF 对象，getter / setter 原样入槽；
+// pin=false 的保活责任在调用方（这里放进已 pin 的帧槽，GC 两轮后仍存活）
+// ---------------------------------------------------------------------------
+TEST_CASE("Ref.New", "[ops][ref]")
+{
+    OpsTestFixture f;
+    biu_object *getter = f.mkCallable(refStubGetter, "getter");
+    biu_object *setter = f.mkCallable(refStubSetter, "setter");
+
+    biu_ptr ref = biu_ref_new(&f.ctx, (biu_ptr)getter, (biu_ptr)setter);
+    REQUIRE(ref != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(((biu_object *)ref)->head.type == GC_TYPE_REF);
+    CHECK(((biu_ref *)ref)->getter == (biu_ptr)getter);
+    CHECK(((biu_ref *)ref)->setter == (biu_ptr)setter);
+
+    // pin=false：调用方负责保活——放进已 pin 的帧槽后 GC 两轮仍存活
+    f.frame->value[0] = ref;
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    REQUIRE(((biu_object *)f.frame->value[0])->head.type == GC_TYPE_REF);
+    CHECK(((biu_ref *)f.frame->value[0])->getter == (biu_ptr)getter);
+
+    // setter 可省略（NULL = 暂不可写）
+    biu_ptr roRef = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(roRef != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(((biu_ref *)roRef)->setter == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Ref.Resolve：非 ref 原样返回（幂等）；ref → 调 getter 取其结果；
+// getter 缺失 / 失败 → 置错；结果为 NULL（builtin.None）合法
+// ---------------------------------------------------------------------------
+TEST_CASE("Ref.Resolve", "[ops][ref]")
+{
+    OpsTestFixture f;
+    biu_object *getter = f.mkCallable(refStubGetter);
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+
+    // 非 ref：原样返回（含 NULL），不置错
+    CHECK(biu_ref_resolve(&f.ctx, (biu_ptr)fortyTwo) == (biu_ptr)fortyTwo);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_ref_resolve(&f.ctx, nullptr) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // ref → getter 的结果
+    g_refStubValue = (biu_ptr)fortyTwo;
+    biu_ptr ref = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(ref != nullptr);
+    CHECK(biu_ref_resolve(&f.ctx, ref) == (biu_ptr)fortyTwo);
+    CHECK(f.ctx.error == nullptr);
+
+    // getter 返回 NULL（builtin.None）合法
+    g_refStubValue = nullptr;
+    CHECK(biu_ref_resolve(&f.ctx, ref) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // getter 缺失 → 置错 + NULL
+    biu_ptr noGetter = biu_ref_new(&f.ctx, nullptr, nullptr);
+    REQUIRE(noGetter != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_ref_resolve(&f.ctx, noGetter) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Ref.GetterMustNotReturnRef：不变量——getter 的结果不得为 biu_ref，
+// 是则运行期置错（ref.md §6）。这是「解 ref 只解一层」的显式规则化。
+// ---------------------------------------------------------------------------
+TEST_CASE("Ref.GetterMustNotReturnRef", "[ops][ref]")
+{
+    OpsTestFixture f;
+    biu_object *getter = f.mkCallable(refStubGetter);
+    biu_bytes *inner = makeBytes(f.state, "v");
+
+    // 内层 ref：getter 返回 42
+    g_refStubValue = (biu_ptr)inner;
+    biu_ptr innerRef = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(innerRef != nullptr);
+
+    // 外层 ref：getter 返回**内层 ref** → 解外层时置错，且不做第二次解
+    g_refStubValue = innerRef;
+    biu_ptr outerRef = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(outerRef != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_ref_resolve(&f.ctx, outerRef) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 对照：单独解内层 ref 是合法的（同一个桩换成返回普通值即可）
+    g_refStubValue = (biu_ptr)inner;
+    f.ctx.error = nullptr;
+    CHECK(biu_ref_resolve(&f.ctx, innerRef) == (biu_ptr)inner);
+    CHECK(f.ctx.error == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Ref.Check：refExp 单参数形式——要求结果确实是 biu_ref，否则置错
+// ---------------------------------------------------------------------------
+TEST_CASE("Ref.Check", "[ops][ref]")
+{
+    OpsTestFixture f;
+    biu_object *getter = f.mkCallable(refStubGetter);
+    biu_bytes *v = makeBytes(f.state, "v");
+
+    biu_ptr ref = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(ref != nullptr);
+    CHECK(biu_ref_check(&f.ctx, ref) == ref); // 命中：原样返回
+    CHECK(f.ctx.error == nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(biu_ref_check(&f.ctx, (biu_ptr)v) == nullptr); // 非 ref
+    CHECK(f.ctx.error != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(biu_ref_check(&f.ctx, nullptr) == nullptr); // NULL（None）也不是 ref
+    CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Ref.CallDefaultResolve：biu_call 的返回值是 ref → **默认解 ref**；
+// biu_call_keep_ref 保留裸 ref（ref.md §6）
+// ---------------------------------------------------------------------------
+TEST_CASE("Ref.CallDefaultResolve", "[ops][ref]")
+{
+    OpsTestFixture f;
+    biu_object *getter = f.mkCallable(refStubGetter);
+    biu_object *setter = f.mkCallable(refStubSetter);
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+
+    // 被调函数（0 参数）返回一个 ref；该 ref 的 getter 返回 42
+    g_refStubValue = (biu_ptr)fortyTwo;
+    biu_ptr resultRef = biu_ref_new(&f.ctx, (biu_ptr)getter, (biu_ptr)setter);
+    REQUIRE(resultRef != nullptr);
+    g_refReturnValue = resultRef; // 函数「返回」的就是这个 ref
+    biu_object *callee = f.mkCallable(refReturnStub, "returnsRef");
+    REQUIRE(callee != nullptr);
+
+    // 常规入口：解 ref → 42
+    f.ctx.error = nullptr;
+    CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == (biu_ptr)fortyTwo);
+    CHECK(f.ctx.error == nullptr);
+
+    // keep_ref 变体：裸 ref（不回落到 42，也不解第二层）
+    CHECK(biu_call_keep_ref(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == resultRef);
+    CHECK(f.ctx.error == nullptr);
+
+    // 不变量经调用链传播：被调函数返回「getter 又返回 ref」的 ref → 置错
+    g_refStubValue = (biu_ptr)fortyTwo;
+    biu_ptr innerRef = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(innerRef != nullptr);
+    g_refStubValue = innerRef; // 外层 ref 的 getter 返回 innerRef
+    biu_ptr outerRef = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(outerRef != nullptr);
+    g_refReturnValue = outerRef; // 被调函数返回 outerRef
+    f.ctx.error = nullptr;
+    CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Ref.GetDefaultResolve：biu_get 的返回值是 ref → **默认解 ref**（ref.md §6）。
+// 载体用**真实路径**：ref 只能来自 ref(...)，而 ref(...) 只出现在 let / const 的初始化槽
+// → ref 只落进变量槽（var_desc 第 3 槽）。没有 `biu_get_keep_ref`：成员读没有「保持 ref」
+// 的说法（`biu_get` 的解 ref 不可撤销，且成员槽里不可能存在 ref，见 ops.h §10）。
+// ---------------------------------------------------------------------------
+TEST_CASE("Ref.GetDefaultResolve", "[ops][ref]")
+{
+    OpsTestFixture f;
+    biu_object *getter = f.mkCallable(refStubGetter);
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+    g_refStubValue = (biu_ptr)fortyTwo;
+
+    // 模块变量里存一个 ref（与 `let r = ref(getter)` 同一存放位置：var_desc 第 3 槽）
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "refmod"), FIELD_TAG_COMMON);
+    biu_ptr ref = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(ref != nullptr);
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)makeBytes(f.state, "r"), ref, /*isConst=*/false));
+    CHECK(f.ctx.error == nullptr);
+
+    // 槽里存的确实是 ref 对象本身（裸读 var_desc 第 3 槽）
+    CHECK(f.findVar(mod, "r")->value[BIU_VAR_VALUE_FIELD] == ref);
+
+    // biu_get 读模块变量 → 解 ref → getter 的结果（不是 ref 本身）
+    biu_ptr got = biu_get(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "r"));
+    CHECK(got == (biu_ptr)fortyTwo);
+    CHECK(got != ref); // 绝不会把 ref 原样交出
+    CHECK(f.ctx.error == nullptr);
+
+    // 非 ref 的成员值：原样返回（解 ref 幂等）
+    biu_object *cls = f.mkTestClass("Holder", {{"x", nullptr}});
+    biu_object *inst = f.mkInstance(cls, 1);
+    object_set_field(inst, 0, (biu_ptr)fortyTwo, FIELD_TAG_COMMON);
+    CHECK(biu_get(&f.ctx, (biu_ptr)inst, makeBytes(f.state, "x")) == (biu_ptr)fortyTwo);
+    CHECK(f.ctx.error == nullptr);
+
+    // 缺失成员：错误不被解 ref 覆盖（返回 NULL + error）
+    f.ctx.error = nullptr;
+    CHECK(biu_get(&f.ctx, (biu_ptr)inst, makeBytes(f.state, "nope")) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Ref.InvokeKeepRef：biu_invoke_keep_ref 与 biu_invoke 只在「解 ref」上不同；
+// class 分支（实例化）两条路径一致（ref.md §5）
+// ---------------------------------------------------------------------------
+TEST_CASE("Ref.InvokeKeepRef", "[ops][ref]")
+{
+    OpsTestFixture f;
+    biu_object *getter = f.mkCallable(refStubGetter);
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+    g_refStubValue = (biu_ptr)fortyTwo;
+    biu_ptr ref = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(ref != nullptr);
+    g_refReturnValue = ref;
+    biu_object *callee = f.mkCallable(refReturnStub, "returnsRef");
+
+    CHECK(biu_invoke(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == (biu_ptr)fortyTwo);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_invoke_keep_ref(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == ref);
+    CHECK(f.ctx.error == nullptr);
 }

@@ -470,6 +470,50 @@ extern "C"
     bool biu_bool_test(runtime_ctx *ctx, biu_ptr value);
     biu_ptr biu_bool_normalize(runtime_ctx *ctx, biu_ptr value);
 
+    // ---- §10：ref 对象（docs/grammar/ref.md）----
+    //
+    // ref = **值代理**：`biu_ref { getter, setter }`（GC_TYPE_REF，见 runtime.h）。
+    // 语言层由组件 `refExp`（docs/grammar/ref.md §1）构造，语义见该文档 §2/§6。
+    //
+    // 「默认解 ref」的纪律（ref.md §6）：语言层的**取值**路径在不存在「保持 ref」条件
+    // 时一律先解 ref —— 具体落在 `biu_call` / `biu_call_op`（经 biu_call）的返回值、
+    // `biu_get`，以及生成代码里 `Var` 的槽读取（槽原语本身保持裸值）。
+    // 「保持 ref」只由 §10 末尾的两个 `*_keep_ref` 变体表达（refExp 的单参数形式用），
+    // **没有** `biu_get_keep_ref`——理由见该处注释。
+
+    // 新建 ref。getter / setter 为可调用对象（setter 可为 NULL，表示暂不可写）。
+    // pin=false —— 由调用方立即存进帧槽保活（与 biu_tuple_new 同一纪律）。
+    // ctx / state 为空 → NULL（无法置错）。
+    biu_ptr biu_ref_new(runtime_ctx *ctx, biu_ptr getter, biu_ptr setter);
+
+    // 解 ref：value 不是 GC_TYPE_REF → **原样返回**（幂等）；是 → 以空实参调用其
+    // getter 并返回结果。
+    //   **不变量**：getter 的结果不得为 biu_ref —— 是则置错 + NULL
+    //   （「ref 的 getter 不允许返回 ref 对象」，ref.md §6）。
+    //   getter 为 NULL / 调用失败 → 置错 + NULL。结果为 NULL（builtin.None）合法。
+    // 本函数**只解一层**，且内部用 `biu_call_keep_ref` 调用 getter——所以「got ref」
+    // 能被显式检测，而不是被静默穿透。
+    biu_ptr biu_ref_resolve(runtime_ctx *ctx, biu_ptr value);
+
+    // 保持 ref：value 必须是 GC_TYPE_REF，否则置错 + NULL；命中则**原样返回**。
+    // 用于 refExp 的单参数形式（ref.md §2）。
+    biu_ptr biu_ref_check(runtime_ctx *ctx, biu_ptr value);
+
+    // —— 「保持 ref」变体：与对应常规入口同语义，但**不**解 ref ——
+    // （refExp 单参数形式的内层表达式用；常规入口见 ops.h §9 / call.h）。
+    //   biu_call_keep_ref  —— 另一处必需消费者是 biu_ref_resolve 自己：它必须用「不解
+    //     ref」的调用去取 getter 的结果，否则解 ref 内层会再解一次、且「got ref」无法检出。
+    //   biu_invoke_keep_ref —— ref(...) 单参数形式里 FuncCall 的调用分派入口（class 分支
+    //     仍走 biu_new，实例化产物不是 ref）。
+    // **没有 `biu_get_keep_ref`（刻意）**：`biu_get` 的解 ref 不可撤销，而成员读的设计语义
+    // 就是「取值」；且成员槽里不可能存在 ref —— 唯一写成员槽的 `biu_set` 对 FIELD_TAG_REF
+    // 槽保守拒绝、全仓没有任何代码写入该标签、代码生成也从不发射 `biu_set`（赋值语句未
+    // 实现）。ref 只可能来自 ref(...)，而它只能进变量槽（var_desc 第 3 槽），变量读走槽
+    // 原语 + 生成侧 biu_ref_resolve，不经 biu_get。故「保持成员的 ref」在本语言里没有正当
+    // 语义，`ref(...)` 的内层因此不接受成员访问（mlir_exp.hpp 编译期报错，ref.md §4.2）。
+    biu_ptr biu_call_keep_ref(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+    biu_ptr biu_invoke_keep_ref(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+
 #ifdef __cplusplus
 }
 #endif

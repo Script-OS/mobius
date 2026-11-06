@@ -48,7 +48,7 @@ typedef gc_head *biu_ptr; // 一切 GC 对象指针的统一类型
 | `GC_TYPE_NATIVE`（0） | `biu_native` | **非 GC 指针**：`uintptr_t value` 直接存原始值（如内建函数句柄、外部资源指针），GC 不遍历 |
 | `GC_TYPE_BYTES`（1） | `biu_bytes` | **GC 连续内存**：`size_t size` + 柔性数组成员 `uint8_t value[]`（字节块，如字符串/字面量存储），GC 不遍历 |
 | `GC_TYPE_TUPLE`（2） | `biu_tuple` | **定长 GC 指针数组**：`size_t size` + 柔性数组 `biu_ptr value[]`，每个元素都是被引用对象（哨兵除外，§3.4） |
-| `GC_TYPE_REF`（3） | `biu_ref` | **getter/setter 代理对**：`biu_ptr getter`、`biu_ptr setter`，两个成员均按子引用遍历（§3.4） |
+| `GC_TYPE_REF`（3） | `biu_ref` | **getter/setter 代理对**：`biu_ptr getter`、`biu_ptr setter`，两个成员均按子引用遍历（§3.4）。语言层语义见 [grammar/ref.md](../grammar/ref.md)：getter 是**取值函数**，其返回值**不得**为 `biu_ref`（`biu_ref_resolve` 显式拒绝，代理链必须有终点）；构造/解引用原语见 `ops.h` §10 |
 | `GC_TYPE_OBJECT`（4） | `biu_object` | **通用对象**：`extendType` / `size` / `type` / `finalizer` / 柔性数组 `biu_field body[]`（§2.2.1） |
 | `GC_TYPE_IFACE`（5） | `biu_iface` | **对象 cast 接口**：`biu_bytes *vTable`（方法表）+ `biu_object *data`（被包装对象），两者均按子引用遍历（§3.4）；vTable 可为**任意** `biu_bytes`，其头部后引用计数槽（`uint32_t refcount`，位于 `field_index[]` 之前）编码：bit 31 = cache-managed 标志 + 低 31 位引用计数（[type_sys.md](../type_sys.md) §9.2） |
 

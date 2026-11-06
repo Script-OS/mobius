@@ -4,6 +4,7 @@
 
 #include "call.h"
 #include "hash_map.h"
+#include "ops.h" // biu_ref_resolve（默认解 ref，ops.h §10 / docs/grammar/ref.md §6）
 #include <string.h>
 
 // 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
@@ -59,7 +60,9 @@ static size_t biu_param_count(biu_tuple *paramDesc)
     return paramDesc->size / BIU_PARAM_STRIDE;
 }
 
-biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+// 调用协议的实现体（**不解 ref**）。公开入口 biu_call / biu_call_keep_ref 见文件末尾——
+// 两者只在「返回值是否解 ref」上不同（ops.h §10「默认解 ref」纪律）。
+static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 {
     // ---- 1. 校验（协议要求 ctx / callee / args 非 NULL；防御性检查） ----
     if (ctx == NULL || callee == NULL || args == NULL || ctx->state == NULL || ctx->callerFrame == NULL)
@@ -294,4 +297,20 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
     biu_ptr result = fn(ctx, callee, (biu_ptr)final);
     ctx->callerFrame->value[BIU_FRAME_ARGS] = NULL; // 不用时复位
     return result;
+}
+
+// 常规调用入口：返回值若是 ref → **默认解 ref**（ops.h §10 / ref.md §6）。
+// ctx->error 已置（调用失败）时原样返回，不掩盖下游错误。
+biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+{
+    biu_ptr result = biu_call_impl(ctx, callee, args, kwargs);
+    if (ctx == NULL || ctx->error != NULL)
+        return result;
+    return biu_ref_resolve(ctx, result);
+}
+
+// 「保持 ref」调用入口：返回裸结果（refExp 单参数形式用，ref.md §2）。
+biu_ptr biu_call_keep_ref(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
+{
+    return biu_call_impl(ctx, callee, args, kwargs);
 }

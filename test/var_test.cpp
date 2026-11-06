@@ -11,6 +11,8 @@
 //      组合**（省略的部分不伪造空节点）
 //   4. 运行期原语：biu_var_def / biu_frame_var_value——三槽内容、const 的 FIELD_TAG_CONST、
 //      类型约束（**类型槽 NULL 恒为 builtin.None，不是 Any**）、槽越界 / 非 var_desc / 名类型
+//   5. 初始化槽的 refExp 组件优先（var.md §1 / ref.md §7）：`ref(...)` 与普通表达式都
+//      能作初始化值，且两者在 $IR 里可区分（组件节点的语法细节见 test/ref_test.cpp）
 //
 // MLIR 结构与 JIT 真实执行另见 test/exp_lowering_test.cpp 里带 `[var]` 标签的用例
 //（那里的 ExpFixture 已具备 generateIR + ExecutionEngine 夹具，避免重复搭建）。
@@ -519,4 +521,50 @@ TEST_CASE("VarRuntime.InvalidArguments", "[var]")
     f.ctx.error = nullptr;
     CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 13) == nullptr);
     CHECK(f.ctx.error != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// VarInit.RefComponent：初始化槽 = `refExp / commonExp`（var.md §1、ref.md §7）
+// ---------------------------------------------------------------------------
+TEST_CASE("VarInit.RefComponent", "[var][ref]")
+{
+    // ref 形式：$IR/var_init 的载荷是 Ref 组件节点（subId = CommonExpId::Ref）
+    {
+        const AST root = compileSource("let r = ref(getter, setter)\n");
+        const auto defs = varDefsOf(root);
+        REQUIRE(defs.size() == 1);
+        const AST *init = payloadOf(*defs[0], u8"var_init");
+        REQUIRE(init != nullptr);
+        REQUIRE(init->subNodes.size() == 1);
+        REQUIRE(std::holds_alternative<AST>(init->subNodes[0]));
+        const AST &expr = std::get<AST>(init->subNodes[0]);
+        CHECK(std::get<1>(expr.rule) == u8"expression-stmt");
+        CHECK(expr.subId == static_cast<size_t>(CommonExpId::Ref));
+        CHECK(expr.subNodes.size() == 2); // getter + setter（标点已剥离）
+    }
+
+    // 回退分支：普通表达式仍是 Int 原子（refExp 只占据 `ref(` 起首的位置）
+    {
+        const AST root = compileSource("let n = 42\n");
+        const auto defs = varDefsOf(root);
+        REQUIRE(defs.size() == 1);
+        const AST *init = payloadOf(*defs[0], u8"var_init");
+        REQUIRE(init != nullptr);
+        REQUIRE(std::holds_alternative<AST>(init->subNodes[0]));
+        const AST &expr = std::get<AST>(init->subNodes[0]);
+        CHECK(expr.subId == static_cast<size_t>(CommonExpId::Int));
+    }
+
+    // const 的初始化同样接受 refExp（const 要求必须有初始化）
+    {
+        const AST root = compileSource("const c = ref(r)\n");
+        const auto defs = varDefsOf(root);
+        REQUIRE(defs.size() == 1);
+        const AST *init = payloadOf(*defs[0], u8"var_init");
+        REQUIRE(init != nullptr);
+        REQUIRE(std::holds_alternative<AST>(init->subNodes[0]));
+        const AST &expr = std::get<AST>(init->subNodes[0]);
+        CHECK(expr.subId == static_cast<size_t>(CommonExpId::Ref));
+        CHECK(expr.subNodes.size() == 1); // 只有 getter
+    }
 }
