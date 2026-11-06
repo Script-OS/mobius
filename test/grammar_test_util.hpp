@@ -35,6 +35,7 @@
 #include "../src/biuc/exp.hpp"
 #include "../src/biuc/import.hpp"
 #include "../src/biuc/var.hpp"
+#include "../src/biuc/assign.hpp"
 #include "../src/biuc/compile.hpp" // importStateOf 的定义（import.hpp 的 transform 回调依赖）
 
 namespace biuc
@@ -82,6 +83,9 @@ namespace biuc
         // 变量定义与初始化语句（let / const，见 var.md）：与 compile.hpp ctor 同款调用、
         // 同款**顺序**（先 vars 后 imports，装配双点纪律）。文法测试不消费 transforms。
         initVarsStmt(commonBlock, commonExp, keywords, transforms);
+        // 赋值语句（assign.md）：同样必须在 vars 之后、imports 之前（逆序匹配 → 比
+        // expression-stmt 先尝试）。文法测试不消费 transforms。
+        initAssignStmt(commonBlock, commonExp, keywords, transforms);
         initImportsStmt(commonBlock, keywords, transforms);
         initExpStmtTransforms(transforms); // 表达式语句 → $IR/exp（与 compile.hpp 同步，见 exp.md §9）
         return commonBlock;

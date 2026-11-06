@@ -309,6 +309,12 @@ namespace biuc
         //   biu_frame_var_value(frame, slot) → 变量值（帧变量槽 → var_desc → value）
         irEnsureDecl(moduleBody, "biu_var_def", i1, {ptr, ptr, i64, ptr, ptr, ptr, i1});
         irEnsureDecl(moduleBody, "biu_frame_var_value", ptr, {ptr, ptr, i64});
+        // §11 赋值落地（docs/grammar/assign.md §5）：按槽写帧 / closure 变量（bool 丢弃，
+        // 错误经 ctx->error 反映）+ 经 ref 的 setter 赋值（bool 丢弃）＋既有的 biu_set（void）
+        irEnsureDecl(moduleBody, "biu_frame_var_set", i1, {ptr, ptr, i64, ptr});
+        irEnsureDecl(moduleBody, "biu_closure_var_set", i1, {ptr, ptr, i64, ptr});
+        irEnsureDecl(moduleBody, "biu_ref_assign", i1, {ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_set", voidTy, {ptr, ptr, ptr, ptr});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});
         irEnsureDecl(moduleBody, "biu_tuple_set", voidTy, {ptr, ptr, i64, ptr});

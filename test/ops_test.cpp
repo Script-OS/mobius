@@ -240,6 +240,24 @@ namespace
         // 可调用对象（0 参数 native 函数；docs/grammar/ref.md §5 的 getter / setter
         // 就用它）：函数描述对象（6 槽，extendType = BIU_FUNC_EXTEND_TYPE、函数指针、
         // 空参数描述）+ 函数对象（type → desc）。布局见 docs/type_sys.md §2。
+        // 单参数（类型约束 = Any）的可调用对象：ref 的 setter 按语言约定收 1 个位置
+        // 实参（docs/grammar/ref.md §2、assign.md §3.3），参数描述表因此必须非空。
+        biu_object *mkCallable1(BIU_FN fn, const std::string &name = "setter")
+        {
+            biu_tuple *params = createGCTuple(state, /*pin=*/true, BIU_PARAM_STRIDE);
+            params->value[BIU_PARAM_NAME_OFF] = nullptr; // 参数无名称
+            params->value[BIU_PARAM_TYPE_OFF] = (biu_ptr)closureVar(builtinMod, "Any");
+            params->value[BIU_PARAM_DEFAULT_OFF] = nullptr;
+            biu_object *desc = createGCObject(state, true, (biu_ptr)closureVar(builtinMod, "Func"),
+                                             nullptr, 6);
+            desc->extendType = BIU_FUNC_EXTEND_TYPE;
+            object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)makeBytes(state, name), FIELD_TAG_COMMON);
+            biu_native *nativeFn = createGCNative(state, true, reinterpret_cast<uintptr_t>(fn));
+            object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)nativeFn, FIELD_TAG_COMMON);
+            object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
+            return createGCObject(state, true, (biu_ptr)desc, nullptr, 1);
+        }
+
         biu_object *mkCallable(BIU_FN fn, const std::string &name = "stub")
         {
             biu_object *desc = createGCObject(state, true, (biu_ptr)closureVar(builtinMod, "Func"),
@@ -2277,4 +2295,240 @@ TEST_CASE("Ref.InvokeKeepRef", "[ops][ref]")
     CHECK(f.ctx.error == nullptr);
     CHECK(biu_invoke_keep_ref(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == ref);
     CHECK(f.ctx.error == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 11. 赋值落地原语（ops.h §11，docs/grammar/assign.md §5）
+//
+// 三条原语：biu_frame_var_set / biu_closure_var_set / biu_ref_assign。
+// 前两条按槽写 var_desc：const 拒绝 → 类型约束校验 → 写值槽（裸指针 = COMMON tag）。
+// 第三条经 ref 的 setter 赋值；目标不是 ref / setter 为 NULL → 置错。
+// ---------------------------------------------------------------------------
+
+// 记录 setter 收到的唯一位置实参（biu_ref_assign 的实参装配检查）
+static biu_ptr g_refSetterArg = nullptr;
+
+TEST_CASE("Assign.FrameVarSet", "[ops][assign]")
+{
+    OpsTestFixture f;
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+    biu_bytes *name = makeBytes(f.state, "x");
+
+    // 定义一个可写变量到帧槽 0（帧 = OpsTestFixture 的 16 槽帧）
+    REQUIRE(biu_var_def(&f.ctx, (biu_ptr)f.frame, 0, (biu_ptr)name,
+                        (biu_ptr)(biu_ptr)f.closureVar(f.builtinMod, "Any"), nullptr, /*isConst=*/false));
+    REQUIRE(f.ctx.error == nullptr);
+    CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 0) == nullptr); // 初值 None
+
+    // 写入 → 读回
+    CHECK(biu_frame_var_set(&f.ctx, (biu_ptr)f.frame, 0, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 0) == (biu_ptr)fortyTwo);
+
+    // 写 NULL（builtin.None）合法
+    CHECK(biu_frame_var_set(&f.ctx, (biu_ptr)f.frame, 0, nullptr));
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 0) == nullptr);
+
+    // 槽越界 / 非帧 / 槽内不是 var_desc → 置错 + false
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_frame_var_set(&f.ctx, (biu_ptr)f.frame, 99, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_frame_var_set(&f.ctx, (biu_ptr)fortyTwo, 0, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_frame_var_set(&f.ctx, (biu_ptr)f.frame, 5, (biu_ptr)fortyTwo)); // 空槽
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Assign.FrameVarSetConstRejected", "[ops][assign]")
+{
+    OpsTestFixture f;
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+    biu_bytes *name = makeBytes(f.state, "k");
+
+    REQUIRE(biu_var_def(&f.ctx, (biu_ptr)f.frame, 0, (biu_ptr)name,
+                        (biu_ptr)(biu_ptr)f.closureVar(f.builtinMod, "Any"), nullptr, /*isConst=*/true));
+    REQUIRE(f.ctx.error == nullptr);
+
+    // const：拒绝写，值保持 None（检查先于写入）
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_frame_var_set(&f.ctx, (biu_ptr)f.frame, 0, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 0) == nullptr);
+}
+
+TEST_CASE("Assign.FrameVarSetTypeConstraint", "[ops][assign]")
+{
+    OpsTestFixture f;
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+    biu_bytes *name = makeBytes(f.state, "n");
+
+    // 约束 = builtin.Int（用 Int 类自身作为约束对象：bios_obj_is_type 判定实例归属）
+    REQUIRE(biu_var_def(&f.ctx, (biu_ptr)f.frame, 0, (biu_ptr)name,
+                        (biu_ptr)f.closureVar(f.builtinMod, "Int"), nullptr, /*isConst=*/false));
+    REQUIRE(f.ctx.error == nullptr);
+    CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 0) == nullptr);
+
+    // bytes 不满足 Int 约束 → 拒绝且不写
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_frame_var_set(&f.ctx, (biu_ptr)f.frame, 0, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 0) == nullptr);
+
+    // builtin.Int 实例满足约束 → 写入
+    biu_ptr instance = biu_invoke(&f.ctx, (biu_ptr)f.closureVar(f.builtinMod, "Int"), (biu_ptr)f.state->emptyTuple, nullptr);
+    REQUIRE(instance != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_frame_var_set(&f.ctx, (biu_ptr)f.frame, 0, instance));
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 0) == instance);
+}
+
+TEST_CASE("Assign.ClosureVarSet", "[ops][assign]")
+{
+    OpsTestFixture f;
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "assign.demo"), FIELD_TAG_COMMON);
+    object_set_field(mod, BIU_MODULE_VARS_FIELD,
+                     (biu_ptr)createGCTuple(f.state, true, BIU_CLOSURE_VAR_BASE), FIELD_TAG_COMMON);
+    biu_ptr closure = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+
+    // 模块 closure 里定义两个变量：let a（可写）、const k（只读）
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)makeBytes(f.state, "a"),
+                              (biu_ptr)f.closureVar(f.builtinMod, "Any"), nullptr, /*isConst=*/false));
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)makeBytes(f.state, "k"),
+                              (biu_ptr)f.closureVar(f.builtinMod, "Any"), nullptr, /*isConst=*/true));
+    REQUIRE(f.ctx.error == nullptr);
+    closure = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    REQUIRE(((biu_object *)closure)->head.type == GC_TYPE_TUPLE);
+
+    // 槽 0（a）可写
+    CHECK(biu_closure_var_set(&f.ctx, closure, 0, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_closure_var_at(&f.ctx, closure, 0) == (biu_ptr)fortyTwo);
+
+    // 槽 1（k，const）拒绝，值保持 None
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_closure_var_set(&f.ctx, closure, 1, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_closure_var_at(&f.ctx, closure, 1) == nullptr);
+
+    // 越界 / 非 closure → 置错
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_closure_var_set(&f.ctx, closure, 99, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_closure_var_set(&f.ctx, (biu_ptr)fortyTwo, 0, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Assign.RefAssign", "[ops][assign]")
+{
+    OpsTestFixture f;
+    // setter 桩：记录收到的实参（本用例独立于其它 ref 桩的计数）
+    struct Local
+    {
+        static biu_ptr setter(runtime_ctx *, biu_ptr, biu_ptr args)
+        {
+            ++g_refSetterCalls;
+            g_refSetterArg = (args != nullptr && ((biu_object *)args)->head.type == GC_TYPE_TUPLE &&
+                              ((biu_tuple *)args)->size == 1)
+                                 ? (biu_ptr)((biu_tuple *)args)->value[0]
+                                 : nullptr;
+            return nullptr;
+        }
+    };
+    biu_bytes *fortyTwo = makeBytes(f.state, "42");
+    biu_object *getter = f.mkCallable(refStubGetter, "getter");
+    biu_object *setter = f.mkCallable1(Local::setter);
+    biu_ptr ref = biu_ref_new(&f.ctx, (biu_ptr)getter, (biu_ptr)setter);
+    REQUIRE(ref != nullptr);
+
+    // 正常路径：setter 被调用一次，收到「值」作为唯一位置实参
+    g_refSetterCalls = 0;
+    g_refSetterArg = nullptr;
+    CHECK(biu_ref_assign(&f.ctx, ref, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_refSetterCalls == 1);
+    CHECK(g_refSetterArg == (biu_ptr)fortyTwo);
+
+    // 目标不是 ref → 置错 + false；setter 不被调用
+    g_refSetterCalls = 0;
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_ref_assign(&f.ctx, (biu_ptr)fortyTwo, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+    CHECK(g_refSetterCalls == 0);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_ref_assign(&f.ctx, nullptr, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+
+    // setter 为 NULL（只读代理）→ 置错 + false
+    biu_ptr readOnly = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(readOnly != nullptr);
+    f.ctx.error = nullptr;
+    CHECK_FALSE(biu_ref_assign(&f.ctx, readOnly, (biu_ptr)fortyTwo));
+    CHECK(f.ctx.error != nullptr);
+
+    // 写入 NULL（None）合法：setter 同样被调用
+    g_refSetterCalls = 0;
+    f.ctx.error = nullptr;
+    CHECK(biu_ref_assign(&f.ctx, ref, nullptr));
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_refSetterCalls == 1);
+    CHECK(g_refSetterArg == nullptr);
+}
+
+TEST_CASE("Assign.RefAssignKeepsRefResult", "[ops][assign]")
+{
+    OpsTestFixture f;
+    // setter 返回一个 ref：biu_ref_assign 用 keep-ref 调用 setter，故不会顺手解它
+    biu_object *getter = f.mkCallable(refStubGetter, "getter");
+    biu_ptr inner = biu_ref_new(&f.ctx, (biu_ptr)getter, nullptr);
+    REQUIRE(inner != nullptr);
+    struct Local
+    {
+        static biu_ptr setter(runtime_ctx *, biu_ptr, biu_ptr) { return g_refReturnValue; }
+    };
+    g_refReturnValue = inner;
+    biu_object *setter = f.mkCallable1(Local::setter);
+    biu_ptr ref = biu_ref_new(&f.ctx, (biu_ptr)getter, (biu_ptr)setter);
+    REQUIRE(ref != nullptr);
+
+    // 若 setter 的返回值被解 ref，getter（返回 NULL）会被调用一次——这里只断言不置错
+    f.ctx.error = nullptr;
+    CHECK(biu_ref_assign(&f.ctx, ref, (biu_ptr)inner));
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("Assign.SetModuleVarConstraint", "[ops][assign]")
+{
+    OpsTestFixture f;
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "assign.mvar"), FIELD_TAG_COMMON);
+    object_set_field(mod, BIU_MODULE_VARS_FIELD,
+                     (biu_ptr)createGCTuple(f.state, true, BIU_CLOSURE_VAR_BASE), FIELD_TAG_COMMON);
+
+    // 带约束的模块变量：let n: Int（biu_set 的 module 分支与 §11 同规则）
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)makeBytes(f.state, "n"),
+                              (biu_ptr)f.closureVar(f.builtinMod, "Int"), nullptr, /*isConst=*/false));
+    REQUIRE(f.ctx.error == nullptr);
+
+    // 值不符 → 拒绝（值保持 None）
+    f.ctx.error = nullptr;
+    biu_set(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "n"), (biu_ptr)makeBytes(f.state, "notInt"));
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "n")) == nullptr);
+
+    // 值相符 → 覆盖
+    biu_ptr instance = biu_invoke(&f.ctx, (biu_ptr)f.closureVar(f.builtinMod, "Int"), (biu_ptr)f.state->emptyTuple, nullptr);
+    REQUIRE(instance != nullptr);
+    f.ctx.error = nullptr;
+    biu_set(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "n"), instance);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "n")) == instance);
 }

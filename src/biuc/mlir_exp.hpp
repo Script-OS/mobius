@@ -216,6 +216,32 @@ namespace biuc
                         "（docs/grammar/exp.md §9.8）");
     }
 
+    // 解析出某个 Closure 绑定所在的那一层 closure（读路径与赋值写路径共用）。
+    //   起点：本函数自己建了 closure（有函数级 closure 变量）→ 从帧里取；
+    //   否则当前作用域就是上层 = callee.__closure（**不可缓存**：import 会替换该槽）。
+    inline mlir::Value irResolveClosure(IrGenState &state, const VarBinding &binding)
+    {
+        const bool hasOwn = state.scope != nullptr && state.scope->needsClosure();
+        size_t hops = binding.depth;
+        mlir::Value closure;
+        if (hasOwn)
+        {
+            closure = irCall(state, "biu_frame_closure", /*hasResult=*/true,
+                             mlir::ValueRange{state.ctxArg, state.frame});
+        }
+        else
+        {
+            closure = irCall(state, "biu_callee_closure", /*hasResult=*/true,
+                             mlir::ValueRange{state.ctxArg, state.calleeArg});
+            if (hops > 0)
+                --hops; // 起点已是上一层
+        }
+        for (size_t i = 0; i < hops; ++i)
+            closure = irCall(state, "biu_closure_parent", /*hasResult=*/true,
+                             mlir::ValueRange{state.ctxArg, closure});
+        return closure;
+    }
+
     // Var：**编译期解析出位置，运行期按槽号 O(1) 直取**（docs/grammar/exp.md §9.8）。
     //   名字只用于编译期查表——生成代码里既无名字字符串、也无运行期名字比较：
     //   Frame   → biu_frame_var_value(frame, frameVarBase + index)（帧变量槽放 var_desc，
@@ -251,26 +277,7 @@ namespace biuc
             break;
         case VarPlace::Closure:
         {
-            // 起点：本函数自己建了 closure（有函数级 closure 变量）→ 从帧里取；
-            // 否则当前作用域就是上层 = callee.__closure（不可缓存：import 会替换该槽）。
-            const bool hasOwn = state.scope->needsClosure();
-            size_t hops = binding->depth;
-            mlir::Value closure;
-            if (hasOwn)
-            {
-                closure = irCall(state, "biu_frame_closure", /*hasResult=*/true,
-                                 mlir::ValueRange{state.ctxArg, state.frame});
-            }
-            else
-            {
-                closure = irCall(state, "biu_callee_closure", /*hasResult=*/true,
-                                 mlir::ValueRange{state.ctxArg, state.calleeArg});
-                if (hops > 0)
-                    --hops; // 起点已是上一层
-            }
-            for (size_t i = 0; i < hops; ++i)
-                closure = irCall(state, "biu_closure_parent", /*hasResult=*/true,
-                                 mlir::ValueRange{state.ctxArg, closure});
+            const mlir::Value closure = irResolveClosure(state, *binding);
             value = irCall(state, "biu_closure_var_at", /*hasResult=*/true,
                            mlir::ValueRange{state.ctxArg, closure,
                                             irI64(state.builder, static_cast<int64_t>(binding->index))});
@@ -915,6 +922,57 @@ namespace biuc
         return irLowerExp(state, stack, node, /*keepRef=*/true);
     }
 
+    // ---- 赋值语句的目标分类与求值（docs/grammar/assign.md §3）----
+
+    // 目标的处理档位。**没有「编译期拒绝」档**：目标求值结果是否可写是运行期事实，
+    // 由 ops.h §11 的 biu_ref_assign 裁决（assign.md §3.3）。
+    enum class AssignTargetKind
+    {
+        Var,    // 向变量赋值（biu_frame_var_set / biu_closure_var_set）
+        Member, // 成员写（biu_set）
+        Other,  // 其它：求值 → 若是 ref 则经 setter 赋值（biu_ref_assign）
+    };
+
+    // 剥掉**外层括号**（层 0 的 VarLike → SubExp）：`(a) = 1` 与 `a = 1` 同义。
+    inline const AST &irStripParens(const AST &node)
+    {
+        const AST *current = &node;
+        while (std::get<0>(current->rule) == std::u8string_view(BUILTIN_RULE_SET) &&
+               current->subId == static_cast<size_t>(CommonExpId::SubExp))
+            current = &irExpChild(*current, 0);
+        return *current;
+    }
+
+    // 分类：剥括号后按 subId 判定（`Var` / `Member` / 其它）。
+    inline AssignTargetKind irAssignClassify(const AST &node)
+    {
+        const AST &target = irStripParens(node);
+        if (std::get<1>(target.rule) != std::u8string_view(u8"expression-stmt"))
+            return AssignTargetKind::Other; // 非表达式节点（防御；文法上不可能）
+        switch (static_cast<CommonExpId>(target.subId))
+        {
+        case CommonExpId::Var:
+            return AssignTargetKind::Var;
+        case CommonExpId::Member:
+            return AssignTargetKind::Member;
+        default:
+            return AssignTargetKind::Other;
+        }
+    }
+
+    // 「其它」档的目标求值（assign.md §3.3）：先按**保持 ref** 求值，拿不到 ref 的
+    // 形态按自身既有规则求值——两条都由运行时原语 biu_ref_assign 判定可写性。
+    //   Ref / FuncCall → keep-ref（不解 ref，保留 ref 结构交给 setter）
+    //   其余形态       → 普通求值（按该节点自身的既有规则；结果不是 ref 即运行期报错）
+    inline size_t irLowerAssignTarget(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const AST &target = irStripParens(node);
+        const auto id = static_cast<CommonExpId>(target.subId);
+        if (id == CommonExpId::Ref || id == CommonExpId::FuncCall)
+            return irLowerExpKeepRef(state, stack, target);
+        return irLowerExp(state, stack, target);
+    }
+
     // ---- 峰值推导（与降级同规则；见文件头不变量）----
     inline size_t irExpPeak(const AST &node)
     {
@@ -1068,6 +1126,29 @@ namespace biuc
         return peak;
     }
 
+    // 一条赋值语句的求值栈峰值（docs/grammar/assign.md §4）：
+    //   Var    → 目标不占槽（只做编译期解析 + 运行期按槽写），峰值 = peak(值)
+    //   Member → base 占 1 槽，值从下一槽起算：max(peak(base), 1 + peak(值))
+    //   Other  → 同上（目标整体占 1 槽）
+    inline size_t irAssignPeak(const AST &node)
+    {
+        const std::vector<const AST *> parts = irAstChildren(node);
+        if (parts.size() != 2)
+            throw error(*node.filename, node.position,
+                        "generateIR：$IR/assign 必须恰有 2 个子表达式（目标 / 值）");
+        const AST &target = *parts[0];
+        const AST &value = *parts[1];
+        switch (irAssignClassify(target))
+        {
+        case AssignTargetKind::Var:
+            return irExpPeak(value);
+        case AssignTargetKind::Member:
+            return std::max(irExpPeak(irExpChild(irStripParens(target), 0)), 1 + irExpPeak(value));
+        default:
+            return std::max(irExpPeak(irStripParens(target)), 1 + irExpPeak(value));
+        }
+    }
+
     // 一个承载 block 内 `$IR/var_def` 语句的数量 = 本函数需要的帧变量槽数。
     // 与 irGenerateVarDef 的 nextVarSlot 计数同源（同一批节点、同一前序顺序），两者必须
     // 相等——否则运行期 biu_var_def 的槽位边界校验会置错。
@@ -1081,8 +1162,8 @@ namespace biuc
     }
 
     // 一个承载 block 的全部表达式语句的槽位峰值（帧容量的编译期规划依据）。
-    // 统计 `$IR/exp`（表达式语句）与 `$IR/var_def`（变量定义的类型 / 初始化子表达式）；
-    // import / pass 等语句不使用求值栈（贡献 0）。
+    // 统计 `$IR/exp`（表达式语句）、`$IR/var_def`（变量定义的类型 / 初始化子表达式）与
+    // `$IR/assign`（赋值的目标 / 值子表达式）；import / pass 等语句不使用求值栈（贡献 0）。
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
@@ -1092,6 +1173,8 @@ namespace biuc
                 peak = std::max(peak, irExpPeak(irSingleChild(*child)));
             else if (irIsVarDef(*child))
                 peak = std::max(peak, irVarDefPeak(*child));
+            else if (child->rule == RuleKey{IR_RULE_SET, u8"assign"})
+                peak = std::max(peak, irAssignPeak(*child));
         }
         return peak;
     }

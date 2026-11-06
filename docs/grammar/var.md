@@ -228,8 +228,13 @@ var_desc 的**类型约束槽里 `NULL` 就是 `builtin.None`**（=「只允许 
 两条原语（`biu_scope_var_def` / `biu_var_def`）都按 `isConst` 给**值槽**打 `FIELD_TAG_CONST`：
 
 - 读路径经 `biu_slot_ptr` 归一化 tag，不受影响；
-- `biu_set` 遇 CONST 一律拒绝覆盖（`ops.h` §7）——所以「`const` 只在此次初始化可写」
-  在**赋值语句落地之前就已成立**，赋值语句只需走 `biu_set` 即可自然生效。
+- `biu_set` 遇 CONST 一律拒绝覆盖（`ops.h` §7），§11 的按槽写原语
+  （`biu_frame_var_set` / `biu_closure_var_set`）同样拒绝——所以「`const` 只在此次
+  初始化可写」在**赋值语句落地之前就已成立**。
+
+赋值语句在此之上还多一层**编译期**拦截：`LexicalScope::VarBinding::isConst`（`const` 定义与
+import 绑定为 `true`）使 `const k = 1` 之后的 `k = 2` 直接报编译错误，而不是等到运行期
+（[assign.md](assign.md) §3.1）。
 
 ---
 
@@ -242,9 +247,9 @@ biu_frame_enter(ctx, peak + frameVars)       // 内部再加 BIU_FRAME_VAR_BASE
   变量 n 的槽号    = frameVarBase + n
 ```
 
-- `peak` = 承载 block 内 `$IR/exp` 与 `$IR/var_def` 语句的求值栈峰值
+- `peak` = 承载 block 内 `$IR/exp`、`$IR/var_def` 与 `$IR/assign` 语句的求值栈峰值
   （`irExpPeakOfBlock`）。一条 `var_def` 的峰值按「顺序求值、结果同时存活」算：
-  `max(类型峰值, 1 + 初始化峰值)`。
+  `max(类型峰值, 1 + 初始化峰值)`；`$IR/assign` 的峰值见 [assign.md](assign.md) §4。
 - `frameVars` = 承载 block 内 `$IR/var_def` 语句数（`irVarDefCountOfBlock`），
   与生成时的 `nextVarSlot` 同源同序，二者必须相等；但**模块作用域 block 取 0**——
   模块级变量落模块 closure（§2），不占帧槽。只有嵌套 block 内的变量才计入帧。
@@ -254,7 +259,8 @@ biu_frame_enter(ctx, peak + frameVars)       // 内部再加 BIU_FRAME_VAR_BASE
 
 ## 7. 已知限制与非目标
 
-1. **赋值语句**（`x = …`）尚未实现——写保护已提前就位（§5.3）。
+1. **赋值语句**（`x = …`）已实现，规格见 [assign.md](assign.md)；`const` 目标的编译期
+   拦截在 `LexicalScope` 的 `isConst` 上（§5.3）。
 2. **嵌套 block 的代码生成**：block 作用域栈（`pushBlockScope` / `popBlockScope` + 按块查重）
    与 `biu_var_def` 帧路径都已实现，但当前没有控制流语句，实际只有函数体一层；因此
    **帧路径在 codegen 层暂时不可达**，由 `[var]` / `[ops]` 的 API 级用例持续守护

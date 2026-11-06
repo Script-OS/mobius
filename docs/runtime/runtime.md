@@ -137,22 +137,34 @@
   - `biu_call_keep_ref` / `biu_invoke_keep_ref` —— 与对应常规入口同语义，但**不解 ref**
     （`refExp` 单参数形式的内层表达式用；`biu_ref_resolve` 调 getter 也用它）。**没有**
     `biu_get` 的 keep-ref 变体（刻意）：`biu_get` 的解 ref 不可撤销，且成员槽里不可能存在
-    ref（`biu_set` 拒绝 REF 槽、代码生成不发射 `biu_set`、ref 只来自 `ref(...)` 因而只进
-    变量槽）→ 「保持成员的 ref」没有正当语义，`ref(a.b)` 在编译期报错（ref.md §4.2）；
+    ref（`biu_set` 拒绝 REF 槽、没有代码写入该标签、ref 只来自 `ref(...)` 因而只进变量槽）→ 「保持成员的 ref」没有正当语义，`ref(a.b)` 在编译期报错（ref.md §4.2）；
   - **默认解 ref 的落点**：`biu_call`（连带 `biu_call_op` / `biu_call_op_at` / `biu_invoke`）与
     `biu_get` 的返回值一律先解 ref；`Var` 的槽读取在**生成侧**插入 `biu_ref_resolve`
     （槽原语 `biu_frame_var_value` / `biu_closure_var_at` / `biu_builtin_var_at` 保持裸值）。
     错误传播遵循既有纪律（§7/§9 只置不清、其余入口清错）——异常传播的完整语义仍留空。
-- 六函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；§8 / §9 原语只置不清（它们参与线性生成代码）；GC 纪律与返回对象契约见 ops.h。
+- 赋值落地（**ops.h §11**，规格 [grammar/assign.md](../grammar/assign.md) §5）——赋值语句三条通路
+  各一条原语，返回 `bool`（`false` = 未写入，错误已置）：
+  - `biu_frame_var_set(ctx, frame, slot, value)` / `biu_closure_var_set(ctx, closure, index, value)`
+    —— 按**槽号**写变量：定位 `var_desc`（三槽：名 / 类型约束 / 值）→ 值槽 tag
+    `FIELD_TAG_CONST` → 置错且**不写**；类型约束槽非 `NULL` → `biu_obj_is_type` 判定，不满足 →
+    置错且**不写**（`NULL` 值 = `builtin.None` 对任意约束恒真）；通过则值槽写**裸指针**
+    （tag = `FIELD_TAG_COMMON`）。检查一律先于写入；
+  - `biu_ref_assign(ctx, target, value)` —— 经 ref 的 setter 赋值：`target` 非 `GC_TYPE_REF` →
+    置错；`setter == NULL` → 置错；否则以 `value` 为唯一位置实参调用 setter，结果丢弃。
+    调 setter 用 `biu_call_keep_ref`（不解 ref——setter 的返回值不参与语义），实参元组
+    `pin=true` 创建、调用结束即 unpin；
+  - 「目标 = 成员」走既有 `biu_set`（§0–§3）；本轮同时给它的 **module 分支补上类型约束校验**，
+    与上面两条按槽写原语同规则；
+- 六函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；§8 / §9 / §11 原语只置不清（它们参与线性生成代码）；GC 纪律与返回对象契约见 ops.h。
 
-> **ops 契约（分派表 / iface 寻址 / module 与 import 语义 / 错误与 GC 纪律 / ref 原语）详见 `src/biu_rt/ops.h` 头注释**；测试基准 `test/ops_test.cpp`（含 `[ops][ref]` 的 ref 原语用例）。
+> **ops 契约（分派表 / iface 寻址 / module 与 import 语义 / 错误与 GC 纪律 / ref 原语 / 赋值原语）详见 `src/biu_rt/ops.h` 头注释**；测试基准 `test/ops_test.cpp`（含 `[ops][ref]` 与 `[ops][assign]` 的原语用例）。
 
 验证方式：
 
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_scope_var_def / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_var_def / biu_frame_var_value / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor / biu_ref_new / biu_ref_resolve / biu_ref_check / biu_call_keep_ref / biu_invoke_keep_ref 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_scope_var_def / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_var_def / biu_frame_var_value / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor / biu_ref_new / biu_ref_resolve / biu_ref_check / biu_call_keep_ref / biu_invoke_keep_ref / biu_frame_var_set / biu_closure_var_set / biu_ref_assign 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / gmp（libgmp.so.10）/ pthread
 ```
 

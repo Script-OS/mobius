@@ -456,6 +456,14 @@ void biu_set(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name, biu_ptr value)
             ops_error(ctx); // const 变量只读（import 绑定 / const 定义的变量，ops.h §7）
             return;
         }
+        // 类型约束：与 §11 的按槽写原语同规则——约束槽 NULL = builtin.None（不是 Any），
+        // NULL 值（None）对任意约束恒真（docs/grammar/assign.md §3.2）。
+        biu_ptr varType = biu_slot_ptr(vd->value[BIU_VAR_TYPE_FIELD]);
+        if (varType != NULL && !biu_obj_is_type(ctx, value, varType))
+        {
+            ops_error(ctx); // 赋值值不满足模块变量声明的类型约束
+            return;
+        }
         vd->value[BIU_VAR_VALUE_FIELD] = value; // 覆盖已存在变量（含置 NULL = None）；槽裸指针
         return;
     }
@@ -1703,4 +1711,100 @@ biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
     if (ctx == NULL || ctx->error != NULL)
         return value; // 失败：错误已置，不覆盖
     return biu_ref_resolve(ctx, value);
+}
+
+// ---- 11. 赋值落地原语（ops.h §11，docs/grammar/assign.md）----
+//
+// 三条原语的共同纪律：**只置不清** ctx->error（参与线性生成代码，见 ops.h §8/§9）；
+// 写入前先做 const / 类型约束检查（失败即不写，槽保持原值）。
+
+// var_desc 写入的统一后半段：const 拒绝 → 类型约束校验 → 写值槽（裸指针 = COMMON tag）。
+// 失败返回 false（错误已置）且不写。调用方负责定位 var_desc 本身。
+static bool ops_var_desc_write(runtime_ctx *ctx, biu_tuple *vd, biu_ptr value)
+{
+    if (biu_field_get_tag(vd->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST)
+    {
+        ops_error(ctx); // const 变量只读（赋值仅允许发生在初始化过程中）
+        return false;
+    }
+    // 类型约束槽 NULL 保持本义 = builtin.None（不是 Any）：value == NULL（None）对任意
+    // 约束恒真，故 `let x: Int` 之后 `x = None` 合法（与 biu_var_def 的判定同一套）。
+    biu_ptr type = biu_slot_ptr(vd->value[BIU_VAR_TYPE_FIELD]);
+    if (type != NULL && !biu_obj_is_type(ctx, value, type))
+    {
+        ops_error(ctx); // 赋值值不满足变量声明的类型约束
+        return false;
+    }
+    vd->value[BIU_VAR_VALUE_FIELD] = value; // 裸指针：tag 归零 = FIELD_TAG_COMMON
+    return true;
+}
+
+bool biu_frame_var_set(runtime_ctx *ctx, biu_ptr frame, size_t slot, biu_ptr value)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return false; // 无法置错
+    biu_ptr *cell = ops_frame_slot(frame, slot);
+    if (cell == NULL)
+    {
+        ops_error(ctx); // 非帧 / 槽越界
+        return false;
+    }
+    biu_tuple *vd = ops_var_desc_of(ctx, *cell);
+    if (vd == NULL)
+        return false; // error 已置
+    return ops_var_desc_write(ctx, vd, value);
+}
+
+bool biu_closure_var_set(runtime_ctx *ctx, biu_ptr closure, size_t index, biu_ptr value)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return false; // 无法置错
+    biu_tuple *t = ops_closure_tuple(ctx, closure);
+    if (t == NULL)
+        return false; // 非 closure / 结构非法
+    if (index > SIZE_MAX - (size_t)BIU_CLOSURE_VAR_BASE)
+    {
+        ops_error(ctx); // 偏移溢出防护
+        return false;
+    }
+    const size_t slot = (size_t)BIU_CLOSURE_VAR_BASE + index;
+    if (slot >= t->size)
+    {
+        ops_error(ctx); // 槽越界（生成代码与编译期分配不一致）
+        return false;
+    }
+    biu_tuple *vd = ops_var_desc_of(ctx, t->value[slot]);
+    if (vd == NULL)
+        return false; // error 已置
+    return ops_var_desc_write(ctx, vd, value);
+}
+
+bool biu_ref_assign(runtime_ctx *ctx, biu_ptr target, biu_ptr value)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return false; // 无法置错
+    if (target == NULL || ((biu_object *)target)->head.type != GC_TYPE_REF)
+    {
+        ops_error(ctx); // 赋值目标求值结果不是 ref → 无法经 setter 赋值
+        return false;
+    }
+    biu_ref *ref = (biu_ref *)target;
+    if (ref->setter == NULL)
+    {
+        ops_error(ctx); // ref 没有 setter（只读代理 / ref(...) 单参数形式保留的对象）
+        return false;
+    }
+    biu_tuple *args = createGCTuple(ctx->state, /*pin=*/true, 1);
+    if (args == NULL)
+    {
+        ops_error(ctx); // OOM
+        return false;
+    }
+    args->value[0] = value;
+    // 不解 ref：setter 的返回值不参与赋值语义（若它恰是 ref，不该顺带调用其 getter）
+    biu_call_keep_ref(ctx, ref->setter, (biu_ptr)args, NULL);
+    unpinGCItem(args);
+    if (ctx->error != NULL)
+        return false; // 装配/执行失败（错误由下游置，本函数不清除）
+    return true;
 }

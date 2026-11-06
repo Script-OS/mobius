@@ -53,6 +53,10 @@ namespace biuc
         VarPlace place = VarPlace::Frame;
         size_t index = 0; // Frame：帧变量区下标；Closure：closure 变量槽；Builtin：导出下标
         size_t depth = 0; // Closure：0 = 本函数作用域，1 = 上一层，…（其余类别恒 0）
+        // 该名字是否只读（docs/grammar/assign.md §3.1）：`const` 变量与 import 绑定为
+        // true，builtin 导出变量恒只读。**只用于编译期检查**（赋值语句的左值判定），
+        // 运行期由 var_desc 值槽的 FIELD_TAG_CONST 兜底。
+        bool isConst = false;
     };
 
     // 一个编译单元（module）的作用域表。
@@ -81,21 +85,23 @@ namespace biuc
 
         // 绑定名字到**最内层块作用域**的帧变量槽。无块作用域 / 同块已存在 → false。
         // slot 是**函数级**槽号（control-flow 级作用域在运行期无实体，故不重新编号）。
-        bool bindFrameVar(std::u8string name, size_t slot)
+        // isConst 来自定义语句（`const` → true），供赋值语句做左值检查。
+        bool bindFrameVar(std::u8string name, size_t slot, bool isConst = false)
         {
             if (blocks.empty())
                 return false;
-            return blocks.back().emplace(std::move(name), slot).second;
+            return blocks.back().emplace(std::move(name), SlotInfo{slot, isConst}).second;
         }
 
         // ---- 构建：closure 变量 ----
 
         // 绑定名字到最内层 closure 作用域。已存在 → false。
-        bool bindClosureVar(std::u8string name, size_t index)
+        // isConst：`const` 定义 → true；import 绑定恒 true（只读）；宿主预置 → 可写。
+        bool bindClosureVar(std::u8string name, size_t index, bool isConst = false)
         {
             if (closures.empty())
                 return false;
-            return closures.back().emplace(std::move(name), index).second;
+            return closures.back().emplace(std::move(name), SlotInfo{index, isConst}).second;
         }
 
         // 本函数作用域是否分配了 closure 变量（决定入口是否「按需创建 closure」）。
@@ -116,7 +122,7 @@ namespace biuc
             const auto it = closures.back().find(std::u8string(name));
             if (it == closures.back().end())
                 return std::nullopt;
-            return it->second;
+            return it->second.index;
         }
 
         // 当前函数全部块作用域的帧变量总数（帧容量 / 槽号上界；诊断与测试用）。
@@ -141,18 +147,18 @@ namespace biuc
             {
                 const auto &layer = blocks[blocks.size() - 1 - depth];
                 if (auto it = layer.find(key); it != layer.end())
-                    return VarBinding{VarPlace::Frame, it->second, 0};
+                    return VarBinding{VarPlace::Frame, it->second.index, 0, it->second.isConst};
             }
             // 2. closure 链（最内层 → 最外层；depth = 距离最内层的层数）
             for (size_t depth = 0; depth < closures.size(); ++depth)
             {
                 const auto &layer = closures[closures.size() - 1 - depth];
                 if (auto it = layer.find(key); it != layer.end())
-                    return VarBinding{VarPlace::Closure, it->second, depth};
+                    return VarBinding{VarPlace::Closure, it->second.index, depth, it->second.isConst};
             }
             // 3. builtin 导出变量（链外静态兜底：下标即 biu_builtin_var_index）
             if (auto index = builtinIndex(name))
-                return VarBinding{VarPlace::Builtin, *index, 0};
+                return VarBinding{VarPlace::Builtin, *index, 0, /*isConst=*/true}; // builtin 导出只读
             // 4. 未定义
             return std::nullopt;
         }
@@ -170,8 +176,15 @@ namespace biuc
         }
 
     private:
-        std::vector<std::unordered_map<std::u8string, size_t>> blocks;    // 帧：控制流级作用域栈
-        std::vector<std::unordered_map<std::u8string, size_t>> closures;  // closure：[0] = 最外层
+        // 一个名字在某一层的落点：槽号 / 下标 + 是否只读（赋值语句的左值检查用）
+        struct SlotInfo
+        {
+            size_t index = 0;
+            bool isConst = false;
+        };
+
+        std::vector<std::unordered_map<std::u8string, SlotInfo>> blocks;   // 帧：控制流级作用域栈
+        std::vector<std::unordered_map<std::u8string, SlotInfo>> closures; // closure：[0] = 最外层
         bool ownsClosure = false;
     };
 } // namespace biuc

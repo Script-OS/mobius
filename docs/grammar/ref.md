@@ -113,10 +113,10 @@ refSeq: SeqNode [ Token(ref), Token("("), <getter AST>, <逗号组>, Token(")") 
 即允许的内层形态是 **4 类**：`Var` / `Ref` / `括弧` / `FuncCall`。
 
 **为什么成员访问不行**：成员读只有 `biu_get` 一个入口，而它**默认解 ref 且不可撤销**；
-同时成员槽里不可能存在 ref——唯一能写成员槽的 `biu_set` 对 `FIELD_TAG_REF` 槽**保守拒绝**
-（"REF 语义未实现"），全仓没有任何代码写入该标签，代码生成也从不发射 `biu_set`（赋值
-语句未实现）。运行期因此**不提供** `biu_get_keep_ref`（见 §6），「保持成员的 ref」在本语言里
-没有正当语义。形态检查**先于**子节点降级（同 `irLowerIndex` 的惯例），所以错误不取决于
+同时成员槽里不可能存在 ref——写成员槽的唯一入口 `biu_set` 对 `FIELD_TAG_REF` 槽**保守拒绝**
+（"REF 语义未实现"），全仓没有任何代码写入该标签（代码生成确实会发射 `biu_set`——赋值语句
+的成员通路，见 [assign.md](assign.md) §3.2——但槽 tag 检查在它之前）。运行期因此**不提供**
+`biu_get_keep_ref`（见 §6），「保持成员的 ref」在本语言里没有正当语义。形态检查**先于**子节点降级（同 `irLowerIndex` 的惯例），所以错误不取决于
 base 是否可见。
 
 实现上 `irLowerFuncCall` 拆成 `Impl(…, bool keepRef)` + 两参包装：表项签名必须保持
@@ -166,6 +166,10 @@ if (result != NULL && ((biu_object *)result)->head.type == GC_TYPE_REF) { ops_er
 对象布局（`biu_ref { gc_head head; biu_ptr getter; biu_ptr setter; }`）与 GC 遍历见
 [../runtime/gc.md](../runtime/gc.md) §3.4/§6。
 
+**`setter` 的调用点** = 赋值语句的「其它」通路：`biu_ref_assign(ctx, 目标, 值)` 以值作唯一
+位置实参调用 setter（[assign.md](assign.md) §3.3、§5）。它同样用 `biu_call_keep_ref`——
+setter 的返回值不参与赋值语义，若恰为 ref 不该顺带触发一次 getter。
+
 ## 6. 默认解 ref 的规则
 
 「不存在保持 ref 条件时，取值路径一律解 ref」——落在下面这些点上：
@@ -184,8 +188,9 @@ if (result != NULL && ((biu_object *)result)->head.type == GC_TYPE_REF) { ops_er
 **刻意没有 `biu_get_keep_ref`**（成员读的「保持 ref」变体）：
 
 1. `biu_get` 的解 ref **不可撤销**，而成员读的设计语义就是「取值」（本文件 §6 第一张表）；
-2. 成员槽里**不可能存在 ref**——唯一能写成员槽的 `biu_set` 对 `FIELD_TAG_REF` 槽保守拒绝
-   （"REF 语义未实现"），全仓没有任何代码写入该标签，代码生成也从不发射 `biu_set`；
+2. 成员槽里**不可能存在 ref**——写成员槽的唯一入口 `biu_set` 对 `FIELD_TAG_REF` 槽保守拒绝
+   （"REF 语义未实现"），全仓没有任何代码写入该标签（赋值语句的成员通路会发射 `biu_set`，
+   见 [assign.md](assign.md) §3.2，但槽 tag 检查先于写入）；
 3. ref 只可能来自 `ref(...)`，而它只能出现在 `let` / `const` 的初始化槽 → ref 只落进
    **变量槽**（`var_desc` 第 3 槽）；变量读走槽原语（本就裸值）+ 生成侧 `biu_ref_resolve`，
    **从不经过 `biu_get`**。
@@ -214,7 +219,7 @@ if (result != NULL && ((biu_object *)result)->head.type == GC_TYPE_REF) { ops_er
 | `ref(...)` 的参数位置是 `commonExp` | 嵌套 `ref(ref(a), b)` 目前**解析期失败** |
 | 1 参数形式的「保持」只覆盖 4 类内层形态（`Var` / `Ref` / `括弧` / `FuncCall`） | 其它形态**编译期**报错（§4.2），不静默降级 |
 | 成员访问不能保持 ref：`ref(a.b)` | **编译期报错**「不能是成员访问」——成员读默认解 ref 且不可撤销，成员槽也无 ref 来源（§4.2/§6） |
-| 赋值语句尚未存在 | `setter` 只被存进 ref 对象，本轮没有调用点 |
+| 经 setter 赋值只走「目标本身求值出 ref」这条路 | 赋值语句的 `Var` 目标是**覆盖变量**（不调 setter），见 [assign.md](assign.md) §3.1/§3.3 |
 | 异常传播 | 见 §6 末尾 |
 
 ## 9. 示例与测试
@@ -236,3 +241,4 @@ let n = 42
 | `test/ops_test.cpp`（`[ops][ref]`） | 五条原语的契约：解 ref 幂等 / getter 结果不得为 ref / `*_keep_ref` 裸返回 / `biu_get` 对变量槽里的 ref 解 ref |
 | `test/exp_lowering_test.cpp`（`[ExpLowering][ref]`） | MLIR 结构（`biu_ref_new` / `biu_ref_check` / `biu_ref_resolve` / 帧容量）、`ref(a.b)` 编译期拒绝、JIT 端到端（存储形态用测试侧 `var_desc` 裸读断言） |
 | `test/var_test.cpp`（`[var][ref]`） | `$IR/var_init` 载荷里的 `Ref` 节点 vs 回退分支 |
+| `test/exp_lowering_test.cpp`（`[ExpLowering][assign]`） | setter 的调用点：目标按 keep-ref 求值后 `biu_ref_assign` 调用 setter 并收到右值；非 ref 目标 → 运行期拒绝 |

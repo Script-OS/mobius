@@ -65,6 +65,7 @@ exp/
   demo_let.biu             # let a = 1 / let b: Int / let c: Any = True  （变量定义三种写法）
   demo_const.biu           # const k: Int = 42                      （const：只读 + 必须初始化）
   demo_ref.biu             # let r = ref(getter, setter) / const c = ref(r) / let n = 42 （ref 表达式组件）
+  demo_assign.biu          # let x = 1 / x = 2 / const k = 3 / x = k  （赋值语句：变量通路）
 ```
 
 - `demo_ref.biu` 是 **ref 表达式组件**（`refExp`，[docs/grammar/ref.md](../docs/grammar/ref.md)）的示例：
@@ -76,6 +77,11 @@ exp/
 - `demo_let.biu` / `demo_const.biu` 是**变量定义语句**（`let` / `const`）的示例：
   变量名在当前控制流级词法作用域内不重复、类型约束缺省为 `builtin.Any`、`const` 必须初始化
   且此后只读、`let` 无初始化时取 `builtin.None`（[docs/grammar/var.md](../docs/grammar/var.md)）。
+- `demo_assign.biu` 是**赋值语句**（`assignStmt`，[docs/grammar/assign.md](../docs/grammar/assign.md)）的示例：
+  `let x = 1` 之后 `x = 2` / `x = k` 都是「变量目标」通路（按槽号直写模块 closure 的 `var_desc`，
+  不追加变量）；`const k = 3` 只作为**被读**的右值出现——给它赋值是编译期错误，故示例里不写。
+  赋值语句另两条通路（成员写 `biu_set`、经 ref 的 setter）需要外部注入的成员 / 函数对象，
+  由 `test/exp_lowering_test.cpp` 的 `[ExpLowering][assign]` 用例覆盖。
 - 全部示例**自包含**，可经 MLIR JIT 真实执行；`test/exp_lowering_test.cpp`
   既断言生成的 MLIR 结构（帧容量 = `BIU_FRAME_VAR_BASE` + 槽位峰值、`biu_frame_push` /
   `read` / `pop` 的槽位序列、`biu_op_symbol_at` 的运算符位置常量），也断言执行后 `ctx->error`
@@ -94,4 +100,4 @@ exp/
 - `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint` 只依赖 `builtin`，求值链路完整
   （`biu_invoke` / `biu_type_spec` / `biu_bool_*` / `biu_int_from_decimal`，见 `docs/grammar/exp.md` §9.3 / §9.5）；它们的
   **结果对象**由 `test/exp_lowering_test.cpp` 的 `cap(...)` 夹具（把子表达式作为实参传给 mock
-  函数后在 C 侧断言）验证；变量定义已落地（`demo_let` / `demo_const` / `demo_ref`），赋值语句仍留空。
+  函数后在 C 侧断言）验证；变量定义与赋值均已落地（`demo_let` / `demo_const` / `demo_ref` / `demo_assign`）。

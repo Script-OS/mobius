@@ -51,6 +51,7 @@
 #include "exp.hpp"
 #include "import.hpp"
 #include "var.hpp"
+#include "assign.hpp"
 #include "transform.hpp"
 #include "package.hpp"
 
@@ -197,6 +198,11 @@ namespace biuc
             // 注册于 initImportsStmt 之前（import 保持「最后注册 → SyntaxConvert 最先
             // 应用」的既有约定）。需要 commonExp 作为类型约束与初始化子表达式的语法。
             initVarsStmt(commonBlock, commonExp, keywords, transforms);
+            // 赋值语句（docs/grammar/assign.md）：`commonExp + "=" + commonExp`。
+            // 逆序匹配意义：在 vars 之后注册 → 比 let/const 与 expression-stmt **先**尝试
+            //（`a = 1` 必须先试赋值，表达式语句会在 `=` 处失败）；首 token 为关键字者
+            //（let/const/macro/import/pass）与之不重叠。
+            initAssignStmt(commonBlock, commonExp, keywords, transforms);
             initImportsStmt(commonBlock, keywords, transforms);
 
             blocks.push_back(commonBlock);

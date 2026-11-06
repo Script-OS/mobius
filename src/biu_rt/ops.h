@@ -506,13 +506,48 @@ extern "C"
     //   biu_invoke_keep_ref —— ref(...) 单参数形式里 FuncCall 的调用分派入口（class 分支
     //     仍走 biu_new，实例化产物不是 ref）。
     // **没有 `biu_get_keep_ref`（刻意）**：`biu_get` 的解 ref 不可撤销，而成员读的设计语义
-    // 就是「取值」；且成员槽里不可能存在 ref —— 唯一写成员槽的 `biu_set` 对 FIELD_TAG_REF
-    // 槽保守拒绝、全仓没有任何代码写入该标签、代码生成也从不发射 `biu_set`（赋值语句未
-    // 实现）。ref 只可能来自 ref(...)，而它只能进变量槽（var_desc 第 3 槽），变量读走槽
-    // 原语 + 生成侧 biu_ref_resolve，不经 biu_get。故「保持成员的 ref」在本语言里没有正当
-    // 语义，`ref(...)` 的内层因此不接受成员访问（mlir_exp.hpp 编译期报错，ref.md §4.2）。
+    // 就是「取值」；且成员槽里不可能存在 ref —— 写成员槽的唯一入口 `biu_set` 对
+    // FIELD_TAG_REF 槽保守拒绝（§0），全仓没有任何代码写入该标签（代码生成会发射
+    // `biu_set`——赋值语句的成员通路，§11——但目标槽的 tag 检查在它之前）。ref 只可能来自
+    // ref(...)，而它只能进变量槽（var_desc 第 3 槽），变量读走槽原语 + 生成侧
+    // biu_ref_resolve，不经 biu_get。故「保持成员的 ref」在本语言里没有正当语义，
+    // `ref(...)` 的内层因此不接受成员访问（mlir_exp.hpp 编译期报错，ref.md §4.2）。
     biu_ptr biu_call_keep_ref(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
     biu_ptr biu_invoke_keep_ref(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+
+    // ---- §11：赋值落地原语（docs/grammar/assign.md）----
+    //
+    // 赋值语句的三条通路各有落地原语（assign.md §3）：
+    //   目标 = Var     → 按**槽号**直写变量：biu_frame_var_set / biu_closure_var_set
+    //   目标 = Member  → 既有 biu_set（§0–§3，按名字写成员）
+    //   其它形态       → 目标求值结果若为 biu_ref，则经其 setter 赋值：biu_ref_assign
+    //
+    // 共同语义（前两条一致）：定位 var_desc（三槽：名 / 类型约束 / 值）→
+    //   * 值槽带 FIELD_TAG_CONST → 置错（const 变量只读）；
+    //   * 类型约束槽非 NULL → biu_obj_is_type(ctx, value, type) 判定，不满足 → 置错；
+    //   * 通过 → 值槽写**裸指针**（tag = FIELD_TAG_COMMON），与 biu_set 的 module 分支
+    //     同款；写入即经 closure / 帧可达链保活，本组不 pin / 不改入参 GC 状态。
+    // 错误纪律同 §8/§9：**只置不清** ctx->error（参与线性生成代码，失败必须存活到
+    // 函数返回）。返回 bool：true = 已写入，false = 未写入（错误已置）。
+    // 注：编译期已按「const 变量 / builtin 导出变量」拦截过的目标不会走到这里；
+    // 运行期这两道检查是**兜底**（嵌入宿主可能绕过前端直接喂 $IR 树）。
+
+    // 帧变量按槽写：frame 须为帧（biu_tuple，size >= BIU_FRAME_VAR_BASE）、slot 在其
+    // 容量内、槽内为合法 var_desc，否则置错 + false。
+    bool biu_frame_var_set(runtime_ctx *ctx, biu_ptr frame, size_t slot, biu_ptr value);
+
+    // closure 变量按槽写：closure 须为 closure 元组（size >= BIU_CLOSURE_VAR_BASE）、
+    // index 在 `[0, size - BIU_CLOSURE_VAR_BASE)` 内、槽内为合法 var_desc，否则置错 + false。
+    bool biu_closure_var_set(runtime_ctx *ctx, biu_ptr closure, size_t index, biu_ptr value);
+
+    // 经 ref 赋值（赋值语句「其它」目标通路，assign.md §3.3）：
+    //   target 必须是 biu_ref（GC_TYPE_REF），否则置错 + false（「赋值目标不是 ref」）；
+    //   setter 为 NULL → 置错 + false（「ref 的 setter 无效」）；
+    //   否则把 value 作为**唯一位置实参**调用 setter，结果丢弃，返回 true。
+    // 调 setter 用 `biu_call_keep_ref`（**不解 ref**）：setter 的返回值不参与语义，
+    // 若其恰为 ref 不应因此触发一次 getter 调用（ref.md §6 的同一纪律）。
+    // 实参元组 pin=true 创建、调用结束即 unpin（与 biu_call_op 的实参装配同款）。
+    bool biu_ref_assign(runtime_ctx *ctx, biu_ptr target, biu_ptr value);
 
 #ifdef __cplusplus
 }

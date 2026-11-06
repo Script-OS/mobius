@@ -4,7 +4,7 @@
 
 `commonExp` 是语言的一般表达式语法：**语句层面的表达式**（`builtin/expression-stmt` 语句的根节点，见 [parser.md](parser.md) §8），与宏文法内的 `<macro_exp>`（[macro.md](macro.md) §2.6，仅用于宏语句）相对——后者是宏专用表达式，前者覆盖语言常规运算（算术 / 位 / 移位 / 比较 / 逻辑 / 访问 / 调用 / 类型特化 / 函数类型描述 / 范围等）。
 
-本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**求值 lowering 已实现子集**（§9：表达式语句 → `$IR/exp` → 栈式 runtime 调用）；仍留空的是 await 异步协议、`is` / `:` 的求值、赋值语句、`builtin.Str` / `builtin.Range` 类型定义与 `FuncCall` / `TypeSpec` 的实参元组装配（`builtin.Int` 的表示与构造已定义，见 [runtime/bigint.md](../runtime/bigint.md)，算术仍留空）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2），剩余为 `__op_table` 生成（前端 / 代码生成阶段）；前端侧求值 lowering 的覆盖矩阵见 §9.3。
+本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**求值 lowering 已实现子集**（§9：表达式语句 → `$IR/exp` → 栈式 runtime 调用）；仍留空的是 await 异步协议、`is` / `:` 的求值、`builtin.Str` / `builtin.Range` 类型定义与 `FuncCall` / `TypeSpec` 的实参元组装配（`builtin.Int` 的表示与构造已定义，见 [runtime/bigint.md](../runtime/bigint.md)，算术仍留空）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2），剩余为 `__op_table` 生成（前端 / 代码生成阶段）；前端侧求值 lowering 的覆盖矩阵见 §9.3。
 
 设计要点：
 
@@ -164,7 +164,7 @@
 1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare + Hash）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，16 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。剩余留空：`__op_table` / `op_impl_list` 的**生成**（属代码生成阶段，`src/biuc` 尚未产出）、`builtin.Int` 自身的 `Compare` 实现与其算术（表示与构造已定义，算术待下一轮）。
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
 3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示与构造已定义**（普通 class + `$impl` 载荷 + 构造原语，见 [runtime/bigint.md](../runtime/bigint.md)），比较协议求值已实现（`biu_compare`，§5.2），但**算术 / 十进制转换**、`builtin.Int` 自身的 `Compare` 实现与 `builtin.Str` / `builtin.Range` 的类型定义仍留空。
-4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），**前端 / 代码生成侧的求值 lowering 已实现 33/36 个节点**（多出的一个是 `Ref`：ref 表达式组件节点，见 [ref.md](ref.md)）（§9：全部原子与后缀、三个一元、10 个二元、六个比较符、`Self` / `FuncType` / `FuncCall` / `TypeSpec` / `is` / `and` / `xor` / `or` → 栈式 runtime 调用）；仍未实现：`Str`（`builtin.Str` 未定义）、`await`（异步协议未定义）、`:`（Range，`builtin.Range` 未定义）；另有语法允许但语义留空的形态（多下标访问、`TypeSpec` 具名类型实参）；`and`/`or` **已短路**（§9.5）。赋值语句仍留空（`=` 非 commonExp 运算符，属语句层）。覆盖矩阵与生成序列见 §9。
+4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），**前端 / 代码生成侧的求值 lowering 已实现 33/36 个节点**（多出的一个是 `Ref`：ref 表达式组件节点，见 [ref.md](ref.md)）（§9：全部原子与后缀、三个一元、10 个二元、六个比较符、`Self` / `FuncType` / `FuncCall` / `TypeSpec` / `is` / `and` / `xor` / `or` → 栈式 runtime 调用）；仍未实现：`Str`（`builtin.Str` 未定义）、`await`（异步协议未定义）、`:`（Range，`builtin.Range` 未定义）；另有语法允许但语义留空的形态（多下标访问、`TypeSpec` 具名类型实参）；`and`/`or` **已短路**（§9.5）。赋值语句已落地（`=` 非 commonExp 运算符，属语句层，见 [assign.md](assign.md)）。覆盖矩阵与生成序列见 §9。
 5. **`Self` 原子的语义化**：**已实现**——文法层可书写 `Self`（§4，AST `subId = CommonExpId::Self`），求值经 `biu_self_type_var(ctx)` 构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL，`biu_is_self_type` 恒真，[type_sys.md](../type_sys.md) §8.1）；消解继续由 `biu_call` / `biu_resolve_param_constraint_self` / `biu_fill_type_var` 承担。`Self` 作为**类型实参**（如 `G{Self}`）或参数约束的闭环，仍取决于「重载声明语法」与「泛型类型语法」这两个留空项。
 6. **`Hash` 运算符的重载闭环**：枚举值（位置 21）、`__op_table` 槽位（索引 15）、`arity = 1` 与 `biu_call_op` 分派链路均已就绪；留空的是**重载声明语法**（前端，与其它运算符共用同一留空项）、**返回值协议**（是否必须 `builtin.Int` / 位宽语义）、以及**消费方接线**（`hash_map` 键哈希、对象哈希缓存等）。它**不属于 `commonExp`**，因此没有、也不会有词形 / 优先级 / AST 节点。
 
@@ -176,7 +176,7 @@
 2. **连续 PreUnary 无操作数介入则失败**：`not not a`、`- -a`、`~~a` 均整体解析失败（第二个前缀到来时折叠需 ≥2 元素而失败），需写 `not (not a)` 等括号形式。
 3. **and / xor / or 同层 11 → 同优先级左结合**：`a or b and c` = `And(Or(a, b), c)`（三者优先级相等，用户表原样）。比较符与 `is` 同理（层 9/10 左结合，`a == b == c` = `EQ(EQ(a, b), c)`）。
 4. **`{` 的双重身份由上下文消歧**：无左操作数（表达式首部）→ 层 0 `FuncType`（`{… -> …}`）；有左操作数 → 层 1 `TypeSpec` 后缀。`x{1 -> 2}` 整体失败（FuncType 不能作后缀，`{…}` 内出现 `->` 时 TypeSpec 解析失败并整体复位）。
-5. **namedValue 的 named 分支先试**：`a = 1` 类写法只有在 named 槽位（FuncCall / TypeSpec 的列表项）合法；`=` 不是 `commonExp` 运算符，普通表达式在 `=` 处截断失败——如 `a[x = 1]`（Index 列表是纯普通表达式）、`f((x) = 1)` 整体失败。赋值语句属留空项（§6.4）。
+5. **namedValue 的 named 分支先试**：`a = 1` 类写法只有在 named 槽位（FuncCall / TypeSpec 的列表项）合法；`=` 不是 `commonExp` 运算符，普通表达式在 `=` 处截断失败——如 `a[x = 1]`（Index 列表是纯普通表达式）、`f((x) = 1)` 整体失败。赋值语句是**语句层**规则（[assign.md](assign.md) §1.1），不改变这一结论。
 6. **列表分隔符必需与尾逗号**：`(x (',' x)* ','?)?` 形式的列表（FuncType / FuncCall / TypeSpec；**Index 取同一非空体 `x (',' x)* ','?`**，见 §5）中，**项间分隔逗号是必需的**、只有列表末尾允许一个可选尾逗号——装配为「首项 + `(',' 项)*` 重复 + 可选 `','`」，分隔符挂在**后一**元素上（`(',' 项)` 重复单元的首 token 是逗号），而非前一项的可选后缀。因此缺分隔符输入（`f(a b)`、`f(a, b c)`、`a[1 2]`、`x{a b}`、`{a b -> c}`、`f(a,, b)`）整体解析失败，不再被静默接受为多元素列表；尾逗号合法示例 `f(a, b,)`、`{a, -> b}`、`a[1, 2,]`。**空列表仅 FuncType / FuncCall / TypeSpec 允许**（`f()`、`x{}`、`{ -> c}` 经 SelectNode 空分支命中）；**Index 下标列表至少 1 项、不允许为空**——`a[]` / `a[ ]` 无首项，非空核心失败、外层 `]` 落空 → 整体解析失败。项 AST 为纯值，分隔逗号与尾逗号 token 均保留在 AST 中（分别位于 `(',' 项)*` 重复与末尾可选 `','` 节点），不丢失。
 7. **关键字保留**：`not`/`is`/`and`/`xor`/`or`/`await` 六个词形运算符与关键字原子 `Self` 入保留词表后不可作标识符 / 成员名 / 具名实参名（`Self` 只能作为独立原子出现；`a.Self`、`f(Self = 1)` 整体解析失败）。
 
@@ -308,9 +308,9 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 5. **短路需要控制流**：`and` / `or` 生成 `scf.if`，因此消费方（JIT 管线）需要先 `convert-scf-to-cf` 再转 LLVM 方言（见 [compile.md](../compile.md) §3）。
 6. **错误不跨语句传播**：生成代码不在语句之间检查 `ctx->error`，出错后后续语句仍会执行（`ctx->error` 反映最后一次置错者）。
 7. **运算符符号已按位置直取**（§9.4）：每次求值只剩一次 runtime 索引，无需缓存。
-8. **变量定义语句已落地、赋值语句仍留空**：`let` / `const` 已在 §9.8 的槽位机制上实现
-   （[var.md](var.md)）；`x = …` 尚无语法，`const` 的写保护已由值槽的 `FIELD_TAG_CONST`
-   提前就位（赋值语句走 `biu_set` 即自然生效）。
+8. **变量定义与赋值语句均已落地**：`let` / `const` 在 §9.8 的槽位机制上实现
+   （[var.md](var.md)）；`x = …` 是三条通路的语句（[assign.md](assign.md)），`const` 的
+   写保护在编译期由 `LexicalScope` 的 `isConst` 拦截、运行期由值槽的 `FIELD_TAG_CONST` 兜底。
 
 ### 9.8 词法作用域与变量位置分配
 
