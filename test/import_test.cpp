@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "grammar_test_util.hpp" // CompileContext / parse 辅助（含 import.hpp 与 compile.hpp）
+#include "temp_dir_util.hpp" // 并行安全的临时目录命名（pid + 序号，见 CMakeLists.txt 的 CMAKE_CTEST_ARGUMENTS）
 #include "../src/biuc/compile_manager.hpp" // CompileManager 全流程用例
 
 #include "../src/biu_rt/ops.h" // biu_get / biu_set / biu_scope_define / biu_bytes_new
@@ -1032,24 +1033,23 @@ TEST_CASE("Import.CrossPackageBoundaryRejected", "[import]")
     // 场景：当前 package pkgA 有目录 module a/（无 a.biu），依赖库根有 package named "a"
     // 且含 b.biu；`import a.b` 的浅层 "a" 走 ROOT（pkgA/a 目录型）、深层 "a.b" 走 LIBS
     // （包 a 的 b module）。
-    auto tmp = std::filesystem::temp_directory_path() / "biu_import_boundary";
-    std::filesystem::remove_all(tmp);
-    std::filesystem::create_directories(tmp / "pkgA" / "a");
-    std::filesystem::create_directories(tmp / "libs" / "a");
+    biuc::TempDir tmp("biu_import_boundary"); // RAII：析构递归删除（进程唯一命名，并行安全）
+    std::filesystem::create_directories(tmp.path / "pkgA" / "a");
+    std::filesystem::create_directories(tmp.path / "libs" / "a");
     {
-        std::ofstream(tmp / "pkgA" / "package.yaml") << "name: pkgA\n";
-        std::ofstream(tmp / "pkgA" / "main.biu") << "pass\n";
-        std::ofstream(tmp / "libs" / "a" / "package.yaml") << "name: a\n";
-        std::ofstream(tmp / "libs" / "a" / "b.biu") << "pass\n";
+        std::ofstream(tmp.path / "pkgA" / "package.yaml") << "name: pkgA\n";
+        std::ofstream(tmp.path / "pkgA" / "main.biu") << "pass\n";
+        std::ofstream(tmp.path / "libs" / "a" / "package.yaml") << "name: a\n";
+        std::ofstream(tmp.path / "libs" / "a" / "b.biu") << "pass\n";
     }
-    package::ModuleResolver resolver(tmp / "libs");
+    package::ModuleResolver resolver(tmp.path / "libs");
 
     auto makeCtx = [&]() {
         auto ctx = std::make_unique<CompileContext>(
             TokenStream(Tokenizer("test.biu", biuc::makeStream("import a.b\n"), false)));
         ctx->importState.resolver = &resolver;
         ctx->importState.currentModule =
-            package::ModulePath{package::Package{tmp / "pkgA", "pkgA"}, {u8"main"}, std::nullopt, false};
+            package::ModulePath{package::Package{tmp.path / "pkgA", "pkgA"}, {u8"main"}, std::nullopt, false};
         return ctx;
     };
 
@@ -1061,7 +1061,6 @@ TEST_CASE("Import.CrossPackageBoundaryRejected", "[import]")
         CHECK_THROWS_WITH(ctx->semanticCheck(*ast),
                           Catch::Matchers::ContainsSubstring("跨越 package 边界"));
     }
-    std::filesystem::remove_all(tmp);
 }
 
 TEST_CASE("Import.PackageQualifiedNames", "[import]")
@@ -1093,8 +1092,8 @@ TEST_CASE("Import.PackageQualifiedNames", "[import]")
 TEST_CASE("Import.CompileManagerFlow", "[import]")
 {
     auto resolver = std::make_shared<package::ModuleResolver>(libsDir());
-    auto cacheDir = std::filesystem::temp_directory_path() / "biu_import_test_cache";
-    CompileManager mgr(cacheDir, resolver);
+    biuc::TempDir cacheDir("biu_import_test_cache"); // RAII：析构递归删除（进程唯一命名，并行安全）
+    CompileManager mgr(cacheDir.path, resolver);
     mgr.clean();
 
     // demo_root 依赖 sub_module：编译 demo_root 会先编译 sub_module
@@ -1131,8 +1130,8 @@ TEST_CASE("Import.CompileManagerFlow", "[import]")
 TEST_CASE("Import.CompileManagerLibs", "[import]")
 {
     auto resolver = std::make_shared<package::ModuleResolver>(libsDir());
-    auto cacheDir = std::filesystem::temp_directory_path() / "biu_import_test_cache_libs";
-    CompileManager mgr(cacheDir, resolver);
+    biuc::TempDir cacheDir("biu_import_test_cache_libs"); // RAII：析构递归删除（进程唯一命名，并行安全）
+    CompileManager mgr(cacheDir.path, resolver);
     mgr.clean();
 
     package::ModulePath libsModule = exampleModule("demo_libs");
@@ -1147,8 +1146,8 @@ TEST_CASE("Import.CompileManagerError", "[import]")
 {
     // 依赖目标不存在 → 编译失败并向导入方传播
     auto resolver = std::make_shared<package::ModuleResolver>(libsDir());
-    auto cacheDir = std::filesystem::temp_directory_path() / "biu_import_test_cache_err";
-    CompileManager mgr(cacheDir, resolver);
+    biuc::TempDir cacheDir("biu_import_test_cache_err"); // RAII：析构递归删除（进程唯一命名，并行安全）
+    CompileManager mgr(cacheDir.path, resolver);
     mgr.clean();
 
     auto ctx = makeTextContext("import ROOT.nope\n", resolver.get());

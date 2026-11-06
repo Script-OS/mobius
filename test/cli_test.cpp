@@ -16,6 +16,7 @@
 // 测试框架：Catch2 v3（Catch2::Catch2WithMain）。
 
 #include <catch2/catch_all.hpp>
+#include "temp_dir_util.hpp"  // 并行安全的临时目录命名（pid + 序号，见 CMakeLists.txt 的 CMAKE_CTEST_ARGUMENTS）
 
 #include <filesystem>
 #include <fstream>
@@ -28,15 +29,15 @@
 namespace
 {
 
-    // RAII 临时目录：唯一命名，析构递归删除
+    // RAII 临时目录：**进程 + 序号唯一**（ctest 并行安全——每个用例是独立进程，故名字带
+    // pid，见 test/temp_dir_util.hpp），析构递归删除
     struct TempDir
     {
         std::filesystem::path path;
 
         TempDir()
         {
-            static unsigned long long counter = 0;
-            path = std::filesystem::temp_directory_path() / ("biuc_cli_test_" + std::to_string(++counter));
+            path = biuc::uniqueTempDir("biuc_cli_test");
             std::filesystem::create_directories(path);
         }
 

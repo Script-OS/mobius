@@ -70,6 +70,14 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 set_target_properties(biu_rt PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
 
 # --- tests ---
+# 测试默认并行：CMAKE_CTEST_ARGUMENTS（CMake ≥ 3.17）会附加到生成的 test / RUN_TESTS 目标，
+# 故 `ninja test` / `cmake --build build --target test` 默认并行执行。
+#   --parallel（省略数量）= ctest ≥ 3.29 语义：并发度取处理器数，不把核数写死；
+#   --output-on-failure   = 并行下只在失败时打印该用例输出，日志不乱。
+# 裸 `ctest`（含 ctest --test-dir build）只能靠 `-j` 或环境变量 CTEST_PARALLEL_LEVEL——
+# CMake 没有构建文件级的默认并发度开关（说明见 docs/PROJECT_OVERVIEW.md §8）。
+set(CMAKE_CTEST_ARGUMENTS --parallel --output-on-failure)
+
 find_package(Catch2 3 REQUIRED)
 include(Catch)
 

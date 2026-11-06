@@ -69,7 +69,8 @@ list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_gen_test.c
 add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})   # 测试包含 biu_rt 头（queue.h / gc.h / layout.h / call.h / type_sys.h / bigint.h）
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic) # 链接运行时动态库 + libatomic（16 字节 CAS）
-catch_discover_tests(unit_test)                             # ctest 逐个注册 423 个用例
+set(CMAKE_CTEST_ARGUMENTS --parallel --output-on-failure)   # 测试默认并行：附加到 test / RUN_TESTS 目标；--parallel 省略数量 = 处理器数（不写死核数）
+catch_discover_tests(unit_test)                             # ctest 逐个注册 466 个用例
 # MLIR 冒烟测试（独立于 unit_test，docs/compile.md §1/§9）：libMLIR.so 运行期依赖若无法解析仅本用例失败
 add_executable(mlir_smoke_test test/mlir_smoke_test.cpp)
 target_include_directories(mlir_smoke_test PRIVATE ${MLIR_INCLUDE_DIR})
@@ -173,6 +174,8 @@ add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 │   ├── exp_lowering_test.cpp    # 单元测试源（commonExp 求值 lowering 34 用例 + `[DebugInfo]` 6 用例，oracle: docs/grammar/exp.md §9 + docs/runtime/layout.md §2.5 + grammar_test/exp/ 示例：帧原语（current/enter/leave 帧链与嵌套、非法入参）、求值栈（push/read/pop、越界、GC×2 存活与弹出后回收）、运算符符号按枚举位置直取（22 个位置逐一对照短名、越界 / builtin 未注册置错）、求值支撑原语（tuple new/set/越界、Self 占位符、无实现函数描述对象、`biu_invoke` 两条分派分支、Bool 真值表与严格真值化、`and`/`or` 短路（`scf.if` 形状 + 右操作数不执行的 JIT 行为）、`biu_int_from_decimal`（零 / 单 limb / 2^64 / 30 位 / 非法入参））、MLIR 结构（帧容量 = VAR_BASE + 槽位峰值、push/read/pop 槽位序列、运算符位置常量与「无运算符名字符串」、biu_compare vs biu_call_op_at、多语句复用槽位、verify()）、编译期错误（3 个留空节点 + 多下标 / 具名类型实参）、大整数字面量（i64 快路径 vs 十进制慢路径）、JIT 真实执行（字面量 / Var+Member / mock `__op_table[Add]` / `cap(...)` 捕获夹验证 Self、FuncType、class 实例化、调用、泛型特化、`is`、短路、大整数 limbs）、**调试信息**（`[DebugInfo]`：位置补齐后 `$IR` 树无 `{0,0}`、逐指令 `FileLineColLoc` 行列值、函数 `FusedLoc + DISubprogramAttr`（两入口、line ≥ 1）、MLIR 文本的 `loc(...)` / `llvm.di_*`、`translateModuleToLLVMIR` 后 LLVM IR 的真实行号 `!DILocation`、开关关闭后全为 `UnknownLoc`））
 │   ├── mlir_gen_test.cpp        # 独立 $IR→MLIR 生成测试（非 Catch2，单独注册 ctest；MLIR C++ API：手构 $IR/module AST → generateIR → 断言 builtin.module / 2 个 func.func / sym_name / function_type / 3 个块参数 + func.return / $IR/import 与 $IR/pass 的调用计数与全局常量数 / verify() 与错误路径，oracle: docs/compile.md §3/§9、docs/grammar/import.md §5）
 │   └── catch2_u8string_maker.hpp  # Catch2 StringMaker 特化：std::u8string / char8_t 字面量打印（header-only）
+│                                # 另有 temp_dir_util.hpp（并行安全的临时目录命名：<前缀>-<pid>-<序号>）——ctest 并行=
+│                                # 每个用例独立进程，进程内计数器会撞名，故夹具统一经 biuc::uniqueTempDir 取名
 │                                # （以上二十三源文件统一编译为 build/unit_test，共 466 用例；mlir_smoke_test.cpp 与 mlir_gen_test.cpp 独立注册，ctest 合计 468 用例）
 └── build/                    # Debug+Ninja 构建产物（biu 二进制、config.h、CTest 日志）
 ```
@@ -409,8 +412,13 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 cmake -S . -B build -G Ninja
 cmake --build build
 
-# 运行单元测试（ctest 逐个列出 unit_test 内的 tokenizer、parser 引擎、宏文法、module/package 解析、queue、GC、布局层、调用协议、类型系统、builtin、builtin.Int 大整数、保序 hash 表、编译上下文、CompileManager、module 缓存、ops 通用操作（含比较协议求值、scope 定义原语）、import 语句（解析 / 语义 / `$IR` / MLIR / JIT 执行）、ref 表达式组件与 CLI 全部 466 个用例，外加独立注册的 MLIR 冒烟测试 mlir_smoke_test 与 $IR→MLIR 生成测试 mlir_gen_test，ctest 合计 468）
-ctest --test-dir build --output-on-failure
+# 运行单元测试（**默认并行**：test 目标带 --parallel，并发度 = 处理器数）
+# 覆盖 unit_test 内的 tokenizer、parser 引擎、宏文法、module/package 解析、queue、GC、布局层、调用协议、类型系统、builtin、builtin.Int 大整数、保序 hash 表、编译上下文、CompileManager、module 缓存、ops 通用操作（含比较协议求值、scope 定义原语）、import 语句（解析 / 语义 / `$IR` / MLIR / JIT 执行）、ref 表达式组件与 CLI 全部 466 个用例，外加独立注册的 MLIR 冒烟测试 mlir_smoke_test 与 $IR→MLIR 生成测试 mlir_gen_test，ctest 合计 468
+ninja -C build test
+# 等价显式写法（裸 ctest 不会自动并行：CMake 没有构建文件级的默认并发度开关）
+ctest --test-dir build --parallel --output-on-failure
+# 或一次性给裸 ctest 设定并发度（ctest 读该环境变量；空值/0 语义见 ctest(1)）
+export CTEST_PARALLEL_LEVEL=$(nproc)
 
 # CLI 用法（docs/cli.md）：帮助 / 版本 / 初始化 package / 编译入口 module
 ./build/biu --help
@@ -421,6 +429,14 @@ ctest --test-dir build --output-on-failure
 ```
 
 预期输出：`--help` / `--version` 打印用法 / `0.1.0`（退出码 0）；`pkg init vec` 打印 `已初始化 package 'vec'（package.yaml）` 并创建 `package.yaml`；`build demo.biu` 打印 `解析通过：demo.biu；可执行文件生成未实现（见 docs/roadmap.md）`（退出码 0）；错误场景（`package.yaml` 已存在、入口缺失、语法错误等）打印 `biu: <原因>` 到 stderr 并以退出码 1 结束（详见 [cli.md](cli.md) §4/§5）。
+
+### 8.1 测试为什么能并行、以及默认并行度从哪来
+
+- **粒度天然对齐**：`catch_discover_tests(unit_test)` 把 466 个 Catch2 用例**逐个**注册为 ctest 用例（外加 `mlir_smoke_test` / `mlir_gen_test` 两个 `add_test`，合计 468），每个 ctest 用例是**独立进程**——所以 ctest 的 `--parallel` 是进程级真并行；反过来 `./build/unit_test` 单进程整跑（约 215 s）不受影响，仍是一次跑完全部断言。
+- **默认并行度的来源**：`CMakeLists.txt` 里 `set(CMAKE_CTEST_ARGUMENTS --parallel --output-on-failure)`（CMake ≥ 3.17 的变量，会附加到生成的 `test` / `RUN_TESTS` 目标）→ `ninja test`、`cmake --build build --target test`、IDE 的 Run Tests 默认并行。`--parallel` **省略数量**时并发度 = 处理器数（ctest ≥ 3.29 语义），因此核数不写死、换机器自动适配；`--output-on-failure` 让并行下只在失败时打印该用例输出。
+- **裸 `ctest` 的限制**：CMake **没有**构建文件级的默认并发度开关（`include(CTest)` 只定义 `BUILD_TESTING`，`CTestTestfile.cmake` 不含并发信息），所以 `ctest --test-dir build` 仍是串行；要并行只能显式 `--parallel`/`-j` 或设环境变量 `CTEST_PARALLEL_LEVEL`（ctest 的文档语义：空值 = 处理器数、`0` = 无上限）。这也是上面命令块给出三种写法的原因。
+- **并行安全**：测试夹具的临时目录统一走 `test/temp_dir_util.hpp` 的 `biuc::uniqueTempDir()`（`<前缀>-<pid>-<序号>`）——并行时不同用例是不同进程，只用进程内计数器会撞名并互相 `remove_all`。
+- **实测（本仓库开发机：12 逻辑核 / i7-9750H，468 个用例）**：串行 `ctest --test-dir build` = **232.3 s**；`ninja test`（默认并行，`--parallel` = 12）= **20.2 s**，约 **11.5×**。并行峰值内存 = 并发度 × 单进程 RSS（unit_test 链接 MLIR，量级几百 MB）→ 内存紧张的机器用 `ctest --parallel 4` 这类写法限流。
 
 ---
 
