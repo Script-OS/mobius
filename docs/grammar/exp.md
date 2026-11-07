@@ -337,7 +337,7 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 
 | `place` | `index` | 运行期访问（`ops.h` §7/§8） |
 |---|---|---|
-| `Frame` | 帧变量区下标（**函数级**序数） | `biu_frame_var_value(ctx, frame, frameVarBase + index)`（帧变量槽内是 var_desc，原语内部解出值并归一化 tag） |
+| `Frame` | 帧变量区下标（**函数级**序数） | `biu_frame_var_value(ctx, frame, frameVarBase + index)`（帧变量槽内是 var_desc，原语内部解出值并归一化 tag）；`if` 等**嵌套 block**（`$IR/if_body`）内的 `let` / `const` 走这一类，块作用域在进入 / 退出分支体时 `pushBlockScope` / `popBlockScope`（[if.md](if.md) §4.1） |
 | `Closure` | closure 变量槽 | 从本函数 closure（或 `callee.__closure`）走 `depth` 层 `biu_closure_parent`，再 `biu_closure_var_at(index)`。`depth 0` 覆盖**模块级 `let` / `const`** 与 import 绑定（[var.md](var.md) §2） |
 | `Builtin` | `biu_builtin_var_index` | `biu_builtin_var_at(index)` |
 
@@ -364,10 +364,13 @@ closure 是作用域链的一节（[runtime/layout.md](../runtime/layout.md) §3
 就是**上层**作用域的 closure；函数**自己的** closure 在编译期判定「有变量分配到本函数
 closure」时才于入口创建（`biu_frame_open_closure(frame, callee.__closure, slots)`）。
 
-当前文法没有变量定义语句、也没有嵌套函数，所以：帧局部变量数恒为 0、函数级 closure 变量恒为
-0、`needsClosure()` 恒 false —— 生成代码里只有模块作用域的 closure 访问路径（`biu_callee_closure`
-+ `biu_closure_var_at`）与 builtin 下标访问路径。机制、原语与判定逻辑已就位，待
-[roadmap.md](../roadmap.md) 的「变量定义语句 / 嵌套函数」两项补齐后自动生效。
+当前**没有嵌套函数**，所以函数级 closure 变量恒为 0、`needsClosure()` 恒 false —— 生成代码里
+只有模块作用域的 closure 访问路径（`biu_callee_closure` + `biu_closure_var_at`）与 builtin 下标
+访问路径。
+
+**帧路径已随 `if` 分支体启用**（[if.md](if.md) §4.1）：分支体内的 `let` / `const` 落本函数栈帧
+（块作用域在进入 / 退出分支体时压弹），帧容量由 `irExpPeakOfBlock` / `irFrameVarCountOfBlock`
+**递归**规划——峰值取各分支的最大值、变量槽数按分支体求和（各分支的槽不共享）。
 
 #### 9.8.5 `Member` 不受影响
 

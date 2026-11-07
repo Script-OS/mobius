@@ -109,6 +109,10 @@ attr     = { category, head, next, tail }   -- 分组属性，见下
   3. 否则：要求行尾 `EOL`。
   - `:` 与 `EOL` 仅被消费，**不进入 AST 子节点**。
 - 语句规则本身**不处理缩进**：缩进由 tokenizer 的 `Indent` / `Dedent` token 与所在 `BlockRule` 的层级协作维护。
+- **`subBlock` 非空 = 带缩进子块**：`rootNode` 之后必须紧跟 `:` + 行尾，随后以 `level + 1` 递归解析该块，
+  子块 AST 作为语句的**最后一个**子节点。子块可以指向**本块规则自身**（自递归）——条件控制语句
+  即如此：`ifStmt` / `elifStmt` / `elseStmt` 的 `subBlock` 都是 `commonBlock`，因此可以任意嵌套
+  （[if.md](if.md) §1）。
 
 ---
 

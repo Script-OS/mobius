@@ -470,8 +470,14 @@ namespace biuc
             RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"},
             std::nullopt, std::nullopt, std::nullopt, std::nullopt,
             [](CompileContext &, AST &node) -> std::vector<AST> {
-                if (node.parent == nullptr ||
-                    node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"commonBlock"})
+                // 语句层判定：直接挂在 block 下。两类父节点都算——`builtin/commonBlock`
+                //（文件根 block / 语句体子块）与 `$IR/if_body`（控制流分支体：控制语句的
+                // SyntaxConvert 应用更早，子块包装已展平成 if_body，见 control.hpp）。
+                const bool statementLevel =
+                    node.parent != nullptr &&
+                    (node.parent->rule == RuleKey{BUILTIN_RULE_SET, u8"commonBlock"} ||
+                     node.parent->rule == RuleKey{IR_RULE_SET, u8"if_body"});
+                if (!statementLevel)
                     return {std::move(node)}; // 表达式内部节点：恒等返回
                 // 语句节点本身只是一层包装（rule 与表达式相同、subId 恒 0），故把它的
                 // 表达式子树直接搬进 $IR/exp —— IR 里不留多余的一层。

@@ -98,7 +98,7 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
 | 声明所在层 | 载体 | 落地原语 | 生命周期 |
 |---|---|---|---|
 | **模块级**（文件根 block） | **模块 closure**（`module.body[BIU_MODULE_VARS_FIELD]`） | `biu_scope_var_def` | 随 module 存活——`init` 返回后变量仍在 |
-| **嵌套 block 内**（控制流语句体，尚未落地） | 本函数栈帧的 `[frameVarBase, frameVarBase + n)` 段 | `biu_var_def` | 随栈帧（函数返回即回收） |
+| **嵌套 block 内**（控制流语句体，如 `if` 分支体） | 本函数栈帧的 `[frameVarBase, frameVarBase + n)` 段 | `biu_var_def` | 随栈帧（函数返回即回收） |
 | — | 模块 closure / 函数级 closure | `biu_scope_define`（`import` 绑定）、`ambientVars`（宿主预置） | 随宿主作用域 |
 
 - **为什么模块级必须进 closure**：文件根 block 的语句就是模块初始化语句，运行在 module
@@ -157,9 +157,11 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
    但**非导出 ≠ 不分配**——下划线开头或其他任何名字都照样在模块 closure 里拿到槽位、
    持有值（`$IR/var_def` 不区分名字形状）。
 
-当前的 block 栈只有一层（函数体块）：文法上嵌套 block 只由 macro 规则使用，而它们被
-SyntaxConvert 消费成 `$IR/macro_*`。控制流语句（if / while）落地时，在其入口 / 出口各加
-一次 `pushBlockScope` / `popBlockScope` 即可，机制与单元测试已就位。
+block 栈在函数体块之外，现在还多出 **`if` 分支体**一层（`$IR/if_body`，[if.md](if.md) §4.1）：
+`irGenerateIf` 进入分支体时 `pushBlockScope`、退出时 `popBlockScope`，因此体内 `let` 的名字
+在体外部不可见（体外引用 → 编译期「未定义的标识符」），体内变量也**不进模块 closure**。
+后续控制流语句（`for` / `while`）落地时，同样在其入口 / 出口各加一次
+`pushBlockScope` / `popBlockScope` 即可。
 
 ---
 
@@ -252,7 +254,8 @@ biu_frame_enter(ctx, peak + frameVars)       // 内部再加 BIU_FRAME_VAR_BASE
   `max(类型峰值, 1 + 初始化峰值)`；`$IR/assign` 的峰值见 [assign.md](assign.md) §4。
 - `frameVars` = 承载 block 内 `$IR/var_def` 语句数（`irVarDefCountOfBlock`），
   与生成时的 `nextVarSlot` 同源同序，二者必须相等；但**模块作用域 block 取 0**——
-  模块级变量落模块 closure（§2），不占帧槽。只有嵌套 block 内的变量才计入帧。
+  模块级变量落模块 closure（§2），不占帧槽。只有嵌套 block（如 `if` 分支体）内的变量才计入帧
+  ——`irFrameVarCountOfBlock(carrier, moduleScope)` 按此二分统计（[if.md](if.md) §4.1）。
 - 槽号是编译期常量；运行期只做边界校验（越界 = 生成代码与规划不一致 → 置错）。
 
 ---
@@ -261,10 +264,10 @@ biu_frame_enter(ctx, peak + frameVars)       // 内部再加 BIU_FRAME_VAR_BASE
 
 1. **赋值语句**（`x = …`）已实现，规格见 [assign.md](assign.md)；`const` 目标的编译期
    拦截在 `LexicalScope` 的 `isConst` 上（§5.3）。
-2. **嵌套 block 的代码生成**：block 作用域栈（`pushBlockScope` / `popBlockScope` + 按块查重）
-   与 `biu_var_def` 帧路径都已实现，但当前没有控制流语句，实际只有函数体一层；因此
-   **帧路径在 codegen 层暂时不可达**，由 `[var]` / `[ops]` 的 API 级用例持续守护
-   （`biu_var_def` + `biu_frame_var_value`），控制流语句落地即启用。
+2. **嵌套 block 的代码生成**：`if` 分支体已让 `biu_var_def` 的**帧路径真正可达**
+   （[if.md](if.md) §4.1）——体内 `let` 落 `frameVarBase + n`、体内可见、体外不可见；
+   `[ExpLowering][if]` 的 `JitIfBodyVar` / `JitIfBodyVarNotVisible` 端到端守护。
+   `for` / `while` 分支体仍待控制流语句扩展。
 3. **模块级变量导出**：`publics` 仍只由 `import` 绑定贡献（§4 第 6 条）。非导出变量照样
    正常分配（落模块 closure），只是不外露。
 4. **函数级 closure 变量 / 变量捕获**：`needsClosure()` 恒 false；嵌套函数落地时，被捕获

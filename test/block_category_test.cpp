@@ -227,14 +227,41 @@ TEST_CASE("BlockCategory.HeadViolation", "[BlockCategory]")
                       Catch::Matchers::ContainsSubstring("第一条语句不允许作为开头"));
 }
 
-TEST_CASE("BlockCategory.NextViolation", "[BlockCategory]")
+TEST_CASE("BlockCategory.NextStartsNewGroup", "[BlockCategory]")
 {
-    // 接续语句 next = false → 编译错误
+    // next = false：该语句**不允许作接续语句** → 合并不成立，另起新分组。
+    // （`ifStmt` 正是靠这条：连续两个 `if` 各自成组，而不是被并进同一组再判成
+    // 「ifStmt 不允许作为接续语句」；见 docs/compile.md §5.3.2 与 docs/grammar/if.md §3）
     Fixture f("pass\npass\n");
     f.stmtRule(u8"pass")->attr.category = 2;
     f.stmtRule(u8"pass")->attr.next = false;
 
-    CHECK_THROWS_WITH(f.runCategoryStage(),
+    f.runCategoryStage();
+
+    REQUIRE(f.childCount() == 2);
+    CHECK(isGroupBlock(f.child(0)));
+    CHECK(isGroupBlock(f.child(1)));
+    CHECK(f.child(0).subNodes.size() == 1);
+    CHECK(f.child(1).subNodes.size() == 1);
+}
+
+TEST_CASE("BlockCategory.NextViolation", "[BlockCategory]")
+{
+    // 「非第一条必须 next = true」在正常分组下由算法保证（mergeTarget 的 next 准入），
+    // 因此这项校验退化为不变量检查：直接用手工构造的分组 block 单测校验函数本身。
+    Fixture f("pass\npass\n");
+    f.stmtRule(u8"pass")->attr.category = 2;
+    f.stmtRule(u8"pass")->attr.next = false;
+
+    AST group;
+    group.rule = f.ctx.commonBlock->rule; // builtin/commonBlock
+    group.subId = 2;
+    group.filename = f.child(0).filename;
+    group.position = f.child(0).position;
+    group.subNodes.push_back(f.child(0)); // 第 2 条 next = false → 违例
+    group.subNodes.push_back(f.child(1));
+
+    CHECK_THROWS_WITH(validateGroupBlock(*f.ctx.commonBlock, group),
                       Catch::Matchers::ContainsSubstring("不允许作为接续语句"));
 }
 

@@ -15,6 +15,7 @@
 | `import/` | `import` 语句四种形式（`import m`、`import m as x`、`from m import v…`、`from m import v as x`） | [docs/grammar/import.md](../docs/grammar/import.md) | `test/import_test.cpp`（`[import]`） |
 | `exp/` | 表达式语句（`commonExp`：原子 / 括号 / 成员 / 下标 / 一元 / 二元 / 比较） | [docs/grammar/exp.md](../docs/grammar/exp.md) §9 | `test/exp_lowering_test.cpp`（`[ExpLowering]`） |
 | `exp/`（组件） | ref 表达式组件 `refExp`（`ref(getter, setter)` / `ref(x)`），接在 `let` / `const` 的初始化槽 | [docs/grammar/ref.md](../docs/grammar/ref.md) | `test/ref_test.cpp`（`[ref]`） |
+| `control/` | 控制流语句：`if` / `elif` / `else`（`commonBlock` 自递归子块）；后续 `for` / `while` 同目录 | [docs/grammar/if.md](../docs/grammar/if.md) | `test/control_test.cpp`（`[control]`）+ `test/exp_lowering_test.cpp`（`[ExpLowering][if]`） |
 
 ## `import/` 的目录结构
 
@@ -100,4 +101,23 @@ exp/
 - `demo_func_call` / `demo_type_spec` / `demo_is` / `demo_logic` / `demo_bigint` 只依赖 `builtin`，求值链路完整
   （`biu_invoke` / `biu_type_spec` / `biu_bool_*` / `biu_int_from_decimal`，见 `docs/grammar/exp.md` §9.3 / §9.5）；它们的
   **结果对象**由 `test/exp_lowering_test.cpp` 的 `cap(...)` 夹具（把子表达式作为实参传给 mock
-  函数后在 C 侧断言）验证；变量定义与赋值均已落地（`demo_let` / `demo_const` / `demo_ref` / `demo_assign`）。
+  函数后在 C 侧断言）验证；变量定义 / 赋值 / 条件控制均已落地（`demo_let` / `demo_const` / `demo_ref` / `demo_assign` / `control/demo_if`）。
+
+## `control/` 的目录结构
+
+```
+control/
+  package.yaml             # name: control_demo（本包名）
+  demo_if.biu              # let x = 0 / if True: x = 1 / elif False: x = 2 / else: x = 3
+```
+
+- 控制流语句**单独成目录**（不放 `exp/`）：它们是**语句层**语法（`commonBlock` 的语句规则 +
+  BlockCategory 分组 + `$IR/if` 降级），与 `exp/` 的表达式语句不是一类；后续 `for` / `while` 的示例继续放这里。
+- `demo_if.biu` 的包名是 `control_demo`（与 `exp/` 的 `exp_demo` 不同），因此规范 module 名是
+  `control_demo.demo_if`——测试里的符号名 / `$IR` 模块名随之改变。
+- `demo_if.biu` 是**条件控制语句**（`if` / `elif` / `else`，[docs/grammar/if.md](../docs/grammar/if.md)）的示例：
+  三支链被 BlockCategory 阶段打包成一个分组 block、再组装成 `$IR/if`，代码生成是**嵌套 `scf.if`**
+  （条件 `biu_bool_test` 严格真值化，非 `Bool` → 运行时报错且不进任何分支）；`True` 命中第一支，
+  JIT 后 `x == 1`。分支体内的 `x = 1` 是**闭包变量写**（`x` 定义在文件根、落模块 closure）；
+  分支体内的 `let` 则落本函数栈帧、体外不可见（`[ExpLowering][if]` 的 `JitIfBodyVar` 覆盖）。
+

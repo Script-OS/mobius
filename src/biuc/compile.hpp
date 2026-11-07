@@ -52,6 +52,7 @@
 #include "import.hpp"
 #include "var.hpp"
 #include "assign.hpp"
+#include "control.hpp"
 #include "block_category.hpp"
 #include "transform.hpp"
 #include "package.hpp"
@@ -149,20 +150,27 @@ namespace biuc
             });
             // builtin/commonBlock 转换规则：**BlockCategory 阶段**把连续的同号分组语句
             // 打包成子 block（docs/compile.md §5.3；属性见 parser.hpp 的 StmtAttr），
-            // **SyntaxConvert 阶段**把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为
-            // $IR/func（subId = 在 parent.subNodes 中的下标 0/1，block 作 subNodes[0] 并
-            // 置空 parent——父链由后续 linkParents 重建）；非顶层 commonBlock（嵌套块）
-            // 原样返回。
+            // **SyntaxConvert 阶段**按 subId 二分：
+            //   * subId == 0（普通 block）→ moduleRoot 子0/子1 两个顶层 commonBlock 包装为
+            //     $IR/func（subId = 在 parent.subNodes 中的下标 0/1，block 作 subNodes[0] 并
+            //     置空 parent——父链由后续 linkParents 重建）；非顶层 commonBlock（语句体，
+            //     已被 control.hpp 展平进 $IR/if_body）原样返回；
+            //   * subId != 0（**分组 block**）→ 组装成控制流节点：当前只有 category 2 的
+            //     if/elif/else 链 → `$IR/if`（control.hpp 的 irMakeIfFromGroup，
+            //     docs/grammar/if.md §2）。此时子节点已由控制语句规则降级为
+            //     $IR/if_branch（控制语句在 ctor 末尾注册 → SyntaxConvert 最先应用）。
             //
             // **一个 RuleKey 只能有一条 TransformRule**：runNodeDriven 按 RuleKey 找第一条
-            // 匹配即 break，同键的第二条规则在节点驱动阶段永不触发。故 BlockCategory 不
-            // 另起表项，而是补在本条规则的 blockCategory 位上。
+            // 匹配即 break，同键的第二条规则在节点驱动阶段永不触发。故 BlockCategory 与
+            // 分组降级都不另起表项，而是补在本条规则的对应位上。
             transforms.push_back(TransformRule{
                 RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
                 std::nullopt,
                 makeBlockCategoryCallback(commonBlock), // ← BlockCategory（docs/compile.md §5.3）
                 std::nullopt, std::nullopt,
                 [](CompileContext &, AST &node) -> std::vector<AST> {
+                    if (node.subId != 0)
+                        return {irMakeIfFromGroup(node)}; // 分组 block → $IR/if（control.hpp）
                     if (node.parent == nullptr ||
                         node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
                         return {std::move(node)}; // 非顶层 commonBlock：恒等返回
@@ -200,12 +208,11 @@ namespace biuc
             initExpStmtTransforms(transforms);
             initMacrosStmt(commonBlock, keywords, transforms);
             // import 语句（docs/grammar/import.md）：四条语句规则 + 语义检查 / 变量名
-            // 注册 / 语法转换三阶段回调。最后注册 → SyntaxConvert 最先应用（就地替换为
-            // $IR/import，早于 commonBlock 包装）。
+            // 注册 / 语法转换三阶段回调（就地替换为 $IR/import，早于 commonBlock 包装）。
             // 变量定义与初始化语句（docs/grammar/var.md）：let / const 两条语句规则 +
             // 语义检查 / 变量名查重（当前控制流级词法作用域）/ 语法转换三阶段回调。
-            // 注册于 initImportsStmt 之前（import 保持「最后注册 → SyntaxConvert 最先
-            // 应用」的既有约定）。需要 commonExp 作为类型约束与初始化子表达式的语法。
+            // 注册于 initImportsStmt 之前（import 保持「早于 commonBlock 包装应用」的既有
+            // 约定）。需要 commonExp 作为类型约束与初始化子表达式的语法。
             initVarsStmt(commonBlock, commonExp, keywords, transforms);
             // 赋值语句（docs/grammar/assign.md）：`commonExp + "=" + commonExp`。
             // 逆序匹配意义：在 vars 之后注册 → 比 let/const 与 expression-stmt **先**尝试
@@ -213,6 +220,11 @@ namespace biuc
             //（let/const/macro/import/pass）与之不重叠。
             initAssignStmt(commonBlock, commonExp, keywords, transforms);
             initImportsStmt(commonBlock, keywords, transforms);
+            // 条件控制语句（docs/grammar/if.md）：if / elif / else 三条 category = 2 的
+            // 语句规则 + 语义检查 / 语法转换（→ $IR/if_branch）。注册在 import 之后 →
+            // SyntaxConvert **最先**应用：分组 block 组装成 $IR/if 时（commonBlock 规则，
+            // 注册早 → 应用晚），其子节点已是 $IR/if_branch。语句体用 commonBlock 自递归。
+            initControlStmt(commonBlock, commonExp, keywords, transforms);
 
             blocks.push_back(commonBlock);
             expressions.push_back(commonExp);

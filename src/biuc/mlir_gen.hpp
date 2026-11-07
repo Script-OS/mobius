@@ -46,6 +46,7 @@
 #define BIUC_MLIR_GEN_HPP
 
 #include <array>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -230,7 +231,7 @@ namespace biuc
     //     biu_scope_var_def(ctx, callee, name, type, value, isConst)。callee 就是模块对象，
     //     与 irGenerateImport 取同一个 state.calleeArg。closure 槽号由 generateIR 的
     //     预扫描（irBindModuleScope）按源码顺序算好，此处只查不建。**不占帧槽。**
-    //   * **函数作用域**（嵌套 block，控制流语句落地后启用）→ 本函数栈帧：
+    //   * **函数作用域**（嵌套 block，如 `if` 分支体，docs/grammar/if.md §4.1）→ 本函数栈帧：
     //     biu_var_def(frame, frameVarBase + nextVarSlot, …)，并 bindFrameVar 记录函数级
     //     相对序数（后续语句的 Var 解析靠它）。
     //
@@ -436,6 +437,121 @@ namespace biuc
         state.loc = saved;
     }
 
+    // $IR/if（if-elif-else 链，docs/grammar/if.md §4）：嵌套 scf.if。
+    //
+    // 子节点是源码顺序的 $IR/if_branch；每支 { $IR/if_cond{条件}, $IR/if_body{语句…} }，
+    // else 支只有 $IR/if_body。生成形状（三分支为例）：
+    //
+    //   %c0 = biu_bool_test(ctx, <cond0>)          ; 本层求值
+    //   scf.if %c0 {  <body0>  } else {
+    //     %c1 = biu_bool_test(ctx, <cond1>)        ; 条件在**上级 else 区**里求值
+    //     scf.if %c1 { <body1> } else { <body2> }
+    //   }
+    //
+    // 因此：条件只在需要时求值；命中一支后，其余分支位于当前 scf.if 的 else 区内层，
+    // 天然不再执行 —— 即「执行完 block 内容后跳出当前 ifStmt 所在的 sub-block」。
+    //
+    // 运行期判据：biu_bool_test 严格真值化 —— 恰为 builtin.Bool.True/False 取真值，
+    // 其它（含 NULL / 非符号量）**置 ctx->error 并给 false**（即「条件不是 Bool 类型时
+    // 运行时报错」，且不进入任何分支）。
+    //
+    // 帧与作用域：条件结果占槽 0、读完立即弹出（与 $IR/exp 同纪律）；分支体内
+    // moduleScope = false（变量落本函数栈帧而非模块 closure）、压入一层块作用域，
+    // 体内的 $IR/var_def 因而在块内可见、块外不可见（var.md §2）。帧容量已由
+    // irExpPeakOfBlock / irVarDefCountOfBlock 递归统计（mlir_exp.hpp）。
+    inline void irGenerateIf(IrGenState &state, const AST &node)
+    {
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position, "generateIR：$IR/if 必须位于 $IR/func 的函数体内");
+        const std::vector<const AST *> branches = irIfBranches(node);
+        if (branches.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/if 至少需要 1 个分支");
+
+        const mlir::Location savedLoc = state.loc;
+        mlir::Location nodeLoc = state.nodeLoc(node);
+        if (mlir::isa<mlir::UnknownLoc>(nodeLoc))
+            nodeLoc = state.loc;
+
+        // 链的入口块 = 调用方的当前插入块；退出时插入点回到它的末尾
+        mlir::Block *rootBlock = state.builder.getInsertionBlock();
+        if (rootBlock == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/if 缺少插入块");
+
+        // 在一个块里生成某分支的语句体（含块作用域 push/pop 与状态切换）。
+        // terminate = true 时在块尾补 scf.yield（scf.if 的 then 区必须有终结符）。
+        // 插入点与管理一律**显式设置**（不用 save/restore）：嵌套 irGenerateIf 会在
+        // 多个块之间来回切，靠保存点容易把后续指令写进错误的块。
+        const auto buildBody = [&state](const AST &bodyNode, mlir::Block *target, bool terminate) {
+            mlir::Block *savedBlock = state.block;
+            const bool savedModuleScope = state.moduleScope;
+            state.block = target;
+            state.moduleScope = false; // 分支体内的变量落本函数栈帧（var.md §2）
+            state.builder.setInsertionPointToEnd(target);
+            if (state.scope != nullptr)
+                state.scope->pushBlockScope();
+            irDispatch(state, bodyNode);
+            if (state.scope != nullptr)
+                state.scope->popBlockScope();
+            state.builder.setInsertionPointToEnd(target); // dispatch 可能改过插入点
+            if (terminate)
+                state.builder.create<mlir::scf::YieldOp>(state.loc);
+            state.block = savedBlock;
+            state.moduleScope = savedModuleScope;
+        };
+
+        // 递归构建第 index 支：条件在 cur 里求值，else 区里继续下一支
+        std::function<void(size_t, mlir::Block *)> buildBranch =
+            [&](size_t index, mlir::Block *cur) {
+                if (index >= branches.size())
+                    return;
+                const AST &branch = *branches[index];
+                const AST *cond = irIfCondOf(branch);
+                if (cond == nullptr)
+                {
+                    // else 支：直接在当前块里生成语句体（没有 scf.if 包装；终结符由调用方补）
+                    buildBody(irIfBodyOf(branch), cur, /*terminate=*/false);
+                    return;
+                }
+
+                // ① 条件在当前块里求值（槽 0）→ 严格真值化成 i1 → 立即弹出槽
+                mlir::Block *savedBlock = state.block;
+                state.block = cur;
+                state.builder.setInsertionPointToEnd(cur);
+                mlir::Value condValue;
+                {
+                    IrExpStack stack;
+                    const size_t slot = irLowerExp(state, stack, *cond);
+                    condValue = irCallTyped(state, "biu_bool_test",
+                                            mlir::IntegerType::get(&state.ctx, 1),
+                                            mlir::ValueRange{state.ctxArg, irFrameRead(state, slot)});
+                    irFramePop(state, slot);
+                }
+
+                // ② scf.if（无结果）：then 区生成语句体，else 区继续下一支
+                state.builder.setInsertionPointToEnd(cur);
+                auto ifOp = state.builder.create<mlir::scf::IfOp>(
+                    nodeLoc, mlir::TypeRange{}, condValue,
+                    /*addThenBlock=*/false, /*addElseBlock=*/false);
+                mlir::Block *thenBlock = state.builder.createBlock(&ifOp.getThenRegion());
+                mlir::Block *elseBlock = state.builder.createBlock(&ifOp.getElseRegion());
+                buildBody(irIfBodyOf(branch), thenBlock, /*terminate=*/true);
+                buildBranch(index + 1, elseBlock);
+                // else 区必须有终结符：末支缺席、else 支体、或内嵌 scf.if 之后都要补
+                if (elseBlock->empty() || !elseBlock->back().hasTrait<mlir::OpTrait::IsTerminator>())
+                {
+                    state.builder.setInsertionPointToEnd(elseBlock);
+                    state.builder.create<mlir::scf::YieldOp>(state.loc);
+                }
+                state.block = savedBlock;
+            };
+
+        buildBranch(0, rootBlock);
+        // 退出：插入点回到链所在块的末尾（后续语句继续写这里）
+        state.builder.setInsertionPointToEnd(rootBlock);
+        state.block = rootBlock;
+        state.loc = savedLoc;
+    }
+
     // $IR/func → func.func：sym_name 按 subId 区分入口，function_type 符合 BIU_FN。
     // 函数体：3 个 !llvm.ptr 块参数（ctx / callee / args）；入口处建帧（容量按承载 block
     // 的表达式槽位峰值规划）、按表降级语句、出口断链并还原 ctx->callerFrame，末尾
@@ -504,10 +620,14 @@ namespace biuc
         // 先取调用方帧存下，再建本帧并切换 ctx->callerFrame。
         // 承载 block 的**模块作用域**判定：subId 0 = biu_module$init$ 入口——文件根 block
         // 的语句就是模块初始化语句，其中的 `let` / `const` 落**模块 closure**（var.md §2）；
-        // 因此它们**不占帧槽**。嵌套 block 内的变量定义（控制流语句落地后）才计入帧。
+        // 因此它们**不占帧槽**。嵌套 block（如 `if` 分支体）内的变量定义才计入帧。
         const bool moduleScope = (node.subId == 0);
+        // 峰值与帧变量数都**递归**统计（含 $IR/if 各分支体，见 mlir_exp.hpp）：
+        // 分支体（$IR/if）内的表达式与 let 同样占本函数的帧容量。
         const size_t peak = irExpPeakOfBlock(carrier);
-        const size_t frameVars = moduleScope ? 0 : irVarDefCountOfBlock(carrier);
+        // 帧变量槽数：模块作用域顶层的 let/const 落 closure（不占帧槽），**分支体内**的
+        // 才是函数局部变量（docs/grammar/if.md §4）——按 moduleScope 二分统计。
+        const size_t frameVars = irFrameVarCountOfBlock(carrier, moduleScope);
         mlir::OpBuilder entryBuilder(&ctx);
         entryBuilder.setInsertionPointToStart(body);
         mlir::Value callerFrame = irCall(entryBuilder, "biu_frame_current", /*hasResult=*/true,
@@ -573,7 +693,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 15> irGenTable = {{
+    inline const std::array<IrRuleEntry, 19> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -581,6 +701,10 @@ namespace biuc
         {RuleKey{IR_RULE_SET, u8"import_bind"}, &irGenerateNoop},  // 同上
         {RuleKey{IR_RULE_SET, u8"var_def"}, &irGenerateVarDef},    // 变量定义语句（let / const）
         {RuleKey{IR_RULE_SET, u8"assign"}, &irGenerateAssign},     // 赋值语句（docs/grammar/assign.md）
+        {RuleKey{IR_RULE_SET, u8"if"}, &irGenerateIf},             // if-elif-else 链（docs/grammar/if.md）
+        {RuleKey{IR_RULE_SET, u8"if_branch"}, &irGenerateNoop},    // 仅作 $IR/if 的载荷
+        {RuleKey{IR_RULE_SET, u8"if_cond"}, &irGenerateNoop},      // 同上（分支条件表达式）
+        {RuleKey{IR_RULE_SET, u8"if_body"}, &irGenerateNoop},      // 同上（语句体，由 irGenerateIf 展开）
         {RuleKey{IR_RULE_SET, u8"var_name"}, &irGenerateNoop},     // 仅作 $IR/var_def 的载荷
         {RuleKey{IR_RULE_SET, u8"var_type"}, &irGenerateNoop},     // 同上
         {RuleKey{IR_RULE_SET, u8"var_init"}, &irGenerateNoop},     // 同上

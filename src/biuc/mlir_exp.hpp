@@ -52,6 +52,7 @@
 #include <string_view>
 #include <system_error>
 
+#include "control.hpp"      // $IR/if 形状（irIfBranches / irIfCondOf / irIfBodyOf）
 #include "exp.hpp"          // CommonExpId
 #include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
 #include "biu_rt/op_enum.h" // 运算符编号契约（biu_op_pos / biu_op_index，与运行时共用）
@@ -1152,7 +1153,25 @@ namespace biuc
     // 一个承载 block 内 `$IR/var_def` 语句的数量 = 本函数需要的帧变量槽数。
     // 与 irGenerateVarDef 的 nextVarSlot 计数同源（同一批节点、同一前序顺序），两者必须
     // 相等——否则运行期 biu_var_def 的槽位边界校验会置错。
-    inline size_t irVarDefCountOfBlock(const AST &block)
+    // `$IR/if` 的分支体（docs/grammar/if.md §4）是**嵌套控制流级作用域**：其帧槽与
+    // 函数体不共享，故各分支体内的 `$IR/var_def` 必须**求和**计入本函数容量。
+    inline bool irIsIfNode(const AST &node)
+    {
+        return node.rule == RuleKey{IR_RULE_SET, u8"if"};
+    }
+
+    inline size_t irVarDefCountOfBlock(const AST &block);
+
+    inline size_t irVarDefCountOfIf(const AST &ifNode)
+    {
+        size_t count = 0;
+        for (const AST *branch : irIfBranches(ifNode))
+            count += irVarDefCountOfBlock(irIfBodyOf(*branch));
+        return count;
+    }
+
+    // 直接挂在 block 下的 `$IR/var_def` 数量（不含嵌套分支体）
+    inline size_t irDirectVarDefCountOfBlock(const AST &block)
     {
         size_t count = 0;
         for (const AST *child : irAstChildren(block))
@@ -1161,9 +1180,48 @@ namespace biuc
         return count;
     }
 
+    inline size_t irVarDefCountOfBlock(const AST &block)
+    {
+        size_t count = irDirectVarDefCountOfBlock(block);
+        for (const AST *child : irAstChildren(block))
+            if (irIsIfNode(*child))
+                count += irVarDefCountOfIf(*child);
+        return count;
+    }
+
+    // 本函数**栈帧**需要的变量槽数（帧容量的第二部分）。
+    //   * moduleScope（$IR/func subId 0 的承载 block 顶层）→ 顶层 `let` / `const` 落模块
+    //     closure、**不占帧槽**，但分支体（$IR/if）内的是函数局部变量 → 计入；
+    //   * 其它（宏入口 / 未来的嵌套函数）→ 全部计入。
+    inline size_t irFrameVarCountOfBlock(const AST &block, bool moduleScope)
+    {
+        size_t nested = 0;
+        for (const AST *child : irAstChildren(block))
+            if (irIsIfNode(*child))
+                nested += irVarDefCountOfIf(*child);
+        return moduleScope ? nested : irDirectVarDefCountOfBlock(block) + nested;
+    }
+
     // 一个承载 block 的全部表达式语句的槽位峰值（帧容量的编译期规划依据）。
-    // 统计 `$IR/exp`（表达式语句）、`$IR/var_def`（变量定义的类型 / 初始化子表达式）与
-    // `$IR/assign`（赋值的目标 / 值子表达式）；import / pass 等语句不使用求值栈（贡献 0）。
+    // 统计 `$IR/exp`（表达式语句）、`$IR/var_def`（变量定义的类型 / 初始化子表达式）、
+    // `$IR/assign`（赋值的目标 / 值子表达式）与 `$IR/if`（条件 + 各分支体）；import /
+    // pass 等语句不使用求值栈（贡献 0）。
+    // `$IR/if`（docs/grammar/if.md §4）：条件在**本层**求值后立即弹出槽 0，随后选支；
+    // 因此峰值 = max over 分支( max(条件峰值, 该分支体峰值) )。
+    inline size_t irExpPeakOfBlock(const AST &block);
+
+    inline size_t irExpPeakOfIf(const AST &ifNode)
+    {
+        size_t peak = 0;
+        for (const AST *branch : irIfBranches(ifNode))
+        {
+            if (const AST *cond = irIfCondOf(*branch))
+                peak = std::max(peak, irExpPeak(*cond));
+            peak = std::max(peak, irExpPeakOfBlock(irIfBodyOf(*branch)));
+        }
+        return peak;
+    }
+
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
@@ -1175,6 +1233,8 @@ namespace biuc
                 peak = std::max(peak, irVarDefPeak(*child));
             else if (child->rule == RuleKey{IR_RULE_SET, u8"assign"})
                 peak = std::max(peak, irAssignPeak(*child));
+            else if (irIsIfNode(*child))
+                peak = std::max(peak, irExpPeakOfIf(*child));
         }
         return peak;
     }

@@ -11,7 +11,8 @@
 //      不被求值；大整数字面量产出正确的 limbs
 //      手建带 __op_table[Add] 的类 → `x + x` 真的经 biu_call_op_at 分派到 mock 实现
 //
-// 示例程序：grammar_test/exp/（路径由 CMake 定义的 MOBIUS_SOURCE_DIR 定位）
+// 示例程序：grammar_test/exp/（表达式语句）与 grammar_test/control/（控制流语句），
+// 路径由 CMake 定义的 MOBIUS_SOURCE_DIR 定位
 // 测试框架：Catch2 v3；链接 biu_rt + biuc_core（后者 PUBLIC 链接 libMLIR）。
 
 #include <catch2/catch_all.hpp>
@@ -64,14 +65,16 @@ namespace
     // 示例程序与编译辅助
     // ---------------------------------------------------------------------
 
-    std::filesystem::path exampleDir()
+    // 示例目录：`subdir` 是 grammar_test/ 下的一级类别目录（`exp` 表达式语句 / `control`
+    // 控制流语句 / …，见 grammar_test/README.md）
+    std::filesystem::path exampleDir(const std::string &subdir = "exp")
     {
-        return std::filesystem::path(MOBIUS_SOURCE_DIR) / "grammar_test" / "exp";
+        return std::filesystem::path(MOBIUS_SOURCE_DIR) / "grammar_test" / subdir;
     }
 
-    std::string exampleSource(const std::string &name)
+    std::string exampleSource(const std::string &name, const std::string &subdir = "exp")
     {
-        std::ifstream in(exampleDir() / (name + ".biu"));
+        std::ifstream in(exampleDir(subdir) / (name + ".biu"));
         REQUIRE(in.good());
         std::ostringstream os;
         os << in.rdbuf();
@@ -95,7 +98,10 @@ namespace
         return ctx->runTransforms(*ast);
     }
 
-    AST compileExample(const std::string &name) { return compileSource(exampleSource(name)); }
+    AST compileExample(const std::string &name, const std::string &subdir = "exp")
+    {
+        return compileSource(exampleSource(name, subdir));
+    }
 
     // MLIR 上下文（func / llvm 方言 + convert-to-llvm 的接口 + 翻译接口：结构断言与
     // JIT 共用；mlir-opt 由 InitAllDialects 统一注册，此处手动）
@@ -2745,4 +2751,190 @@ TEST_CASE("ExpLowering.MlirAssignExamples", "[ExpLowering][assign]")
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, x);
     REQUIRE(impl != nullptr);
     CHECK(impl->limbs[0] == 3);
+}
+
+// ---------------------------------------------------------------------------
+// 6. 条件控制语句 if / elif / else（docs/grammar/if.md）
+//    oracle：if.md §2（$IR 形状）§4（代码生成：scf.if 嵌套链）§5（运行期语义）
+// ---------------------------------------------------------------------------
+TEST_CASE("ExpLowering.MlirIfThen", "[ExpLowering][if]")
+{
+    // 单支 if：条件经 biu_bool_test 真值化，分支体落在 scf.if 的 then 区
+    const std::string text = generateText(compileSource("if True:\n    pass\n"), "exp_demo.if_then");
+    CHECK(text.find("scf.if") != std::string::npos);
+    CHECK(text.find("biu_bool_test") != std::string::npos);
+    // 只有一支 → 没有嵌套的第二层 if
+    CHECK(text.find("scf.if") == text.rfind("scf.if"));
+    // 单支 → 恰一次条件真值化调用（模块里另有一条 biu_bool_test 声明）
+    size_t boolTests = 0;
+    for (size_t pos = text.find("llvm.call @biu_bool_test"); pos != std::string::npos;
+         pos = text.find("llvm.call @biu_bool_test", pos + 1))
+        ++boolTests;
+    CHECK(boolTests == 1);
+}
+
+TEST_CASE("ExpLowering.MlirIfElifElse", "[ExpLowering][if]")
+{
+    // 三支链：scf.if 嵌套（elif / else 落在上一层 if 的 else 区）
+    const std::string text = generateText(
+        compileSource("if True:\n    pass\nelif False:\n    pass\nelse:\n    pass\n"),
+        "exp_demo.if_chain");
+    const size_t first = text.find("scf.if");
+    REQUIRE(first != std::string::npos);
+    CHECK(text.find("scf.if", first + 1) != std::string::npos); // 第二层
+    // 条件真值化调用：if 与 elif 各一次（else 支无条件）；模块里还有一条声明，
+    // 故只数 `llvm.call @biu_bool_test`。
+    size_t count = 0;
+    for (size_t pos = text.find("llvm.call @biu_bool_test"); pos != std::string::npos;
+         pos = text.find("llvm.call @biu_bool_test", pos + 1))
+        ++count;
+    CHECK(count == 2);
+}
+
+TEST_CASE("ExpLowering.JitIfTrue", "[ExpLowering][if]")
+{
+    // 条件为 True → 分支体执行（cap(1) 恰好一次）
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.if_true");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "if True:\n    cap(1)\n", "exp_demo.if_true", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 1);
+    REQUIRE(g_captured != nullptr);
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
+    REQUIRE(impl != nullptr);
+    CHECK(impl->limbs[0] == 1);
+}
+
+TEST_CASE("ExpLowering.JitIfFalse", "[ExpLowering][if]")
+{
+    // 条件为 False → 分支体不执行
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.if_false");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "if False:\n    cap(1)\n", "exp_demo.if_false", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 0);
+    CHECK(g_captured == nullptr);
+}
+
+TEST_CASE("ExpLowering.JitIfNonBoolError", "[ExpLowering][if]")
+{
+    // 条件不是 Bool（builtin.Int）→ 运行时报错，且不进入任何分支（if.md §5）
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.if_nonbool");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "if 1:\n    cap(1)\n", "exp_demo.if_nonbool", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(g_captureCalls == 0);
+}
+
+TEST_CASE("ExpLowering.JitIfElifPicks", "[ExpLowering][if]")
+{
+    // if False / elif True / else：只命中 elif 支（恰好一次调用，值是 2）
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.if_chain");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "if False:\n    cap(1)\nelif True:\n    cap(2)\nelse:\n    cap(3)\n",
+                         "exp_demo.if_chain", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 1);
+    REQUIRE(g_captured != nullptr);
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
+    REQUIRE(impl != nullptr);
+    CHECK(impl->limbs[0] == 2);
+}
+
+TEST_CASE("ExpLowering.JitIfNested", "[ExpLowering][if]")
+{
+    // 分支体内再嵌 if（内层条件为 False → 只有外层体里的 cap(1) 执行）
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.if_nested");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "if True:\n    cap(1)\n    if False:\n        cap(2)\n",
+                         "exp_demo.if_nested", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 1);
+    REQUIRE(g_captured != nullptr);
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
+    REQUIRE(impl != nullptr);
+    CHECK(impl->limbs[0] == 1);
+}
+
+TEST_CASE("ExpLowering.JitIfBodyVar", "[ExpLowering][if]")
+{
+    // 分支体内的 let 落本函数栈帧（moduleScope = false），体内可见、可读
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.if_bodyvar");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "cap"),
+                             (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
+                             /*isConst=*/false));
+    g_captured = nullptr;
+    g_captureCalls = 0;
+    REQUIRE(jitRunSource(f, "if True:\n    let y = 2\n    cap(y)\n", "exp_demo.if_bodyvar", mod) ==
+            (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 1);
+    REQUIRE(g_captured != nullptr);
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
+    REQUIRE(impl != nullptr);
+    CHECK(impl->limbs[0] == 2);
+    // 体内变量不进模块 closure
+    CHECK(moduleVarRaw(mod, "y") == nullptr);
+}
+
+TEST_CASE("ExpLowering.JitIfBodyVarNotVisible", "[ExpLowering][if]")
+{
+    // 分支体是独立的控制流级作用域：体外引用体内变量 → 编译期「未定义的标识符」
+    CHECK_THROWS_WITH(generateText(compileSource("if True:\n    let y = 2\ny\n"), "exp_demo.if_scope"),
+                      Catch::Matchers::ContainsSubstring("未定义的标识符"));
+}
+
+TEST_CASE("ExpLowering.MlirIfExamples", "[ExpLowering][if]")
+{
+    // 示例 grammar_test/control/demo_if.biu（if.md §7）：
+    //   let x = 0 / if True: x = 1 / elif False: x = 2 / else: x = 3
+    const std::string text = generateText(compileExample("demo_if", "control"),
+                                          "control_demo.demo_if");
+    CHECK(text.find("scf.if") != std::string::npos);
+    CHECK(text.find("biu_closure_var_set") != std::string::npos); // 分支体内的 x = …
+
+    // JIT 真实执行：x 命中第一支 → 1
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("control_demo.demo_if");
+    AST finalAst = compileExample("demo_if", "control");
+    auto module = generateModule(finalAst, "control_demo.demo_if", moduleVarNames(mod));
+    auto engine = makeEngine(module.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$control_demo.demo_if");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    CHECK(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+
+    biu_ptr x = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "x"));
+    REQUIRE(x != nullptr);
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, x);
+    REQUIRE(impl != nullptr);
+    CHECK(impl->limbs[0] == 1);
 }

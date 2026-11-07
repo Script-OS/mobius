@@ -17,10 +17,11 @@
 //   1) 分配一个新列表 out；
 //   2) 按源码顺序遍历 block 的子节点：
 //        a) 默认分组（category == 0）→ 原样追加进 out；
-//        b) 非 0 分组 → **先试合并**：out 的最后一项是同一分组编号的 block 节点，且
-//           该 block 的**最后一条**语句的 tail 不是 true → 把本节点直接追加进那个
-//           block；否则新建一个分组 block 节点（规则与 commonBlock 相同、subId =
-//           分组编号、位置继承首条语句）承载本节点，再把该 block 追加进 out；
+//        b) 非 0 分组 → **先试合并**：out 的最后一项是同一分组编号的 block 节点、
+//           该 block 的**最后一条**语句的 tail 不是 true、**且本语句自己的 next 为
+//           true** → 把本节点直接追加进那个 block；否则新建一个分组 block 节点
+//           （规则与 commonBlock 相同、subId = 分组编号、位置继承首条语句）承载本
+//           节点，再把该 block 追加进 out；
 //   3) 遍历 out 里**本趟新建**的每个分组 block，校验组内约束（见 validateGroupBlock）；
 //   4) out 成为 block 处理后的子节点列表。
 //
@@ -28,16 +29,21 @@
 // 同一语句会被插入两次（刚建好的 block 恰好满足合并条件）。这里按语义理解为
 // 「能合并则合并，否则新建」——merging 优先。
 //
+// **三旗标的角色**（docs/compile.md §5.3.2）：
+//   head —— 分组**第一条**必须为 true（`elif` / `else` 为 false → 「无处可依」报错）；
+//   next —— **能否并入**已有分组（`ifStmt` 为 false → 每个 `if` 自带新分组）；
+//   tail —— 分组**最后一条**必须为 false；命中 tail = true 的分组封口。
+// 因此 validateGroupBlock 的「非第一条必须 next = true」是**不变量**（算法已保证），
+// 保留作防御检查并可直接单测。
+//
 // ---- 幂等性 / 标记 ----
 // 分组 block 以 `subId = 分组编号` 标记；回调对 `subId != 0` 的 block 直接返回，
 // 因此同一阶段重复驱动不会把分组 block 再分组一层（嵌套爆炸）。
 //
-// ---- 消费方义务（本轮不扩，登记在 docs/compile.md §5.3 / roadmap）----
-// 语句被包进分组 block 后，parent 链多了一层。依赖「语句直接挂在某个 block 下」的
-// 既有实现会在出现**首个非 0 分组语句**时失效：`macro.hpp` 的语义检查（直接 parent
-// 须为文件根 block）、`var.hpp` 的 varRegister（祖父须为 moduleRoot）、
-// `irBindModuleScope` 与 `irDispatch`（只认承载 block 的直接子语句）。
-// 当前全部内置语句都是 category = 0，转换恒为恒等变换，故这些路径不受影响。
+// ---- 分组产物的降级出口 ----
+// 分组 block 的 `rule` 仍是 `builtin/commonBlock`（subId = 分组编号），由该规则的
+// SyntaxConvert 分支转成控制流节点（当前只有 category 2 的 if/elif/else →
+// `$IR/if`，见 control.hpp / docs/grammar/if.md）。
 
 #include "parser.hpp"
 #include "transform.hpp"
@@ -131,14 +137,23 @@ namespace biuc
         std::vector<size_t> created; // 本趟新建分组 block 在 out 中的下标（待校验）
         out.reserve(block.subNodes.size());
 
-        // out 的最后一项若是「同一分组编号的分组 block」，返回其指针（用于合并）；
-        // 否则返回 nullptr（不同编号 / 是普通语句 / out 为空）。
-        const auto mergeTarget = [&commonBlock, &out](size_t category) -> AST * {
+        // out 的最后一项若是「可以并入的分组 block」，返回其指针（用于合并）；
+        // 否则返回 nullptr（不同编号 / 是普通语句 / out 为空 / 三条判据任一不满足）。
+        //
+        // 三条判据：
+        //   ① 同一分组编号；
+        //   ② 该 block 的**最后一条**语句 tail != true（tail 命中 = 该分组已封口）；
+        //   ③ **入组语句自己的 next == true**（next 是「能否作接续语句」的准入判据）。
+        // ③ 是 docs/compile.md §5.3.2 的一环：`ifStmt` 的 next = false，故连续两个 `if`
+        // 各自成组（而不是被并进同一组再判成「ifStmt 不允许作为接续语句」）。
+        const auto mergeTarget = [&commonBlock, &out](const StmtAttr &attr) -> AST * {
             if (out.empty() || !std::holds_alternative<AST>(out.back()))
                 return nullptr;
             AST &last = std::get<AST>(out.back());
-            if (last.rule != commonBlock.rule || last.subId != category)
+            if (last.rule != commonBlock.rule || last.subId != attr.category)
                 return nullptr;
+            if (!attr.next)
+                return nullptr; // ③ 本语句不允许作接续语句 → 另起新分组
             // 该 block 的「最后一条」语句的 tail 为 true → 必须收尾，另起新分组
             const AST *tailStmt = nullptr;
             for (const auto &item : last.subNodes)
@@ -163,7 +178,7 @@ namespace biuc
                 out.push_back(std::move(sub)); // 默认分组：原样留在列表里
                 continue;
             }
-            if (AST *target = mergeTarget(attr.category))
+            if (AST *target = mergeTarget(attr))
             {
                 target->subNodes.push_back(std::move(sub)); // 并入紧邻的同号分组
                 continue;

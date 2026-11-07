@@ -36,6 +36,7 @@
 #include "../src/biuc/import.hpp"
 #include "../src/biuc/var.hpp"
 #include "../src/biuc/assign.hpp"
+#include "../src/biuc/control.hpp"
 #include "../src/biuc/compile.hpp" // importStateOf 的定义（import.hpp 的 transform 回调依赖）
 
 namespace biuc
@@ -87,6 +88,10 @@ namespace biuc
         // expression-stmt 先尝试）。文法测试不消费 transforms。
         initAssignStmt(commonBlock, commonExp, keywords, transforms);
         initImportsStmt(commonBlock, keywords, transforms);
+        // 条件控制语句（if / elif / else，见 docs/grammar/if.md）：与 compile.hpp ctor
+        // 同款调用、同款**顺序**（在 imports 之后 → 逆序匹配最先尝试；文法测试只消费
+        // 语句规则，不消费 transforms）。
+        initControlStmt(commonBlock, commonExp, keywords, transforms);
         initExpStmtTransforms(transforms); // 表达式语句 → $IR/exp（与 compile.hpp 同步，见 exp.md §9）
         return commonBlock;
     }
