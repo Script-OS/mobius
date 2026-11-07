@@ -52,7 +52,8 @@
 #include <string_view>
 #include <system_error>
 
-#include "control.hpp"      // $IR/if 形状（irIfBranches / irIfCondOf / irIfBodyOf）
+#include "control.hpp"
+#include "loop.hpp"      // $IR/loop 形状（irLoopBodyOf / irLoopCondOf / irLoopIterableOf）
 #include "exp.hpp"          // CommonExpId
 #include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
 #include "biu_rt/op_enum.h" // 运算符编号契约（biu_op_pos / biu_op_index，与运行时共用）
@@ -1180,26 +1181,54 @@ namespace biuc
         return count;
     }
 
+    // `$IR/loop`（docs/grammar/loop.md §4）：体内直接定义的是**函数局部变量**（不计
+    // moduleScope），且 `for` 额外占**一个隐藏帧槽**（迭代器对象跨块存活）。
+    inline bool irIsLoopNode(const AST &node)
+    {
+        return node.rule == RuleKey{IR_RULE_SET, u8"loop"};
+    }
+
+    // 一个 `$IR/loop` 自己要用多少个帧变量槽（**不含**体内 `$IR/var_def`——那部分由
+    // irFrameVarCountOfBlock 递归统计）：
+    //   while / block → 0；
+    //   for           → 2：隐藏的迭代器槽 + 迭代变量槽（迭代变量在生成期占一个普通帧
+    //                   变量槽，与 `let` 同源计数——两者都在 nextVarSlot 上顺序递增）。
+    inline size_t irHiddenVarCountOfLoop(const AST &loop)
+    {
+        return irLoopKindOf(loop) == static_cast<size_t>(LoopKind::For) ? 2 : 0;
+    }
+
     inline size_t irVarDefCountOfBlock(const AST &block)
     {
         size_t count = irDirectVarDefCountOfBlock(block);
         for (const AST *child : irAstChildren(block))
+        {
             if (irIsIfNode(*child))
                 count += irVarDefCountOfIf(*child);
+            else if (irIsLoopNode(*child))
+                count += irHiddenVarCountOfLoop(*child) + irVarDefCountOfBlock(irLoopBodyOf(*child));
+        }
         return count;
     }
 
     // 本函数**栈帧**需要的变量槽数（帧容量的第二部分）。
     //   * moduleScope（$IR/func subId 0 的承载 block 顶层）→ 顶层 `let` / `const` 落模块
-    //     closure、**不占帧槽**，但分支体（$IR/if）内的是函数局部变量 → 计入；
+    //     closure、**不占帧槽**，但分支体（$IR/if）/ 循环体（$IR/loop）内的是函数局部
+    //     变量 → 计入（另加 `for` 的隐藏迭代器槽）；
     //   * 其它（宏入口 / 未来的嵌套函数）→ 全部计入。
+    // 统计顺序与生成顺序一致（同类语句按源码顺序），故槽号总数与 nextVarSlot 走到底的
+    // 结果逐项吻合——这是 biu_var_def 槽位边界校验成立的前提。
     inline size_t irFrameVarCountOfBlock(const AST &block, bool moduleScope)
     {
-        size_t nested = 0;
+        size_t total = moduleScope ? 0 : irDirectVarDefCountOfBlock(block);
         for (const AST *child : irAstChildren(block))
+        {
             if (irIsIfNode(*child))
-                nested += irVarDefCountOfIf(*child);
-        return moduleScope ? nested : irDirectVarDefCountOfBlock(block) + nested;
+                total += irVarDefCountOfIf(*child);
+            else if (irIsLoopNode(*child))
+                total += irHiddenVarCountOfLoop(*child) + irVarDefCountOfBlock(irLoopBodyOf(*child));
+        }
+        return total;
     }
 
     // 一个承载 block 的全部表达式语句的槽位峰值（帧容量的编译期规划依据）。
@@ -1209,6 +1238,19 @@ namespace biuc
     // `$IR/if`（docs/grammar/if.md §4）：条件在**本层**求值后立即弹出槽 0，随后选支；
     // 因此峰值 = max over 分支( max(条件峰值, 该分支体峰值) )。
     inline size_t irExpPeakOfBlock(const AST &block);
+
+    // `$IR/loop`：条件（while）/ 迭代对象表达式（for）与语句体峰值取 max。
+    // 条件每次迭代都在同一个求值栈上重新算（栈在语句边界恒为空），故取 max 而非求和。
+    inline size_t irExpPeakOfLoop(const AST &loop)
+    {
+        size_t peak = 0;
+        if (const AST *cond = irLoopCondOf(loop))
+            peak = std::max(peak, irExpPeak(*cond));
+        if (const AST *iterable = irLoopIterableOf(loop))
+            peak = std::max(peak, irExpPeak(*iterable));
+        peak = std::max(peak, irExpPeakOfBlock(irLoopBodyOf(loop)));
+        return peak;
+    }
 
     inline size_t irExpPeakOfIf(const AST &ifNode)
     {
@@ -1235,6 +1277,8 @@ namespace biuc
                 peak = std::max(peak, irAssignPeak(*child));
             else if (irIsIfNode(*child))
                 peak = std::max(peak, irExpPeakOfIf(*child));
+            else if (irIsLoopNode(*child))
+                peak = std::max(peak, irExpPeakOfLoop(*child));
         }
         return peak;
     }

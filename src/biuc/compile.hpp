@@ -53,6 +53,7 @@
 #include "var.hpp"
 #include "assign.hpp"
 #include "control.hpp"
+#include "loop.hpp"
 #include "block_category.hpp"
 #include "transform.hpp"
 #include "package.hpp"
@@ -169,8 +170,17 @@ namespace biuc
                 makeBlockCategoryCallback(commonBlock), // ← BlockCategory（docs/compile.md §5.3）
                 std::nullopt, std::nullopt,
                 [](CompileContext &, AST &node) -> std::vector<AST> {
+                    // 分组 block 按**分组编号**分派降级出口（编号与语句属性的 category 同源）：
+                    //   2 → if-elif-else 链 → $IR/if（control.hpp）
+                    //   3 → 循环/块区域（含可选标签）→ $IR/loop（loop.hpp）
+                    if (node.subId == 2)
+                        return {irMakeIfFromGroup(node)};
+                    if (node.subId == 3)
+                        return {irMakeLoopFromGroup(node)};
                     if (node.subId != 0)
-                        return {irMakeIfFromGroup(node)}; // 分组 block → $IR/if（control.hpp）
+                        throw error(*node.filename, node.position,
+                                    "未知的分组编号（category = " + std::to_string(node.subId) +
+                                        "）：只有 2（条件控制）与 3（循环/块区域）有降级出口");
                     if (node.parent == nullptr ||
                         node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
                         return {std::move(node)}; // 非顶层 commonBlock：恒等返回
@@ -225,6 +235,12 @@ namespace biuc
             // SyntaxConvert **最先**应用：分组 block 组装成 $IR/if 时（commonBlock 规则，
             // 注册早 → 应用晚），其子节点已是 $IR/if_branch。语句体用 commonBlock 自递归。
             initControlStmt(commonBlock, commonExp, keywords, transforms);
+            // 循环 / 块区域控制语句（docs/grammar/loop.md）：while / for / block / label /
+            // break / continue 六条规则（前三条 category = 3 + 缩进子块，后三条无子块）。
+            // 注册在 initControlStmt 之后 → SyntaxConvert 应用更早：分组 block（category 3）
+            // 组装成 $IR/loop 时（commonBlock 规则，注册早 → 应用晚），其子节点已是
+            // $IR/loop_while / loop_for / loop_block / loop_label。
+            initLoopStmt(commonBlock, commonExp, keywords, transforms);
 
             blocks.push_back(commonBlock);
             expressions.push_back(commonExp);

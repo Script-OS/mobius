@@ -68,7 +68,7 @@ namespace
     static const char *const kVarNames[] = {
         "None", "Any", "Class", "Func", "TypeSpec", "TypeVar", "Enum",
         "Symbol", "Interface", "TypeExp", "Module", "Bool", "False", "True",
-        "Operator", "Int",
+        "Operator", "Int", "Iterable", "Iterator",
     };
 
     // 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx
@@ -112,7 +112,7 @@ namespace
             if (varsPtr == nullptr || varsPtr->type != GC_TYPE_TUPLE)
                 return nullptr;
             biu_tuple *vars = (biu_tuple *)varsPtr;
-            // value[0] = 父 closure（layout.md §4），16 个导出变量从 BIU_CLOSURE_VAR_BASE 起
+            // value[0] = 父 closure（layout.md §4），18 个导出变量从 BIU_CLOSURE_VAR_BASE 起
             for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i)
             {
                 biu_ptr vdPtr = vars->value[i];

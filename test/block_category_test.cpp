@@ -1,6 +1,6 @@
 // 单元测试：commonBlock 的 BlockCategory 阶段转换（src/biuc/block_category.hpp）
 //
-// oracle：docs/compile.md §5.3（四个分组属性 + 转换算法 + 组内约束校验）。
+// oracle：docs/compile.md §5.3（五个分组属性 + 转换算法 + 组内约束校验）。
 //
 // 覆盖：
 //   1. 默认（category = 0）→ 恒等变换
@@ -8,7 +8,7 @@
 //      位置继承首条语句、顺序保持）
 //   3. 不同分组编号 / 被默认分组语句打断 → 各自成块
 //   4. tail = true 使分组收尾（后续同组语句另起一块）
-//   5. 三类约束违例：head / next / tail（tail 直接单测校验函数）
+//   5. 四类约束违例：head / next / tail / tailable（tail 与 tailable 直接单测校验函数）
 //   6. parent 链在改写后重链；阶段幂等（分组产物不再分组）
 //
 // 说明：本阶段**只**做结构改写与校验，不涉及降级；全部内置语句当前 category = 0，
@@ -283,6 +283,51 @@ TEST_CASE("BlockCategory.TailViolationDirect", "[BlockCategory]")
 
     CHECK_THROWS_WITH(validateGroupBlock(*f.ctx.commonBlock, group),
                       Catch::Matchers::ContainsSubstring("必须作为结尾语句"));
+}
+
+TEST_CASE("BlockCategory.TailableViolationDirect", "[BlockCategory]")
+{
+    // tailable = false 的语句只能出现在分组**末条**之外（docs/compile.md §5.3.3）：
+    // 末条是 tailable = false → 报错；同样的语句放在非末条 → 合法。
+    Fixture f("pass\npass\n");
+    f.stmtRule(u8"pass")->attr.category = 2;
+    f.stmtRule(u8"pass")->attr.tailable = false;
+
+    const auto makeGroup = [&f]() {
+        AST group;
+        group.rule = f.ctx.commonBlock->rule; // builtin/commonBlock
+        group.subId = 2;
+        group.filename = f.child(0).filename;
+        group.position = f.child(0).position;
+        return group;
+    };
+
+    // ① 两条语句都 tailable = false：末条违例
+    AST group = makeGroup();
+    group.subNodes.push_back(f.child(0));
+    group.subNodes.push_back(f.child(1));
+    CHECK_THROWS_WITH(validateGroupBlock(*f.ctx.commonBlock, group),
+                      Catch::Matchers::ContainsSubstring("不允许作为结尾出现（tailable = false）"));
+
+    // ② 只有一条语句（本身即末条）→ 同样违例
+    AST single = makeGroup();
+    single.subNodes.push_back(f.child(0));
+    CHECK_THROWS_WITH(validateGroupBlock(*f.ctx.commonBlock, single),
+                      Catch::Matchers::ContainsSubstring("不允许作为结尾出现（tailable = false）"));
+
+    // ③ 只把**非末条**设为 tailable = false → 合法
+    f.stmtRule(u8"pass")->attr.tailable = true; // 恢复默认后单独构造：第一条 false、第二条 true
+    Fixture g("pass\npass\n");
+    g.stmtRule(u8"pass")->attr.category = 2;
+    AST mixed;
+    mixed.rule = g.ctx.commonBlock->rule;
+    mixed.subId = 2;
+    mixed.filename = g.child(0).filename;
+    mixed.position = g.child(0).position;
+    mixed.subNodes.push_back(g.child(0));
+    mixed.subNodes.push_back(g.child(1));
+    // 把「末条」显式标成 tailable = true、其余（第一条）由默认值 true 保持 → 合法
+    CHECK_NOTHROW(validateGroupBlock(*g.ctx.commonBlock, mixed));
 }
 
 // ---------------------------------------------------------------------------

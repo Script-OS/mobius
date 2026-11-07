@@ -15,7 +15,7 @@
 | `import/` | `import` 语句四种形式（`import m`、`import m as x`、`from m import v…`、`from m import v as x`） | [docs/grammar/import.md](../docs/grammar/import.md) | `test/import_test.cpp`（`[import]`） |
 | `exp/` | 表达式语句（`commonExp`：原子 / 括号 / 成员 / 下标 / 一元 / 二元 / 比较） | [docs/grammar/exp.md](../docs/grammar/exp.md) §9 | `test/exp_lowering_test.cpp`（`[ExpLowering]`） |
 | `exp/`（组件） | ref 表达式组件 `refExp`（`ref(getter, setter)` / `ref(x)`），接在 `let` / `const` 的初始化槽 | [docs/grammar/ref.md](../docs/grammar/ref.md) | `test/ref_test.cpp`（`[ref]`） |
-| `control/` | 控制流语句：`if` / `elif` / `else`（`commonBlock` 自递归子块）；后续 `for` / `while` 同目录 | [docs/grammar/if.md](../docs/grammar/if.md) | `test/control_test.cpp`（`[control]`）+ `test/exp_lowering_test.cpp`（`[ExpLowering][if]`） |
+| `control/` | 控制流语句：条件控制 `if` / `elif` / `else`（[if.md](../docs/grammar/if.md)）、循环与块区域 `while` / `for` / `block` / `~>` / `break` / `continue`（[loop.md](../docs/grammar/loop.md)）；后续 `match` 同目录 | [docs/grammar/if.md](../docs/grammar/if.md) / [loop.md](../docs/grammar/loop.md) | `test/control_test.cpp`（`[control]`）+ `test/loop_test.cpp`（`[loop]`）+ `test/exp_lowering_test.cpp`（`[ExpLowering][if]` / `[ExpLowering][loop]`） |
 
 ## `import/` 的目录结构
 
@@ -109,15 +109,24 @@ exp/
 control/
   package.yaml             # name: control_demo（本包名）
   demo_if.biu              # let x = 0 / if True: x = 1 / elif False: x = 2 / else: x = 3
+  demo_while.biu           # let n = 0 / while True: n = 1; break
+  demo_block.biu           # let x = 0 / ~> L block: x = 1; break L; x = 2（死代码）
 ```
 
 - 控制流语句**单独成目录**（不放 `exp/`）：它们是**语句层**语法（`commonBlock` 的语句规则 +
-  BlockCategory 分组 + `$IR/if` 降级），与 `exp/` 的表达式语句不是一类；后续 `for` / `while` 的示例继续放这里。
+  BlockCategory 分组 + `$IR/if` / `$IR/loop` 降级），与 `exp/` 的表达式语句不是一类；
+  `while` / `for` / `block` / `~>` / `break` / `continue` 的示例已放进本目录，后续 `match` 同样放这里。
 - `demo_if.biu` 的包名是 `control_demo`（与 `exp/` 的 `exp_demo` 不同），因此规范 module 名是
   `control_demo.demo_if`——测试里的符号名 / `$IR` 模块名随之改变。
 - `demo_if.biu` 是**条件控制语句**（`if` / `elif` / `else`，[docs/grammar/if.md](../docs/grammar/if.md)）的示例：
-  三支链被 BlockCategory 阶段打包成一个分组 block、再组装成 `$IR/if`，代码生成是**嵌套 `scf.if`**
-  （条件 `biu_bool_test` 严格真值化，非 `Bool` → 运行时报错且不进任何分支）；`True` 命中第一支，
-  JIT 后 `x == 1`。分支体内的 `x = 1` 是**闭包变量写**（`x` 定义在文件根、落模块 closure）；
-  分支体内的 `let` 则落本函数栈帧、体外不可见（`[ExpLowering][if]` 的 `JitIfBodyVar` 覆盖）。
+  三支链被 BlockCategory 阶段打包成一个分组 block、再组装成 `$IR/if`，代码生成是**语句级 CFG**
+  （`cf.cond_br`，条件 `biu_bool_test` 严格真值化，非 `Bool` → 运行时报错且不进任何分支）；
+  `True` 命中第一支，JIT 后 `x == 1`。分支体内的 `x = 1` 是**闭包变量写**（`x` 定义在文件根、落模块
+  closure）；分支体内的 `let` 则落本函数栈帧、体外不可见（`[ExpLowering][if]` 的 `JitIfBodyVar` 覆盖）。
+- `demo_while.biu` / `demo_block.biu` 是**循环 / 块区域语句**（[docs/grammar/loop.md](../docs/grammar/loop.md)）的示例：
+  都是自包含的（只依赖 `builtin` 导出变量与 `let` / 赋值），可被 JIT 直接执行。
+  `demo_block.biu` 里 `break L` 之后的 `x = 2` 是死代码——生成期照常降级，函数收尾时随不可达块剪除。
+- **`for` 没有示例**：它的迭代对象需要 `builtin.Iterable` / `builtin.Iterator` 的实现者，而语言还没有
+  类 / 接口的定义语法，自定义迭代器只能由宿主构造（[docs/grammar/iter.md](../docs/grammar/iter.md) §1.1）。
+  `for` 的端到端用例因此放在 `[ExpLowering][loop]`，用测试夹具注入的 mock 迭代器完成。
 

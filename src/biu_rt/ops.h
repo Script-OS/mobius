@@ -549,6 +549,43 @@ extern "C"
     // 实参元组 pin=true 创建、调用结束即 unpin（与 biu_call_op 的实参装配同款）。
     bool biu_ref_assign(runtime_ctx *ctx, biu_ptr target, biu_ptr value);
 
+    // ---- §12：迭代协议原语（docs/grammar/iter.md）----
+    //
+    // 迭代协议由两个 builtin 接口描述（builtin.Iterable / builtin.Iterator，
+    // builtin_var_enum.h 的 BIU_BUILTIN_ITERABLE / BIU_BUILTIN_ITERATOR）：
+    //   Iterable  —— 成员 iter()  → builtin.Iterator
+    //   Iterator  —— 成员 done()  → builtin.Bool（true = 已结束）
+    //                成员 next()  → Any（取下一个元素）
+    // 三者都是**零参数方法调用**，故协议原语按「对象 + 方法名」在 C 侧闭合，生成代码
+    // 只发射三次固定调用（没有任何方法名字符串常量、没有成员查找）。
+    //
+    // 方法调用的 self 槽：**只读不写**。函数对象的 `BIU_FUNC_OBJ_SELF_FIELD` 在
+    // **初始化**时填充（实例构造路径 biu_new 给 __init__ 挂实例，type_sys.c §7），
+    // 调用过程（`biu_call`）只读它来解析 Self 约束、从不修改。因此本组原语直接调用
+    // 成员取到的**那个**函数对象：既不复制函数对象，也不改写 self 槽。
+    //
+    // 错误纪律同 §8/§9/§10/§11：**只置不清** ctx->error。
+
+    // 取迭代器（`for` 循环进入前调用一次，iter.md §2）：
+    //   obj 实现 builtin.Iterator → 原样返回（已经是迭代器）；
+    //   否则 obj 实现 builtin.Iterable → 调其 iter() 取实际迭代器（结果不再校验）；
+    //   两者都不满足 / 方法缺失 / 成员不是函数对象 → 置错 + NULL。
+    // 判定用 biu_obj_is_type（type_sys.h §16.1，duck-typing）。
+    biu_ptr biu_iter_new(runtime_ctx *ctx, biu_ptr obj);
+
+    // 迭代是否已结束：调 it.done()，结果**严格真值化**——恰为 builtin.Bool.True →
+    // true、恰为 .False → false，其余（含非符号量 / 非 Bool 返回值）→ 置错 + false
+    //（与 biu_bool_test 同纪律，见 §9）。返回 C bool（LLVM i1），直接作 `cf.cond_br`
+    // 的条件。
+    // **it == NULL → 直接返回 true（「已结束」）且不置错**：biu_iter_new 失败时生成代码
+    // 仍会进入条件块，若这里给 false 就会对着 NULL 反复调 next() 形成死循环；返回 true
+    // 让循环立刻退出，错误由 biu_iter_new 保留（ops.h §8 的「只置不清」纪律）。
+    bool biu_iter_done(runtime_ctx *ctx, biu_ptr it);
+
+    // 取下一个元素：调 it.next()，返回其结果（Any，可 NULL = builtin.None）。
+    // 缺方法 / 成员不是函数对象 / 调用失败 → 置错 + NULL。
+    biu_ptr biu_iter_next(runtime_ctx *ctx, biu_ptr it);
+
 #ifdef __cplusplus
 }
 #endif

@@ -8,7 +8,7 @@
 // 入口（符号经 layout.h 宏 + asm 标签绑定，见 layout.h §6）：
 //   biu_module$init$builtin  —— 初始化入口：构造 builtin module 对象
 //                                （body[0] = biu_bytes 完整 module 名「builtin」、
-//                                 body[1] = closure 变量环境（16 个模块变量，
+//                                 body[1] = closure 变量环境（18 个模块变量，
 //                                 builtin 内容对象见 docs/builtin.md §3）、
 //                                 type = builtin.Module 类型对象）
 //   biu_module$macro$builtin —— 宏入口：无操作（builtin 由 runtime 实现，
@@ -91,6 +91,39 @@ static biu_object *mkSymbol(GCState *state, const char *name, biu_ptr enumObj)
     return sym;
 }
 
+// 接口对象（type_sys.md §12）：body[0] = biu_bytes 完整类型名、
+// body[1] = 接口描述表（biu_tuple，2 倍数：value[n*2] = 成员名、
+// value[n*2+1] = biu_field(tag = 可读写性, ptr = 类型约束)）；type
+// （→ builtin.Interface）由调用方给出。
+//
+// 接口成员表 = 「名字 + 类型约束」的 **duck-typing** 表（type_sys.c 的
+// biu_type_interface_check 逐名逐约束比对），没有单独描述「方法签名」的槽——
+// 因此**方法成员的约束槽写的是返回值类型**（docs/grammar/iter.md §1）。
+static biu_object *mkInterface(GCState *state, biu_ptr interfaceType, const char *name,
+                               biu_tuple *desc)
+{
+    biu_object *itf = createGCObject(state, false, interfaceType, NULL, 2);
+    itf->extendType = BIU_INTERFACE_EXTEND_TYPE;
+    object_set_field(itf, BIU_INTERFACE_NAME_FIELD, (biu_ptr)mkBytes(state, name), FIELD_TAG_COMMON);
+    object_set_field(itf, BIU_INTERFACE_DESC_FIELD, (biu_ptr)desc, FIELD_TAG_COMMON);
+    return itf;
+}
+
+// 接口描述表：n 个「成员名 + 类型约束」（约束槽带 FIELD_TAG_CONST = 只读成员）。
+// 约束可为 NULL（= builtin.None，严格约束）——biu_field_create 对 NULL 只留 tag，
+// 经 biu_slot_ptr 读回仍是 NULL（与 type_sys_test 的夹具同款）。
+static biu_tuple *mkIfaceDesc(GCState *state, size_t n, const char *const *names,
+                              const biu_ptr *constraints)
+{
+    biu_tuple *desc = createGCTuple(state, false, n * 2);
+    for (size_t i = 0; i < n; ++i)
+    {
+        desc->value[i * 2] = (biu_ptr)mkBytes(state, names[i]);
+        desc->value[i * 2 + 1] = (biu_ptr)biu_field_create((uintptr_t)constraints[i], FIELD_TAG_CONST);
+    }
+    return desc;
+}
+
 // var_desc（layout.md §4）：恒 3 槽——变量名 / 类型约束 / 值。
 //   名字 = biu_bytes（仅诊断 / 内省，绝不参与运行期查找）
 //   类型约束 = builtin.Any。builtin 的导出变量没有源码级约束声明 → 由本构造器显式填
@@ -124,9 +157,10 @@ static biu_tuple *mkVarDesc(GCState *state, const char *name, biu_ptr type, biu_
 //     是运算符名）；Int 为普通 class（唯一成员 $impl，承载大整数，
 //     docs/runtime/bigint.md；class body[5] 装成员预填充函数，使 biu_new 的实例
 //     $impl 恒为零值）；None 无实体对象（C NULL，closure 中变量值为 NULL）。
-//   - body[0] = biu_bytes「builtin」；body[1] = closure（16 个 var_desc 模块变量，
+//   - body[0] = biu_bytes「builtin」；body[1] = closure（18 个 var_desc 模块变量，
 //     按 builtin.md §3 表序：None, Any, Class, Func, TypeSpec, TypeVar, Enum,
-//     Symbol, Interface, TypeExp, Module, Bool, False, True, Operator, Int）；
+//     Symbol, Interface, TypeExp, Module, Bool, False, True, Operator, Int,
+//     Iterable, Iterator）；
 //     type = builtin.Module（layout.md §6.1 旧约定「构造 builtin module 时 type
 //     可能尚未填充」随 builtin.Module 实体构造完成而解除）。
 //   - ctx->builtins = (biu_ptr)mod（builtin 锚点迁移，docs/builtin.md §4：runtime_ctx 中
@@ -260,7 +294,21 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // 编译期常量索引直取符号量，不再做名字遍历（ops.h §8 的位置表）
     ctx->operatorSymbols = (biu_ptr)operatorSyms;
 
-    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 16 个 var_desc ---
+    // --- 迭代协议接口（docs/grammar/iter.md §1）---
+    // builtin.Iterator：next → Any（取下一个元素）、done → Bool（是否已结束）。
+    // builtin.Iterable：iter → builtin.Iterator（取实际迭代器）。
+    // 顺序：先 Iterator（Iterable 的描述表引用它）。方法成员的「约束」槽按上文
+    // mkInterface 的说明写**返回值类型**。
+    static const char *const iteratorMembers[] = {"next", "done"};
+    const biu_ptr iteratorConstraints[2] = {(biu_ptr)anyObj, (biu_ptr)boolObj};
+    biu_object *iteratorObj = mkInterface(state, (biu_ptr)interfaceType, "builtin.Iterator",
+                                          mkIfaceDesc(state, 2, iteratorMembers, iteratorConstraints));
+    static const char *const iterableMembers[] = {"iter"};
+    const biu_ptr iterableConstraints[1] = {(biu_ptr)iteratorObj};
+    biu_object *iterableObj = mkInterface(state, (biu_ptr)interfaceType, "builtin.Iterable",
+                                          mkIfaceDesc(state, 1, iterableMembers, iterableConstraints));
+
+    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 18 个 var_desc ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
     // closure 布局（layout.h）：[0] = 父 closure（builtin 是模块作用域之外的全局
     // 作用域 → 链根，父 = NULL）、[BIU_CLOSURE_VAR_BASE + i] = 第 i 个导出变量。
@@ -302,6 +350,13 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // Int：大整数 class 对象（docs/runtime/bigint.md）
     vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_INT] =
         (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_INT), (biu_ptr)anyObj, (biu_ptr)intType);
+    // 迭代协议接口对象（docs/grammar/iter.md §1）：Iterable / Iterator
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_ITERABLE] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_ITERABLE), (biu_ptr)anyObj,
+                           (biu_ptr)iterableObj);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_ITERATOR] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_ITERATOR), (biu_ptr)anyObj,
+                           (biu_ptr)iteratorObj);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
     // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为

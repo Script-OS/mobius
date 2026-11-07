@@ -1808,3 +1808,150 @@ bool biu_ref_assign(runtime_ctx *ctx, biu_ptr target, biu_ptr value)
         return false; // 装配/执行失败（错误由下游置，本函数不清除）
     return true;
 }
+
+// ---- §12：迭代协议原语（docs/grammar/iter.md）----
+//
+// 两个 builtin 接口描述协议（builtin.Iterable / builtin.Iterator，见 builtin.c）：
+//   Iterable.iter() → builtin.Iterator；Iterator.done() → builtin.Bool；
+//   Iterator.next() → Any。三者都是零参数方法调用，故实现只需「取成员 + 绑 self +
+//   空实参调用」这一条通路（ops.h §12）。
+//
+// 错误纪律：**只置不清** ctx->error（与 §8/§9/§11 一致）。注意 delegate 到
+// biu_get / biu_call 时，那两个入口会按 §4 清错——生成代码不在每步之间检查错误，
+// 故跨语句的错误可见性为「最后一次置错者」（ops.h §8 的同一说明）。
+
+// 名字载体（不进 GC 根，调用方在消费前保持可达；本 runtime 的 GC 不在分配路径上触发）
+static biu_bytes *ops_name_bytes(runtime_ctx *ctx, const char *text)
+{
+    size_t len = strlen(text);
+    biu_bytes *b = createGCBytes(ctx->state, /*pin=*/false, len);
+    if (b == NULL)
+        return NULL;
+    memcpy(b->value, text, len);
+    return b;
+}
+
+// 零参数方法调用：obj.<name>()。成员缺失 / 不是函数对象 / 调用失败 → 置错 + NULL。
+// self 槽的处理：**只读不写**——函数对象的 self 槽在初始化时填充（实例构造路径
+// biu_new 给 __init__ 挂实例，type_sys.c §7），调用过程（biu_call）只读取它来解析
+// Self 约束、从不修改。因此这里直接调用成员本身，既不复制函数对象、也不改写 self 槽。
+static biu_ptr ops_method_call0(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
+{
+    biu_ptr member = biu_get(ctx, obj, name);
+    if (member == NULL)
+    {
+        ops_error(ctx); // 成员缺失 / 取成员失败
+        return NULL;
+    }
+    if (((biu_object *)member)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx); // 成员不是函数对象
+        return NULL;
+    }
+    return biu_call(ctx, member, (biu_ptr)ctx->state->emptyTuple, NULL);
+    // 失败时返回 NULL，error 由 biu_call 置
+}
+
+// obj 是否实现接口 iface（docs/grammar/iter.md §1）：
+//   * 先走既有的实例级 duck-typing（biu_obj_is_type → 成员**值**对约束）；
+//   * 未通过时再按**类成员索引表**的约束比较（biu_type_is_type(cls, iface)）。
+// 两级的原因：接口成员里可能有「方法」，其约束槽写的是**返回值类型**（builtin.Iterator /
+// Bool / Any）——函数对象本身不可能等于那个类型，实例级检查因此对方法成员天然不适用；
+// 类级检查比较的是「类声明的成员约束 ↔ 接口声明的约束」，正是方法签名该比的那一侧。
+static bool ops_implements(runtime_ctx *ctx, biu_ptr obj, biu_ptr iface)
+{
+    if (obj == NULL || iface == NULL)
+        return false;
+    if (((biu_object *)obj)->head.type != GC_TYPE_OBJECT)
+        return false;
+    if (biu_obj_is_type(ctx, obj, iface))
+        return true;
+    biu_object *o = (biu_object *)obj;
+    if (o->extendType != 0)
+        return false; // 类型对象自身：实例级检查已覆盖（其成员表语义不同）
+    biu_object *cls = biu_class_of(o->type);
+    return cls != NULL && biu_type_is_type(ctx, (biu_ptr)cls, iface);
+}
+
+biu_ptr biu_iter_new(runtime_ctx *ctx, biu_ptr obj)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL; // 无法置错
+    // NULL = builtin.None 对任意类型都「实现」（type_sys.c §16.1 步骤 1），故显式排除：
+    // `for x in None` 应当报错而不是拿 None 当迭代器。
+    if (obj == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_ptr iteratorType = biu_builtin_var_at(ctx, BIU_BUILTIN_ITERATOR);
+    biu_ptr iterableType = biu_builtin_var_at(ctx, BIU_BUILTIN_ITERABLE);
+    // ① 本身已是迭代器 → 原样使用
+    if (ops_implements(ctx, obj, iteratorType))
+        return obj;
+    // ② 可迭代对象 → 调 iter() 取实际迭代器（结果不再校验：协议由被调方负责）
+    if (ops_implements(ctx, obj, iterableType))
+    {
+        biu_bytes *name = ops_name_bytes(ctx, "iter");
+        if (name == NULL)
+        {
+            ops_error(ctx); // OOM
+            return NULL;
+        }
+        biu_ptr it = ops_method_call0(ctx, obj, name);
+        if (it == NULL)
+        {
+            ops_error(ctx); // 调用失败（error 由下游置，这里保证非空）
+            return NULL;
+        }
+        return it;
+    }
+    ops_error(ctx); // 不满足 builtin.Iterable / builtin.Iterator
+    return NULL;
+}
+
+bool biu_iter_done(runtime_ctx *ctx, biu_ptr it)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return false; // 无法置错
+    // 迭代器不可用（取迭代器失败 / 被降级成 NULL）→ 直接判「已结束」：
+    // 生成代码在 biu_iter_new 之后无条件进入条件块，若这里返回 false 就会对着 NULL
+    // 反复调 next() 形成死循环。错误已由 biu_iter_new 置位，这里只保证循环立即退出。
+    if (it == NULL)
+        return true;
+    biu_bytes *name = ops_name_bytes(ctx, "done");
+    if (name == NULL)
+    {
+        ops_error(ctx); // OOM
+        return false;
+    }
+    biu_ptr result = ops_method_call0(ctx, it, name);
+    if (result == NULL)
+    {
+        ops_error(ctx); // 缺方法 / 非函数对象 / 调用失败
+        return false;
+    }
+    // 严格真值化（与 biu_bool_test 同纪律，ops.h §9）：只认两个 Bool 锚点
+    if (result == biu_builtin_var_at(ctx, BIU_BUILTIN_TRUE))
+        return true;
+    if (result == biu_builtin_var_at(ctx, BIU_BUILTIN_FALSE))
+        return false;
+    ops_error(ctx); // done 的返回值不是 builtin.Bool
+    return false;
+}
+
+biu_ptr biu_iter_next(runtime_ctx *ctx, biu_ptr it)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL; // 无法置错
+    biu_bytes *name = ops_name_bytes(ctx, "next");
+    if (name == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    biu_ptr result = ops_method_call0(ctx, it, name);
+    if (result == NULL)
+        ops_error(ctx); // 缺方法 / 非函数对象 / 调用失败
+    return result; // 元素可为 NULL（= builtin.None）
+}

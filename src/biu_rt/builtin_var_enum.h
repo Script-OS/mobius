@@ -4,11 +4,11 @@
 // builtin 模块导出变量（closure 变量环境）的**顺序契约**（docs/builtin.md §3、
 // docs/runtime/layout.md §4）。
 //
-// `builtin` 的 16 个导出变量顺序固定，编译期据此把标识符解析成「builtin 导出下标」，
+// `builtin` 的 18 个导出变量顺序固定，编译期据此把标识符解析成「builtin 导出下标」，
 // 运行期用 `biu_builtin_var_at(ctx, index)` 直取（O(1)，无名字比较）。因此本文件是
 // 名字与顺序的**唯一定义**——builtin.c 建 closure 时按这里的名字填表，前端
 // （`src/biuc/scope.hpp`）按这里的名字建编译期名字表。两边任何一方漏改都会先在
-// `static_assert(BIU_BUILTIN_COUNT == 16)` 或 `[builtin]` 用例上暴露。
+// `static_assert(BIU_BUILTIN_COUNT == 18)` 或 `[builtin]` 用例上暴露。
 //
 // 这些变量**默认可见**：源码里无需 `import builtin` 即可直接引用（docs/grammar/exp.md
 // §9.8）；模块作用域的同名绑定会遮蔽它们。
@@ -38,7 +38,11 @@ typedef enum biu_builtin_var_index
     BIU_BUILTIN_TRUE,           // symbol：builtin.Bool.True
     BIU_BUILTIN_OPERATOR,       // enum：可重载运算符（成员符号表 22 项，见 op_enum.h）
     BIU_BUILTIN_INT,            // class：任意精度整数（docs/runtime/bigint.md）
-    BIU_BUILTIN_COUNT           // 16：上界 / 越界哨兵
+    // 迭代协议（docs/grammar/iter.md）：两个接口对象。**尾部追加**——既有 0..15 的
+    // 下标因此保持不变（生成代码里的下标记号、测试对表、ctx->builtins 锚点解析都不受影响）。
+    BIU_BUILTIN_ITERABLE,  // interface：可迭代对象（成员 iter → builtin.Iterator）
+    BIU_BUILTIN_ITERATOR,  // interface：迭代器（成员 next → Any、done → Bool）
+    BIU_BUILTIN_COUNT      // 18：上界 / 越界哨兵
 } biu_builtin_var_index;
 
 // 导出下标 → 变量名（越界 → NULL）。builtin.c 建 closure 与前端建编译期名字表共用。
@@ -79,6 +83,10 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
         return "Operator";
     case BIU_BUILTIN_INT:
         return "Int";
+    case BIU_BUILTIN_ITERABLE:
+        return "Iterable";
+    case BIU_BUILTIN_ITERATOR:
+        return "Iterator";
     default:
         return NULL;
     }
@@ -87,9 +95,9 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
 // 契约自检：导出变量个数被冻结。增删 builtin 导出变量必须同步本文件（以及
 // builtin.c 的 closure 填充与 docs/builtin.md §3 的表格）。
 #ifdef __cplusplus
-static_assert(BIU_BUILTIN_COUNT == 16, "builtin 必须有 16 个导出变量（docs/builtin.md §3）");
+static_assert(BIU_BUILTIN_COUNT == 18, "builtin 必须有 18 个导出变量（docs/builtin.md §3）");
 #else
-_Static_assert(BIU_BUILTIN_COUNT == 16, "builtin 必须有 16 个导出变量（docs/builtin.md §3）");
+_Static_assert(BIU_BUILTIN_COUNT == 18, "builtin 必须有 18 个导出变量（docs/builtin.md §3）");
 #endif
 
 #ifdef __cplusplus

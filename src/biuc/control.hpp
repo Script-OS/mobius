@@ -293,7 +293,7 @@ namespace biuc
                 condExp,
             }},
             commonBlock);
-        ifRule->attr = StmtAttr{2, /*head=*/true, /*next=*/false, /*tail=*/false};
+        ifRule->attr = StmtAttr{2, /*head=*/true, /*next=*/false, /*tail=*/false, /*tailable=*/true};
 
         // macro stmt elifStmt commonBlock Keyword("elif") + commonExp
         auto elifRule = std::make_shared<StmtRule>(
@@ -304,7 +304,7 @@ namespace biuc
                 condExp,
             }},
             commonBlock);
-        elifRule->attr = StmtAttr{2, /*head=*/false, /*next=*/true, /*tail=*/false};
+        elifRule->attr = StmtAttr{2, /*head=*/false, /*next=*/true, /*tail=*/false, /*tailable=*/true};
 
         // macro stmt elseStmt commonBlock Keyword("else")
         auto elseRule = std::make_shared<StmtRule>(
@@ -312,7 +312,7 @@ namespace biuc
             2,
             TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"else"},
             commonBlock);
-        elseRule->attr = StmtAttr{2, /*head=*/false, /*next=*/true, /*tail=*/true};
+        elseRule->attr = StmtAttr{2, /*head=*/false, /*next=*/true, /*tail=*/true, /*tailable=*/true};
 
         commonBlock->subRules.push_back(ifRule);
         commonBlock->subRules.push_back(elifRule);

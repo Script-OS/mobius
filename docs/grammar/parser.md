@@ -85,7 +85,7 @@ AST（RuleKey + subId + 位置 + 子节点，debug() 树状打印）
 
 ```
 StmtRule = { rule, attr, rootNode, subBlock? }
-attr     = { category, head, next, tail }   -- 分组属性，见下
+attr     = { category, head, next, tail, tailable }   -- 分组属性，见下
 ```
 
 **分组属性**（`StmtAttr`，[../compile.md](../compile.md) §5.3）：BlockCategory 阶段据此把
@@ -97,10 +97,11 @@ attr     = { category, head, next, tail }   -- 分组属性，见下
 | `head` | 允许作为分组的第一条语句 | `true` |
 | `next` | 允许作为分组内的接续语句（非第一条） | `true` |
 | `tail` | 必须作为分组的结尾语句（命中后不再合并后续同组语句） | `false` |
+| `tailable` | 允许作为 **sub-block（= 分组 block）的最后一条语句**；`false` 表示「后面必须还有语句」（循环标签 `~>` 即如此，见 [loop.md](loop.md) §3） | `true` |
 
-构造签名保留拆开的 `category` 实参——`StmtRule(rule, category, rootNode, subBlock)`，其余三个
-属性按默认值，需要时在使用点改写（`rule->attr.head = false` 等）。`block` 节点同样视为
-`head = next = true`、`tail = false`。
+构造签名保留拆开的 `category` 实参——`StmtRule(rule, category, rootNode, subBlock)`，其余四个
+属性按默认值，需要时在使用点改写（`rule->attr.head = false` / `rule->attr.tailable = false` 等）。
+`block` 节点同样视为 `head = next = tailable = true`、`tail = false`。
 
 - `rootNode`：`std::any` 形式的节点组合子树（`TokenNode` / `SeqNode` / `SelectNode` / `RepeatNode` / `Expression::Ptr` 任意嵌套）。
 - **解析逻辑**（`StmtRule::parse(stream, level)`）：

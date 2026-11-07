@@ -88,6 +88,18 @@ namespace biuc
                                          static_cast<uint64_t>(node.position.col));
     }
 
+    // 循环 / 块区域上下文（语句级 CFG 生成用，docs/grammar/loop.md §4）：
+    // break / continue 的目标块 + 标签名 + 是否可 continue（block 区域不行）。
+    // 每函数独立——irGenerateFunc 入口清空，因此「不允许越过函数级词法区域」由构造保证。
+    struct IrLoopContext
+    {
+        std::u8string label;               // 标签名（空 = 无名，只能被无名的 break/continue 命中）
+        mlir::Block *continueTarget = nullptr; // continue 的去处（while / for = 条件块）
+        mlir::Block *breakTarget = nullptr;    // break 的去处（区域的退出块）
+        bool isLoop = true;                // false = 一次性 block 区域（continue 非法）
+        const AST *node = nullptr;         // 该区域的 $IR 节点（报错位置）
+    };
+
     // 生成上下文：一条「生成目标」的全部可变状态。语句 handler 与表达式 lowering 都
     // 通过它取得目标 block、函数入口参数与求值栈帧——不再从 block 参数反推。
     struct IrGenState
@@ -109,6 +121,9 @@ namespace biuc
         bool moduleScope = false;         // 当前承载 block 是否为**模块作用域**（$IR/func subId 0）：
                                           // true → 变量定义落模块 closure（biu_scope_var_def），
                                           // false → 落本函数栈帧（biu_var_def，嵌套 block 用）
+        // 语句级 CFG（docs/grammar/loop.md §4）：break / continue 的目标块栈。
+        // 每函数独立——irGenerateFunc 入口 clear()（跨函数跳转因此不可能）。
+        std::vector<IrLoopContext> loops;
 
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
                    IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr)
@@ -135,6 +150,49 @@ namespace biuc
             frame = frameValue;
         }
     };
+
+    // ---- 语句级 CFG 辅助（docs/grammar/loop.md §4）----
+    //
+    // 语句级控制流（if / while / for / block / break / continue）一律生成**显式 CFG 块**
+    // + `cf.br` / `cf.cond_br`：break / continue 必须能跳到循环之外的块，而 scf.if /
+    // scf.while 的 region 是单块的、无法从内部跳到外部。表达式级短路（and / or）仍用
+    // scf.if —— 它的 region 自包含，可嵌在任意 CFG 块里。
+    //
+    // 与运行期模型的配合：本编译器是**栈式**的，中间值都落在运行期帧槽里，因此跨块传递
+    // 不依赖 SSA phi——块的切换只影响「后续指令写进哪个块」。
+
+    // 块是否已有终结符（`cf.br` / `llvm.unreachable` / `func.return` …）
+    inline bool irTerminated(mlir::Block *block)
+    {
+        return block != nullptr && !block->empty() &&
+               block->back().hasTrait<mlir::OpTrait::IsTerminator>();
+    }
+
+    // 把插入点切到 block 末尾，并同步 state.block
+    inline void irSetBlock(IrGenState &state, mlir::Block *block)
+    {
+        state.block = block;
+        state.builder.setInsertionPointToEnd(block);
+    }
+
+    // 在**同一 region** 末尾追加一个新块并切换过去
+    inline mlir::Block *irNewBlock(IrGenState &state)
+    {
+        mlir::Region *region = state.block->getParent();
+        if (region == nullptr)
+            throw std::runtime_error("generateIR：语句级 CFG 需要一个 region 承载块");
+        mlir::Block *block = state.builder.createBlock(region);
+        irSetBlock(state, block);
+        return block;
+    }
+
+    // 保证当前块还有位置可写：已有终结符（break / continue 之后的死代码）→ 追加一个
+    // 新块继续生成（死块，语义等价，但 AST 结构不被跳过）。
+    inline void irEnsureOpenBlock(IrGenState &state)
+    {
+        if (irTerminated(state.block))
+            irNewBlock(state);
+    }
 
     // 模块名 → 入口符号后缀：逐段转换、段间 '.' 保留
     //（docs/runtime/layout.md §6.2/§6.3：biu_module$init$<名> / biu_module$macro$<名>）。
@@ -314,6 +372,10 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_frame_var_set", i1, {ptr, ptr, i64, ptr});
         irEnsureDecl(moduleBody, "biu_closure_var_set", i1, {ptr, ptr, i64, ptr});
         irEnsureDecl(moduleBody, "biu_ref_assign", i1, {ptr, ptr, ptr});
+        // §12 迭代协议（docs/grammar/iter.md）：取迭代器 / 是否结束 / 取下一个元素
+        irEnsureDecl(moduleBody, "biu_iter_new", ptr, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_iter_done", i1, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_iter_next", ptr, {ptr, ptr});
         irEnsureDecl(moduleBody, "biu_set", voidTy, {ptr, ptr, ptr, ptr});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});

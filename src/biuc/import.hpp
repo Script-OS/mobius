@@ -69,6 +69,8 @@ namespace biuc
             u8"None", u8"Any", u8"Class", u8"Func", u8"TypeSpec", u8"TypeVar",
             u8"Enum", u8"Symbol", u8"Interface", u8"TypeExp", u8"Module",
             u8"Bool", u8"False", u8"True", u8"Operator", u8"Int",
+            // 迭代协议的两个接口（docs/grammar/iter.md §1；尾部追加，与 builtin_var_enum.h 同序）
+            u8"Iterable", u8"Iterator",
         };
         return names;
     }

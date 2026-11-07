@@ -5,12 +5,13 @@
 // 的语句打包成一个子 block，并校验组内顺序约束。这是 transform 五阶段里 BlockCategory
 // 阶段的第一个内置实现（`builtin/commonBlock` 规则）。
 //
-// ---- 语句的四个分组属性（StmtAttr，parser.hpp）----
+// ---- 语句的五个分组属性（StmtAttr，parser.hpp）----
 //   category  分组编号；0 = 默认分组（不参与分组，原样留在父 block 的列表里）
 //   head      允许作为分组的第一条语句          （默认 true）
 //   next      允许作为分组内的接续语句（非第一条）（默认 true）
 //   tail      必须作为分组的结尾语句            （默认 false）
-// block 节点视为 head = true / next = true / tail = false ——即 StmtAttr 的默认值，
+//   tailable  允许作为 sub-block 的最后一条语句  （默认 true）
+// block 节点视为 head = next = tailable = true、tail = false ——即 StmtAttr 的默认值，
 // 由 stmtAttrOf 对「非语句节点」返回默认 StmtAttr 表达。
 //
 // ---- 转换算法（用户规格，§5.3 逐条对应）----
@@ -76,7 +77,8 @@ namespace biuc
     }
 
     // 分组 block 内的约束校验（docs/compile.md §5.3）：
-    //   第一条必须 head = true；其余必须 next = true；非最后一条必须 tail = false。
+    //   第一条必须 head = true；其余必须 next = true；非最后一条必须 tail = false；
+    //   **最后一条必须 tailable = true**（false → 「后面必须还有语句」，如循环标签）。
     // 失败抛带源码位置的 error（位置取**违反约束的那条语句**）。
     // 分组编号取自 block.subId（分组标记同源）。
     inline void validateGroupBlock(const BlockRule &commonBlock, const AST &group)
@@ -109,6 +111,10 @@ namespace biuc
                 throw error(*stmt.filename, stmt.position,
                             "分组 block（category = " + cat + "）的第 " + std::to_string(index) +
                                 " 条语句必须作为结尾语句（tail = true）：" + what);
+            if (index == count && !attr.tailable)
+                throw error(*stmt.filename, stmt.position,
+                            "分组 block（category = " + cat + "）的第 " + std::to_string(index) +
+                                " 条语句不允许作为结尾出现（tailable = false）：" + what);
         }
     }
 

@@ -372,13 +372,18 @@ namespace biuc
     //   head     —— 允许作为分组的第一条语句
     //   next     —— 允许作为分组内的接续语句（非第一条）
     //   tail     —— 必须作为分组的结尾语句：命中它的分组不再接受后续同组语句
-    // block 节点同样「视为」head = true / next = true / tail = false（默认值即此）。
+    //   tailable —— 允许作为 **sub-block 的最后一条语句**（分组 block 就是本阶段产生的
+    //               sub-block）；false = 「后面必须还有别的语句」（循环标签即如此：它必须
+    //               贴在一个循环/块区域上，不能单独结尾）
+    // block 节点同样「视为」head = true / next = true / tail = false / tailable = true
+    // （默认值即此）。
     struct StmtAttr
     {
-        size_t category = 0; // 分组编号（0 = 默认分组）
-        bool head = true;    // 允许作为分组的第一条语句
-        bool next = true;    // 允许作为接续语句
-        bool tail = false;   // 必须作为结尾语句
+        size_t category = 0;  // 分组编号（0 = 默认分组）
+        bool head = true;     // 允许作为分组的第一条语句
+        bool next = true;     // 允许作为接续语句
+        bool tail = false;    // 必须作为结尾语句
+        bool tailable = true; // 允许作为 sub-block 的最后一条语句
     };
 
     struct StmtRule
@@ -386,7 +391,7 @@ namespace biuc
         using Ptr = std::shared_ptr<StmtRule>;
         RuleKey rule;
         // 分组属性（docs/compile.md §5.3）。构造签名保留拆开的 category 实参，既有的
-        // 全部注册点因此无需改动；其余三个属性按默认值（head / next = true、
+        // 全部注册点因此无需改动；其余四个属性按默认值（head / next / tailable = true、
         // tail = false），需要时由注册方在使用点直接写 `rule->attr.head = false` 等。
         StmtAttr attr;
         std::any rootNode;
@@ -396,7 +401,7 @@ namespace biuc
 #endif
 
         StmtRule(const RuleKey &rule, size_t category, std::any rootNode, BlockRule::Ptr subBlock)
-            : rule(rule), attr{category, true, true, false}, rootNode(rootNode), subBlock(subBlock) {}
+            : rule(rule), attr{category, true, true, false, true}, rootNode(rootNode), subBlock(subBlock) {}
 
         std::optional<AST> parse(TokenStream &stream, size_t level)
         {

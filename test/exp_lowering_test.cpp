@@ -798,6 +798,10 @@ namespace
             {"biu_bool_xor", reinterpret_cast<void *>(&biu_bool_xor)},
             {"biu_bool_test", reinterpret_cast<void *>(&biu_bool_test)},
             {"biu_bool_normalize", reinterpret_cast<void *>(&biu_bool_normalize)},
+            // §12 迭代协议（docs/grammar/iter.md）：for 循环的三个原语
+            {"biu_iter_new", reinterpret_cast<void *>(&biu_iter_new)},
+            {"biu_iter_done", reinterpret_cast<void *>(&biu_iter_done)},
+            {"biu_iter_next", reinterpret_cast<void *>(&biu_iter_next)},
             {"biu_module$init$builtin", reinterpret_cast<void *>(&BIU_MODULE_INIT_FN(builtin))},
         };
 
@@ -2755,16 +2759,16 @@ TEST_CASE("ExpLowering.MlirAssignExamples", "[ExpLowering][assign]")
 
 // ---------------------------------------------------------------------------
 // 6. 条件控制语句 if / elif / else（docs/grammar/if.md）
-//    oracle：if.md §2（$IR 形状）§4（代码生成：scf.if 嵌套链）§5（运行期语义）
+//    oracle：if.md §2（$IR 形状）§4（代码生成：CFG + cf.cond_br）§5（运行期语义）
 // ---------------------------------------------------------------------------
 TEST_CASE("ExpLowering.MlirIfThen", "[ExpLowering][if]")
 {
-    // 单支 if：条件经 biu_bool_test 真值化，分支体落在 scf.if 的 then 区
+    // 单支 if：条件经 biu_bool_test 真值化，分支是 CFG 块 + cf.cond_br（if.md §4）
     const std::string text = generateText(compileSource("if True:\n    pass\n"), "exp_demo.if_then");
-    CHECK(text.find("scf.if") != std::string::npos);
+    CHECK(text.find("cf.cond_br") != std::string::npos);
     CHECK(text.find("biu_bool_test") != std::string::npos);
-    // 只有一支 → 没有嵌套的第二层 if
-    CHECK(text.find("scf.if") == text.rfind("scf.if"));
+    // 只有一支 → 没有 elif 链的第二层条件跳转
+    CHECK(text.find("cf.cond_br") == text.rfind("cf.cond_br"));
     // 单支 → 恰一次条件真值化调用（模块里另有一条 biu_bool_test 声明）
     size_t boolTests = 0;
     for (size_t pos = text.find("llvm.call @biu_bool_test"); pos != std::string::npos;
@@ -2775,13 +2779,13 @@ TEST_CASE("ExpLowering.MlirIfThen", "[ExpLowering][if]")
 
 TEST_CASE("ExpLowering.MlirIfElifElse", "[ExpLowering][if]")
 {
-    // 三支链：scf.if 嵌套（elif / else 落在上一层 if 的 else 区）
+    // 三支链：两层 cf.cond_br（elif 的条件在前一支的「假」块里求值）
     const std::string text = generateText(
         compileSource("if True:\n    pass\nelif False:\n    pass\nelse:\n    pass\n"),
         "exp_demo.if_chain");
-    const size_t first = text.find("scf.if");
+    const size_t first = text.find("cf.cond_br");
     REQUIRE(first != std::string::npos);
-    CHECK(text.find("scf.if", first + 1) != std::string::npos); // 第二层
+    CHECK(text.find("cf.cond_br", first + 1) != std::string::npos); // 第二层
     // 条件真值化调用：if 与 elif 各一次（else 支无条件）；模块里还有一条声明，
     // 故只数 `llvm.call @biu_bool_test`。
     size_t count = 0;
@@ -2916,7 +2920,7 @@ TEST_CASE("ExpLowering.MlirIfExamples", "[ExpLowering][if]")
     //   let x = 0 / if True: x = 1 / elif False: x = 2 / else: x = 3
     const std::string text = generateText(compileExample("demo_if", "control"),
                                           "control_demo.demo_if");
-    CHECK(text.find("scf.if") != std::string::npos);
+    CHECK(text.find("cf.cond_br") != std::string::npos);
     CHECK(text.find("biu_closure_var_set") != std::string::npos); // 分支体内的 x = …
 
     // JIT 真实执行：x 命中第一支 → 1
@@ -2937,4 +2941,458 @@ TEST_CASE("ExpLowering.MlirIfExamples", "[ExpLowering][if]")
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, x);
     REQUIRE(impl != nullptr);
     CHECK(impl->limbs[0] == 1);
+}
+
+// ---------------------------------------------------------------------------
+// 6. 循环 / 块区域控制语句（docs/grammar/loop.md）
+//    oracle：§2（$IR 形状）§4（代码生成：语句级 CFG）§5（运行期语义）
+// ---------------------------------------------------------------------------
+namespace
+{
+    // ---- while 条件桩：前 N 次返回 True，之后返回 False（记录调用次数）----
+    int g_stepCalls = 0;
+    int g_stepLimit = 0;
+
+    biu_ptr mockStep(runtime_ctx *ctx, biu_ptr, biu_ptr)
+    {
+        const bool go = g_stepCalls < g_stepLimit;
+        ++g_stepCalls;
+        return biu_builtin_var_at(ctx, go ? BIU_BUILTIN_TRUE : BIU_BUILTIN_FALSE);
+    }
+
+    // ---- cap(v) 的实参收集版：按调用顺序记录（元素序列断言用）----
+    std::vector<biu_ptr> g_capArgs;
+
+    biu_ptr mockRecord(runtime_ctx *ctx, biu_ptr, biu_ptr args)
+    {
+        biu_tuple *a = (biu_tuple *)args;
+        g_capArgs.push_back((a != nullptr && a->size > 0) ? a->value[0] : nullptr);
+        return biu_int_from_i64(ctx, 0);
+    }
+
+    // ---- 迭代协议桩（docs/grammar/iter.md）：计数器驱动的 next / done ----
+    int64_t g_iterPos = 0;
+    int64_t g_iterTotal = 0;
+    int g_iterCalls = 0;
+
+    biu_ptr mockIterNext(runtime_ctx *ctx, biu_ptr, biu_ptr)
+    {
+        const int64_t value = g_iterPos++;
+        return biu_int_from_i64(ctx, value);
+    }
+
+    biu_ptr mockIterDone(runtime_ctx *ctx, biu_ptr, biu_ptr)
+    {
+        return biu_builtin_var_at(ctx, g_iterPos >= g_iterTotal ? BIU_BUILTIN_TRUE : BIU_BUILTIN_FALSE);
+    }
+
+    biu_object *g_iterableInner = nullptr;
+
+    biu_ptr mockIterIter(runtime_ctx *, biu_ptr, biu_ptr)
+    {
+        ++g_iterCalls;
+        return (biu_ptr)g_iterableInner;
+    }
+
+    // 成员索引表（type_sys.md §5.3）
+    biu_tuple *mkMemberIndexTable(GCState *state, const std::vector<std::pair<const char *, biu_ptr>> &members)
+    {
+        biu_tuple *mi = createGCTuple(state, /*pin=*/true, members.size() * BIU_MEMBER_INDEX_STRIDE);
+        for (size_t i = 0; i < members.size(); ++i)
+        {
+            mi->value[i * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_NAME_OFF] =
+                (biu_ptr)mkBytes(state, members[i].first);
+            mi->value[i * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_TYPE_OFF] = members[i].second;
+        }
+        return mi;
+    }
+
+    // mock 迭代器：类成员表 next → Any、done → Bool（与 builtin.Iterator 的接口描述一致）
+    biu_object *makeMockIterator(ExpFixture &f, const char *clsName)
+    {
+        biu_object *nextFn = makeFuncObject(f, "next", {}, &mockIterNext);
+        biu_object *doneFn = makeFuncObject(f, "done", {}, &mockIterDone);
+        biu_object *cls = createGCObject(f.state, /*pin=*/true, f.builtinVar("Class"), nullptr,
+                                        BIU_CLASS_MEMBERS_BASE + 2);
+        cls->extendType = BIU_CLASS_EXTEND_TYPE;
+        object_set_field(cls, BIU_CLASS_NAME_FIELD, (biu_ptr)mkBytes(f.state, clsName), FIELD_TAG_COMMON);
+        object_set_field(cls, BIU_CLASS_MEMBER_INDEX_FIELD,
+                         (biu_ptr)mkMemberIndexTable(f.state,
+                                                     {{"next", f.builtinVar("Any")},
+                                                      {"done", f.builtinVar("Bool")}}),
+                         FIELD_TAG_COMMON);
+        biu_object *inst = createGCObject(f.state, /*pin=*/true, (biu_ptr)cls, nullptr, 2);
+        object_set_field(inst, 0, (biu_ptr)nextFn, FIELD_TAG_COMMON);
+        object_set_field(inst, 1, (biu_ptr)doneFn, FIELD_TAG_COMMON);
+        return inst;
+    }
+
+    // mock 可迭代对象：类成员表唯一成员 iter → builtin.Iterator（接口对象本身）
+    biu_object *makeMockIterable(ExpFixture &f)
+    {
+        biu_object *iterFn = makeFuncObject(f, "iter", {}, &mockIterIter);
+        biu_object *cls = createGCObject(f.state, /*pin=*/true, f.builtinVar("Class"), nullptr,
+                                        BIU_CLASS_MEMBERS_BASE + 1);
+        cls->extendType = BIU_CLASS_EXTEND_TYPE;
+        object_set_field(cls, BIU_CLASS_NAME_FIELD, (biu_ptr)mkBytes(f.state, "exp_demo.Iterable"),
+                         FIELD_TAG_COMMON);
+        object_set_field(cls, BIU_CLASS_MEMBER_INDEX_FIELD,
+                         (biu_ptr)mkMemberIndexTable(f.state, {{"iter", f.builtinVar("Iterator")}}),
+                         FIELD_TAG_COMMON);
+        biu_object *inst = createGCObject(f.state, /*pin=*/true, (biu_ptr)cls, nullptr, 1);
+        object_set_field(inst, 0, (biu_ptr)iterFn, FIELD_TAG_COMMON);
+        return inst;
+    }
+
+    // 把 mock 对象按名放进模块作用域（= 宿主预置的 ambient 变量）
+    void defineAmbient(ExpFixture &f, biu_object *mod, const char *name, biu_ptr value)
+    {
+        REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, name), value, /*isConst=*/false));
+        REQUIRE(f.ctx.error == nullptr);
+    }
+
+    // 源码 + 场景装配 → JIT 执行 init 入口
+    biu_ptr jitRunLoop(ExpFixture &f, const std::string &text, const std::string &moduleName,
+                       const std::function<void(biu_object *)> &setup = {})
+    {
+        biu_object *mod = f.makeModuleShell(moduleName);
+        if (setup)
+            setup(mod);
+        AST finalAst = compileSource(text);
+        auto module = generateModule(finalAst, moduleName, moduleVarNames(mod));
+        auto engine = makeEngine(module.release());
+        REQUIRE(engine != nullptr);
+        const std::string symbol = "biu_module$init$" + moduleName;
+        auto addr = engine->lookup(symbol);
+        REQUIRE(static_cast<bool>(addr));
+        auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+        return fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    }
+} // namespace
+
+TEST_CASE("LoopLowering.MlirWhileShape", "[ExpLowering][loop]")
+{
+    // 语句级 CFG（loop.md §4）：条件块 + 体块 + 退出块，cond_br 分流
+    ExpFixture f;
+    const std::string text = generateText(compileSource("while False:\n    pass\n"),
+                                          "exp_demo.while_shape");
+    CHECK(text.find("cf.cond_br") != std::string::npos); // 条件分支
+    CHECK(text.find("cf.br") != std::string::npos);      // 回边 / 入口跳转
+    CHECK(text.find("biu_bool_test") != std::string::npos);
+    CHECK(text.find("scf.while") == std::string::npos);  // 不用 scf 循环
+    CHECK(text.find("scf.if") == std::string::npos);     // 语句级 if 也不用 scf.if
+}
+
+TEST_CASE("LoopLowering.MlirDeadBlockPruned", "[ExpLowering][loop]")
+{
+    // break 之后的语句先落进新建的死块（AST 结构不跳段），函数收尾时**剪掉不可达块**：
+    // convert-to-llvm 的 CFG 转换跳过无前驱块，残留的 cf.br 会让 JIT 翻译失败。
+    ExpFixture f;
+    const std::string text = generateText(compileSource("while True:\n    break\n    cap(1)\n"),
+                                          "exp_demo.break_shape", {u8"cap"});
+    CHECK(text.find("no predecessors") == std::string::npos); // 没有不可达块
+    CHECK(text.find("cf.cond_br") != std::string::npos);      // while 的条件分支仍在
+}
+
+TEST_CASE("LoopLowering.JitWhileFalse", "[ExpLowering][loop]")
+{
+    // 条件恒假 → 体一次都不执行
+    ExpFixture f;
+    g_captureCalls = 0;
+    jitRunLoop(f, "while False:\n    cap(1)\n", "exp_demo.while_false",
+               [&](biu_object *m) { defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture)); });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 0);
+    CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr); // 帧已断链
+}
+
+TEST_CASE("LoopLowering.JitWhileCounted", "[ExpLowering][loop]")
+{
+    // 条件由 mock 驱动：前 3 次 True → 体执行 3 次，然后 False 退出
+    ExpFixture f;
+    g_captureCalls = 0;
+    g_stepCalls = 0;
+    g_stepLimit = 3;
+    jitRunLoop(f, "while step():\n    cap(1)\n", "exp_demo.while_counted",
+               [&](biu_object *m) {
+                   defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
+                   defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));
+               });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 3); // 体执行 3 次
+    CHECK(g_stepCalls == 4);    // 条件求值 4 次（第 4 次为假）
+    CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
+}
+
+TEST_CASE("LoopLowering.JitBreak", "[ExpLowering][loop]")
+{
+    // break 提前退出：break 之后的语句不可达
+    ExpFixture f;
+    g_captureCalls = 0;
+    jitRunLoop(f, "while True:\n    cap(1)\n    break\n    cap(2)\n", "exp_demo.break",
+               [&](biu_object *m) { defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture)); });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 1);
+}
+
+TEST_CASE("LoopLowering.JitContinue", "[ExpLowering][loop]")
+{
+    // continue 跳过剩余体，回到条件
+    ExpFixture f;
+    g_captureCalls = 0;
+    g_stepCalls = 0;
+    g_stepLimit = 3;
+    jitRunLoop(f, "while step():\n    cap(1)\n    continue\n    cap(2)\n", "exp_demo.continue",
+               [&](biu_object *m) {
+                   defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
+                   defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));
+               });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 3); // 只跑到 cap(1)，cap(2) 永不执行
+    CHECK(g_stepCalls == 4);
+}
+
+TEST_CASE("LoopLowering.JitNestedNamedBreak", "[ExpLowering][loop]")
+{
+    // 命名 break：从内层循环直接跳出外层（跨两层）
+    ExpFixture f;
+    g_captureCalls = 0;
+    g_stepCalls = 0;
+    g_stepLimit = 1; // 外层循环只跑一轮
+    jitRunLoop(f,
+               "~> OUT\nwhile step():\n    while True:\n        cap(1)\n        break OUT\n    cap(2)\n"
+               "cap(3)\n",
+               "exp_demo.named_break",
+               [&](biu_object *m) {
+                   defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
+                   defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));
+               });
+    CHECK(f.ctx.error == nullptr);
+    // cap(1) 一次（内层体）、cap(2) 永不执行（已被 break OUT 跳出）、cap(3) 一次
+    CHECK(g_captureCalls == 2);
+}
+
+TEST_CASE("LoopLowering.JitBlock", "[ExpLowering][loop]")
+{
+    // 一次性块区域：体执行一次；break L 跳出，其后的语句不可达
+    ExpFixture f;
+    g_captureCalls = 0;
+    jitRunLoop(f, "~> L\nblock:\n    cap(1)\n    break L\n    cap(2)\n", "exp_demo.block",
+               [&](biu_object *m) { defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture)); });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 1);
+}
+
+TEST_CASE("LoopLowering.JitBlockFallsThrough", "[ExpLowering][loop]")
+{
+    // 没有 break 时块区域正常走完，之后的语句继续执行
+    ExpFixture f;
+    g_captureCalls = 0;
+    jitRunLoop(f, "block:\n    cap(1)\ncap(2)\n", "exp_demo.block_ft",
+               [&](biu_object *m) { defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture)); });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 2);
+}
+
+TEST_CASE("LoopLowering.JitForIterable", "[ExpLowering][loop]")
+{
+    // for 循环走迭代协议：Iterable → iter() 取迭代器 → 逐次 done() / next()
+    ExpFixture f;
+    g_capArgs.clear();
+    g_iterPos = 0;
+    g_iterTotal = 3;
+    g_iterCalls = 0;
+    biu_object *iterator = makeMockIterator(f, "exp_demo.Iterator");
+    biu_object *iterable = makeMockIterable(f);
+    g_iterableInner = iterator;
+    jitRunLoop(f, "for v in items:\n    cap(v)\n", "exp_demo.for",
+               [&](biu_object *m) {
+                   defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockRecord));
+                   defineAmbient(f, m, "items", (biu_ptr)iterable);
+               });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_iterCalls == 1);        // iter() 只调一次
+    CHECK(g_capArgs.size() == 3);   // 体执行 3 次
+    // 迭代变量每次拿到下一个元素（0 / 1 / 2）——断言取到的对象是 Int 且序列递增
+    for (size_t i = 0; i < g_capArgs.size(); ++i)
+    {
+        REQUIRE(g_capArgs[i] != nullptr);
+        INFO("element " << i);
+        CHECK(biu_int_impl_of(&f.ctx, g_capArgs[i])->limbs[0] == i);
+    }
+    CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
+}
+
+TEST_CASE("LoopLowering.JitForIteratorDirect", "[ExpLowering][loop]")
+{
+    // 迭代对象本身已是迭代器 → 直接使用，不调 iter()
+    ExpFixture f;
+    g_capArgs.clear();
+    g_iterPos = 0;
+    g_iterTotal = 2;
+    g_iterCalls = 0;
+    biu_object *iterator = makeMockIterator(f, "exp_demo.Iterator2");
+    g_iterableInner = nullptr;
+    jitRunLoop(f, "for v in items:\n    cap(v)\n", "exp_demo.for_direct",
+               [&](biu_object *m) {
+                   defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockRecord));
+                   defineAmbient(f, m, "items", (biu_ptr)iterator);
+               });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_iterCalls == 0); // 未经过 Iterable 分支
+    CHECK(g_capArgs.size() == 2);
+}
+
+TEST_CASE("LoopLowering.JitForRejectsNonIterable", "[ExpLowering][loop]")
+{
+    // 迭代对象不满足 builtin.Iterable / Iterator → 运行期置错且不进入循环
+    ExpFixture f;
+    g_captureCalls = 0;
+    biu_object *mod = f.makeModuleShell("exp_demo.for_bad");
+    defineAmbient(f, mod, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
+    AST finalAst = compileSource("for v in 1:\n    cap(v)\n");
+    auto module = generateModule(finalAst, "exp_demo.for_bad", moduleVarNames(mod));
+    auto engine = makeEngine(module.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$exp_demo.for_bad");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    CHECK(f.ctx.error != nullptr); // 迭代对象类型不满足约束
+    CHECK(g_captureCalls == 0);    // 体未执行
+    CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
+}
+
+TEST_CASE("LoopLowering.JitWhileNonBoolCondition", "[ExpLowering][loop]")
+{
+    // 条件不是 builtin.Bool → 运行期置错，不进入循环
+    ExpFixture f;
+    g_captureCalls = 0;
+    biu_object *mod = f.makeModuleShell("exp_demo.while_bad");
+    defineAmbient(f, mod, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
+    AST finalAst = compileSource("while 1:\n    cap(1)\n");
+    auto module = generateModule(finalAst, "exp_demo.while_bad", moduleVarNames(mod));
+    auto engine = makeEngine(module.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$exp_demo.while_bad");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(g_captureCalls == 0);
+}
+
+TEST_CASE("LoopLowering.ForVarScope", "[ExpLowering][loop]")
+{
+    // 迭代变量只在语句体内可见：体外引用 → 代码生成阶段报「未定义标识符」
+    //（词法作用域在生成期解析：块作用域退出后名字不可见，见 docs/grammar/loop.md §5）
+    ExpFixture f;
+    // 注意：compileSource 内部用 REQUIRE，不能在 CHECK_THROWS 里调用（嵌套断言非法）
+    const AST astBad = compileSource("for v in items:\n    pass\ncap(v)\n");
+    const AST astOk = compileSource("for v in items:\n    cap(v)\n");
+    CHECK_THROWS(generateIR(mlirContext(), astBad, u8"exp_demo.for_scope_bad", false,
+                            std::vector<std::u8string>{u8"items", u8"cap"}));
+    // 体内可见：不报错
+    CHECK_NOTHROW(generateIR(mlirContext(), astOk, u8"exp_demo.for_scope_ok", false,
+                             std::vector<std::u8string>{u8"items", u8"cap"}));
+}
+
+TEST_CASE("LoopLowering.ForVarNotModuleClosure", "[ExpLowering][loop]")
+{
+    // 迭代变量是函数栈帧的局部变量，不进模块 closure（var.md §2）
+    ExpFixture f;
+    g_capArgs.clear();
+    g_iterPos = 0;
+    g_iterTotal = 1;
+    biu_object *iterator = makeMockIterator(f, "exp_demo.Iterator3");
+    biu_object *mod = f.makeModuleShell("exp_demo.for_scope");
+    defineAmbient(f, mod, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockRecord));
+    defineAmbient(f, mod, "items", (biu_ptr)iterator);
+    const size_t varsBefore = moduleVarNames(mod).size();
+    AST finalAst = compileSource("for v in items:\n    cap(v)\n");
+    auto module = generateModule(finalAst, "exp_demo.for_scope", moduleVarNames(mod));
+    auto engine = makeEngine(module.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$exp_demo.for_scope");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(moduleVarNames(mod).size() == varsBefore); // 没有新增模块变量
+    CHECK(moduleVarRaw(mod, "v") == nullptr);
+}
+
+TEST_CASE("LoopLowering.MlirDemoWhile", "[ExpLowering][loop]")
+{
+    // 示例 grammar_test/control/demo_while.biu（loop.md §7）：
+    //   let n = 0 / while True: n = 1; break
+    ExpFixture f;
+    const std::string text = generateText(compileExample("demo_while", "control"),
+                                          "control_demo.demo_while");
+    CHECK(text.find("biu_module$init$control_demo.demo_while") != std::string::npos);
+    CHECK(text.find("cf.cond_br") != std::string::npos); // while 的条件分支
+    CHECK(text.find("biu_bool_test") != std::string::npos);
+    CHECK(text.find("no predecessors") == std::string::npos); // 死块已被剪除
+}
+
+TEST_CASE("LoopLowering.JitDemoWhile", "[ExpLowering][loop]")
+{
+    // 示例真执行：`while True` 第一轮就把 n 置 1 并 break → 循环只跑一轮、正常返回
+    ExpFixture f;
+    biu_ptr callerFrameBefore = biu_frame_current(&f.ctx);
+    AST finalAst = compileExample("demo_while", "control");
+    biu_object *mod = f.makeModuleShell("control_demo.demo_while");
+    auto module = generateModule(finalAst, "control_demo.demo_while", moduleVarNames(mod));
+    auto engine = makeEngine(module.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$control_demo.demo_while");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    biu_ptr returned = fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+
+    CHECK(returned == (biu_ptr)mod);   // init 契约
+    CHECK(f.ctx.error == nullptr);     // break 正常跳出，无运行期错误
+    CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
+    CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr); // 帧已断链
+}
+
+TEST_CASE("LoopLowering.JitDemoBlock", "[ExpLowering][loop]")
+{
+    // 示例 grammar_test/control/demo_block.biu（loop.md §7）：
+    //   let x = 0 / ~> L block: x = 1; break L; x = 2（死代码）
+    // 真执行：块跑一次、break L 跳出、x = 2 不执行
+    ExpFixture f;
+    biu_ptr callerFrameBefore = biu_frame_current(&f.ctx);
+    AST finalAst = compileExample("demo_block", "control");
+    biu_object *mod = f.makeModuleShell("control_demo.demo_block");
+    auto module = generateModule(finalAst, "control_demo.demo_block", moduleVarNames(mod));
+    auto engine = makeEngine(module.release());
+    REQUIRE(engine != nullptr);
+    auto addr = engine->lookup("biu_module$init$control_demo.demo_block");
+    REQUIRE(static_cast<bool>(addr));
+    auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    biu_ptr returned = fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+
+    CHECK(returned == (biu_ptr)mod);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
+    CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
+}
+
+TEST_CASE("LoopLowering.JitLoopBodyVar", "[ExpLowering][loop]")
+{
+    // 循环体内的 let 每轮重新定义（同一帧槽），体内可见
+    ExpFixture f;
+    g_captureCalls = 0;
+    g_stepCalls = 0;
+    g_stepLimit = 2;
+    jitRunLoop(f, "while step():\n    let y = 7\n    cap(y)\n", "exp_demo.loop_bodyvar",
+               [&](biu_object *m) {
+                   defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
+                   defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));
+               });
+    CHECK(f.ctx.error == nullptr);
+    CHECK(g_captureCalls == 2); // 两轮各定义一次
+    REQUIRE(g_captured != nullptr);
+    CHECK(biu_int_impl_of(&f.ctx, g_captured)->limbs[0] == 7);
 }

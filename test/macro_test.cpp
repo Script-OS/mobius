@@ -71,7 +71,7 @@ TEST_CASE("Macro_DemoBiu.FullTokenStreamAndAst", "[Macro_DemoBiu]")
     // 完整 token 流（macro.md §3.1，14 个 token；无 `:`、无子块行）
     CHECK(collectTokenStream(demo, "demo.biu") == std::vector<std::string>({
                                                         "<Word,1@1:1> `macro`",
-                                                        "<Word,0@1:7> `block`",
+                                                        "<Word,1@1:7> `block`",
                                                         "<Word,0@1:13> `demo`",
                                                         "<EOL,0@1:17> ``",
                                                         "<Word,1@2:1> `macro`",
@@ -93,7 +93,7 @@ TEST_CASE("Macro_DemoBiu.FullTokenStreamAndAst", "[Macro_DemoBiu]")
   builtin/macro_block<0> at demo.biu:1:1 [
     /<0> at demo.biu:1:1 [
       <Word,1@1:1> `macro`
-      <Word,0@1:7> `block`
+      <Word,1@1:7> `block`
       <Word,0@1:13> `demo`
     ]
   ]
@@ -248,7 +248,9 @@ TEST_CASE("Macro_Stmt.MacroBlockShape", "[Macro_Stmt]")
     CHECK(t0->position.col == 1);
     const TokenStream::Token *t1 = subToken(*root, 1);
     CHECK(t1->data == u8"block");
-    CHECK(t1->subtype == IdentifierTokenId); // block 按文本匹配的标识符（subtype 0）
+    // block 是关键字词形（docs/grammar/loop.md §1 把 block 注册为关键字；
+    // macro.md 的 `macro block` 因此按 Keyword("block") 匹配，subtype = 1）
+    CHECK(t1->subtype == KeywordTokenId);
     CHECK(t1->position.col == 7);
     const TokenStream::Token *t2 = subToken(*root, 2);
     CHECK(t2->data == u8"demo");
@@ -489,10 +491,10 @@ TEST_CASE("Macro_Import.ImportIsKeyword", "[Macro_Import]")
     CHECK(toks[1] == "<EOL,0@1:7> ``");
     CHECK(toks[2] == "<EndOfFile,0@1:7> ``");
 
-    // block 不受影响：仍为 subtype-0 标识符
+    // block 同样是关键字（docs/grammar/loop.md §1 的 blockStmt 把它注册为关键字）
     auto toks2 = collectTokenStream("block\n");
     REQUIRE(toks2.size() == 3);
-    CHECK(toks2[0] == "<Word,0@1:1> `block`");
+    CHECK(toks2[0] == "<Word,1@1:1> `block`");
 }
 
 // ---------------------------------------------------------------------------

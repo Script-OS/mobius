@@ -612,7 +612,7 @@ TEST_CASE("Import.SemanticsPublics", "[import]")
 
 TEST_CASE("Import.SemanticsBuiltinPublics", "[import]")
 {
-    // builtin 的静态公开表 = 16 个模块变量名（与真实 biu_module$init$builtin 对表）
+    // builtin 的静态公开表 = 18 个模块变量名（与真实 biu_module$init$builtin 对表）
     JitFixture fixture; // 装配真实 builtin
     std::vector<std::u8string> actual;
     biu_ptr varsPtr = biu_slot_ptr(fixture.builtinMod->body[BIU_MODULE_VARS_FIELD]);

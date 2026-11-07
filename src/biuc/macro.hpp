@@ -25,6 +25,9 @@ namespace biuc
                                std::vector<TransformRule> &transforms)
     {
         keywordSet->insert(u8"macro");
+        // `macro block` 的 `block` 是**关键字词形**（不是用户标识符）：block 语句
+        // （docs/grammar/loop.md §1）把 block 注册为关键字后，这里必须同样按关键字匹配。
+        keywordSet->insert(u8"block");
         keywordSet->insert(u8"import"); // import 保留字（为将来 import 语句预留，docs/compile.md §6.1；Keyword("import") 测试要求 import 为 keyword）
         Expression::Ptr ruleExp = std::make_shared<Expression>();
         ruleExp->rule = RuleKey{u8"builtin", u8"macro_exp"};
@@ -104,7 +107,7 @@ namespace biuc
             0,
             SeqNode{{
                 TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"macro"},
-                TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId, u8"block"},
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"block"},
                 TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
             }},
             nullptr));
@@ -126,7 +129,7 @@ namespace biuc
             0,
             SeqNode{{
                 TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"macro"},
-                TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId, u8"block"},
+                TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"block"},
                 qualifiedName,
                 TokenNode{Tokenizer::TokenType::Symbol, 0, u8"+"},
                 qualifiedName,

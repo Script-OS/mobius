@@ -125,28 +125,30 @@ builtin/commonBlock(subId=2) { $IR/if_branch… }  →  $IR/if { $IR/if_branch�
 
 ## 4. 代码生成（`irGenerateIf`）
 
-**嵌套 `scf.if`**（三分支为例）：
+**语句级 CFG（`cf.cond_br`）**（三分支为例；`cond_br` 的第一个目标 = 条件为真）：
 
 ```
-%c0 = biu_bool_test(ctx, <cond0>)            ; 本层求值
-scf.if %c0 {
-  <body0>
-} else {
-  %c1 = biu_bool_test(ctx, <cond1>)          ; 条件只在**需要时**求值（上一层 else 区内）
-  scf.if %c1 {
-    <body1>
-  } else {
-    <body2>
-  }
-}
+^cur  : %c0 = biu_bool_test(ctx, <cond0>)
+        cf.cond_br %c0, ^then0, ^else0
+^then0: <body0> ; cf.br ^join
+^else0: %c1 = biu_bool_test(ctx, <cond1>)       ; 条件只在**需要时**求值
+        cf.cond_br %c1, ^then1, ^else1
+^then1: <body1> ; cf.br ^join
+^else1: <body2> ; cf.br ^join
+^join :
 ```
 
-- **命中即跳出**：后续分支位于当前 `scf.if` 的 `else` 区内层，一旦命中前面的分支，
-  它们根本不会执行——即「执行完 block 内容后跳出当前 `ifStmt` 所在的 sub-block」。
+- **为什么不用 `scf.if`**：`scf.if` 的 region 必须是**单块**，而循环体的 `break` /
+  `continue` 要求在「循环内部的 if 分支体内」跳到循环之外的块。语句级控制流统一走 CFG 后，
+  区域嵌套不再限制跳转（[loop.md](loop.md) §4.1）。
+- **命中即跳出**：命中一支后其余分支的块不可达——即「执行完 block 内容后跳出当前 `ifStmt`
+  所在的 sub-block」。
 - **条件求值**：降到求值栈槽 0 → `biu_bool_test(ctx, value)` 得 `i1` → **立即弹槽**
   （与 `$IR/exp` 同纪律），再进入分支体。
-- **终结符**：`scf.if` 的每个 region 都必须以 `scf.yield`（无操作数）收尾，由生成器显式补。
-- **插入点**：一律显式 `setInsertionPointToEnd`（嵌套链在多个块间切换，不依赖保存点）。
+- **终结符**：分支体生成完若当前块未终结，补 `cf.br ^join`；函数收尾统一处理残留块
+  （剪不可达块 + `llvm.unreachable` 兜底，见 [loop.md](loop.md) §4.4）。
+- **插入点**：一律显式 `setInsertionPointToEnd`（链在多个块间切换，不依赖保存点）；
+  续接目标取 `state.block`——嵌套控制流的汇合块可能已经不是分支块本身。
 
 ### 4.1 帧容量与作用域
 
@@ -164,16 +166,17 @@ scf.if %c0 {
 - 条件结果**恰为** `builtin.Bool.True` → 进入该支；恰为 `.False` → 跳过。
 - **其它任何值 → 运行时报错**（`ctx->error` 置错）且**不进入任何分支**。判据由
   [ops.h](../runtime/runtime.md) 的 `biu_bool_test` 提供：严格真值化，非 `Bool` 元素一律置错并给 `false`。
-- 本轮**不新增运行期原语**（`libbiu_rt.so` 未改动）。
+- 不新增运行期原语：条件真值化沿用既有的 `biu_bool_test`（`libbiu_rt.so` 的导出符号未因 `if` 变化）。
 
 ---
 
 ## 6. 非目标
 
-- `for` / `while` / `break` / `continue`；控制语句作为**表达式**（`x = if c: 1 else: 2`）。
+- `for` / `while` / `break` / `continue` 属 [loop.md](loop.md)（已实现，与本节共用 CFG 机制）；
+  控制语句作为**表达式**（`x = if c: 1 else: 2`）。
 - 条件里的**裸 Range**（`if a:b:`）——需要时加括号；不改表达式引擎的运算符回退。
 - 分支体内的闭包捕获（`needsClosure` 仍恒 false，体内变量只落本帧）。
-- 新的运行期原语；`$IR/if` 带结果值（表达式化的 if）。
+- `$IR/if` 带结果值（表达式化的 if）。
 
 ---
 
@@ -182,7 +185,7 @@ scf.if %c0 {
 | 位置 | 覆盖 |
 |---|---|
 | `test/control_test.cpp`（`[control]`） | 解析形状 / 分组 / 五类非法写法 / `$IR` 形状 / 体内与嵌套降级 / `irMakeIfFromGroup` 结构校验 / 关键字与属性注册 / `if (a:b):` 与裸 Range 的取舍 |
-| `test/block_category_test.cpp`（`[BlockCategory]`） | `next` 准入（`NextStartsNewGroup`）、`head` / `tail` 违例 |
+| `test/block_category_test.cpp`（`[BlockCategory]`） | `next` 准入（`NextStartsNewGroup`）、`head` / `tail` / `tailable` 违例 |
 | `test/compile_test.cpp`（`[Compile]`） | 三条规则各注册一条 `TransformRule`（语义检查 + 语法转换，无 block-category / 变量名注册 / 变量分析） |
-| `test/exp_lowering_test.cpp`（`[ExpLowering][if]`） | `scf.if` 嵌套形状、真/假分支、非 Bool 运行时报错、elif 选择、嵌套 if、体内 `let` 的可见性与帧容量、示例 |
+| `test/exp_lowering_test.cpp`（`[ExpLowering][if]`） | CFG 形状（`cf.cond_br` 层数）、真/假分支、非 Bool 运行时报错、elif 选择、嵌套 if、体内 `let` 的可见性与帧容量、示例 |
 | `grammar_test/control/demo_if.biu`（包 `control_demo`） | `let x = 0` / `if True:` / `x = 1` / `elif False:` / `x = 2` / `else:` / `x = 3`（JIT 后 `x == 1`） |

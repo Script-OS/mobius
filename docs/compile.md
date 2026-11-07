@@ -90,13 +90,22 @@
 | `$IR.var_def` | 由 `builtin/letStmt` / `builtin/constStmt` 经 `SyntaxConvert` 就地替换得到（[grammar/var.md](grammar/var.md) §5）：变量定义与初始化。生成时按 `$IR/func` 的 subId 二分落地：模块作用域（subId 0）→ `biu_scope_var_def` 写模块 closure、不占帧槽；嵌套 block → `biu_var_def` 写栈帧（var.md §2/§5.1） | subNodes = `$IR/var_name` + `$IR/var_type`? + `$IR/var_init`?；subId 0 = let / 1 = const（自包含，无 side table） |
 | `$IR.assign` | 赋值语句（[grammar/assign.md](grammar/assign.md) §2）：`subNodes = [目标表达式, 值表达式]`（两个表达式子节点直接挂载，不加载荷包装）。三条赋值通路在**代码生成**阶段按目标形态分派（`Var` / `Member` / 其它），见 [grammar/assign.md](grammar/assign.md) §3 | `subNodes` 恰 2 个 `builtin/expression-stmt` 子树 |
 | `$IR.if` / `$IR.if_branch` / `$IR.if_cond` / `$IR.if_body` | 条件控制（[grammar/if.md](grammar/if.md) §2）：`$IR/if` 承载源码顺序的 `$IR/if_branch`，每支 `{ $IR/if_cond{条件}, $IR/if_body{语句…} }`，`else` 支只有 `$IR/if_body`。`$IR/if` 由**分组 block**（`builtin/commonBlock`，`subId = 2`）经 SyntaxConvert 组装（`irMakeIfFromGroup`）；后三者是载荷（`irGenTable` 里为 no-op，由 `irGenerateIf` 直接读取） | `$IR/if` 至少 1 个分支；`else` 支只能是最后一个 |
-| `$IR.var_name` / `$IR.var_type` / `$IR.var_init` | `$IR/var_def` 的载荷子节点（同 `$IR/import_*` 风格）：名字 token / 类型约束表达式 / 初始化表达式（初始化槽 = `refExp / commonExp`，故可能是 `Ref` 组件节点，见 [grammar/ref.md](grammar/ref.md) §7）。省略的部分**不伪造空节点** | `irGenTable` 里为 no-op，仅由 `irGenerateVarDef` 直接读取 |
+| `$IR.loop` / `$IR.loop_label` / `$IR.loop_cond` / `$IR.loop_var` / `$IR.loop_iterable` / `$IR.loop_body` | 循环 / 块区域（[grammar/loop.md](grammar/loop.md) §2）：`$IR/loop` 的 `subId` 是区域种类（1 = while / 2 = for / 3 = block），载荷子节点依次为 `$IR/loop_label{名}`（可选）、`$IR/loop_cond{条件}`（while）、`$IR/loop_var{名}` + `$IR/loop_iterable{表达式}`（for）、`$IR/loop_body{语句…}`（恒有）。由**分组 block**（`builtin/commonBlock`，`subId = 3`）经 SyntaxConvert 组装（`irMakeLoopFromGroup`，把 `[label?, loop]` 展平）；其余五个是载荷（`irGenTable` 里为 no-op，由 `irGenerateLoop` 直接读取） | `$IR/loop` 的 subId ∈ {1,2,3}；`$IR/loop_body` 恒有 |
+| `$IR.break` / `$IR.continue` | 跳出 / 下一轮循环（[grammar/loop.md](grammar/loop.md) §5）：唯一子节点是可选的名字 token（空 = 无名，指向最内层区域） | 目标解析在**代码生成**阶段（每函数独立的循环栈） |
+| `$IR.var_name` / `$IR/var_type` / `$IR.var_init` | `$IR/var_def` 的载荷子节点（同 `$IR/import_*` 风格）：名字 token / 类型约束表达式 / 初始化表达式（初始化槽 = `refExp / commonExp`，故可能是 `Ref` 组件节点，见 [grammar/ref.md](grammar/ref.md) §7）。省略的部分**不伪造空节点** | `irGenTable` 里为 no-op，仅由 `irGenerateVarDef` 直接读取 |
 | `$IR.import` | 由 `builtin/import*` 四条 import 语句规则经 `SyntaxConvert` 就地替换得到（[grammar/import.md](grammar/import.md) §5）：**package 段 + 逐段** `biu_import` 链 + 一次 `biu_scope_define` 把绑定写进当前模块 scope | subNodes = `$IR/import_pkg`? + `$IR/import_seg` × N + `$IR/import_bind`…（自包含，无 side table） |
 | `$IR.import_pkg` | `$IR.import` 的 package 段（链根）：token = package 名；`subId` = 首段模块在链中的下标（0 = 首段即 package 段本身 / 1 = 包内第一段）；`builtin` 目标不生成该节点 | subNodes[0] = package 名 token |
 | `$IR.import_seg` | `$IR.import` 的一段**规范模块名**（不含 package 段）；`subId 1` = 该段有源文件（生成 `llvm.mlir.addressof @biu_module$init$<段路径>`）/ `0` = 目录型（传 NULL） | subNodes[0] = 段名 token |
 | `$IR.import_bind` | 一条绑定：`subId 0` 绑根模块（第 0 段）/ `1` 绑末段模块 / `2` 取末段模块成员变量 | subNodes = 绑定名 token（`subId 2` 为「变量名、绑定名」两个 token） |
 | `$IR.pass` | 无操作语句（`builtin/pass` 的转换结果），不生成任何 MLIR 指令；使 `$IR/func` 的函数体可整体降级 | 无 |
 | `$IR.exp` | 表达式语句（`builtin/expression-stmt` 经 `SyntaxConvert` 就地替换；仅**语句层**，表达式内部节点不转）：**栈式求值**——中间结果 push 进本帧临时槽、消费后 pop，语句值末尾丢弃（[grammar/exp.md](grammar/exp.md) §9）。算子入口 = `biu_call_op_at`（14 个可重载运算符，**按编译期常量索引 `biu_op_index`**）/ `biu_compare`（六比较符，符号经 `biu_op_symbol_at(ctx, biu_op_pos)` 按位置直取）；两套编号由零依赖头 `src/biu_rt/op_enum.h` 定义，前端与运行时共用（`biuc_core` 的 include 目录含 `${src}`）；`and` / `or` 生成 `scf.if` 短路分支（消费方需先 `convert-scf-to-cf`）；超出 i64 的字面量走 `biu_int_from_decimal`；**调用与类型构造**经 `biu_invoke`（class → `biu_new`，其余 → `biu_call`）/ `biu_type_spec`（类型特化）/ `biu_func_type_new`（`FuncType`）/ `biu_self_type_var`（`Self`）；**实参元组**用 `biu_tuple_new` + `biu_tuple_set` 在帧槽里装配（元组创建后立即入帧）；`is` / `and` / `xor` / `or` 经 `biu_bool_is_type` / `biu_bool_and` / `biu_bool_or` / `biu_bool_xor` 产出 `builtin.Bool` 符号量（`ops.h` §9）。帧容量由承载 block 的槽位峰值在 `$IR/func` 入口一次规划（`biu_frame_enter`） | subNodes[0] = 表达式根（`builtin/expression-stmt`，`subId` = `CommonExpId`（共 36 项，含组件节点 `Ref`）；文法层 VarLike 节点在转换时被规整为 `SubExp` / `FuncType`，`refExp` 组件节点被规整为 `Ref`） |
+- **语句级控制流 = CFG**（[grammar/loop.md](grammar/loop.md) §4）：`$IR/if` / `$IR/loop` /
+  `$IR/break` / `$IR/continue` 生成显式 MLIR 块 + `cf.br` / `cf.cond_br`（`scf.if` /
+  `scf.while` 的 region 是单块的，`break` / `continue` 无法从内部跳出）。`generateIR` 因此
+  额外 `getOrLoadDialect` **`cf`** 与 **`scf`**（后者供表达式级 `and` / `or` 短路）；直筒
+  代码仍是单块函数体，只有出现控制流语句时才追加块。生成器在函数收尾处**剪掉不可达块**
+  （`convert-to-llvm` 的 CFG 转换跳过无前驱块，残留的 `cf.br` 会让 JIT 翻译失败）并对
+  剩余块补 `llvm.unreachable`。
 - **macro 定义的新语法条目**归属其声明时所在的规则集（由 `macro stmt` / `macro block` 声明指定）；新语法条目仅在别的 module 实际 `macro-import` 时才会被注入对应编译上下文（见 §6.2），未注入前不参与该上下文的解析与 transform。
 
 ---
@@ -144,7 +153,7 @@
 并把组内顺序约束在这一阶段就检查掉。实现：`src/biuc/block_category.hpp`
 （`stmtAttrOf` / `applyBlockCategory` / `validateGroupBlock` / `makeBlockCategoryCallback`）。
 
-#### 5.3.1 语句的四个分组属性
+#### 5.3.1 语句的五个分组属性
 
 注册在 `commonBlock` 里的每条 `StmtRule` 带一个 `StmtAttr`（[grammar/parser.md](grammar/parser.md) §5）：
 
@@ -154,6 +163,7 @@
 | `head` | 允许作为分组的第一条语句 | `true` |
 | `next` | 允许作为分组内的接续语句（非第一条） | `true` |
 | `tail` | 必须作为分组的结尾语句：命中它的分组不再接受后续同组语句 | `false` |
+| `tailable` | 允许作为 **sub-block（= 分组 block）的最后一条语句**；`false` 表示「后面必须还有别的语句」（循环标签即如此） | `true` |
 
 **block 节点**（分组产物自身）同样视为 `head = true` / `next = true` / `tail = false` ——
 即 `StmtAttr` 的默认值，由「查表未命中即返回默认属性」表达。
@@ -207,6 +217,7 @@
 | 第 1 条 | `head == true` | `分组 block（category = N）的第一条语句不允许作为开头（head = false）：<规则名>` |
 | 第 2 条起 | `next == true` | `分组 block（category = N）的第 K 条语句不允许作为接续语句（next = false）：<规则名>` |
 | 非最后一条 | `tail == false` | `分组 block（category = N）的第 K 条语句必须作为结尾语句（tail = true）：<规则名>` |
+| 最后一条 | `tailable == true` | `分组 block（category = N）的第 K 条语句不允许作为结尾出现（tailable = false）：<规则名>` |
 
 `<规则名>` 形如 `builtin/pass`。第三条在正常分组下**由算法保证**（`tail` 决定是否继续合并，
 非末条语句恒为 `tail = false`），保留为不变量检查，可经 `validateGroupBlock` 直接单测。
@@ -218,9 +229,10 @@
    而是补在既有 `builtin/commonBlock` 规则的 `blockCategory` 位上（该规则同时承载
    `SyntaxConvert`）。`transforms` 条数因此不变。
 2. **分组产物的降级出口**：分组 block 的 `rule` 仍是 `builtin/commonBlock`，因此它的降级挂在
-   **同一条规则**的 `syntaxConvert` 上——`subId != 0` 时交给 `irMakeIfFromGroup`
-   （[grammar/if.md](grammar/if.md) §2.3），`subId == 0` 时仍是「顶层包 `$IR/func` / 嵌套
-   恒等」的既有行为。当前唯一的分组语句组是 category 2 的 `if` / `elif` / `else`。
+   **同一条规则**的 `syntaxConvert` 上，按 `subId`（= 分组编号）分派：`2 → irMakeIfFromGroup`
+   （`$IR/if`，[grammar/if.md](grammar/if.md) §2.3）、`3 → irMakeLoopFromGroup`（`$IR/loop`，
+   [grammar/loop.md](grammar/loop.md) §2.3）、其它非 0 编号 → 报「未知的分组编号」；`subId == 0`
+   仍是「顶层包 `$IR/func` / 嵌套恒等」的既有行为。
 
    **消费方现状**（首个非 0 分组语句落地后已核对）：
    - `var.hpp` 的 `varRegister` 判定「祖父为 `moduleRoot` 才落模块 closure」——分支体里的
@@ -231,7 +243,7 @@
      因此覆盖体内变量（[grammar/if.md](grammar/if.md) §4.1）；
    - `macro.hpp` 的语义检查（macro 语句须直接位于文件根 block 下）与 `import` 的放置检查
      保持原样：在分支体内写 macro 语句 / `import` 仍是编译错误；
-   - `irDispatch` 已认识 `$IR/if`（表 19 项）。
+   - `irDispatch` 已认识 `$IR/if` 与 `$IR/loop` / `$IR/break` / `$IR/continue`（表 27 项）。
 
    测试 `[BlockCategory]`（分组算法）与 `[control]` / `[ExpLowering][if]`（控制流落地）双向覆盖。
 
@@ -323,7 +335,7 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 | 公开内容判定与登记条目 | `compile.hpp`（`isPublicName` / `PublicEntry`）、§4 | 骨架 |
 | transform 管线（五阶段） | `compile.hpp`（`TransformStage` / `TransformRule` / `semanticCheck` / `runTransforms`）、§5 | **骨架**（阶段定义已定；语义检查阶段已实现并**拆分为独立方法 `semanticCheck(AST&)`**——返回 import 目标列表（经 `ctx.imports` 收集；`builtin/import*` 四条规则登记目标），见 §5；`runTransforms` 不再含语义检查阶段，驱动节点驱动三阶段（block-category / 变量名注册 / 变量分析）+ SyntaxConvert 按注册逆序逐条规则整树后序递归转换——token 保留、按 rule 匹配才回调、根须恰 1 节点、每轮应用前重链 parent；已注册 SyntaxConvert 的规则：`builtin/moduleRoot` 转换规则（ctor，最先注册 → 应用逆序最后执行，把根 rule 改为 `$IR/module`）+ `builtin/commonBlock` 转换规则（ctor，把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为 `$IR/func`）+ 三条内置 macro 规则（→ `$IR/macro_*` 追加到 moduleRoot 子1 并返回空数组，见 §3/§5/§6.2）；其余阶段行为留空） |
 | macro 语句语义检查注册 | `transform.hpp` / `macro.hpp`（`initMacrosStmt` 注册）、§5 | 已实现（三条 macro 规则注册于 `transforms` 表：语义检查回调仅校验 macro 语句位于文件根 block 下（祖父 rule 须为 `builtin/moduleRoot`，`semanticCheck(AST&)` 驱动：linkParents + 节点驱动语义检查阶段）；SyntaxConvert 回调把语句转换为对应 `$IR/macro_*` 追加到 moduleRoot 子1 并返回空数组，见 §3/§6.2；宏注册运行期经模块 macro 入口进行，见 §6.2） |
-| AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 流程⑤、`mlir_gen.hpp` | **已实现并接入 compile()**（`$IR/import` / `$IR/var_def` / `$IR/exp` / `$IR/pass` / func body 降级（含帧生命周期）均已落地；`$IR/macro_*` 的运行期注册语义仍为 no-op）（`generateIR(mlir::MLIRContext&, const AST&, moduleName)` 已实现并**接入 compile()**——header-only，**MLIR C++ API**（`mlir::ModuleOp::create` / `mlir::func::FuncOp::create` / `mlir::LLVM::LLVMPointerType::get`，返回 `mlir::OwningOpRef<mlir::ModuleOp>`，实现位于 `libMLIR.so`）；**表驱动**：`$IR` 规则 → 生成回调表 `irGenTable`（`RuleKey` → `IrGenHandler`，当前 19 项：`$IR/func` / `$IR/import` / `$IR/import_pkg` / `$IR/import_seg` / `$IR/import_bind` / **`$IR/var_def`** / `$IR/var_name` / `$IR/var_type` / `$IR/var_init`（后三者仅作 `$IR/var_def` 的载荷，no-op）/ **`$IR/assign`**（赋值语句，三条通路见 [grammar/assign.md](grammar/assign.md) §3/§4）/ **`$IR/if`**（if-elif-else 链，[grammar/if.md](grammar/if.md) §4）/ `$IR/if_branch` / `$IR/if_cond` / `$IR/if_body`（后三者仅作载荷，no-op）/ **`$IR/exp`** / `$IR/pass` / 三条 `$IR/macro_*`（no-op））+ 通用分派 `irDispatch`（子节点按表查回调生成并追加到目标 block；未注册规则抛「未实现的 $IR 节点（set/name）」、非 AST 子节点抛「子节点必须为 AST 节点」）——新增规则只需表加一行 + 实现 handler，`generateIR`/`irDispatch` 不再改动；`$IR/module` 子节点生成的 MLIR 节点全部追加进 module body、`$IR/func` 生成 `func.func`（sym_name = `biu_module$init$`/`biu_module$macro$` + **规范模块全名**（含 package 首段）逐段 mangle（段内字符全属 `[A-Za-z0-9_$]` 原样保留点号、否则整段 base64（b64$ 前缀、'+'→'_'、'/'→'$'）、段间 '.' 保留）、function_type = `(ptr,ptr,ptr)->ptr`（BIU_FN）、body 含 3 个 `!llvm.ptr` 块参数 + 降级后的语句 + 末尾 `func.return %callee`；`$IR/import` 生成逐段 `biu_import` + `biu_scope_define`（见 [grammar/import.md](grammar/import.md) §5）；**`$IR/func` 的函数体带帧生命周期**——入口 `biu_frame_current` + `biu_frame_enter`（容量 = `BIU_FRAME_VAR_BASE` + 表达式槽位峰值 + 帧变量数，编译期规划）、出口 `biu_frame_leave` 断链并还原 `ctx->callerFrame`（[runtime/layout.md](runtime/layout.md) §2.5）；**`$IR/exp`** 生成栈式求值序列（push / read / pop + 按常量索引分派的 `biu_call_op_at` / 取符号量的 `biu_op_symbol_at` + `biu_compare` / `biu_invoke` / `biu_type_spec` / `biu_func_type_new` / `biu_self_type_var` / `biu_bool_*` / `biu_int_from_decimal`，`and`/`or` 另生成 `scf.if` 短路分支，见 [grammar/exp.md](grammar/exp.md) §9）；语句 handler 的签名已状态化（`IrGenHandler(IrGenState&, const AST&)`；`generateIR` 追加尾随默认参数 `emitDebugInfo = true`，既有 3 参调用不变）；**每条指令带源码位置、每个函数挂 `!DISubprogram`**——MLIR 可翻译出带行号的 DWARF，见 §11） |
+| AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 流程⑤、`mlir_gen.hpp` | **已实现并接入 compile()**（`$IR/import` / `$IR/var_def` / `$IR/exp` / `$IR/pass` / func body 降级（含帧生命周期）均已落地；`$IR/macro_*` 的运行期注册语义仍为 no-op）（`generateIR(mlir::MLIRContext&, const AST&, moduleName)` 已实现并**接入 compile()**——header-only，**MLIR C++ API**（`mlir::ModuleOp::create` / `mlir::func::FuncOp::create` / `mlir::LLVM::LLVMPointerType::get`，返回 `mlir::OwningOpRef<mlir::ModuleOp>`，实现位于 `libMLIR.so`）；**表驱动**：`$IR` 规则 → 生成回调表 `irGenTable`（`RuleKey` → `IrGenHandler`，当前 27 项：`$IR/func` / `$IR/import` / `$IR/import_pkg` / `$IR/import_seg` / `$IR/import_bind` / **`$IR/var_def`** / `$IR/var_name` / `$IR/var_type` / `$IR/var_init`（后三者仅作 `$IR/var_def` 的载荷，no-op）/ **`$IR/assign`**（赋值语句，三条通路见 [grammar/assign.md](grammar/assign.md) §3/§4）/ **`$IR/if`**（if-elif-else 链，[grammar/if.md](grammar/if.md) §4）/ `$IR/if_branch` / `$IR/if_cond` / `$IR/if_body`（后三者仅作载荷，no-op）/ **`$IR/loop`**（while / for / block，[grammar/loop.md](grammar/loop.md) §4）/ **`$IR/break`** / **`$IR/continue`** / `$IR/loop_label` / `$IR/loop_cond` / `$IR/loop_var` / `$IR/loop_iterable` / `$IR/loop_body`（后五者仅作载荷，no-op）/ **`$IR/exp`** / `$IR/pass` / 三条 `$IR/macro_*`（no-op））+ 通用分派 `irDispatch`（子节点按表查回调生成并追加到目标 block；未注册规则抛「未实现的 $IR 节点（set/name）」、非 AST 子节点抛「子节点必须为 AST 节点」）——新增规则只需表加一行 + 实现 handler，`generateIR`/`irDispatch` 不再改动；`$IR/module` 子节点生成的 MLIR 节点全部追加进 module body、`$IR/func` 生成 `func.func`（sym_name = `biu_module$init$`/`biu_module$macro$` + **规范模块全名**（含 package 首段）逐段 mangle（段内字符全属 `[A-Za-z0-9_$]` 原样保留点号、否则整段 base64（b64$ 前缀、'+'→'_'、'/'→'$'）、段间 '.' 保留）、function_type = `(ptr,ptr,ptr)->ptr`（BIU_FN）、body 含 3 个 `!llvm.ptr` 块参数 + 降级后的语句 + 末尾 `func.return %callee`；`$IR/import` 生成逐段 `biu_import` + `biu_scope_define`（见 [grammar/import.md](grammar/import.md) §5）；**`$IR/func` 的函数体带帧生命周期**——入口 `biu_frame_current` + `biu_frame_enter`（容量 = `BIU_FRAME_VAR_BASE` + 表达式槽位峰值 + 帧变量数，编译期规划）、出口 `biu_frame_leave` 断链并还原 `ctx->callerFrame`（[runtime/layout.md](runtime/layout.md) §2.5）；**`$IR/exp`** 生成栈式求值序列（push / read / pop + 按常量索引分派的 `biu_call_op_at` / 取符号量的 `biu_op_symbol_at` + `biu_compare` / `biu_invoke` / `biu_type_spec` / `biu_func_type_new` / `biu_self_type_var` / `biu_bool_*` / `biu_int_from_decimal`，`and`/`or` 另生成 `scf.if` 短路分支，见 [grammar/exp.md](grammar/exp.md) §9）；语句 handler 的签名已状态化（`IrGenHandler(IrGenState&, const AST&)`；`generateIR` 追加尾随默认参数 `emitDebugInfo = true`，既有 3 参调用不变）；**每条指令带源码位置、每个函数挂 `!DISubprogram`**——MLIR 可翻译出带行号的 DWARF，见 §11） |
 | import 语句格式与语义 | §6.1、[grammar/import.md](grammar/import.md) | **已实现**（四种语句形式 + 名字约束 + 语义检查 / 变量名注册 / SyntaxConvert 三阶段 + `$IR/import` + MLIR 生成 + JIT 执行验证；`publics` 仅由 import 绑定贡献，变量定义语句仍留空） |
 | macro-import 触发格式（编译器注释 `#biu:macro`） | §6.2/§6.4 | 已实现（注释段构成与指令解析：`CompileContext::parseCompilerComments(current, resolver)` 返回目标 `ModulePath` 列表——支持 `ROOT`/`LIBS` 头、段校验仅 `IdentifierRE` 全匹配（关键字不构成限制）、解析失败静默跳过、格式错误抛「编译器注释格式错误」；依赖编译流程已实现（§6.1 机制复用，见下），宏入口注入未实现） |
 | CompileManager（结果缓存 / 编译队列 / 单 worker / `emit` 返回可等待对象 / 环检测） | §6.1、`compile_manager.hpp/.cpp` | **骨架已实现**（协程 `compile`：上下文 → 编译器注释解析（§6.4，返回 macro-import 目标 ModulePath 列表）→ 目标 emit（环检测「import 循环依赖」，dependents 传递闭包）→ `co_await` 等待完成（挂起释放 worker 线程）→ parse → `semanticCheck`（返回 import 目标列表）→ import 目标 emit + `co_await` → `resolveImportBindings`（目标 publics 校验）→ 完整 transform → `generateIR` 生成 MLIR 文本存入 `CompileResult::mlir` + `publics` 随结果返回） |
@@ -396,7 +408,7 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 ### 11.4 消费方管线要求
 
 ```text
-$IR AST --generateIR--> MLIR(func/llvm [+scf]) --convert-scf-to-cf--> --convert-to-llvm-->
+$IR AST --generateIR--> MLIR(func/llvm/scf/cf) --convert-scf-to-cf--> --convert-to-llvm-->
         llvm.func 带 FusedLoc(DISubprogram) --translateModuleToLLVMIR--> LLVM IR(!dbg)
 ```
 

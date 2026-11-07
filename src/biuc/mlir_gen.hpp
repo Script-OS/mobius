@@ -57,6 +57,8 @@
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"     // func::FuncOp / func::FuncDialect
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"  // LLVM::LLVMDialect
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h" // cf::BranchOp / cf::CondBranchOp
+#include "mlir/Dialect/SCF/IR/SCF.h"                  // 表达式级 and/or 短路仍用 scf.if
 
 #include "mlir_util.hpp" // IrGenState + 生成辅助（含 parser.hpp / transform.hpp）
 #include "mlir_exp.hpp"  // 表达式求值 lowering（帧即求值栈）
@@ -437,19 +439,26 @@ namespace biuc
         state.loc = saved;
     }
 
-    // $IR/if（if-elif-else 链，docs/grammar/if.md §4）：嵌套 scf.if。
+    // $IR/if（if-elif-else 链，docs/grammar/if.md §4）：**语句级 CFG**（cf.cond_br）。
     //
     // 子节点是源码顺序的 $IR/if_branch；每支 { $IR/if_cond{条件}, $IR/if_body{语句…} }，
-    // else 支只有 $IR/if_body。生成形状（三分支为例）：
+    // else 支只有 $IR/if_body。生成形状（三分支为例；`cond_br` 的第一目标是「条件为真」）：
     //
-    //   %c0 = biu_bool_test(ctx, <cond0>)          ; 本层求值
-    //   scf.if %c0 {  <body0>  } else {
-    //     %c1 = biu_bool_test(ctx, <cond1>)        ; 条件在**上级 else 区**里求值
-    //     scf.if %c1 { <body1> } else { <body2> }
-    //   }
+    //   ^cur:  %c0 = biu_bool_test(ctx, <cond0>)
+    //          cf.cond_br %c0, ^then0, ^else0
+    //   ^then0: <body0>; cf.br ^join
+    //   ^else0: %c1 = biu_bool_test(ctx, <cond1>)      ; 条件只在需要时求值
+    //           cf.cond_br %c1, ^then1, ^else1
+    //   ^then1: <body1>; cf.br ^join
+    //   ^else1: <body2>; cf.br ^join
+    //   ^join:
     //
-    // 因此：条件只在需要时求值；命中一支后，其余分支位于当前 scf.if 的 else 区内层，
-    // 天然不再执行 —— 即「执行完 block 内容后跳出当前 ifStmt 所在的 sub-block」。
+    // 因此：条件只在需要时求值；命中一支后其余分支不可达 —— 即「执行完 block 内容后
+    // 跳出当前 ifStmt 所在的 sub-block」。
+    //
+    // 为什么不用 scf.if（if.md §4）：scf.if 的 region 必须是**单块**，而循环体的
+    // break / continue 要求在「循环内部的 if 分支体」里跳到循环之外的块。语句级控制流
+    // 统一走 CFG 后，区域嵌套不再限制跳转。
     //
     // 运行期判据：biu_bool_test 严格真值化 —— 恰为 builtin.Bool.True/False 取真值，
     // 其它（含 NULL / 非符号量）**置 ctx->error 并给 false**（即「条件不是 Bool 类型时
@@ -458,7 +467,7 @@ namespace biuc
     // 帧与作用域：条件结果占槽 0、读完立即弹出（与 $IR/exp 同纪律）；分支体内
     // moduleScope = false（变量落本函数栈帧而非模块 closure）、压入一层块作用域，
     // 体内的 $IR/var_def 因而在块内可见、块外不可见（var.md §2）。帧容量已由
-    // irExpPeakOfBlock / irVarDefCountOfBlock 递归统计（mlir_exp.hpp）。
+    // irExpPeakOfBlock / irVarFrameCountOfBlock 递归统计（mlir_exp.hpp）。
     inline void irGenerateIf(IrGenState &state, const AST &node)
     {
         if (!state.ctxArg || !state.frame)
@@ -469,87 +478,286 @@ namespace biuc
 
         const mlir::Location savedLoc = state.loc;
         mlir::Location nodeLoc = state.nodeLoc(node);
-        if (mlir::isa<mlir::UnknownLoc>(nodeLoc))
-            nodeLoc = state.loc;
+        if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
+            state.loc = nodeLoc;
 
-        // 链的入口块 = 调用方的当前插入块；退出时插入点回到它的末尾
-        mlir::Block *rootBlock = state.builder.getInsertionBlock();
-        if (rootBlock == nullptr)
-            throw error(*node.filename, node.position, "generateIR：$IR/if 缺少插入块");
+        // 链的入口 = 调用方当前的块（必须在建新块**之前**取：新建的块不一定紧邻它）
+        mlir::Block *cur = state.block;
+        // 汇合块：所有分支走完都跳到这里，后续语句在它里面继续生成
+        mlir::Block *joinBlock = irNewBlock(state); // 新建后 state.block == joinBlock
 
-        // 在一个块里生成某分支的语句体（含块作用域 push/pop 与状态切换）。
-        // terminate = true 时在块尾补 scf.yield（scf.if 的 then 区必须有终结符）。
-        // 插入点与管理一律**显式设置**（不用 save/restore）：嵌套 irGenerateIf 会在
-        // 多个块之间来回切，靠保存点容易把后续指令写进错误的块。
-        const auto buildBody = [&state](const AST &bodyNode, mlir::Block *target, bool terminate) {
-            mlir::Block *savedBlock = state.block;
+        // 在某块的末尾生成条件（求值栈槽 0 → biu_bool_test → i1 → 立即弹槽）
+        const auto emitCond = [&state](mlir::Block *block, const AST &cond) -> mlir::Value {
+            irSetBlock(state, block);
+            IrExpStack stack;
+            const size_t slot = irLowerExp(state, stack, cond);
+            mlir::Value value = irCallTyped(state, "biu_bool_test",
+                                            mlir::IntegerType::get(&state.ctx, 1),
+                                            mlir::ValueRange{state.ctxArg, irFrameRead(state, slot)});
+            irFramePop(state, slot);
+            return value;
+        };
+
+        // 在 block 里生成某分支的语句体（块作用域 push/pop + moduleScope=false）。
+        // 生成后仍未终结 → 补 cf.br ^join（条件控制流里没有别的落点）。
+        const auto buildBody = [&state, joinBlock](const AST &bodyNode, mlir::Block *block) {
+            irSetBlock(state, block);
             const bool savedModuleScope = state.moduleScope;
-            state.block = target;
             state.moduleScope = false; // 分支体内的变量落本函数栈帧（var.md §2）
-            state.builder.setInsertionPointToEnd(target);
             if (state.scope != nullptr)
                 state.scope->pushBlockScope();
             irDispatch(state, bodyNode);
             if (state.scope != nullptr)
                 state.scope->popBlockScope();
-            state.builder.setInsertionPointToEnd(target); // dispatch 可能改过插入点
-            if (terminate)
-                state.builder.create<mlir::scf::YieldOp>(state.loc);
-            state.block = savedBlock;
             state.moduleScope = savedModuleScope;
+            // 语句体里可能嵌了 if / loop：控制流停在**它们的汇合块**（不是 block 本身），
+            // 因此续接必须从当前块出发（插入点已在 state.block 末尾）。
+            if (!irTerminated(state.block))
+                state.builder.create<mlir::cf::BranchOp>(state.loc, joinBlock);
         };
 
-        // 递归构建第 index 支：条件在 cur 里求值，else 区里继续下一支
+        // 递归构建第 index 支：条件在 cur 里求值，else 块里继续下一支
         std::function<void(size_t, mlir::Block *)> buildBranch =
-            [&](size_t index, mlir::Block *cur) {
+            [&](size_t index, mlir::Block *block) {
                 if (index >= branches.size())
+                {
+                    // 末支缺席（没有 else）：直接落到汇合块
+                    irSetBlock(state, block);
+                    state.builder.create<mlir::cf::BranchOp>(state.loc, joinBlock);
                     return;
+                }
                 const AST &branch = *branches[index];
                 const AST *cond = irIfCondOf(branch);
                 if (cond == nullptr)
                 {
-                    // else 支：直接在当前块里生成语句体（没有 scf.if 包装；终结符由调用方补）
-                    buildBody(irIfBodyOf(branch), cur, /*terminate=*/false);
+                    // else 支：语句体直接落在本块里
+                    buildBody(irIfBodyOf(branch), block);
                     return;
                 }
-
-                // ① 条件在当前块里求值（槽 0）→ 严格真值化成 i1 → 立即弹出槽
-                mlir::Block *savedBlock = state.block;
-                state.block = cur;
-                state.builder.setInsertionPointToEnd(cur);
-                mlir::Value condValue;
-                {
-                    IrExpStack stack;
-                    const size_t slot = irLowerExp(state, stack, *cond);
-                    condValue = irCallTyped(state, "biu_bool_test",
-                                            mlir::IntegerType::get(&state.ctx, 1),
-                                            mlir::ValueRange{state.ctxArg, irFrameRead(state, slot)});
-                    irFramePop(state, slot);
-                }
-
-                // ② scf.if（无结果）：then 区生成语句体，else 区继续下一支
-                state.builder.setInsertionPointToEnd(cur);
-                auto ifOp = state.builder.create<mlir::scf::IfOp>(
-                    nodeLoc, mlir::TypeRange{}, condValue,
-                    /*addThenBlock=*/false, /*addElseBlock=*/false);
-                mlir::Block *thenBlock = state.builder.createBlock(&ifOp.getThenRegion());
-                mlir::Block *elseBlock = state.builder.createBlock(&ifOp.getElseRegion());
-                buildBody(irIfBodyOf(branch), thenBlock, /*terminate=*/true);
+                const mlir::Value condValue = emitCond(block, *cond);
+                mlir::Block *thenBlock = irNewBlock(state);
+                mlir::Block *elseBlock = irNewBlock(state);
+                irSetBlock(state, block);
+                state.builder.create<mlir::cf::CondBranchOp>(state.loc, condValue, thenBlock,
+                                                             mlir::ValueRange{}, elseBlock,
+                                                             mlir::ValueRange{});
+                buildBody(irIfBodyOf(branch), thenBlock);
                 buildBranch(index + 1, elseBlock);
-                // else 区必须有终结符：末支缺席、else 支体、或内嵌 scf.if 之后都要补
-                if (elseBlock->empty() || !elseBlock->back().hasTrait<mlir::OpTrait::IsTerminator>())
-                {
-                    state.builder.setInsertionPointToEnd(elseBlock);
-                    state.builder.create<mlir::scf::YieldOp>(state.loc);
-                }
-                state.block = savedBlock;
             };
 
-        buildBranch(0, rootBlock);
-        // 退出：插入点回到链所在块的末尾（后续语句继续写这里）
-        state.builder.setInsertionPointToEnd(rootBlock);
-        state.block = rootBlock;
+        buildBranch(0, cur);
+        irSetBlock(state, joinBlock);
         state.loc = savedLoc;
+    }
+
+    // $IR/loop（while / for / block，docs/grammar/loop.md §4）：语句级 CFG。
+    //
+    //   subId 1 = while： ^cur: cf.br ^cond
+    //                     ^cond: <条件> → biu_bool_test → cf.cond_br ^body, ^exit
+    //                     ^body: <语句体>; cf.br ^cond
+    //                     ^exit:
+    //   subId 2 = for  ： ^cur: <迭代对象求值> → biu_iter_new → 隐藏帧槽; cf.br ^cond
+    //                     ^cond: biu_iter_done(隐藏槽) → cf.cond_br ^exit, ^body
+    //                     ^body: biu_iter_next(隐藏槽) → biu_var_def(迭代变量); <语句体>; cf.br ^cond
+    //                     ^exit:
+    //   subId 3 = block： ^cur: cf.br ^body
+    //                     ^body: <语句体>; cf.br ^exit
+    //                     ^exit:
+    //
+    // continue 的去处 = ^cond（while / for）或 ^exit（block，但 isLoop = false → 报错）；
+    // break 的去处 = ^exit。循环栈（state.loops）在生成期间入栈、退出时弹栈。
+    //
+    // 帧与作用域：迭代变量是**本函数栈帧的局部变量**（moduleScope = false + 一层块作用域），
+    // 因此只在体内可见（loop.md §5）；隐藏的迭代器槽与具名帧变量共用 nextVarSlot 计数器，
+    // 由 irFrameVarCountOfBlock 递归计入帧容量（mlir_exp.hpp）。
+    inline void irGenerateLoop(IrGenState &state, const AST &node)
+    {
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position, "generateIR：$IR/loop 必须位于 $IR/func 的函数体内");
+        const size_t kind = irLoopKindOf(node);
+        const bool isWhile = kind == static_cast<size_t>(LoopKind::While);
+        const bool isFor = kind == static_cast<size_t>(LoopKind::For);
+        const bool isBlock = kind == static_cast<size_t>(LoopKind::Block);
+        if (!isWhile && !isFor && !isBlock)
+            throw error(*node.filename, node.position,
+                        "generateIR：$IR/loop 的 subId 必须为 1（while）/ 2（for）/ 3（block）");
+
+        const mlir::Location savedLoc = state.loc;
+        mlir::Location nodeLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
+            state.loc = nodeLoc;
+
+        const AST &bodyNode = irLoopBodyOf(node);
+        const std::u8string label = irLoopLabelNameOf(node);
+
+        // ① 区域块：block 区域没有独立的条件块（体即区域入口）
+        mlir::Block *entryBlock = state.block;
+        mlir::Block *condBlock = nullptr; // while / for 的条件块；block 区域为 nullptr
+        if (!isBlock)
+            condBlock = irNewBlock(state);
+        mlir::Block *bodyBlock = irNewBlock(state);
+        mlir::Block *exitBlock = irNewBlock(state);
+        irSetBlock(state, entryBlock);
+
+        // ② for：先求值迭代对象并落**隐藏帧槽**（跨块存活；运行期帧本身就是存储）
+        size_t iterSlot = 0;
+        if (isFor)
+        {
+            const AST *iterable = irLoopIterableOf(node);
+            if (iterable == nullptr)
+                throw error(*node.filename, node.position,
+                            "generateIR：$IR/loop（for）缺少 $IR/loop_iterable 子节点");
+            IrExpStack stack;
+            const size_t valueSlot = irLowerExp(state, stack, *iterable);
+            mlir::Value iter = irCall(state, "biu_iter_new", /*hasResult=*/true,
+                                      mlir::ValueRange{state.ctxArg, irFrameRead(state, valueSlot)});
+            irFramePop(state, valueSlot);
+            iterSlot = state.frameVarBase + state.nextVarSlot; // 隐藏槽：不绑名字、不可见
+            ++state.nextVarSlot;
+            irFramePush(state, iterSlot, iter);
+        }
+
+        // ③ 入口 → 区域首块（block 区域直接进体；while / for 先进条件块）
+        state.builder.create<mlir::cf::BranchOp>(state.loc, isBlock ? bodyBlock : condBlock);
+
+        // ④ 条件块
+        if (isWhile)
+        {
+            const AST *cond = irLoopCondOf(node);
+            if (cond == nullptr)
+                throw error(*node.filename, node.position,
+                            "generateIR：$IR/loop（while）缺少 $IR/loop_cond 子节点");
+            irSetBlock(state, condBlock);
+            IrExpStack stack;
+            const size_t slot = irLowerExp(state, stack, *cond);
+            mlir::Value condValue = irCallTyped(state, "biu_bool_test",
+                                                mlir::IntegerType::get(&state.ctx, 1),
+                                                mlir::ValueRange{state.ctxArg, irFrameRead(state, slot)});
+            irFramePop(state, slot);
+            state.builder.create<mlir::cf::CondBranchOp>(state.loc, condValue, bodyBlock,
+                                                         mlir::ValueRange{}, exitBlock,
+                                                         mlir::ValueRange{});
+        }
+        else if (isFor)
+        {
+            // done() 为 true = 迭代已结束 → 退出；否则进入体取下一个元素
+            irSetBlock(state, condBlock);
+            mlir::Value doneValue = irCallTyped(state, "biu_iter_done",
+                                                mlir::IntegerType::get(&state.ctx, 1),
+                                                mlir::ValueRange{state.ctxArg, irFrameRead(state, iterSlot)});
+            state.builder.create<mlir::cf::CondBranchOp>(state.loc, doneValue, exitBlock,
+                                                         mlir::ValueRange{}, bodyBlock,
+                                                         mlir::ValueRange{});
+        }
+
+        // ⑤ 语句体（含 for 的迭代变量定义）
+        irSetBlock(state, bodyBlock);
+        const bool savedModuleScope = state.moduleScope;
+        state.moduleScope = false; // 循环体内的变量落本函数栈帧（loop.md §5）
+        if (state.scope != nullptr)
+            state.scope->pushBlockScope();
+        if (isFor)
+        {
+            // 迭代变量：每次迭代重新定义（写同一个函数级槽），体内可见、体外不可见
+            const std::u8string varName = irLoopVarNameOf(node);
+            if (varName.empty())
+                throw error(*node.filename, node.position, "generateIR：$IR/loop（for）缺少迭代变量名");
+            mlir::Value element = irCall(state, "biu_iter_next", /*hasResult=*/true,
+                                         mlir::ValueRange{state.ctxArg, irFrameRead(state, iterSlot)});
+            const size_t varSlot = state.frameVarBase + state.nextVarSlot;
+            mlir::Value nameValue = irBytesLiteral(state, varName);
+            // 无约束 = Any 是编译期义务（var.md §5）：显式取 builtin.Any 对象
+            mlir::Value anyType = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                                         mlir::ValueRange{state.ctxArg,
+                                                          irI64(state.builder, static_cast<int64_t>(BIU_BUILTIN_ANY))});
+            irCallTyped(state, "biu_var_def", mlir::IntegerType::get(&state.ctx, 1),
+                        mlir::ValueRange{state.ctxArg, state.frame,
+                                         irI64(state.builder, static_cast<int64_t>(varSlot)), nameValue,
+                                         anyType, element, irBool(state.builder, false)});
+            if (state.scope != nullptr && !state.scope->bindFrameVar(varName, state.nextVarSlot, false))
+                throw error(*node.filename, node.position,
+                            "generateIR：迭代变量「" + std::string(varName.begin(), varName.end()) +
+                                "」在当前词法作用域重复定义（SemanticCheck 阶段应已报错）");
+            ++state.nextVarSlot;
+        }
+        state.loops.push_back(IrLoopContext{label, condBlock == nullptr ? exitBlock : condBlock,
+                                            exitBlock, !isBlock, &node});
+        irSetBlock(state, bodyBlock);
+        irDispatch(state, bodyNode);
+        state.loops.pop_back();
+        if (state.scope != nullptr)
+            state.scope->popBlockScope();
+        state.moduleScope = savedModuleScope;
+        // 回边从**当前块**出发：体内可能嵌了 if / loop，控制流停在它们的汇合块
+        if (!irTerminated(state.block))
+            state.builder.create<mlir::cf::BranchOp>(state.loc, isBlock ? exitBlock : condBlock);
+
+        // ⑥ 退出块：后续语句在这里继续生成
+        irSetBlock(state, exitBlock);
+        state.loc = savedLoc;
+    }
+
+    // break / continue 的目标解析（docs/grammar/loop.md §5）：循环栈由内向外找——
+    //   无名字 → 最内层区域；
+    //   有名字 → 第一个同名区域（内层遮蔽外层）；
+    //   栈空 / 名字不存在 → 编译错误；continue 指向 block 区域 → 编译错误。
+    inline const IrLoopContext &irResolveBreakTarget(const IrGenState &state, const AST &node,
+                                                     bool isContinue)
+    {
+        const std::u8string name = irLoopNameOf(node, isContinue ? u8"continue" : u8"break");
+        const char *keyword = isContinue ? "continue" : "break";
+        if (state.loops.empty())
+            throw error(*node.filename, node.position,
+                        std::string(keyword) + " 语句必须位于 while / for / block 区域内（docs/grammar/loop.md §5）");
+        if (name.empty())
+        {
+            const IrLoopContext &inner = state.loops.back();
+            if (isContinue && !inner.isLoop)
+                throw error(*node.filename, node.position,
+                            "continue 只能用于循环（block 区域不是循环，docs/grammar/loop.md §5）");
+            return inner;
+        }
+        for (size_t i = state.loops.size(); i-- > 0;)
+        {
+            if (state.loops[i].label != name)
+                continue;
+            if (isContinue && !state.loops[i].isLoop)
+                throw error(*node.filename, node.position,
+                            "continue 只能用于循环（「" + std::string(name.begin(), name.end()) +
+                                "」是 block 区域，docs/grammar/loop.md §5）");
+            return state.loops[i];
+        }
+        throw error(*node.filename, node.position,
+                    std::string(keyword) + " 的目标标签不存在：「" + std::string(name.begin(), name.end()) +
+                        "」（只能跳转到本函数内的循环/块区域，docs/grammar/loop.md §5）");
+    }
+
+    inline void irGenerateBreak(IrGenState &state, const AST &node)
+    {
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position, "generateIR：$IR/break 必须位于 $IR/func 的函数体内");
+        const IrLoopContext &target = irResolveBreakTarget(state, node, /*isContinue=*/false);
+        const mlir::Location saved = state.loc;
+        const mlir::Location stmtLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(stmtLoc))
+            state.loc = stmtLoc;
+        irEnsureOpenBlock(state);
+        state.builder.create<mlir::cf::BranchOp>(state.loc, target.breakTarget);
+        state.loc = saved;
+    }
+
+    inline void irGenerateContinue(IrGenState &state, const AST &node)
+    {
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position, "generateIR：$IR/continue 必须位于 $IR/func 的函数体内");
+        const IrLoopContext &target = irResolveBreakTarget(state, node, /*isContinue=*/true);
+        const mlir::Location saved = state.loc;
+        const mlir::Location stmtLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(stmtLoc))
+            state.loc = stmtLoc;
+        irEnsureOpenBlock(state);
+        state.builder.create<mlir::cf::BranchOp>(state.loc, target.continueTarget);
+        state.loc = saved;
     }
 
     // $IR/func → func.func：sym_name 按 subId 区分入口，function_type 符合 BIU_FN。
@@ -655,14 +863,19 @@ namespace biuc
                    nodeLoc);
         }
 
-        // ---- 函数体：按表降级承载 block 的子语句 ----
+        // ---- 函数体：语句直接生成在入口块里，控制流按需追加新块（docs/grammar/loop.md §4）----
+        // 直筒代码因此仍是**单块**函数体（与引入 CFG 之前完全一致的形状）；只有出现
+        // if / while / for / block 时才追加块，且语句生成始终跟着「当前块」走：
+        // 控制流结束时 state.block 已切到它的汇合块，后续语句与函数出口都在那里。
         IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope);
         bodyState.frameVarBase = peak; // 帧局部变量从求值栈峰值之后开始
         bodyState.moduleScope = moduleScope;
         bodyState.setFuncArgs(body->getArgument(0), body->getArgument(1), frame);
+        bodyState.loops.clear(); // 循环栈每函数独立（break / continue 不可跨函数）
+
         // 函数级词法作用域下的第一个控制流级作用域 = 函数体块；变量定义在降级过程中按
-        // 源码顺序绑定名字（docs/grammar/var.md §4）。嵌套 block 落地时在其入口/出口
-        // 各加一次 push/popBlockScope 即可。
+        // 源码顺序绑定名字（docs/grammar/var.md §4）。
+        irSetBlock(bodyState, body);
         if (bodyState.scope != nullptr)
             bodyState.scope->pushBlockScope();
         irDispatch(bodyState, carrier);
@@ -670,11 +883,44 @@ namespace biuc
             bodyState.scope->popBlockScope();
 
         // ---- 出口：断链 + 还原调用方帧，然后返回被构造的 module 对象（callee）----
+        // 位置 = **当前块**（可能是某个控制流的汇合块）。若当前块已被 break / continue
+        // 之类终结（函数末尾的不可达代码），另起一块承载出口。
+        irEnsureOpenBlock(bodyState);
         mlir::OpBuilder &exitBuilder = bodyState.builder;
-        exitBuilder.setInsertionPointToEnd(body);
         irCall(exitBuilder, "biu_frame_leave", /*hasResult=*/false,
                mlir::ValueRange{body->getArgument(0), callerFrame}, nodeLoc);
         exitBuilder.create<mlir::func::ReturnOp>(nodeLoc, mlir::ValueRange{body->getArgument(1)});
+        mlir::Block *exitBlock = bodyState.block;
+
+        // ---- 终结符兜底：每个块都必须以终结符收尾 ----
+        // 典型来源：`while True:` 的退出块（条件恒真 → 无人跳入）、break / continue 之后
+        // 生成的死块、以及表达式级 scf 分支被折叠后留下的空块。用 llvm.unreachable 而非
+        // cf.br，语义上明确「不可达」，也避免制造额外的假汇合。
+        (void)exitBlock;
+        mlir::Region *funcRegion = body->getParent();
+        // ① 先剪掉**不可达块**：break / continue 之后继续生成的那部分语句落在新建的
+        //    死块里（AST 结构因此不被跳段），而这些块没有任何前驱。放在终结符兜底之前，
+        //    因为「无前驱块」是 convert-to-llvm 的盲区——它的 CFG 转换跳过不可达块，
+        //    残留的 cf.br 会让 JIT 翻译失败（missing LLVMTranslationDialectInterface）。
+        llvm::SmallVector<mlir::Block *, 8> deadBlocks;
+        for (mlir::Block &block : *funcRegion)
+        {
+            if (&block == body)
+                continue; // 入口块：函数体从它开始执行，天然无前驱
+            if (block.hasNoPredecessors())
+                deadBlocks.push_back(&block);
+        }
+        for (mlir::Block *block : deadBlocks)
+            block->erase();
+        // ② 终结符兜底：每个仍存在的块都必须以终结符收尾（典型来源：`while True:` 的
+        //    退出块——条件恒真、无人跳入，但仍是 cond_br 的分支目标）。
+        for (mlir::Block &block : *funcRegion)
+        {
+            if (irTerminated(&block))
+                continue;
+            exitBuilder.setInsertionPointToEnd(&block);
+            exitBuilder.create<mlir::LLVM::UnreachableOp>(nodeLoc);
+        }
     }
 
     // 表驱动：$IR 规则 → 生成回调。handler 契约：按 node 生成 MLIR 节点并追加到
@@ -693,7 +939,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 19> irGenTable = {{
+    inline const std::array<IrRuleEntry, 27> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -705,6 +951,14 @@ namespace biuc
         {RuleKey{IR_RULE_SET, u8"if_branch"}, &irGenerateNoop},    // 仅作 $IR/if 的载荷
         {RuleKey{IR_RULE_SET, u8"if_cond"}, &irGenerateNoop},      // 同上（分支条件表达式）
         {RuleKey{IR_RULE_SET, u8"if_body"}, &irGenerateNoop},      // 同上（语句体，由 irGenerateIf 展开）
+        {RuleKey{IR_RULE_SET, u8"loop"}, &irGenerateLoop},         // while / for / block（docs/grammar/loop.md）
+        {RuleKey{IR_RULE_SET, u8"loop_label"}, &irGenerateNoop},   // 仅作 $IR/loop 的载荷
+        {RuleKey{IR_RULE_SET, u8"loop_cond"}, &irGenerateNoop},    // 同上（while 条件）
+        {RuleKey{IR_RULE_SET, u8"loop_iterable"}, &irGenerateNoop},// 同上（for 迭代对象表达式）
+        {RuleKey{IR_RULE_SET, u8"loop_var"}, &irGenerateNoop},     // 同上（for 迭代变量名）
+        {RuleKey{IR_RULE_SET, u8"loop_body"}, &irGenerateNoop},    // 同上（语句体，由 irGenerateLoop 展开）
+        {RuleKey{IR_RULE_SET, u8"break"}, &irGenerateBreak},       // break（docs/grammar/loop.md §5）
+        {RuleKey{IR_RULE_SET, u8"continue"}, &irGenerateContinue}, // continue（同上）
         {RuleKey{IR_RULE_SET, u8"var_name"}, &irGenerateNoop},     // 仅作 $IR/var_def 的载荷
         {RuleKey{IR_RULE_SET, u8"var_type"}, &irGenerateNoop},     // 同上
         {RuleKey{IR_RULE_SET, u8"var_init"}, &irGenerateNoop},     // 同上
@@ -729,6 +983,9 @@ namespace biuc
             if (it == irGenTable.end())
                 throw error(*child.filename, child.position,
                             "generateIR：未实现的 $IR 节点（" + irRuleName(child.rule) + "）");
+            // 前一语句可能已用 break / continue 终结当前块（死代码）：追加一个死块继续
+            // 生成，AST 结构不跳段（语义等价，终结符由 irGenerateFunc 兜底）。
+            irEnsureOpenBlock(state);
             it->handler(state, child);
         }
     }
@@ -813,6 +1070,9 @@ namespace biuc
         // DialectRegistry，此处经 getOrLoadDialect 确保已加载）
         ctx.getOrLoadDialect<mlir::func::FuncDialect>();
         ctx.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+        // 语句级控制流是 CFG（cf.br / cf.cond_br）；表达式级 and / or 短路仍是 scf.if
+        ctx.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
+        ctx.getOrLoadDialect<mlir::scf::SCFDialect>();
 
         // 创建 module op 并取 body block（「返回一个 ModuleOp 节点」；
         // ModuleOp::create 已建 region + 1 个空 block）。根位置来自 $IR/module 节点
