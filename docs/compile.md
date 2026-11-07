@@ -126,7 +126,7 @@
 | 阶段 | `TransformStage` | 职责（示例） |
 |---|---|---|
 | 语义检查 | `SemanticCheck` | 语法条目级别的语义约束，如检查 `await` 是否在 async 上下文中 |
-| block/category 转换 | `BlockCategory` | 将连续的语法打包成子语法块，方便后续处理，如 `if`-`elif`-`else` 打包 |
+| block/category 转换 | `BlockCategory` | 将连续的语法打包成子语法块，方便后续处理，如 `if`-`elif`-`else` 打包（**`commonBlock` 的内建实现见 §5.3**：按语句的分组属性 `category` / `head` / `next` / `tail` 打包并校验） |
 | 变量名注册 | `VarRegister` | 将变量 / 类型的名字汇总，便于统计、引用、分配索引 |
 | 变量分析 | `VarAnalysis` | 检查变量是否在定义前使用、变量是否需要添加到闭包中等等 |
 | 语法转换 | `SyntaxConvert` | 将当前规则集的 AST 转换为其他规则集的 AST（最终降至 `$IR`） |
@@ -135,7 +135,81 @@
 
 **语法转换顺序**：`SyntaxConvert` 阶段按照规则**添加的数据逆序**进行。受限于 module 不允许循环引用（§6.1），**先注册的语法不会使用后注册的语法规则**，因此可以在一遍遍历后转换到最底层规则集 `$IR`（论证：依赖图按注册序有向无环，逆序应用各条 `SyntaxConvert` 规则时，被引用规则集必已先完成降级，无需回溯或重遍历）。每条规则对整棵树做**后序递归转换**（`convertNode`，`compile.hpp`）：AST 子节点先转换、结果 **splice 进父节点**（可替换 / 增殖）、**非 AST 子节点（token）原样保留**；**仅对规则匹配的节点（`ast.rule == transformer.rule`）调用 `syntaxConvert` 回调**，不匹配节点直接恒等返回；根转换结果必须恰为 1 个节点，否则抛 `wrong rule.`。
 
-当前实现状态：五阶段定义与 `TransformRule` 结构已落地（`transform.hpp`）；**语义检查阶段已实现并注册进 transform 规则表**——`macro.hpp` 的 `initMacrosStmt` 为三条内置 macro 语句规则（`builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt`）各注册一条 `TransformRule`，语义检查阶段回调仅执行**文件根 block 归属检查**：macro 语句的直接 parent 必须是文件根 block（`commonBlock`），且其祖父节点的 rule 必须为 `builtin/moduleRoot`（即 macro 语句位于 `parseTopLevel` 包装出的文件根 block 之下），否则抛「macro 语句必须在文件根 block 下」。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，见 §6.2），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（§6.2）。macro-import 的模块名合法性**由编译器注释解析器覆盖**（`#biu:macro` 的 qualified_name 每段须全段匹配 `IdentifierRE`——关键字不构成限制，否则抛「编译器注释格式错误」，见 §6.4 与 [grammar/macro.md](grammar/macro.md) §2.8）。**语义检查阶段自 `runTransforms` 拆分为独立方法 `CompileContext::semanticCheck(AST&)`**（`compile.hpp`）：`linkParents(root)`（幂等，见下）→ 节点驱动执行语义检查阶段 → 返回**本 module 的 import 目标列表**（`std::vector<package::ModulePath>`——import 规则回调签名 `void(CompileContext&, AST&)` 无法直接返回值，故目标登记进 `CompileContext::imports` 成员，语义检查结束后整体返回；当前无 import 语句规则注册，列表恒为空，但机制本身已实现可测，见 §6.1）。`biu build` 在 `parseTopLevel` 成功后**先调用 `semanticCheck`**（其返回的 import 列表由 CompileManager 对每个目标执行环检测 + emit + 挂起等待，见 §6.1），再调用管线入口 `CompileContext::runTransforms(AST&)`：先对返回的最终树（根为 `builtin/moduleRoot` 节点，见 §2）`linkParents(root)` 建立 parent 链（幂等——独立调用 runTransforms 时仍安全；[grammar/parser.md](grammar/parser.md) §3.1），再**先遍历 transform 阶段、按阶段要求选遍历策略**——block-category / 变量名注册 / 变量分析为**节点驱动**（按源码顺序先序遍历 AST，逐节点按 `RuleKey` 分发到 `transforms` 表注册的该阶段回调）；语法转换（`SyntaxConvert`）为**规则驱动**（按注册逆序逐条规则、对整棵树后序递归转换——`convertNode`：AST 子节点先转换、结果 splice 进父节点、非 AST 子节点（token）原样保留，仅对规则匹配的节点调用 `syntaxConvert` 回调、不匹配节点恒等返回，根转换结果须恰为 1 个节点否则抛 `wrong rule.`，见上文「语法转换顺序」）。其余阶段（block-category / 变量名注册 / 变量分析）的具体行为仍留空（未注册任何规则），待语义层 / 代码生成阶段展开（登记 [roadmap.md](roadmap.md) §1，见 §10）。**SyntaxConvert 阶段已挂载五条路径**：`CompileContext` 构造时先注册 `builtin/moduleRoot` 转换规则（**最先注册** → 应用逆序最后执行，仅把根 rule 改为 `$IR/module`），再注册 `builtin/commonBlock` 转换规则（把 moduleRoot 子0/子1 两个顶层 commonBlock 按在 `parent.subNodes` 中的下标包装为两个 `$IR/func`；非顶层 commonBlock 原样返回），随后 `builtin/pass` → `$IR/pass` 与 `builtin/expression-stmt` → `$IR/exp`（`initExpStmtTransforms`，仅**语句层**——直接挂在 commonBlock 下者；表达式内部同规则节点恒等返回，并顺带规整 VarLike 节点，见 [grammar/exp.md](grammar/exp.md) §9）；`initMacrosStmt` 再为三条内置 macro 语句规则各挂载 syntaxConvert 回调（→ 对应 `$IR/macro_*` 节点追加到 moduleRoot 子1 并返回空数组，见 §3/§6.2）。**SyntaxConvert 每轮规则应用前对当前树重链 parent**（`linkParents`，幂等）——`result` 为调用方树的拷贝（parent 指针原指向调用方原树），且 `convertNode` 的后序递归会 move 各节点（结果 splice 进父节点）使上一轮建立的 parent 链失效；SyntaxConvert 回调（如内置 macro 规则经 `node.parent->parent` 追加）依赖有效的 parent 链（见 §2、[parser.md](grammar/parser.md) §3）。
+当前实现状态：五阶段定义与 `TransformRule` 结构已落地（`transform.hpp`）；**语义检查阶段已实现并注册进 transform 规则表**——`macro.hpp` 的 `initMacrosStmt` 为三条内置 macro 语句规则（`builtin/macro_block`、`builtin/macro_block_add`、`builtin/macro_stmt`）各注册一条 `TransformRule`，语义检查阶段回调仅执行**文件根 block 归属检查**：macro 语句的直接 parent 必须是文件根 block（`commonBlock`），且其祖父节点的 rule 必须为 `builtin/moduleRoot`（即 macro 语句位于 `parseTopLevel` 包装出的文件根 block 之下），否则抛「macro 语句必须在文件根 block 下」。**语义检查不做任何 macro 注册操作**——macro 注册操作编译进模块的 macro 入口函数（`biu_module$macro$*`，见 §6.2），运行期经宏入口 `args` 的 `biu_native`（指向编译器上下文）访问（§6.2）。macro-import 的模块名合法性**由编译器注释解析器覆盖**（`#biu:macro` 的 qualified_name 每段须全段匹配 `IdentifierRE`——关键字不构成限制，否则抛「编译器注释格式错误」，见 §6.4 与 [grammar/macro.md](grammar/macro.md) §2.8）。**语义检查阶段自 `runTransforms` 拆分为独立方法 `CompileContext::semanticCheck(AST&)`**（`compile.hpp`）：`linkParents(root)`（幂等，见下）→ 节点驱动执行语义检查阶段 → 返回**本 module 的 import 目标列表**（`std::vector<package::ModulePath>`——import 规则回调签名 `void(CompileContext&, AST&)` 无法直接返回值，故目标登记进 `CompileContext::imports` 成员，语义检查结束后整体返回；当前无 import 语句规则注册，列表恒为空，但机制本身已实现可测，见 §6.1）。`biu build` 在 `parseTopLevel` 成功后**先调用 `semanticCheck`**（其返回的 import 列表由 CompileManager 对每个目标执行环检测 + emit + 挂起等待，见 §6.1），再调用管线入口 `CompileContext::runTransforms(AST&)`：先对返回的最终树（根为 `builtin/moduleRoot` 节点，见 §2）`linkParents(root)` 建立 parent 链（幂等——独立调用 runTransforms 时仍安全；[grammar/parser.md](grammar/parser.md) §3.1），再**先遍历 transform 阶段、按阶段要求选遍历策略**——block-category / 变量名注册 / 变量分析为**节点驱动**（按源码顺序先序遍历 AST，逐节点按 `RuleKey` 分发到 `transforms` 表注册的该阶段回调）；语法转换（`SyntaxConvert`）为**规则驱动**（按注册逆序逐条规则、对整棵树后序递归转换——`convertNode`：AST 子节点先转换、结果 splice 进父节点、非 AST 子节点（token）原样保留，仅对规则匹配的节点调用 `syntaxConvert` 回调、不匹配节点恒等返回，根转换结果须恰为 1 个节点否则抛 `wrong rule.`，见上文「语法转换顺序」）。其余阶段中 **block-category 已内建 `commonBlock` 实现**（§5.3）；变量名注册 / 变量分析仍有部分留空（各语句按需注册，见 [roadmap.md](roadmap.md) §1 与 §10）。**SyntaxConvert 阶段已挂载五条路径**：`CompileContext` 构造时先注册 `builtin/moduleRoot` 转换规则（**最先注册** → 应用逆序最后执行，仅把根 rule 改为 `$IR/module`），再注册 `builtin/commonBlock` 转换规则（把 moduleRoot 子0/子1 两个顶层 commonBlock 按在 `parent.subNodes` 中的下标包装为两个 `$IR/func`；非顶层 commonBlock 原样返回），随后 `builtin/pass` → `$IR/pass` 与 `builtin/expression-stmt` → `$IR/exp`（`initExpStmtTransforms`，仅**语句层**——直接挂在 commonBlock 下者；表达式内部同规则节点恒等返回，并顺带规整 VarLike 节点，见 [grammar/exp.md](grammar/exp.md) §9）；`initMacrosStmt` 再为三条内置 macro 语句规则各挂载 syntaxConvert 回调（→ 对应 `$IR/macro_*` 节点追加到 moduleRoot 子1 并返回空数组，见 §3/§6.2）。**SyntaxConvert 每轮规则应用前对当前树重链 parent**（`linkParents`，幂等）——`result` 为调用方树的拷贝（parent 指针原指向调用方原树），且 `convertNode` 的后序递归会 move 各节点（结果 splice 进父节点）使上一轮建立的 parent 链失效；SyntaxConvert 回调（如内置 macro 规则经 `node.parent->parent` 追加）依赖有效的 parent 链（见 §2、[parser.md](grammar/parser.md) §3）。
+
+### 5.3 block-category 转换（`commonBlock`）
+
+`commonBlock` 的 `BlockCategory` 阶段把**连续的、同一分组编号**的语句打包成一个子 block，
+并把组内顺序约束在这一阶段就检查掉。实现：`src/biuc/block_category.hpp`
+（`stmtAttrOf` / `applyBlockCategory` / `validateGroupBlock` / `makeBlockCategoryCallback`）。
+
+#### 5.3.1 语句的四个分组属性
+
+注册在 `commonBlock` 里的每条 `StmtRule` 带一个 `StmtAttr`（[grammar/parser.md](grammar/parser.md) §5）：
+
+| 字段 | 含义 | 默认值 |
+|---|---|---|
+| `category` | 分组编号；`0` = 默认分组（不参与分组，原样留在父 block 的列表里） | `0` |
+| `head` | 允许作为分组的第一条语句 | `true` |
+| `next` | 允许作为分组内的接续语句（非第一条） | `true` |
+| `tail` | 必须作为分组的结尾语句：命中它的分组不再接受后续同组语句 | `false` |
+
+**block 节点**（分组产物自身）同样视为 `head = true` / `next = true` / `tail = false` ——
+即 `StmtAttr` 的默认值，由「查表未命中即返回默认属性」表达。
+
+#### 5.3.2 转换算法
+
+对每个 `builtin/commonBlock` 节点（顶层两个与将来嵌套的子块一视同仁）：
+
+1. 分配一个新列表 `out`；
+2. 按源码顺序遍历子节点：
+   - **默认分组**（`category == 0`）→ 原样追加进 `out`；
+   - **非 0 分组** → 先试**合并**：`out` 的最后一项若是同一分组编号的分组 block，且该 block
+     的**最后一条**语句 `tail != true`，把本语句直接追加进那个 block；否则新建一个分组 block
+     节点（规则与 `commonBlock` 相同、`subId` = 分组编号、文件名 / 位置继承首条语句）承载
+     本语句，再把该 block 追加进 `out`；
+3. 遍历 `out` 里**本趟新建**的分组 block，逐条校验（§5.3.3）；
+4. `out` 成为该 block 处理后的子节点列表。
+
+**判读说明**：规格原文把「新建 block」列在「并入已有 block」之前；照字面顺序执行会让同一
+语句被插入两次（刚建好的 block 恰好满足合并条件）。因此实现按语义取**合并优先**。
+
+**幂等**：分组 block 以 `subId = 分组编号`（非 0）标记，回调对 `subId != 0` 的 block 直接
+返回，因此重复驱动同一阶段不会把分组 block 再包一层。**恒等**：没有任何非 0 分组语句时
+直接返回，既不改写子节点也不动 parent 链。
+
+**parent 链**：改写子节点后立即 `linkParentsRec(block)` 重链本子树（`linkParents` 会把根
+的 parent 置空，这里要保留 block 自己的 parent）。紧随其后的 `VarRegister` 因此拿到有效的
+父子关系。`runNodeDriven` 在回调返回**之后**才按 `block.subNodes` 压栈，故回调内 `swap`
+整个子节点列表不会造成悬垂指针。
+
+#### 5.3.3 组内约束与错误
+
+对每个新建分组 block（至少一条语句）：
+
+| 位置 | 约束 | 违反时的错误（位置取该语句） |
+|---|---|---|
+| 第 1 条 | `head == true` | `分组 block（category = N）的第一条语句不允许作为开头（head = false）：<规则名>` |
+| 第 2 条起 | `next == true` | `分组 block（category = N）的第 K 条语句不允许作为接续语句（next = false）：<规则名>` |
+| 非最后一条 | `tail == false` | `分组 block（category = N）的第 K 条语句必须作为结尾语句（tail = true）：<规则名>` |
+
+`<规则名>` 形如 `builtin/pass`。第三条在正常分组下**由算法保证**（`tail` 决定是否继续合并，
+非末条语句恒为 `tail = false`），保留为不变量检查，可经 `validateGroupBlock` 直接单测。
+
+#### 5.3.4 两个约束
+
+1. **一个 `RuleKey` 一条 `TransformRule`**：`runNodeDriven` 按 `RuleKey` 找第一条匹配即
+   `break`，同键的第二条规则在节点驱动阶段**永不触发**。因此 `BlockCategory` 不是新表项，
+   而是补在既有 `builtin/commonBlock` 规则的 `blockCategory` 位上（该规则同时承载
+   `SyntaxConvert`）。`transforms` 条数因此不变。
+2. **消费方义务**：语句被包进分组 block 后 parent 链多一层，下列既有实现只认「直接挂在
+   某个 block 下」的语句，首个**非 0 分组语句**出现时必须同步扩展：
+   - `macro.hpp` 的语义检查（直接 parent 须为文件根 block、祖父须为 `moduleRoot`）；
+   - `var.hpp` 的 `varRegister`（祖父为 `moduleRoot` 才做模块根 scope 查重）；
+   - `irBindModuleScope` / `irDispatch`（只认 `$IR/func` 承载 block 的直接子语句）。
+
+   当前**全部内置语句都是 `category = 0`**，转换恒为恒等变换，故以上路径不受影响；测试
+   `[BlockCategory]` 覆盖了分组算法本身。
 
 ---
 

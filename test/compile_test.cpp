@@ -320,8 +320,9 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     // oracle: docs/compile.md §3/§5 —— 构造时在 transforms 表注册 14 条规则：
     // builtin/moduleRoot 转换规则（仅 SyntaxConvert 回调，把根 rule 改为 $IR/module；
     // 最先注册 → SyntaxConvert 应用逆序最后执行）、builtin/commonBlock 转换规则
-    //（仅 SyntaxConvert 回调，把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为
-    // $IR/func；注册于 initMacrosStmt 之前）、三条内置 macro 语句规则
+    //（**BlockCategory + SyntaxConvert** 两个回调：前者把连续同号分组语句打包成子 block，
+    // 后者把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为 $IR/func；注册于
+    // initMacrosStmt 之前，docs/compile.md §5.3）、三条内置 macro 语句规则
     //（builtin/macro_block、macro_block_add、macro_stmt，各设语义检查回调 +
     // SyntaxConvert 回调——SyntaxConvert 把语句转换为 $IR/macro_* 追加到 macro
     // 入口 block 并返回空数组）、builtin/pass 转换规则（→ $IR/pass）、builtin/expression-stmt
@@ -436,7 +437,9 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     REQUIRE(std::get<1>(ctx.transforms[0].rule) == u8"moduleRoot");
     REQUIRE(commonBlockRule != nullptr);
     REQUIRE(!commonBlockRule->semanticCheck.has_value());
-    REQUIRE(!commonBlockRule->blockCategory.has_value());
+    // commonBlock 带 **BlockCategory** 回调（连续同号分组语句打包成子 block，见
+    // docs/compile.md §5.3）+ SyntaxConvert（包装为 $IR/func）
+    REQUIRE(commonBlockRule->blockCategory.has_value());
     REQUIRE(!commonBlockRule->varRegister.has_value());
     REQUIRE(!commonBlockRule->varAnalysis.has_value());
     REQUIRE(commonBlockRule->syntaxConvert.has_value());

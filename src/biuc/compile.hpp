@@ -52,6 +52,7 @@
 #include "import.hpp"
 #include "var.hpp"
 #include "assign.hpp"
+#include "block_category.hpp"
 #include "transform.hpp"
 #include "package.hpp"
 
@@ -146,13 +147,21 @@ namespace biuc
                     return {std::move(node)}; // 恰 1 个节点 → 根替换（wrong rule. 检查通过）
                 },
             });
-            // builtin/commonBlock 转换规则：SyntaxConvert 阶段把 moduleRoot 子0/子1
-            // 两个顶层 commonBlock 包装为 $IR/func（subId = 在 parent.subNodes 中的
-            // 下标 0/1，block 作 subNodes[0] 并置空 parent——父链由后续 linkParents
-            // 重建）；非顶层 commonBlock（嵌套块，当前文法不可达）原样返回。
+            // builtin/commonBlock 转换规则：**BlockCategory 阶段**把连续的同号分组语句
+            // 打包成子 block（docs/compile.md §5.3；属性见 parser.hpp 的 StmtAttr），
+            // **SyntaxConvert 阶段**把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为
+            // $IR/func（subId = 在 parent.subNodes 中的下标 0/1，block 作 subNodes[0] 并
+            // 置空 parent——父链由后续 linkParents 重建）；非顶层 commonBlock（嵌套块）
+            // 原样返回。
+            //
+            // **一个 RuleKey 只能有一条 TransformRule**：runNodeDriven 按 RuleKey 找第一条
+            // 匹配即 break，同键的第二条规则在节点驱动阶段永不触发。故 BlockCategory 不
+            // 另起表项，而是补在本条规则的 blockCategory 位上。
             transforms.push_back(TransformRule{
                 RuleKey{BUILTIN_RULE_SET, u8"commonBlock"},
-                std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                std::nullopt,
+                makeBlockCategoryCallback(commonBlock), // ← BlockCategory（docs/compile.md §5.3）
+                std::nullopt, std::nullopt,
                 [](CompileContext &, AST &node) -> std::vector<AST> {
                     if (node.parent == nullptr ||
                         node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
@@ -448,6 +457,10 @@ namespace biuc
 
             // 节点驱动阶段（语义检查已由 semanticCheck 独立驱动，此处不再包含）：
             // block-category / 变量名注册 / 变量分析。
+            // 注：BlockCategory 是**第一个会改写树**的节点驱动阶段（commonBlock 的子节点
+            // 被重新分组，docs/compile.md §5.3）；它的回调（applyBlockCategory）在改写后
+            // 自行 `linkParentsRec` 重链子树，故紧随其后的 VarRegister 拿到的 parent 链
+            // 仍然有效。
             runNodeDriven(root, TransformStage::BlockCategory);
             runNodeDriven(root, TransformStage::VarRegister);
             // import 绑定名登记为公开内容（docs/compile.md §4）：VarRegister 阶段由

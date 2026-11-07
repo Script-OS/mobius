@@ -366,18 +366,37 @@ namespace biuc
         return std::nullopt;
     }
 
+    // 语句规则的分组属性（docs/compile.md §5.3）：BlockCategory 阶段据此把**连续的
+    // 同号分组语句**打包成一个子 block（docs/compile.md §5 的「block/category 转换」）。
+    //   category —— 分组编号；0 = 默认分组，不参与分组（原样留在父 block 的列表里）
+    //   head     —— 允许作为分组的第一条语句
+    //   next     —— 允许作为分组内的接续语句（非第一条）
+    //   tail     —— 必须作为分组的结尾语句：命中它的分组不再接受后续同组语句
+    // block 节点同样「视为」head = true / next = true / tail = false（默认值即此）。
+    struct StmtAttr
+    {
+        size_t category = 0; // 分组编号（0 = 默认分组）
+        bool head = true;    // 允许作为分组的第一条语句
+        bool next = true;    // 允许作为接续语句
+        bool tail = false;   // 必须作为结尾语句
+    };
+
     struct StmtRule
     {
         using Ptr = std::shared_ptr<StmtRule>;
         RuleKey rule;
-        size_t category;
+        // 分组属性（docs/compile.md §5.3）。构造签名保留拆开的 category 实参，既有的
+        // 全部注册点因此无需改动；其余三个属性按默认值（head / next = true、
+        // tail = false），需要时由注册方在使用点直接写 `rule->attr.head = false` 等。
+        StmtAttr attr;
         std::any rootNode;
         BlockRule::Ptr subBlock;
 #ifndef NDEBUG
         std::optional<std::function<void()>> inspector;
 #endif
 
-        StmtRule(const RuleKey &rule, size_t category, std::any rootNode, BlockRule::Ptr subBlock) : rule(rule), category(category), rootNode(rootNode), subBlock(subBlock) {}
+        StmtRule(const RuleKey &rule, size_t category, std::any rootNode, BlockRule::Ptr subBlock)
+            : rule(rule), attr{category, true, true, false}, rootNode(rootNode), subBlock(subBlock) {}
 
         std::optional<AST> parse(TokenStream &stream, size_t level)
         {
