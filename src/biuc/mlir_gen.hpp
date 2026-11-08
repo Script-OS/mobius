@@ -298,6 +298,9 @@ namespace biuc
             irFramePop(state, typeSlot);
 
         mlir::Type i1 = mlir::IntegerType::get(&state.ctx, 1);
+        // 被内层函数捕获的变量落**本函数 closure**（docs/grammar/def.md §5）：帧随本函数
+        // 返回即失效，内层函数只能经 closure 链读到它。帧槽因此不递增，改用 closure 槽序。
+        const bool captured = irIsCapturedName(state.closurePlan, name);
         if (state.moduleScope)
         {
             // 模块级：落模块 closure（persistent，随 module 存活）。槽号由预扫描确定，
@@ -311,6 +314,24 @@ namespace biuc
                         mlir::ValueRange{state.ctxArg, state.calleeArg, nameValue, typeValue, valueValue,
                                          irBool(state.builder, isConst)},
                         state.loc);
+        }
+        else if (captured)
+        {
+            const size_t closureSlot = state.nextClosureSlot;
+            irCallTyped(state.builder, "biu_closure_var_def", i1,
+                        mlir::ValueRange{state.ctxArg,
+                                         irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                                                mlir::ValueRange{state.ctxArg, state.frame}, state.loc),
+                                         irI64(state.builder, static_cast<int64_t>(closureSlot)), nameValue,
+                                         typeValue, valueValue, irBool(state.builder, isConst)},
+                        state.loc);
+            // 绑定在本函数的 closure 层：本函数自己的引用按 depth 0 解析到它，
+            // 内层函数按 depth ≥ 1 解析到它（scope.hpp 的层栈）。
+            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, isConst))
+                throw error(*node.filename, node.position,
+                            "generateIR：变量「" + std::string(name.begin(), name.end()) +
+                                "」在本函数 closure 中重复定义（闭包分析结果不一致）");
+            ++state.nextClosureSlot;
         }
         else
         {
@@ -664,21 +685,40 @@ namespace biuc
                 throw error(*node.filename, node.position, "generateIR：$IR/loop（for）缺少迭代变量名");
             mlir::Value element = irCall(state, "biu_iter_next", /*hasResult=*/true,
                                          mlir::ValueRange{state.ctxArg, irFrameRead(state, iterSlot)});
-            const size_t varSlot = state.frameVarBase + state.nextVarSlot;
             mlir::Value nameValue = irBytesLiteral(state, varName);
             // 无约束 = Any 是编译期义务（var.md §5）：显式取 builtin.Any 对象
             mlir::Value anyType = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
                                          mlir::ValueRange{state.ctxArg,
                                                           irI64(state.builder, static_cast<int64_t>(BIU_BUILTIN_ANY))});
-            irCallTyped(state, "biu_var_def", mlir::IntegerType::get(&state.ctx, 1),
-                        mlir::ValueRange{state.ctxArg, state.frame,
-                                         irI64(state.builder, static_cast<int64_t>(varSlot)), nameValue,
-                                         anyType, element, irBool(state.builder, false)});
-            if (state.scope != nullptr && !state.scope->bindFrameVar(varName, state.nextVarSlot, false))
-                throw error(*node.filename, node.position,
-                            "generateIR：迭代变量「" + std::string(varName.begin(), varName.end()) +
-                                "」在当前词法作用域重复定义（SemanticCheck 阶段应已报错）");
-            ++state.nextVarSlot;
+            // 被内层函数捕获的迭代变量落 closure（与 var_def 同一纪律，docs/grammar/def.md §5）
+            if (irIsCapturedName(state.closurePlan, varName))
+            {
+                const size_t closureSlot = state.nextClosureSlot;
+                irCallTyped(state, "biu_closure_var_def", mlir::IntegerType::get(&state.ctx, 1),
+                            mlir::ValueRange{state.ctxArg,
+                                             irCall(state, "biu_frame_closure", /*hasResult=*/true,
+                                                    mlir::ValueRange{state.ctxArg, state.frame}),
+                                             irI64(state.builder, static_cast<int64_t>(closureSlot)),
+                                             nameValue, anyType, element, irBool(state.builder, false)});
+                if (state.scope != nullptr && !state.scope->bindClosureVar(varName, closureSlot, false))
+                    throw error(*node.filename, node.position,
+                                "generateIR：迭代变量「" + std::string(varName.begin(), varName.end()) +
+                                    "」在本函数 closure 中重复定义（闭包分析结果不一致）");
+                ++state.nextClosureSlot;
+            }
+            else
+            {
+                const size_t varSlot = state.frameVarBase + state.nextVarSlot;
+                irCallTyped(state, "biu_var_def", mlir::IntegerType::get(&state.ctx, 1),
+                            mlir::ValueRange{state.ctxArg, state.frame,
+                                             irI64(state.builder, static_cast<int64_t>(varSlot)), nameValue,
+                                             anyType, element, irBool(state.builder, false)});
+                if (state.scope != nullptr && !state.scope->bindFrameVar(varName, state.nextVarSlot, false))
+                    throw error(*node.filename, node.position,
+                                "generateIR：迭代变量「" + std::string(varName.begin(), varName.end()) +
+                                    "」在当前词法作用域重复定义（SemanticCheck 阶段应已报错）");
+                ++state.nextVarSlot;
+            }
         }
         state.loops.push_back(IrLoopContext{label, condBlock == nullptr ? exitBlock : condBlock,
                                             exitBlock, !isBlock, &node});
@@ -764,6 +804,37 @@ namespace biuc
     // 函数体：3 个 !llvm.ptr 块参数（ctx / callee / args）；入口处建帧（容量按承载 block
     // 的表达式槽位峰值规划）、按表降级语句、出口断链并还原 ctx->callerFrame，末尾
     // func.return %callee（init 入口返回构造好的 module 对象，docs/runtime/layout.md §6.2）。
+    // 函数体收尾（语句级 CFG 的两个收尾义务，docs/grammar/loop.md §4）：
+    //   ① 剪掉**不可达块**：break / continue 之后继续生成的那部分语句落在新建的死块里
+    //      （AST 结构因此不被跳段），而这些块没有任何前驱。必须在终结符兜底之前处理，
+    //      因为「无前驱块」是 convert-to-llvm 的盲区——它的 CFG 转换跳过不可达块，
+    //      残留的 cf.br 会让 JIT 翻译失败（missing LLVMTranslationDialectInterface）。
+    //   ② 终结符兜底：每个仍存在的块都必须以终结符收尾（典型来源：`while True:` 的退出块
+    //      ——条件恒真、无人跳入，但仍是 cond_br 的分支目标）。用 llvm.unreachable 而非
+    //      cf.br，语义上明确「不可达」，也避免制造额外的假汇合。
+    // $IR/func（module 入口）与 $IR/def（用户函数）共用本函数。
+    inline void irFinishFunctionBody(mlir::Region *region, mlir::Block *entryBlock,
+                                     mlir::OpBuilder &builder, mlir::Location loc)
+    {
+        llvm::SmallVector<mlir::Block *, 8> deadBlocks;
+        for (mlir::Block &block : *region)
+        {
+            if (&block == entryBlock)
+                continue; // 入口块：函数体从它开始执行，天然无前驱
+            if (block.hasNoPredecessors())
+                deadBlocks.push_back(&block);
+        }
+        for (mlir::Block *block : deadBlocks)
+            block->erase();
+        for (mlir::Block &block : *region)
+        {
+            if (irTerminated(&block))
+                continue;
+            builder.setInsertionPointToEnd(&block);
+            builder.create<mlir::LLVM::UnreachableOp>(loc);
+        }
+    }
+
     inline void irGenerateFunc(IrGenState &state, const AST &node)
     {
         mlir::MLIRContext &ctx = state.ctx;
@@ -830,12 +901,39 @@ namespace biuc
         // 的语句就是模块初始化语句，其中的 `let` / `const` 落**模块 closure**（var.md §2）；
         // 因此它们**不占帧槽**。嵌套 block（如 `if` 分支体）内的变量定义才计入帧。
         const bool moduleScope = (node.subId == 0);
+        // 闭包捕获计划（docs/grammar/def.md §5）：本函数体里被内层 `def` 访问的变量。
+        // 模块作用域顶层的 `let` / `const` 落**模块 closure**（它是整条 closure 链的根，
+        // 内层函数按深度自然可达），故不作为「本函数被捕获变量」——把它们当作已在更外层
+        // 声明传给分析器，避免重复落一份到本函数自己的 closure 里。
+        std::vector<std::u8string> outerNames;
+        if (moduleScope && state.scope != nullptr)
+            for (const AST *child : irAstChildren(carrier))
+            {
+                if (irIsVarDef(*child))
+                {
+                    const AST *nameNode = irVarDefPayload(*child, u8"var_name");
+                    if (nameNode != nullptr)
+                        outerNames.push_back(irTokenText(*nameNode, 0));
+                }
+                else if (irIsDefNode(*child))
+                {
+                    outerNames.push_back(irDefNameOf(*child));
+                }
+                else if (child->rule == RuleKey{IR_RULE_SET, u8"import"})
+                {
+                    for (const AST *sub : irAstChildren(*child))
+                        if (std::get<1>(sub->rule) == u8"import_bind")
+                            outerNames.push_back(irImportBoundName(*sub));
+                }
+            }
+        const IrClosurePlan plan = irClosurePlanOf(carrier, {}, outerNames, moduleScope);
         // 峰值与帧变量数都**递归**统计（含 $IR/if 各分支体，见 mlir_exp.hpp）：
         // 分支体（$IR/if）内的表达式与 let 同样占本函数的帧容量。
         const size_t peak = irExpPeakOfBlock(carrier);
         // 帧变量槽数：模块作用域顶层的 let/const 落 closure（不占帧槽），**分支体内**的
-        // 才是函数局部变量（docs/grammar/if.md §4）——按 moduleScope 二分统计。
-        const size_t frameVars = irFrameVarCountOfBlock(carrier, moduleScope);
+        // 才是函数局部变量（docs/grammar/if.md §4）——按 moduleScope 二分统计；
+        // 被内层捕获的声明落本函数 closure，也不占帧槽（docs/grammar/def.md §5）。
+        const size_t frameVars = irFrameVarCountOfBlock(carrier, moduleScope, &plan);
         mlir::OpBuilder entryBuilder(&ctx);
         entryBuilder.setInsertionPointToStart(body);
         mlir::Value callerFrame = irCall(entryBuilder, "biu_frame_current", /*hasResult=*/true,
@@ -845,21 +943,19 @@ namespace biuc
                                                     irI64(entryBuilder, static_cast<int64_t>(peak + frameVars))},
                                    nodeLoc);
 
-        // ---- 按需创建本函数作用域的 closure（docs/grammar/exp.md §9.8）----
-        // 编译期判定有任何变量被分配到本函数的 closure 中时才建：value[0] = 上层作用域
-        // closure（callee.__closure），变量槽由 biu_scope_define / 变量定义语句填充。
-        // 当前文法没有「函数级 closure 变量」（无变量定义语句、无嵌套函数），故
-        // needsClosure() 恒 false，不生成该调用；机制与原语已就位。
-        if (state.scope != nullptr && state.scope->needsClosure())
+        // ---- 按需创建本函数作用域的 closure（docs/grammar/exp.md §9.8、def.md §5）----
+        // 编译期判定有变量被内层函数捕获时才建：value[0] = 上层作用域 closure
+        // （callee.__closure），变量槽由变量定义语句经 biu_closure_var_def 填充。
+        if (plan.ownsClosure())
         {
             // 注意：父必须在**使用点**取，不能在入口缓存——import 会替换 module.body[1]，
             // 同一个 init 函数里 import 之后的 closure 父仍是同一个模块作用域但元组已换。
-            irCall(entryBuilder, "biu_frame_open_closure", /*hasResult=*/false,
+            (void)irCall(entryBuilder, "biu_frame_open_closure", /*hasResult=*/true,
                    mlir::ValueRange{body->getArgument(0), frame,
                                     irCall(entryBuilder, "biu_callee_closure", /*hasResult=*/true,
                                            mlir::ValueRange{body->getArgument(0), body->getArgument(1)},
                                            nodeLoc),
-                                    irI64(entryBuilder, static_cast<int64_t>(state.scope->closureVarCount()))},
+                                    irI64(entryBuilder, static_cast<int64_t>(plan.captured.size()))},
                    nodeLoc);
         }
 
@@ -870,6 +966,8 @@ namespace biuc
         IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope);
         bodyState.frameVarBase = peak; // 帧局部变量从求值栈峰值之后开始
         bodyState.moduleScope = moduleScope;
+        bodyState.hasOwnClosure = plan.ownsClosure();
+        bodyState.closurePlan = &plan;
         bodyState.setFuncArgs(body->getArgument(0), body->getArgument(1), frame);
         bodyState.loops.clear(); // 循环栈每函数独立（break / continue 不可跨函数）
 
@@ -877,10 +975,20 @@ namespace biuc
         // 源码顺序绑定名字（docs/grammar/var.md §4）。
         irSetBlock(bodyState, body);
         if (bodyState.scope != nullptr)
+        {
             bodyState.scope->pushBlockScope();
+            // 本函数自己的 closure 层：**只在拥有被捕获变量时**压入（运行期对应上面那次
+            // biu_frame_open_closure），使内层函数按名解析到的 depth 与运行期链逐层对齐。
+            if (plan.ownsClosure())
+                bodyState.scope->pushFunctionClosureScope();
+        }
         irDispatch(bodyState, carrier);
         if (bodyState.scope != nullptr)
+        {
+            if (plan.ownsClosure())
+                bodyState.scope->popFunctionClosureScope();
             bodyState.scope->popBlockScope();
+        }
 
         // ---- 出口：断链 + 还原调用方帧，然后返回被构造的 module 对象（callee）----
         // 位置 = **当前块**（可能是某个控制流的汇合块）。若当前块已被 break / continue
@@ -891,36 +999,371 @@ namespace biuc
                mlir::ValueRange{body->getArgument(0), callerFrame}, nodeLoc);
         exitBuilder.create<mlir::func::ReturnOp>(nodeLoc, mlir::ValueRange{body->getArgument(1)});
         mlir::Block *exitBlock = bodyState.block;
-
-        // ---- 终结符兜底：每个块都必须以终结符收尾 ----
-        // 典型来源：`while True:` 的退出块（条件恒真 → 无人跳入）、break / continue 之后
-        // 生成的死块、以及表达式级 scf 分支被折叠后留下的空块。用 llvm.unreachable 而非
-        // cf.br，语义上明确「不可达」，也避免制造额外的假汇合。
         (void)exitBlock;
-        mlir::Region *funcRegion = body->getParent();
-        // ① 先剪掉**不可达块**：break / continue 之后继续生成的那部分语句落在新建的
-        //    死块里（AST 结构因此不被跳段），而这些块没有任何前驱。放在终结符兜底之前，
-        //    因为「无前驱块」是 convert-to-llvm 的盲区——它的 CFG 转换跳过不可达块，
-        //    残留的 cf.br 会让 JIT 翻译失败（missing LLVMTranslationDialectInterface）。
-        llvm::SmallVector<mlir::Block *, 8> deadBlocks;
-        for (mlir::Block &block : *funcRegion)
+        // ---- 终结符兜底 + 死块剪除（与 $IR/def 共用的收尾工具）----
+        irFinishFunctionBody(body->getParent(), body, exitBuilder, nodeLoc);
+    }
+
+    // $IR/def（函数定义语句，docs/grammar/def.md §4）分两段：
+    //
+    // ① 函数体 → **module 级 llvm.func**（BIU_FN 签名 (ctx, callee, args) → ptr）。
+    //    取 llvm.func 而非 func.func：定义点需要函数的**地址**填进 biu_native，而
+    //    llvm.mlir.addressof 只引用 llvm.func / llvm.mlir.global。func.constant 亦可
+    //    降级，但结果类型必须是函数类型、且会留下 builtin.unrealized_conversion_cast，
+    //    需要给每个消费者（JIT / mlir-opt）额外加 reconcile-unrealized-casts —— 故选前者。
+    //    体内照常使用 cf.br / scf.if / llvm.call：convert-cf-to-llvm 与 convert-scf-to-cf
+    //    对 llvm.func 体同样生效（已实证）。
+    // ② 定义点（外层函数当前块）：装配参数描述表 → biu_func_new → 定义 **const** 变量
+    //    （模块作用域 → 模块 closure；被内层捕获 → 本函数 closure；否则 → 栈帧）。
+    //
+    // 函数体是**独立函数**：自己的栈帧、自己的 CFG、自己的循环栈（break / continue 不可
+    // 跨越），用独立的 OpBuilder + 子 IrGenState 生成，外层 state 的块与插入点全程不动。
+    inline void irGenerateDef(IrGenState &state, const AST &node)
+    {
+        mlir::MLIRContext &ctx = state.ctx;
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position,
+                        "generateIR：$IR/def 必须位于 $IR/func 的函数体内（定义变量需要栈帧）");
+
+        const std::u8string name = irDefNameOf(node);
+        if (name.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/def 缺少函数名");
+        const AST &bodyNode = irDefBodyOf(node);
+
+        const AST *specNode = irDefPartOf(node, u8"def_spec");
+        const std::vector<const AST *> specParams =
+            specNode == nullptr ? std::vector<const AST *>{} : irDefParamsOf(*specNode, 0);
+        const std::vector<const AST *> params = irDefParamsOf(node, 1);
+        std::vector<std::u8string> paramNames;
+        paramNames.reserve(params.size());
+        for (const AST *param : params)
+            paramNames.push_back(irDefParamNameOf(*param));
+
+        const mlir::Location savedLoc = state.loc;
+        const mlir::Location nodeLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
+            state.loc = nodeLoc;
+
+        mlir::Block *moduleBody = irModuleBodyOf(state.block);
+        if (moduleBody == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/def 未挂接在 module 下");
+        irDeclareRuntimeFns(moduleBody);
+
+        mlir::Type ptr = irPtrType(ctx);
+        mlir::Type i1 = mlir::IntegerType::get(&ctx, 1);
+        mlir::Type fnInputs[3] = {ptr, ptr, ptr};
+        mlir::LLVM::LLVMFunctionType rawFnType = mlir::LLVM::LLVMFunctionType::get(ptr, fnInputs);
+
+        // 符号名：biu_def$<模块全名>$<函数名>$<序号>（序号按生成顺序递增，确定性、模块内唯一）
+        const size_t defIndex = state.defSeq++;
+        const std::string defIndexText = std::to_string(defIndex);
+        const std::u8string symName = u8"biu_def$" + irMangleModuleName(state.moduleName) + u8"$" +
+                                      irMangleModuleName(name) + u8"$" +
+                                      std::u8string(defIndexText.begin(), defIndexText.end());
+        auto symRef = [](const std::u8string &text) {
+            return llvm::StringRef(reinterpret_cast<const char *>(text.data()), text.size());
+        };
+
+        // ==================== ① 函数体 ====================
+        const IrClosurePlan plan = irClosurePlanOf(bodyNode, paramNames);
+        const size_t peak = irExpPeakOfBlock(bodyNode);
+        size_t frameVars = irFrameVarCountOfBlock(bodyNode, false, &plan);
+        for (const std::u8string &pn : paramNames)
+            if (!plan.isCaptured(pn))
+                ++frameVars; // 未被捕获的参数占一个帧槽（被捕获的落 closure）
+
+        mlir::OpBuilder moduleBuilder(moduleBody, moduleBody->end());
+        auto defFn = moduleBuilder.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, symRef(symName), rawFnType);
+        mlir::Block *body = defFn.addEntryBlock(moduleBuilder);
+
+        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope);
+        bodyState.frameVarBase = peak; // 帧局部变量从求值栈峰值之后开始
+        bodyState.moduleScope = false;
+        bodyState.hasOwnClosure = plan.ownsClosure();
+        bodyState.closurePlan = &plan;
+        bodyState.loops.clear(); // 循环栈每函数独立（break / continue 不可跨函数）
+
+        mlir::OpBuilder &bb = bodyState.builder;
+        mlir::Value callerFrame = irCall(bb, "biu_frame_current", /*hasResult=*/true,
+                                         mlir::ValueRange{body->getArgument(0)}, nodeLoc);
+        mlir::Value frame = irCall(bb, "biu_frame_enter", /*hasResult=*/true,
+                                   mlir::ValueRange{body->getArgument(0),
+                                                    irI64(bb, static_cast<int64_t>(peak + frameVars))},
+                                   nodeLoc);
+        bodyState.setFuncArgs(body->getArgument(0), body->getArgument(1), frame);
+
+        // 按需创建本函数自己的 closure（有被内层函数捕获的变量时）
+        mlir::Value ownClosure;
+        if (plan.ownsClosure())
         {
-            if (&block == body)
-                continue; // 入口块：函数体从它开始执行，天然无前驱
-            if (block.hasNoPredecessors())
-                deadBlocks.push_back(&block);
+            (void)irCall(bb, "biu_frame_open_closure", /*hasResult=*/true,
+                   mlir::ValueRange{body->getArgument(0), frame,
+                                    irCall(bb, "biu_callee_closure", /*hasResult=*/true,
+                                           mlir::ValueRange{body->getArgument(0), body->getArgument(1)},
+                                           nodeLoc),
+                                    irI64(bb, static_cast<int64_t>(plan.captured.size()))},
+                   nodeLoc);
+            ownClosure = irCall(bb, "biu_frame_closure", /*hasResult=*/true,
+                                mlir::ValueRange{body->getArgument(0), frame}, nodeLoc);
         }
-        for (mlir::Block *block : deadBlocks)
-            block->erase();
-        // ② 终结符兜底：每个仍存在的块都必须以终结符收尾（典型来源：`while True:` 的
-        //    退出块——条件恒真、无人跳入，但仍是 cond_br 的分支目标）。
-        for (mlir::Block &block : *funcRegion)
+
+        if (state.scope != nullptr)
         {
-            if (irTerminated(&block))
-                continue;
-            exitBuilder.setInsertionPointToEnd(&block);
-            exitBuilder.create<mlir::LLVM::UnreachableOp>(nodeLoc);
+            state.scope->pushBlockScope();
+            if (plan.ownsClosure())
+                state.scope->pushFunctionClosureScope();
         }
+
+        // 参数绑定：值 = 位置实参；约束 = callee 参数表里定义点存下的声明约束
+        for (size_t i = 0; i < paramNames.size(); ++i)
+        {
+            const std::u8string &pn = paramNames[i];
+            mlir::Value value = irCall(bb, "biu_arg_at", /*hasResult=*/true,
+                                       mlir::ValueRange{body->getArgument(0), body->getArgument(2),
+                                                        irI64(bb, static_cast<int64_t>(i))},
+                                       nodeLoc);
+            mlir::Value constraint = irCall(bb, "biu_func_param", /*hasResult=*/true,
+                                            mlir::ValueRange{body->getArgument(0), body->getArgument(1),
+                                                             irI64(bb, static_cast<int64_t>(i))},
+                                            nodeLoc);
+            mlir::Value nameBytes = irBytesLiteral(bodyState, pn);
+            if (plan.isCaptured(pn))
+            {
+                const size_t closureSlot = bodyState.nextClosureSlot;
+                irCallTyped(bb, "biu_closure_var_def", i1,
+                            mlir::ValueRange{body->getArgument(0), ownClosure,
+                                             irI64(bb, static_cast<int64_t>(closureSlot)),
+                                             nameBytes, constraint, value, irBool(bb, false)},
+                            nodeLoc);
+                if (state.scope != nullptr && !state.scope->bindClosureVar(pn, closureSlot, false))
+                    throw error(*node.filename, node.position,
+                                "generateIR：参数「" + std::string(pn.begin(), pn.end()) +
+                                    "」在本函数 closure 中重复定义（闭包分析结果不一致）");
+                ++bodyState.nextClosureSlot;
+            }
+            else
+            {
+                const size_t frameSlot = bodyState.frameVarBase + bodyState.nextVarSlot;
+                irCallTyped(bb, "biu_var_def", i1,
+                            mlir::ValueRange{body->getArgument(0), frame,
+                                             irI64(bb, static_cast<int64_t>(frameSlot)),
+                                             nameBytes, constraint, value, irBool(bb, false)},
+                            nodeLoc);
+                if (state.scope != nullptr && !state.scope->bindFrameVar(pn, bodyState.nextVarSlot, false))
+                    throw error(*node.filename, node.position,
+                                "generateIR：参数「" + std::string(pn.begin(), pn.end()) +
+                                    "」重复定义（SemanticCheck 阶段应已报错）");
+                ++bodyState.nextVarSlot;
+            }
+        }
+
+        irDispatch(bodyState, bodyNode);
+
+        // 出口：断链 + 返回 builtin.None（本轮没有 return 语句，docs/grammar/def.md §6）
+        irEnsureOpenBlock(bodyState);
+        irCall(bodyState.builder, "biu_frame_leave", /*hasResult=*/false,
+               mlir::ValueRange{body->getArgument(0), callerFrame}, nodeLoc);
+        bodyState.builder.create<mlir::LLVM::ReturnOp>(nodeLoc,
+                                                      mlir::ValueRange{irNull(bodyState.builder)});
+        irFinishFunctionBody(&defFn.getBody(), body, bodyState.builder, nodeLoc);
+
+        if (state.scope != nullptr)
+        {
+            if (plan.ownsClosure())
+                state.scope->popFunctionClosureScope();
+            state.scope->popBlockScope();
+        }
+
+        // ==================== ② 定义点装配 ====================
+        // 槽：0 名字 / 1 类型参数表 / 2 参数表 / 3 返回值约束 / 4 函数指针 native；
+        // 各表达式从槽 5 起逐个复用（irDefPeak 按此规划帧容量）。
+        constexpr size_t kName = 0, kSpec = 1, kArgs = 2, kRet = 3, kNative = 4, kScratch = 5;
+        // 参数描述对象的布局（= type_sys.h 的 BIU_PARAM_STRIDE / BIU_PARAM_*_OFF：
+        // 每组 3 槽 = 名 / 类型约束 / 默认值工厂）。本头不引入 C 运行时头，故在此以
+        // 常量表达并注明契约来源；改运行时布局必须同步这里。
+        constexpr size_t kParamStride = 3;
+        constexpr size_t kParamTypeOff = 1;
+        constexpr size_t kParamDefaultOff = 2;
+        IrExpStack stack;
+        stack.depth = kScratch;
+        auto evalExpr = [&state, &stack](const AST &expr) -> mlir::Value {
+            stack.depth = kScratch;
+            irLowerExp(state, stack, expr);
+            mlir::Value value = irFrameRead(state, kScratch);
+            irPopRange(state, kScratch, stack.depth);
+            stack.depth = kScratch;
+            return value;
+        };
+        // 无约束 = Any 是编译期义务（docs/grammar/var.md §5）：显式取 builtin.Any 对象
+        auto anyType = [&state]() {
+            return irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                          mlir::ValueRange{state.ctxArg,
+                                           irI64(state.builder, static_cast<int64_t>(BIU_BUILTIN_ANY))});
+        };
+        auto setSlotValue = [&state](mlir::Value tuple, size_t index, mlir::Value value) {
+            irCall(state, "biu_tuple_set", /*hasResult=*/false,
+                   mlir::ValueRange{state.ctxArg, tuple,
+                                    irI64(state.builder, static_cast<int64_t>(index)), value});
+        };
+
+        // 默认值 thunk（docs/grammar/def.md §4）：一个无参数的 BIU_FN，返回默认值表达式。
+        // biu_call 以 (ctx, callee, emptyTuple) 调用它（call.c 步骤 7），callee 即本函数的
+        // 函数对象 —— 故 thunk 能经 biu_callee_closure 拿到**定义处 closure**，
+        // 与函数体一样可以捕获外层变量。
+        auto makeDefaultThunk = [&](const AST &expr, size_t paramIndex) -> mlir::Value {
+            const std::string thunkIndexText = std::to_string(paramIndex);
+            const std::u8string thunkName = symName + u8"$dflt$" +
+                                            std::u8string(thunkIndexText.begin(), thunkIndexText.end());
+            mlir::OpBuilder tb(moduleBody, moduleBody->end());
+            auto thunkFn = tb.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, symRef(thunkName), rawFnType);
+            mlir::Block *thunkBlock = thunkFn.addEntryBlock(tb);
+
+            const size_t tpeak = std::max<size_t>(1, irExpPeak(expr));
+            IrGenState thunkState(ctx, thunkBlock, state.moduleName, state.debug, state.scope);
+            thunkState.frameVarBase = tpeak;
+            thunkState.moduleScope = false;
+            thunkState.hasOwnClosure = false; // thunk 不拥有自己的 closure：起点就是定义处 closure
+            thunkState.loops.clear();
+            mlir::OpBuilder &t = thunkState.builder;
+            mlir::Value tCaller = irCall(t, "biu_frame_current", /*hasResult=*/true,
+                                         mlir::ValueRange{thunkBlock->getArgument(0)}, nodeLoc);
+            mlir::Value tFrame = irCall(t, "biu_frame_enter", /*hasResult=*/true,
+                                        mlir::ValueRange{thunkBlock->getArgument(0),
+                                                         irI64(t, static_cast<int64_t>(tpeak))},
+                                        nodeLoc);
+            thunkState.setFuncArgs(thunkBlock->getArgument(0), thunkBlock->getArgument(1), tFrame);
+            if (state.scope != nullptr)
+                state.scope->pushBlockScope();
+            IrExpStack tstack;
+            const size_t resultSlot = irLowerExp(thunkState, tstack, expr);
+            mlir::Value result = irFrameRead(thunkState, resultSlot);
+            if (state.scope != nullptr)
+                state.scope->popBlockScope();
+            irCall(t, "biu_frame_leave", /*hasResult=*/false,
+                   mlir::ValueRange{thunkBlock->getArgument(0), tCaller}, nodeLoc);
+            t.create<mlir::LLVM::ReturnOp>(nodeLoc, mlir::ValueRange{result});
+            irFinishFunctionBody(&thunkFn.getBody(), thunkBlock, t, nodeLoc);
+
+            auto thunkAddr = state.builder.create<mlir::LLVM::AddressOfOp>(
+                nodeLoc, ptr, mlir::FlatSymbolRefAttr::get(&ctx, symRef(thunkName)));
+            // biu_native_new(ctx, fn_ptr)：ctx 不可漏（漏了会把函数地址当 ctx 用）
+            return irCall(state.builder, "biu_native_new", /*hasResult=*/true,
+                          mlir::ValueRange{state.ctxArg, thunkAddr.getResult()}, nodeLoc);
+        };
+
+        irFramePush(state, kName, irBytesLiteral(state, name));
+
+        // 类型特化参数表（无该组 → NULL）
+        mlir::Value specTable = irNull(state.builder);
+        if (!specParams.empty())
+        {
+            specTable = irTupleNewAt(state, kSpec, specParams.size() * kParamStride);
+            for (size_t i = 0; i < specParams.size(); ++i)
+            {
+                const AST &param = *specParams[i];
+                setSlotValue(specTable, i * kParamStride,
+                             irBytesLiteral(state, irDefParamNameOf(param)));
+                const AST *constraint = irDefExprOf(param, u8"def_param_type");
+                setSlotValue(specTable, i * kParamStride + kParamTypeOff,
+                             constraint != nullptr ? evalExpr(*constraint) : anyType());
+            }
+        }
+
+        // 一般参数表（顺序 = 位置实参顺序）
+        mlir::Value argTable = irNull(state.builder);
+        if (!params.empty())
+        {
+            argTable = irTupleNewAt(state, kArgs, params.size() * kParamStride);
+            for (size_t i = 0; i < params.size(); ++i)
+            {
+                const AST &param = *params[i];
+                setSlotValue(argTable, i * kParamStride,
+                             irBytesLiteral(state, irDefParamNameOf(param)));
+                const AST *constraint = irDefExprOf(param, u8"def_param_type");
+                setSlotValue(argTable, i * kParamStride + kParamTypeOff,
+                             constraint != nullptr ? evalExpr(*constraint) : anyType());
+                const AST *defaultExpr = irDefExprOf(param, u8"def_param_default");
+                setSlotValue(argTable, i * kParamStride + kParamDefaultOff,
+                             defaultExpr != nullptr ? makeDefaultThunk(*defaultExpr, i)
+                                                    : irNull(state.builder));
+            }
+        }
+
+        // 返回值约束（语法上必有）
+        mlir::Value retValue = irNull(state.builder);
+        if (const AST *retExpr = irDefExprOf(node, u8"def_ret"))
+            retValue = evalExpr(*retExpr);
+
+        // 函数指针 → biu_native
+        auto fnAddr = state.builder.create<mlir::LLVM::AddressOfOp>(
+            nodeLoc, ptr, mlir::FlatSymbolRefAttr::get(&ctx, symRef(symName)));
+        mlir::Value native = irCall(state.builder, "biu_native_new", /*hasResult=*/true,
+                                    mlir::ValueRange{state.ctxArg, fnAddr.getResult()}, nodeLoc);
+
+        // 定义处 closure：本函数拥有自己的 closure → 帧里的那层；否则 → callee.__closure
+        //（**跳过没有 closure 的函数层**，与 scope.hpp 的层栈一一对应，docs/grammar/def.md §5）
+        mlir::Value defClosure =
+            state.hasOwnClosure
+                ? irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                         mlir::ValueRange{state.ctxArg, state.frame}, nodeLoc)
+                : irCall(state.builder, "biu_callee_closure", /*hasResult=*/true,
+                         mlir::ValueRange{state.ctxArg, state.calleeArg}, nodeLoc);
+
+        mlir::Value fnObj = irCall(state.builder, "biu_func_new", /*hasResult=*/true,
+                                   mlir::ValueRange{state.ctxArg, irFrameRead(state, kName), specTable,
+                                                    argTable, native, retValue, defClosure},
+                                   nodeLoc);
+
+        // 定义 **const** 变量（docs/grammar/def.md §3）：三种落点与 let/const 一致，
+        // 只是 isConst 恒 true。
+        mlir::Value anyValue = anyType();
+        const bool captured = irIsCapturedName(state.closurePlan, name);
+        if (state.moduleScope)
+        {
+            if (state.scope != nullptr && !state.scope->closureVarIndexOf(name).has_value())
+                throw error(*node.filename, node.position,
+                            "generateIR：模块级函数名「" + std::string(name.begin(), name.end()) +
+                                "」未在预扫描（irBindModuleScope）中登记");
+            irCallTyped(state.builder, "biu_scope_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
+                                         anyValue, fnObj, irBool(state.builder, true)},
+                        state.loc);
+        }
+        else if (captured)
+        {
+            const size_t closureSlot = state.nextClosureSlot;
+            irCallTyped(state.builder, "biu_closure_var_def", i1,
+                        mlir::ValueRange{state.ctxArg,
+                                         irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                                                mlir::ValueRange{state.ctxArg, state.frame}, state.loc),
+                                         irI64(state.builder, static_cast<int64_t>(closureSlot)),
+                                         irFrameRead(state, kName), anyValue, fnObj,
+                                         irBool(state.builder, true)},
+                        state.loc);
+            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
+                throw error(*node.filename, node.position,
+                            "generateIR：函数名「" + std::string(name.begin(), name.end()) +
+                                "」在本函数 closure 中重复定义（闭包分析结果不一致）");
+            ++state.nextClosureSlot;
+        }
+        else
+        {
+            const size_t frameSlot = state.frameVarBase + state.nextVarSlot;
+            irCallTyped(state.builder, "biu_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.frame,
+                                         irI64(state.builder, static_cast<int64_t>(frameSlot)),
+                                         irFrameRead(state, kName), anyValue, fnObj,
+                                         irBool(state.builder, true)},
+                        state.loc);
+            if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
+                throw error(*node.filename, node.position,
+                            "generateIR：函数名「" + std::string(name.begin(), name.end()) +
+                                "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
+            ++state.nextVarSlot;
+        }
+
+        irPopRange(state, 0, kScratch); // 语句边界：求值栈清空
+        state.loc = savedLoc;
     }
 
     // 表驱动：$IR 规则 → 生成回调。handler 契约：按 node 生成 MLIR 节点并追加到
@@ -939,7 +1382,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 27> irGenTable = {{
+    inline const std::array<IrRuleEntry, 35> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -967,6 +1410,15 @@ namespace biuc
         {RuleKey{IR_RULE_SET, u8"macro_block"}, &irGenerateNoop},     // $IR/macro_* 运行期注册留空
         {RuleKey{IR_RULE_SET, u8"macro_block_add"}, &irGenerateNoop}, // 同上
         {RuleKey{IR_RULE_SET, u8"macro_stmt"}, &irGenerateNoop},      // 同上
+        // `def`（docs/grammar/def.md §4）：函数体生成 module 级 llvm.func + 定义点装配函数对象
+        {RuleKey{IR_RULE_SET, u8"def"}, &irGenerateDef},
+        {RuleKey{IR_RULE_SET, u8"def_name"}, &irGenerateNoop},          // 仅作 $IR/def 的载荷
+        {RuleKey{IR_RULE_SET, u8"def_spec"}, &irGenerateNoop},          // 同上（类型特化参数表）
+        {RuleKey{IR_RULE_SET, u8"def_param"}, &irGenerateNoop},         // 同上（单个参数描述）
+        {RuleKey{IR_RULE_SET, u8"def_param_type"}, &irGenerateNoop},    // 同上（参数约束表达式）
+        {RuleKey{IR_RULE_SET, u8"def_param_default"}, &irGenerateNoop}, // 同上（参数默认值表达式）
+        {RuleKey{IR_RULE_SET, u8"def_ret"}, &irGenerateNoop},           // 同上（返回值约束表达式）
+        {RuleKey{IR_RULE_SET, u8"def_body"}, &irGenerateNoop},          // 同上（函数体，由 irGenerateDef 展开）
     }};
 
     // 通用分派：parent 的直接 AST 子节点按 irGenTable 查回调生成 MLIR 节点并追加到
@@ -1031,6 +1483,15 @@ namespace biuc
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/var_def 缺少变量名 token");
                     bound.emplace_back(name, /*isConst=*/stmt->subId == 1);
+                }
+                else if (irIsDefNode(*stmt))
+                {
+                    // `def` 的函数名也是模块级 const 变量（docs/grammar/def.md §3）
+                    const std::u8string name = irDefNameOf(*stmt);
+                    if (name.empty())
+                        throw error(*stmt->filename, stmt->position,
+                                    "generateIR：$IR/def 缺少函数名");
+                    bound.emplace_back(name, /*isConst=*/true);
                 }
             }
         }

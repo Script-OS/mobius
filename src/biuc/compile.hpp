@@ -53,6 +53,7 @@
 #include "var.hpp"
 #include "assign.hpp"
 #include "control.hpp"
+#include "def.hpp"
 #include "loop.hpp"
 #include "block_category.hpp"
 #include "transform.hpp"
@@ -173,6 +174,8 @@ namespace biuc
                     // 分组 block 按**分组编号**分派降级出口（编号与语句属性的 category 同源）：
                     //   2 → if-elif-else 链 → $IR/if（control.hpp）
                     //   3 → 循环/块区域（含可选标签）→ $IR/loop（loop.hpp）
+                    if (node.subId == 1)
+                        return {irMakeDefFromGroup(node)}; // 函数定义（展平，docs/grammar/def.md §2）
                     if (node.subId == 2)
                         return {irMakeIfFromGroup(node)};
                     if (node.subId == 3)
@@ -180,7 +183,7 @@ namespace biuc
                     if (node.subId != 0)
                         throw error(*node.filename, node.position,
                                     "未知的分组编号（category = " + std::to_string(node.subId) +
-                                        "）：只有 2（条件控制）与 3（循环/块区域）有降级出口");
+                                        "）：只有 1（函数定义）、2（条件控制）与 3（循环/块区域）有降级出口");
                     if (node.parent == nullptr ||
                         node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
                         return {std::move(node)}; // 非顶层 commonBlock：恒等返回
@@ -241,6 +244,12 @@ namespace biuc
             // 组装成 $IR/loop 时（commonBlock 规则，注册早 → 应用晚），其子节点已是
             // $IR/loop_while / loop_for / loop_block / loop_label。
             initLoopStmt(commonBlock, commonExp, keywords, transforms);
+            // 函数定义语句（docs/grammar/def.md）：defStmt（category = 1 + 缩进子块），
+            // 规则名 defStmt、属性 {1, true, true, true, true}；三阶段回调（语义检查 /
+            // 变量名注册（const）/ → $IR/def）。注册在 initLoopStmt 之后 → SyntaxConvert
+            // 应用最早：分组 block（category 1）组装成 $IR/def 时（commonBlock 规则，
+            // 注册早 → 应用晚），其子节点已是 $IR/def。
+            initDefStmt(commonBlock, commonExp, keywords, transforms);
 
             blocks.push_back(commonBlock);
             expressions.push_back(commonExp);

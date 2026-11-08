@@ -219,12 +219,17 @@ namespace biuc
     }
 
     // 解析出某个 Closure 绑定所在的那一层 closure（读路径与赋值写路径共用）。
-    //   起点：本函数自己建了 closure（有函数级 closure 变量）→ 从帧里取；
-    //   否则当前作用域就是上层 = callee.__closure（**不可缓存**：import 会替换该槽）。
+    //   起点：本函数**拥有自己的 closure 层**（有被内层函数捕获的变量）→ 从帧里取
+    //        （biu_frame_closure）；否则当前作用域就是上层 = callee.__closure
+    //        （**不可缓存**：import 会替换该槽）。
+    //   hops = binding.depth —— `depth` 的语义就是「在**拥有 closure 的层**栈中的距离」：
+    //   编译期只有拥有捕获变量的函数才压一层（scope.hpp 的 pushFunctionClosureScope），
+    //   运行期定义点同样跳过没有 closure 的函数层（docs/grammar/def.md §5），两侧对齐，
+    //   故这里**不做任何偏移修正**。
     inline mlir::Value irResolveClosure(IrGenState &state, const VarBinding &binding)
     {
-        const bool hasOwn = state.scope != nullptr && state.scope->needsClosure();
-        size_t hops = binding.depth;
+        const bool hasOwn = state.hasOwnClosure;
+        const size_t hops = binding.depth;
         mlir::Value closure;
         if (hasOwn)
         {
@@ -235,8 +240,6 @@ namespace biuc
         {
             closure = irCall(state, "biu_callee_closure", /*hasResult=*/true,
                              mlir::ValueRange{state.ctxArg, state.calleeArg});
-            if (hops > 0)
-                --hops; // 起点已是上一层
         }
         for (size_t i = 0; i < hops; ++i)
             closure = irCall(state, "biu_closure_parent", /*hasResult=*/true,
@@ -1161,23 +1164,49 @@ namespace biuc
         return node.rule == RuleKey{IR_RULE_SET, u8"if"};
     }
 
-    inline size_t irVarDefCountOfBlock(const AST &block);
+    inline size_t irVarDefCountOfBlock(const AST &block, const IrClosurePlan *plan);
 
-    inline size_t irVarDefCountOfIf(const AST &ifNode)
+    inline size_t irVarDefCountOfIf(const AST &ifNode, const IrClosurePlan *plan)
     {
         size_t count = 0;
         for (const AST *branch : irIfBranches(ifNode))
-            count += irVarDefCountOfBlock(irIfBodyOf(*branch));
+            count += irVarDefCountOfBlock(irIfBodyOf(*branch), plan);
         return count;
     }
 
-    // 直接挂在 block 下的 `$IR/var_def` 数量（不含嵌套分支体）
-    inline size_t irDirectVarDefCountOfBlock(const AST &block)
+    // `$IR/def`（docs/grammar/def.md §4）：函数名是一个 const 变量，占**一个**帧槽；
+    // 若该名字被内层函数捕获，则落 closure（不占帧槽）。
+    inline bool irIsDefNode(const AST &node)
+    {
+        return node.rule == RuleKey{IR_RULE_SET, u8"def"};
+    }
+
+    // 该名字是否被内层函数捕获（→ 落 closure，不占帧槽）
+    inline bool irIsCapturedName(const IrClosurePlan *plan, const std::u8string &name)
+    {
+        return plan != nullptr && plan->isCaptured(name);
+    }
+
+    // 直接挂在 block 下的 `$IR/var_def` / `$IR/def` 数量（不含嵌套分支体）。
+    // 被捕获的声明**不占帧槽**（它的值写在 closure 里，见 closure.hpp）。
+    inline size_t irDirectVarDefCountOfBlock(const AST &block, const IrClosurePlan *plan)
     {
         size_t count = 0;
         for (const AST *child : irAstChildren(block))
+        {
             if (irIsVarDef(*child))
-                ++count;
+            {
+                const AST *nameNode = irVarDefPayload(*child, u8"var_name");
+                const std::u8string name = nameNode == nullptr ? std::u8string{} : irTokenText(*nameNode, 0);
+                if (!irIsCapturedName(plan, name))
+                    ++count;
+            }
+            else if (irIsDefNode(*child))
+            {
+                if (!irIsCapturedName(plan, irDefNameOf(*child)))
+                    ++count;
+            }
+        }
         return count;
     }
 
@@ -1193,20 +1222,24 @@ namespace biuc
     //   while / block → 0；
     //   for           → 2：隐藏的迭代器槽 + 迭代变量槽（迭代变量在生成期占一个普通帧
     //                   变量槽，与 `let` 同源计数——两者都在 nextVarSlot 上顺序递增）。
-    inline size_t irHiddenVarCountOfLoop(const AST &loop)
+    inline size_t irHiddenVarCountOfLoop(const AST &loop, const IrClosurePlan *plan)
     {
-        return irLoopKindOf(loop) == static_cast<size_t>(LoopKind::For) ? 2 : 0;
+        if (irLoopKindOf(loop) != static_cast<size_t>(LoopKind::For))
+            return 0;
+        // 隐藏迭代器槽恒占 1；迭代变量槽被捕获时落 closure（不占帧槽）。
+        return irIsCapturedName(plan, irLoopVarNameOf(loop)) ? 1 : 2;
     }
 
-    inline size_t irVarDefCountOfBlock(const AST &block)
+    inline size_t irVarDefCountOfBlock(const AST &block, const IrClosurePlan *plan)
     {
-        size_t count = irDirectVarDefCountOfBlock(block);
+        size_t count = irDirectVarDefCountOfBlock(block, plan);
         for (const AST *child : irAstChildren(block))
         {
             if (irIsIfNode(*child))
-                count += irVarDefCountOfIf(*child);
+                count += irVarDefCountOfIf(*child, plan);
             else if (irIsLoopNode(*child))
-                count += irHiddenVarCountOfLoop(*child) + irVarDefCountOfBlock(irLoopBodyOf(*child));
+                count += irHiddenVarCountOfLoop(*child, plan) +
+                         irVarDefCountOfBlock(irLoopBodyOf(*child), plan);
         }
         return count;
     }
@@ -1218,15 +1251,17 @@ namespace biuc
     //   * 其它（宏入口 / 未来的嵌套函数）→ 全部计入。
     // 统计顺序与生成顺序一致（同类语句按源码顺序），故槽号总数与 nextVarSlot 走到底的
     // 结果逐项吻合——这是 biu_var_def 槽位边界校验成立的前提。
-    inline size_t irFrameVarCountOfBlock(const AST &block, bool moduleScope)
+    inline size_t irFrameVarCountOfBlock(const AST &block, bool moduleScope,
+                                         const IrClosurePlan *plan = nullptr)
     {
-        size_t total = moduleScope ? 0 : irDirectVarDefCountOfBlock(block);
+        size_t total = moduleScope ? 0 : irDirectVarDefCountOfBlock(block, plan);
         for (const AST *child : irAstChildren(block))
         {
             if (irIsIfNode(*child))
-                total += irVarDefCountOfIf(*child);
+                total += irVarDefCountOfIf(*child, plan);
             else if (irIsLoopNode(*child))
-                total += irHiddenVarCountOfLoop(*child) + irVarDefCountOfBlock(irLoopBodyOf(*child));
+                total += irHiddenVarCountOfLoop(*child, plan) +
+                         irVarDefCountOfBlock(irLoopBodyOf(*child), plan);
         }
         return total;
     }
@@ -1264,6 +1299,30 @@ namespace biuc
         return peak;
     }
 
+    // `$IR/def` 的求值栈峰值（**定义点装配**，不含函数体——体是独立的 llvm.func）：
+    //   槽 0 名字 / 槽 1 参数表 / 槽 2 类型参数表 / 槽 3 返回值约束 / 槽 4 函数指针 native；
+    //   各参数的约束、默认值与返回约束**逐个**求值并立即写进表 → 从槽 5 起复用，
+    //   故峰值 = max(6, 5 + max over 各表达式峰值)。
+    inline size_t irDefPeak(const AST &node)
+    {
+        size_t exprPeak = 0;
+        auto scanParams = [&exprPeak](const AST &owner, size_t subId) {
+            for (const AST *param : irDefParamsOf(owner, subId))
+            {
+                if (const AST *typeExpr = irDefExprOf(*param, u8"def_param_type"))
+                    exprPeak = std::max(exprPeak, irExpPeak(*typeExpr));
+                if (const AST *defaultExpr = irDefExprOf(*param, u8"def_param_default"))
+                    exprPeak = std::max(exprPeak, irExpPeak(*defaultExpr));
+            }
+        };
+        if (const AST *spec = irDefPartOf(node, u8"def_spec"))
+            scanParams(*spec, 0);
+        scanParams(node, 1);
+        if (const AST *ret = irDefExprOf(node, u8"def_ret"))
+            exprPeak = std::max(exprPeak, irExpPeak(*ret));
+        return std::max<size_t>(6, 5 + exprPeak);
+    }
+
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
@@ -1279,6 +1338,8 @@ namespace biuc
                 peak = std::max(peak, irExpPeakOfIf(*child));
             else if (irIsLoopNode(*child))
                 peak = std::max(peak, irExpPeakOfLoop(*child));
+            else if (irIsDefNode(*child))
+                peak = std::max(peak, irDefPeak(*child));
         }
         return peak;
     }

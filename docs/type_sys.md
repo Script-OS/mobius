@@ -61,6 +61,31 @@ biu_ptr biu_func_type_new(runtime_ctx *ctx, biu_ptr param_types, biu_ptr ret_typ
 
 **函数类型 ≠ 函数实现**：`body[3]` 为 NULL 意味着 `biu_call` 会报「函数指针缺失」——函数类型表达式产出的是**类型**，不可直接调用。它在类型判定中的行为与其它函数描述对象一致（§3 的参数逆变 / 返回协变规则照常适用）。
 
+### 2.2 有实现函数描述对象的构造（`biu_func_new`）
+
+`def` 语句（[grammar/def.md](grammar/def.md) §4）在**定义点**装配一个**有实现**的函数描述对象，
+并把它包成函数对象。运行期入口（`src/biu_rt/ops.h` §13）：
+
+```c
+biu_ptr biu_func_new(runtime_ctx *ctx, biu_ptr name, biu_ptr spec_desc, biu_ptr arg_desc,
+                     biu_ptr fn_native, biu_ptr ret_type, biu_ptr closure);
+```
+
+- `name`：`biu_bytes`，函数名（写入 `body[0]`）；
+- `spec_desc` / `arg_desc`：类型特化参数描述 / 参数描述对象，NULL 或长度是 `BIU_PARAM_STRIDE`
+  整数倍的 `biu_tuple`（分别写 `body[2]` / `body[5]`）；
+- `fn_native`：`biu_native`，包着**函数体地址**（`BIU_FN`，写 `body[3]`）——由
+  `biu_native_new(ctx, fn_ptr)` 从裸指针包出；
+- `ret_type`：返回值类型（写 `body[4]`；NULL = `builtin.None` 严格约束）；
+- `closure`：**定义处 closure**（写 `body[1]`，闭包捕获环境）；NULL 表示定义处没有 closure。
+- 结果：`biu_object`，`extendType = BIU_FUNC_EXTEND_TYPE`、`type` → `builtin.Func`；
+  返回的**函数对象**是另一个 `biu_object`（`body[0]` = self，非成员方法时为 NULL，见
+  [layout.md](runtime/layout.md) §5.1）。
+
+`closure` 槽是内层函数访问外层变量的**唯一**通道：`biu_callee_closure(ctx, callee)` 对函数
+对象读的就是这个槽；它同时决定 `biu_closure_var_at` 能沿链读到哪一层
+（[grammar/def.md](grammar/def.md) §5 的层模型）。
+
 ## 3. 函数描述对象扩展判定
 
 对任意两个函数描述对象 `f1`、`f2`，若满足**如下全部条件**，则认为 **`f1` 是 `f2` 的扩展**（`biu_type_is_type(f1, f2)` 为真）：

@@ -325,7 +325,10 @@ extern "C"
     //
     //   biu_callee_closure(callee) —— callee 的 __closure 成员，即**上层作用域**的 closure：
     //     module 对象 → body[BIU_MODULE_VARS_FIELD]（模块作用域 closure；尚无变量时可为 NULL）
-    //     其余 callee 种类 → 目前无 __closure 布局 → NULL 并置错（随嵌套函数落地）
+    //     函数对象（含其类型特化）→ 其描述对象的 body[BIU_FUNC_CLOSURE_FIELD]
+    //       = **定义处** closure（定义点由 biu_func_new 写入，§13；NULL = 定义处无 closure
+    //       = 链上一跳即模块 closure）
+    //     其余 callee 种类 → 无 __closure 布局 → NULL 并置错
     //     **每次调用都重新读取**：import 执行期间会替换 body[1]，调用方不得跨 import 缓存。
     //   biu_closure_var_at(closure, index) —— closure[BIU_CLOSURE_VAR_BASE + index]
     //     → var_desc.value[BIU_VAR_VALUE_FIELD]（biu_slot_ptr 归一化 tag）。越界 /
@@ -585,6 +588,64 @@ extern "C"
     // 取下一个元素：调 it.next()，返回其结果（Any，可 NULL = builtin.None）。
     // 缺方法 / 成员不是函数对象 / 调用失败 → 置错 + NULL。
     biu_ptr biu_iter_next(runtime_ctx *ctx, biu_ptr it);
+
+    // ---- §13：函数定义与闭包定义槽（docs/grammar/def.md）----
+    //
+    // `def` 语句（docs/grammar/def.md）在定义点做两件事：把函数体（一个 module 级
+    // `func.func`，签名 = BIU_FN）包装成**函数对象**，再把它定义成一个 const 变量。
+    // 本组四原语负责第一步的前置构造 + 被调侧读取；变量定义沿用 §7.2 / §11 的槽原语。
+    //
+    // 对象形态（除注明外与既有约定一致）：
+    //   函数描述对象（docs/type_sys.md §2）＝ biu_object，6 槽
+    //     body[BIU_FUNC_NAME_FIELD]        biu_bytes 完整名
+    //     body[BIU_FUNC_CLOSURE_FIELD]     **定义处** closure（NULL = 无）
+    //     body[BIU_FUNC_SPEC_DESC_FIELD]   类型特化参数描述表（NULL = 非泛型）
+    //     body[BIU_FUNC_PTR_FIELD]         biu_native → BIU_FN
+    //     body[BIU_FUNC_RET_FIELD]         返回值约束
+    //     body[BIU_FUNC_ARG_DESC_FIELD]    参数描述表（stride = BIU_PARAM_STRIDE）
+    //   函数对象 ＝ biu_object，1 槽（body[0] = self，恒 NULL）、type → 上述描述对象。
+    //
+    // 错误纪律同 §8/§9/§10/§11/§12：**只置不清** ctx->error。
+
+    // 裸函数指针 → biu_native（供描述对象的函数指针槽与参数默认值工厂槽使用）。
+    // fn_ptr 为 NULL → 置错 + NULL。
+    biu_ptr biu_native_new(runtime_ctx *ctx, biu_ptr fn_ptr);
+
+    // 构造函数对象（`def` 的落地入口）：
+    //   name      biu_bytes（完整名，诊断用）；
+    //   spec_desc NULL 或 长度整除 BIU_PARAM_STRIDE 的 biu_tuple（类型特化参数表）；
+    //   arg_desc  NULL 或 同上（参数表；NULL = 无参数）；
+    //   fn_native biu_native（BIU_FN 包装，必填）；
+    //   ret_type  NULL 或类型对象（返回值约束；NULL = builtin.None 严格）；
+    //   closure   NULL 或 closure 元组（**定义处** closure，由 biu_callee_closure 在
+    //             被调侧读出）。
+    // 任一入参非法 → 置错 + NULL。返回 pin=false 的函数对象（写入变量槽 / 帧 / closure
+    // 后即经可达链保活）。
+    biu_ptr biu_func_new(runtime_ctx *ctx, biu_ptr name, biu_ptr spec_desc, biu_ptr arg_desc,
+                         biu_ptr fn_native, biu_ptr ret_type, biu_ptr closure);
+
+    // 被调侧取第 index 个位置实参（= 函数体入口绑定参数用）：args 须为 biu_tuple，
+    // index 在 [0, size) 内；元素可为 NULL（= builtin.None，合法，不置错）。
+    biu_ptr biu_arg_at(runtime_ctx *ctx, biu_ptr args, int64_t index);
+
+    // 被调侧取第 index 个参数的**声明约束**（函数体入口定义参数变量时用）：
+    // 从 callee 的函数描述对象取（类型特化的函数对象 → 取原始描述对象），读参数表的
+    // BIU_PARAM_TYPE_OFF 槽并经 biu_slot_ptr 归一。
+    // 返回值约束槽的取值**恰为 NULL 时返回 NULL 且不置错**（NULL = builtin.None 严格约束，
+    // 是合法值；调用方以 ctx->error 区分「None 约束」与「失败」）。
+    // callee 非函数对象 / 无参数表 / 越界 → 置错 + NULL。
+    biu_ptr biu_func_param(runtime_ctx *ctx, biu_ptr callee, int64_t index);
+
+    // 往 closure 的**已分配槽**写一个变量定义（var_desc：名 / 类型约束 / 带 tag 的值）：
+    // biu_frame_open_closure 开的槽初始为 NULL，而 biu_closure_var_at 要求槽内是 3 槽
+    // var_desc，故闭包变量必须经本函数定义。
+    //   closure 须为 closure 元组，index 在 [0, size - BIU_CLOSURE_VAR_BASE) 内；
+    //   槽已填充（非 NULL）→ 置错（一个槽只定义一个变量）；
+    //   value 不满足 type → 置错（与 biu_var_def 同款；NULL = None 对任意约束恒真）；
+    //   isConst → 值槽打 FIELD_TAG_CONST（后续 biu_closure_var_set 拒绝覆盖）。
+    // 返回 bool：true = 已写入，false = 未写入（错误已置）。
+    bool biu_closure_var_def(runtime_ctx *ctx, biu_ptr closure, size_t index, biu_ptr name,
+                             biu_ptr type, biu_ptr value, bool isConst);
 
 #ifdef __cplusplus
 }

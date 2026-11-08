@@ -15,6 +15,7 @@
 | `import/` | `import` 语句四种形式（`import m`、`import m as x`、`from m import v…`、`from m import v as x`） | [docs/grammar/import.md](../docs/grammar/import.md) | `test/import_test.cpp`（`[import]`） |
 | `exp/` | 表达式语句（`commonExp`：原子 / 括号 / 成员 / 下标 / 一元 / 二元 / 比较） | [docs/grammar/exp.md](../docs/grammar/exp.md) §9 | `test/exp_lowering_test.cpp`（`[ExpLowering]`） |
 | `exp/`（组件） | ref 表达式组件 `refExp`（`ref(getter, setter)` / `ref(x)`），接在 `let` / `const` 的初始化槽 | [docs/grammar/ref.md](../docs/grammar/ref.md) | `test/ref_test.cpp`（`[ref]`） |
+| `def/` | 函数定义语句 `def`：参数表 / 类型特化参数表 / 返回值约束 / 缩进函数体；参数默认值（thunk）与嵌套函数闭包捕获 | [docs/grammar/def.md](../docs/grammar/def.md) | `test/def_test.cpp`（`[def]`）+ `test/closure_test.cpp`（`[closure]`）+ `test/func_test.cpp`（`[func]`） |
 | `control/` | 控制流语句：条件控制 `if` / `elif` / `else`（[if.md](../docs/grammar/if.md)）、循环与块区域 `while` / `for` / `block` / `~>` / `break` / `continue`（[loop.md](../docs/grammar/loop.md)）；后续 `match` 同目录 | [docs/grammar/if.md](../docs/grammar/if.md) / [loop.md](../docs/grammar/loop.md) | `test/control_test.cpp`（`[control]`）+ `test/loop_test.cpp`（`[loop]`）+ `test/exp_lowering_test.cpp`（`[ExpLowering][if]` / `[ExpLowering][loop]`） |
 
 ## `import/` 的目录结构

@@ -159,6 +159,12 @@ closure 对象是一个 `biu_tuple`，是**作用域链的一节**（词法作�
 - 函数对象 body 容量为 1（仅 self 槽）；槽位常量 `BIU_FUNC_OBJ_SELF_FIELD` 定义于 `layout.h`（§7）。
 - `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入（§1 设计约束），GC 自动标记。
 - 函数对象供调用协议装配使用：`biu_call` 经其 `type` 读取函数描述对象、完成参数装配（见 [call.md](call.md) §4）。
+- **`self` 在初始化时填充，调用过程不修改它**：函数对象因此**从不被复制**（[grammar/def.md](../grammar/def.md) §6）。
+- **定义处 closure 存在描述对象上，不在函数对象上**：`biu_func_new` 在**定义点**把
+  「外层拥有自己的 closure → `biu_frame_closure(frame)`；否则 → `biu_callee_closure(callee)`」
+  写进函数描述对象的 `body[1]`（`BIU_FUNC_CLOSURE_FIELD`）。`biu_callee_closure` 对函数对象
+  读的就是这一槽——注意它**跳过没有 closure 的函数层**，与编译期层栈逐层对齐
+  （[grammar/def.md](../grammar/def.md) §5）。
 
 ### 5.2 函数描述对象 / 参数描述对象（已迁入类型系统）
 

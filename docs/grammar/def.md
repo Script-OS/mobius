@@ -1,0 +1,257 @@
+# 函数定义语句 `defStmt`
+
+> 状态：**已实现**（文法 / 语义检查 / `$IR/def` / 代码生成 / 闭包捕获）。
+> 本文只描述**仓库里真实生效**的行为；未实现的部分集中在 §7，已知缺陷见 §9。
+
+## 1. 文法
+
+三条辅助结构与一条语句（macro stmt 表示法，见 `docs/grammar/macro.md`）：
+
+```
+argItem     = Identifier() + (Symbol(":") + condExp)(0, 1) + (Symbol("=") + condExp)(0, 1)
+typeArgList = Symbol("{") + (argItem + (Symbol(",") + argItem)(0, inf))(0, 1) + Symbol("}")
+argList     = Symbol("(") + (argItem + (Symbol(",") + argItem)(0, inf))(0, 1) + Symbol(")")
+
+macro stmt defStmt commonBlock Keyword("def") + Identifier() + typeArgList(0, 1)
+                                + argList + Symbol("->") + condExp
+```
+
+* `argItem` —— 一个参数描述单元：参数名 + 可选约束 + 可选默认值。
+* `typeArgList` —— 类型特化参数列表，**可为空组 `{}`**（等价于不写）。
+* `argList` —— 一般参数列表，`()` 表示无参数。
+* 第二栏 `commonBlock` 表示**缩进子块就是函数体**（与 `while` / `for` / `block` 同款：
+  `StmtRule::parse` 在 rootNode 之后消费 `:` + 换行 + 子块）。
+* `condExp` = `makeCondExp(commonExp)`（`control.hpp`）：`commonExp` 去掉二元 `Range`
+  运算符——`def f() -> Int:` 末尾的 `:` 是**函数体引导符**，不是 Range。要写 Range 需加括号。
+
+语句属性（`parser.hpp` 的 `StmtAttr`）：
+
+| 字段 | 值 | 含义 |
+|---|---|---|
+| `category` | `1` | 独立分组编号（`1` = 函数定义） |
+| `head` | `true` | 可作分组第一条 |
+| `next` | `true` | 可接在同类语句之后 |
+| `tail` | `true` | **封口**：每条 `def` 自成一组 |
+| `tailable` | `true` | 可作为分组末条 |
+
+`def` 是保留关键字（不能再作变量名 / 函数名）。
+
+## 2. AST 与 `$IR`（两跳）
+
+第一跳（`defStmt` 自身的 SyntaxConvert）：
+
+```
+$IR/def {
+  $IR/def_name{ 名字 token },
+  $IR/def_spec{ $IR/def_param(subId 0){ 名, $IR/def_param_type?, $IR/def_param_default? } … }?,
+  $IR/def_param(subId 1){ 名, $IR/def_param_type?, $IR/def_param_default? } …,
+  $IR/def_ret{ 返回值约束表达式 },
+  $IR/def_body{ 语句… }
+}
+```
+
+* 省略的部分**不伪造空节点**：无 `typeArgList` → 没有 `$IR/def_spec`；无约束 / 无默认值 →
+  没有对应载荷节点。
+* 参数名是 `$IR/def_param` 的**首个裸 token**（不另设子节点）。
+* `$IR/def_body` 是**展平**的语句体（子块包装层被去掉，体语句保持原规则名，等待后续
+  SyntaxConvert 轮次各自降级）。
+
+第二跳（`builtin/commonBlock` 的 `subId == 1` 分组）：`irMakeDefFromGroup` 校验分组里
+**恰有一个** `$IR/def` 后**展平**返回——因为 `tail = true` 保证分组只含一条语句，不引入
+额外包装节点。
+
+## 3. 语义检查与名字登记
+
+`SemanticCheck` 阶段（`defSemanticCheck`）：
+
+1. 结构校验（缺名字 / 缺参数表 / 缺返回值约束 / 缺体 → 报错）。
+2. 参数名在同一表内唯一。
+3. 类型特化参数名唯一；**类型特化参数的默认值报「尚未实现」**（§7）。
+4. **名字唯一性**（与本块先前的 `let` / `const` / `def` 比较）。
+
+> 第 4 条为什么放在 SemanticCheck 而不是 VarRegister：`BlockCategory` 阶段会把连续同
+> `category` 的语句打包成分组 block，而 `def` 是 `category = 1` + `tail = true` → 每条
+> `def` **自成一组**；分组之后再扫描兄弟就只剩它自己，看不见相邻语句。
+
+`VarRegister` 阶段（`defRegister`）：把函数名以 **`isConst = true`** 登记进
+`ImportState::rootScope`（仅文件根 block），使**后续**语句（`let` / `const` / `import` /
+`def`）能看见它。
+
+**函数名是一个 const 变量**：模块根 → 模块 closure；嵌套 block → 本函数栈帧；若被内层
+函数捕获 → 本函数 closure（都是 `isConst = true`）。
+
+## 4. 代码生成
+
+### 4.1 函数体 = module 级 `llvm.func`
+
+MLIR 的 `func.func` 不能嵌套，且函数体需要**自己的栈帧**与**自己的 CFG 块**
+（`break` / `continue` 不可跨函数）。故每个 `def` 生成一个**顶层** `llvm.func`：
+
+```
+llvm.func @biu_def$<mangle(模块全名)>$<mangle(函数名)>$<序号>(ptr, ptr, ptr) -> ptr
+```
+
+签名 = `BIU_FN`：`(ctx, callee, args) -> ptr`。默认值 thunk 的名字是
+`…$dflt$<参数下标>`。序号由 `IrGenState::defSeq` 按生成顺序递增（确定性）。
+
+**为什么用 `llvm.func` 而不是 `func.func`**：定义点需要函数**地址**填进 `biu_native`，
+而 `llvm.mlir.addressof` 只引用 `llvm.func` / `llvm.mlir.global`。`func.constant` 也能
+降级，但结果类型必须是**函数类型**、且会留下 `builtin.unrealized_conversion_cast`，需要
+给每个消费者（JIT / `mlir-opt`）额外加 `reconcile-unrealized-casts`；实测两条通路都能
+正确取址，选前者以保持模块干净（`llvm.func` 体内 `cf.br` / `scf.if` / `llvm.call` 均正常，
+已由 `[def]` 的 JIT 用例锁定）。
+
+### 4.2 函数体入口
+
+```
+%caller = biu_frame_current(%ctx)
+%frame  = biu_frame_enter(%ctx, peak + frameVars)
+[若本函数有被内层捕获的变量]
+  biu_frame_open_closure(%ctx, %frame, biu_callee_closure(%ctx, %callee), N)
+; 每个参数 i：
+;   值   = biu_arg_at(%ctx, %args, i)
+;   约束 = biu_func_param(%ctx, %callee, i)      ← 定义点存下的**声明约束**
+;   被捕获 → biu_closure_var_def(own closure, slot, 名, 约束, 值, false)
+;   否则   → biu_var_def(%frame, base+slot, 名, 约束, 值, false)
+<体语句：irDispatch>
+biu_frame_leave(%ctx, %caller)
+llvm.return <builtin.None>
+```
+
+参数**约束**不能在体内重算（那是定义点的表达式），故新增 `biu_func_param` 从 `callee`
+自己的描述对象读第 `i` 个参数的声明约束。
+
+### 4.3 定义点装配（外层函数当前块）
+
+```
+%name   = biu_bytes_new("f")
+%spec   = 类型特化参数表（无则 NULL）
+%args   = 参数表：每组 3 槽 = 名 / 约束 / 默认值工厂
+%ret    = 返回值约束
+%native = biu_native_new(%ctx, llvm.mlir.addressof @biu_def$…)
+%closure = <外层拥有自己的 closure ? biu_frame_closure(%frame) : biu_callee_closure(%callee)>
+%fnObj  = biu_func_new(%name, %spec, %args, %native, %ret, %closure)
+<定义 const 变量：被捕获 → biu_closure_var_def；模块作用域 → biu_scope_var_def；否则 biu_var_def>
+```
+
+**默认值**：`biu_call` 的默认值机制是「调用 native 工厂」（`call.c` 步骤 7）。故每个带
+默认值的参数生成一个**无参 thunk** `llvm.func`，包成 `biu_native` 填进参数表的
+`BIU_PARAM_DEFAULT_OFF`。thunk 与函数体一样是**嵌套函数边界**，因此也可捕获外层变量；
+`call.c` 以 `factory(ctx, **callee**, emptyTuple)` 调用它，thunk 遂能经
+`biu_callee_closure` 拿到定义处 closure。
+
+**容量规划**（必须与生成顺序逐项吻合，否则运行期原语立刻置错）：
+
+* 求值栈峰值 `irDefPeak` = `max(6, 5 + max(各约束 / 默认值 / 返回约束的峰值))`
+  （槽 0 名字、1 spec 表、2 参数表、3 返回约束、4 native，表达式从槽 5 起复用）。
+* 帧槽 = 未被捕获的声明（`$IR/var_def`、`$IR/def`、`for` 迭代变量、参数）各 1 槽；
+  **被捕获的声明不占帧槽**，改为占 closure 槽（`IrGenState::nextClosureSlot`）。
+* `irBindModuleScope` 预扫描增 `$IR/def` 的函数名（`isConst = true`）。
+
+### 4.4 规则表
+
+`irGenTable` 27 → **35** 项：`$IR/def` 用真 handler，另 7 个载荷节点
+（`def_name` / `def_spec` / `def_param` / `def_param_type` / `def_param_default` /
+`def_ret` / `def_body`）为 no-op。
+
+## 5. 闭包捕获
+
+> 审批要求：「当一个变量被内层函数访问时，这个变量应当被注册在 closure 中」。
+
+### 5.1 为什么必须捕获
+
+内层函数运行期只拿到三个入口值（`ctx` / `callee` / `args`），唯一通向外层的桥是
+**callee 的 `__closure`**（`biu_callee_closure`）。外层栈帧随外层返回即失效，所以
+「被内层访问的外层变量」必须搬进外层**自己的 closure**（随函数对象存活）。
+
+### 5.2 层模型（编译期与运行期逐层对齐）
+
+* 一个函数开自己的 closure **当且仅当**它有 ≥ 1 个被捕获的变量
+  （`IrGenState::hasOwnClosure`、`IrClosurePlan::ownsClosure`）。
+* 编译期 `LexicalScope` 的 closure 层栈：模块层恒在底（模块级变量 / import 绑定），
+  **每个开 closure 的函数体压入一层**（`pushFunctionClosureScope` / `pop`），不开的不压。
+* `VarBinding.depth` = 在「拥有 closure 的层」栈中的距离；`irResolveClosure` 起点 =
+  拥有自己的层 → `biu_frame_closure(frame)`，否则 → `biu_callee_closure(callee)`；
+  **hops = depth**（不做任何偏移修正）。
+* 定义点按同一判据取 closure（§4.3），因此**跳过没有 closure 的函数层**，两侧对齐。
+
+### 5.3 被捕获变量的落点
+
+`let` / `const` / `def` 的函数名 / `for` 迭代变量 / 参数，若被捕获 → 用
+`biu_closure_var_def` 写 **closure 槽**（不再占帧槽），读写走
+`biu_closure_var_at` / `biu_closure_var_set`。编译期绑定：
+
+* 块层：`bindBlockClosureVar(name, slot, isConst)`（`VarPlace::Closure`，depth 0），
+  保持块作用域遮蔽语义；
+* 函数 closure 层：`bindClosureVar(name, slot, isConst)`，供内层函数按名解析 → depth ≥ 1。
+
+### 5.4 捕获分析 `closure.hpp`
+
+`irClosurePlanOf(函数体, 参数名, 外层已声明名)` → `IrClosurePlan{captured, ownsClosure}`：
+
+* 按**块作用域栈**遍历 `$IR`：`commonBlock` / `if_body` / `loop_body` 是块；
+  `$IR/def` 的**函数体与参数默认值**是嵌套函数边界，**参数约束**属外层（定义点求值）。
+* 声明点：`$IR/var_def` 的名字、`$IR/def` 的函数名、`for` 的迭代变量、参数。
+* 在嵌套边界内引用的**本函数声明** → 标记捕获（递归下探，两级以上同样成立）。
+* closure 槽号按**声明出现顺序**分配（与生成器逐条发射声明的顺序一致）。
+* `outerNames`（模块级变量 / import 绑定）视为「更外层声明」——它们活在 closure 链根，
+  内层函数按深度自然可达，**不重复捕获**。
+
+## 6. 运行期语义
+
+* 函数对象：1 槽（`self` 恒 `NULL`，非成员方法）；`type` → 6 槽函数描述对象
+  `[名, closure, spec_desc, fn_ptr, ret_type, arg_desc]`，`extendType = BIU_FUNC_EXTEND_TYPE`。
+* `biu_callee_closure` 认识函数对象：读描述对象的 `BIU_FUNC_CLOSURE_FIELD`；
+  `NULL` = 定义处无 closure（合法，**不置错**）。
+* 调用：`biu_call` 按参数表做位置 / 命名填充、约束校验、默认值补齐，然后
+  `fn(ctx, callee, args)`。
+* 返回值：本轮函数体统一返回 `builtin.None`（§7）。
+
+## 7. 非目标（本版不实现）
+
+* `return` 语句 —— 函数体返回 `builtin.None`；`-> T` 只记入描述对象的返回值约束槽。
+* 类型特化参数在**函数体内**的引用（`{T}` 只用于调用点特化）、类型参数**默认值**
+  （编译期明确拒绝）。
+* 同一函数内不同作用域被捕获的**同名**变量（closure 层按名唯一 → 明确拒绝）。
+* 重载 / 同名签名分派、`async` / `await` 与函数体的关系、函数对象的方法化（`self` 绑定）。
+* 函数体常量折叠 / 内联 / 尾调用优化；`def` 名的导出（`publics` 不涉及）。
+
+## 8. 测试与示例
+
+| 位置 | 内容 |
+|---|---|
+| `test/def_test.cpp`（`[def]`） | 文法形状 / 5 属性 / `$IR` 形状 / 分组展平 / 语义错误 / MLIR 结构 / JIT（位置实参、默认值、约束失败、缺参、返回 None、嵌套读、两级嵌套） |
+| `test/closure_test.cpp`（`[closure]`） | `irClosurePlanOf` 纯 AST 单测：不捕获 / 捕获局部·参数·嵌套函数名 / 两级嵌套 / 内层自有声明不捕获 / `for` 变量 / 默认值 thunk / 块作用域 / 外层名不重复捕获 / 遮蔽 |
+| `test/func_test.cpp`（`[func]`） | §13 五原语：`biu_native_new` / `biu_func_new`（6 槽布局、closure 槽、self 为空、非法入参）/ `biu_arg_at` / `biu_func_param` / `biu_closure_var_def`（const tag、槽占用、越界、约束校验）/ `biu_callee_closure` 对函数对象 |
+
+## 9. 易错点：模块作用域不是「可捕获层」
+
+实现期出现过一次真实缺陷，记录在此以免回归：
+
+**症状**：模块级变量在 `def` 函数体内被引用时，报
+`generateIR：模块级变量「g」未在预扫描（irBindModuleScope）中登记`。
+
+**成因**：捕获分析把「正在分析的容器自己声明的变量」一律记为层号 0（可被内层捕获）。
+模块承载 block（`$IR/func` subId 0）的 `let` / `const` / `def` 名其实活在**模块 closure**
+（closure 链的根），嵌套 `def` 里的引用只是沿链访问，无需捕获。误判后生成器改走 closure
+槽通路，与 `irBindModuleScope` 的模块 closure 登记冲突，遂在预扫描校验处报错。
+
+**修复**：`irClosurePlanOf` 增加 `bodyIsOuterScope`（模块承载 block 时为 true）——
+该容器在层号 0 声明的名字按「更外层声明」（哨兵层号）记账，嵌套 `def` 内的引用因此
+不触发捕获。判据只有一条：**只有活在栈帧里的声明才需要搬进 closure；活在模块 closure
+（链根）里的声明不需要**。
+
+**回归覆盖**（`[def]`）：
+
+| 用例 | 覆盖点 |
+|---|---|
+| `JitInnerReadsOuterLocalCaptured` | 内层读外层局部（捕获生效） |
+| `JitInnerWritesOuterLocal` | 内层**写**外层局部 → 外层读到新值（断言 `seen == 42`） |
+| `JitClosureSurvivesFrame` | `outer` 返回、栈帧销毁后经模块变量调用内层 → 仍读到 `7` |
+| `JitInnerReadsModuleVar` | 内层读模块级变量 → `9`（经模块 closure，不重复捕获） |
+| `JitDefaultThunkCapturesOuter` | 默认值 thunk 捕获外层局部 |
+| `CapturedConstWriteRejected` | 被捕获的 `const` 在内层赋值 → `generateIR` 阶段报错 |
+
+注意 `CapturedConstWriteRejected` 必须跑 `generateIR`：左值只读性属**代码生成期**检查
+（`assign.md` §3.1），只跑前端 `compileText` 不会触发。
+

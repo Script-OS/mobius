@@ -99,6 +99,7 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
 |---|---|---|---|
 | **模块级**（文件根 block） | **模块 closure**（`module.body[BIU_MODULE_VARS_FIELD]`） | `biu_scope_var_def` | 随 module 存活——`init` 返回后变量仍在 |
 | **嵌套 block 内**（控制流语句体，如 `if` 分支体） | 本函数栈帧的 `[frameVarBase, frameVarBase + n)` 段 | `biu_var_def` | 随栈帧（函数返回即回收） |
+| **被内层 `def` 捕获** | **本函数 closure** 的变量槽 | `biu_closure_var_def` | 随函数**对象**存活——本栈帧销毁后内层函数仍可读写 |
 | — | 模块 closure / 函数级 closure | `biu_scope_define`（`import` 绑定）、`ambientVars`（宿主预置） | 随宿主作用域 |
 
 - **为什么模块级必须进 closure**：文件根 block 的语句就是模块初始化语句，运行在 module

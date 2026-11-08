@@ -361,16 +361,24 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 
 closure 是作用域链的一节（[runtime/layout.md](../runtime/layout.md) §3）：
 `value[0] = 上层 closure`、`value[1..] = var_desc`。任意函数内，`callee` 的 `__closure` 成员
-就是**上层**作用域的 closure；函数**自己的** closure 在编译期判定「有变量分配到本函数
-closure」时才于入口创建（`biu_frame_open_closure(frame, callee.__closure, slots)`）。
+就是**定义处**作用域的 closure；函数**自己的** closure 在编译期判定「有变量被内层函数
+捕获」时才于入口创建（`biu_frame_open_closure(frame, callee.__closure, slots)`）。
 
-当前**没有嵌套函数**，所以函数级 closure 变量恒为 0、`needsClosure()` 恒 false —— 生成代码里
-只有模块作用域的 closure 访问路径（`biu_callee_closure` + `biu_closure_var_at`）与 builtin 下标
-访问路径。
+**层模型**（随嵌套函数 `def` 落地，详见 [def.md](def.md) §5）：closure 层**只为拥有被捕获
+变量的函数压入**——模块层恒在链根，每多一层拥有 closure 的函数就多一节。因此：
+
+* 编译期 `LexicalScope.closures` 栈与运行期链**逐层对齐**：`VarBinding.depth` 就是跳数，
+  不做任何偏移修正。起点取法只有一条判据——
+  **本函数拥有自己的 closure → `biu_frame_closure(frame)`；否则 → `biu_callee_closure(callee)`**
+  （即跳过没有 closure 的函数层，与定义点构造函数对象时的取法同源）。
+* **模块作用域不是可捕获层**：模块承载 block 里的 `let` / `const` / `def` 名活在模块 closure
+  （链根），嵌套函数对它们的引用只是沿链访问，**不重复捕获**。判据仍是那一条：
+  只有活在**栈帧**里的声明才需要搬进 closure。
 
 **帧路径已随 `if` 分支体启用**（[if.md](if.md) §4.1）：分支体内的 `let` / `const` 落本函数栈帧
 （块作用域在进入 / 退出分支体时压弹），帧容量由 `irExpPeakOfBlock` / `irFrameVarCountOfBlock`
 **递归**规划——峰值取各分支的最大值、变量槽数按分支体求和（各分支的槽不共享）。
+**被捕获的声明不占帧槽**（改占 closure 槽），故帧容量统计会把它们扣除。
 
 #### 9.8.5 `Member` 不受影响
 

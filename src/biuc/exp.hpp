@@ -477,7 +477,8 @@ namespace biuc
                     node.parent != nullptr &&
                     (node.parent->rule == RuleKey{BUILTIN_RULE_SET, u8"commonBlock"} ||
                      node.parent->rule == RuleKey{IR_RULE_SET, u8"if_body"} ||
-                     node.parent->rule == RuleKey{IR_RULE_SET, u8"loop_body"});
+                     node.parent->rule == RuleKey{IR_RULE_SET, u8"loop_body"} ||
+                     node.parent->rule == RuleKey{IR_RULE_SET, u8"def_body"});
                 if (!statementLevel)
                     return {std::move(node)}; // 表达式内部节点：恒等返回
                 // 语句节点本身只是一层包装（rule 与表达式相同、subId 恒 0），故把它的

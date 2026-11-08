@@ -1,0 +1,8 @@
+# 函数定义语句（docs/grammar/def.md §1）：函数名 + 参数表 + 返回值约束 + 缩进函数体。
+# `def` 在当前词法上下文中定义一个函数：创建一个函数对象，并把它定义成 const 变量。
+def add(a: Int, b: Int) -> Int:
+    let s = a + b
+    pass
+
+def ident(x) -> Any:
+    pass

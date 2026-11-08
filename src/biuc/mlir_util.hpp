@@ -33,6 +33,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"    // LLVM::LLVMPointerType / LLVMArrayType
 #include "llvm/BinaryFormat/Dwarf.h"         // DW_LANG_*（DICompileUnit 的语言码）
 
+#include "closure.hpp"   // IrClosurePlan（闭包捕获计划，docs/grammar/def.md §5）
 #include "parser.hpp"    // AST / error()
 #include "scope.hpp"     // LexicalScope（编译期词法作用域解析，docs/grammar/exp.md §9.8）
 #include "transform.hpp" // IR_RULE_SET / BUILTIN_RULE_SET
@@ -124,6 +125,11 @@ namespace biuc
         // 语句级 CFG（docs/grammar/loop.md §4）：break / continue 的目标块栈。
         // 每函数独立——irGenerateFunc 入口 clear()（跨函数跳转因此不可能）。
         std::vector<IrLoopContext> loops;
+        // ---- `def` 与闭包捕获（docs/grammar/def.md §4/§5）----
+        size_t defSeq = 0;              // 本函数的 `def` 生成序号（符号名去重，确定性）
+        size_t nextClosureSlot = 0;     // 本函数**下一个** closure 变量槽（被捕获变量专用）
+        bool hasOwnClosure = false;     // 本函数是否拥有自己的 closure（= 有被捕获变量）
+        const IrClosurePlan *closurePlan = nullptr; // 捕获计划（名字 → closure 槽号）
 
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
                    IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr)
@@ -376,6 +382,17 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_iter_new", ptr, {ptr, ptr});
         irEnsureDecl(moduleBody, "biu_iter_done", i1, {ptr, ptr});
         irEnsureDecl(moduleBody, "biu_iter_next", ptr, {ptr, ptr});
+        // §13 函数定义与闭包定义槽（docs/grammar/def.md）：
+        //   biu_native_new(fn_ptr) → biu_native（函数指针包装 / 参数默认值工厂）
+        //   biu_func_new(name, spec_desc, arg_desc, fn_native, ret_type, closure) → 函数对象
+        //   biu_arg_at(args, i) → 第 i 个位置实参（函数体入口绑定参数）
+        //   biu_func_param(callee, i) → 第 i 个参数的声明约束（同上）
+        //   biu_closure_var_def(closure, i, name, type, value, isConst) → bool（丢弃结果）
+        irEnsureDecl(moduleBody, "biu_native_new", ptr, {ptr, ptr}); // (ctx, fn_ptr)
+        irEnsureDecl(moduleBody, "biu_func_new", ptr, {ptr, ptr, ptr, ptr, ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_arg_at", ptr, {ptr, ptr, i64});
+        irEnsureDecl(moduleBody, "biu_func_param", ptr, {ptr, ptr, i64});
+        irEnsureDecl(moduleBody, "biu_closure_var_def", i1, {ptr, ptr, i64, ptr, ptr, ptr, i1});
         irEnsureDecl(moduleBody, "biu_set", voidTy, {ptr, ptr, ptr, ptr});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});

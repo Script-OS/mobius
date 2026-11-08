@@ -7,6 +7,10 @@
 // 两层作用域，对应两种运行期载体：
 //   * **函数级词法作用域**——运行期有实体（栈帧 / closure）。closure 层是一串按「外 → 内」
 //     排列的 closure（closures[0] = 最外层 = 模块作用域，back() = 最内层）。
+//     **层数 = 拥有自己 closure 的函数层数 + 1（模块层）**：`def` 的函数体若有被内层
+//     函数捕获的变量，就压入该函数自己的一层（pushFunctionClosureScope），否则不压——
+//     运行期 `biu_func_new` 在定义点跳过「没有 closure 的函数层」，两侧因此一一对应
+//     （docs/grammar/def.md §5）。
 //   * **控制流级词法作用域**——**仅编译期存在，运行期无实体**。它可嵌套：内层可见外层、
 //     外层不可见内层（与 C++ 的 if-block 一致）。所有控制流级作用域的变量**统一由函数级
 //     作用域承载**（`let` / `const` 的变量都落进本函数栈帧的变量区），所以名字的可见性由
@@ -68,8 +72,20 @@ namespace biuc
         // ---- 构建：closure 层 ----
 
         // 压入一层 closure 作用域：先 push 的在外层，后 push 的更内层。
-        // 模块作用域是最外层，故 generateIR 开头 push 一次即可（当前也只有这一层）。
+        // 模块作用域是最外层，故 generateIR 开头 push 一次即可。
         void pushClosureScope() { closures.emplace_back(); }
+
+        // 函数体自己的 closure 层（docs/grammar/def.md §5）：**只在**该函数有被内层函数
+        // 捕获的变量时压入（运行期对应 biu_frame_open_closure 的那一次调用）。压入后该层
+        // 按名绑定的变量，就是内层函数能经 closure 链看到的名字。
+        void pushFunctionClosureScope() { closures.emplace_back(); }
+
+        // 弹出最内层的函数 closure 层（与 pushFunctionClosureScope 严格配对）。
+        void popFunctionClosureScope()
+        {
+            if (!closures.empty())
+                closures.pop_back();
+        }
 
         // ---- 构建：控制流级作用域（帧变量）----
 
@@ -90,7 +106,17 @@ namespace biuc
         {
             if (blocks.empty())
                 return false;
-            return blocks.back().emplace(std::move(name), SlotInfo{slot, isConst}).second;
+            return blocks.back().emplace(std::move(name), SlotInfo{slot, isConst, VarPlace::Frame}).second;
+        }
+
+        // 绑定名字到**最内层块作用域**的 closure 槽（被内层函数捕获的变量，slot 是本函数
+        // closure 的变量槽号）。块作用域遮蔽语义与 bindFrameVar 一致；区别只是运行期落点
+        // 是 closure 而不是栈帧（docs/grammar/def.md §5）。
+        bool bindBlockClosureVar(std::u8string name, size_t slot, bool isConst = false)
+        {
+            if (blocks.empty())
+                return false;
+            return blocks.back().emplace(std::move(name), SlotInfo{slot, isConst, VarPlace::Closure}).second;
         }
 
         // ---- 构建：closure 变量 ----
@@ -104,7 +130,10 @@ namespace biuc
             return closures.back().emplace(std::move(name), SlotInfo{index, isConst}).second;
         }
 
-        // 本函数作用域是否分配了 closure 变量（决定入口是否「按需创建 closure」）。
+        // 本函数作用域是否分配了 closure 变量。
+        // 注：生成器**不再消费**这两个函数——「按需创建 closure」现由每函数独立的
+        // IrGenState::hasOwnClosure 决定（值来自 closure.hpp 的 irClosurePlanOf 分析结果），
+        // 因为它需要逐函数的层栈而不是全局一个标志。API 保留供测试与诊断。
         void setNeedsClosure(bool value) { ownsClosure = value; }
         bool needsClosure() const { return ownsClosure; }
 
@@ -147,7 +176,7 @@ namespace biuc
             {
                 const auto &layer = blocks[blocks.size() - 1 - depth];
                 if (auto it = layer.find(key); it != layer.end())
-                    return VarBinding{VarPlace::Frame, it->second.index, 0, it->second.isConst};
+                    return VarBinding{it->second.place, it->second.index, 0, it->second.isConst};
             }
             // 2. closure 链（最内层 → 最外层；depth = 距离最内层的层数）
             for (size_t depth = 0; depth < closures.size(); ++depth)
@@ -176,11 +205,15 @@ namespace biuc
         }
 
     private:
-        // 一个名字在某一层的落点：槽号 / 下标 + 是否只读（赋值语句的左值检查用）
+        // 一个名字在某一层的落点：槽号 / 下标 + 落点类别 + 是否只读（赋值语句的左值检查用）。
+        // place 只在**块层**有意义：普通变量是 Frame（本函数栈帧），被内层函数捕获的
+        // 变量是 Closure（本函数 closure 的槽，depth 0）——两者都登记在同一个块层里，
+        // 因此块作用域的遮蔽语义不变（docs/grammar/def.md §5）。
         struct SlotInfo
         {
             size_t index = 0;
             bool isConst = false;
+            VarPlace place = VarPlace::Frame;
         };
 
         std::vector<std::unordered_map<std::u8string, SlotInfo>> blocks;   // 帧：控制流级作用域栈

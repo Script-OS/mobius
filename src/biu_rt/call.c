@@ -288,9 +288,12 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
         BIU_FN factory = (BIU_FN)((biu_native *)factoryPtr)->value;
         if (factory == NULL)
             BIU_CALL_ASSEMBLY_FAIL(ctx);
-        // 默认值工厂以 (ctx, NULL, emptyTuple) 调用：协议要求 args 非 NULL（空元组与终结器同一约定）。
+        // 默认值工厂以 (ctx, **callee**, emptyTuple) 调用：args 传空元组（协议要求 args 非 NULL，
+        // 与终结器同一约定）；callee 传**被调函数对象本身**，使工厂能经 biu_callee_closure
+        // 拿到定义处 closure —— `def f(b = <外层局部>)` 的默认值因此也能捕获外层变量
+        // （docs/grammar/def.md §4：默认值 thunk 与函数体同为嵌套函数边界）。
         // 工厂返回 NULL 视为默认值即 NULL（写入即非哨兵，仍区分「未填」与「显式 NULL」）。
-        final->value[j] = factory(ctx, NULL, (biu_ptr)ctx->state->emptyTuple); // 写入即已填
+        final->value[j] = factory(ctx, callee, (biu_ptr)ctx->state->emptyTuple); // 写入即已填
     }
 
     // ---- 8. 调用（args 自步骤 4 起已挂载）并复位 ----

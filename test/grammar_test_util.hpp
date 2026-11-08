@@ -37,6 +37,7 @@
 #include "../src/biuc/var.hpp"
 #include "../src/biuc/assign.hpp"
 #include "../src/biuc/control.hpp"
+#include "../src/biuc/def.hpp"
 #include "../src/biuc/loop.hpp"
 #include "../src/biuc/compile.hpp" // importStateOf 的定义（import.hpp 的 transform 回调依赖）
 
@@ -94,6 +95,7 @@ namespace biuc
         // 语句规则，不消费 transforms）。
         initControlStmt(commonBlock, commonExp, keywords, transforms);
         initLoopStmt(commonBlock, commonExp, keywords, transforms);
+        initDefStmt(commonBlock, commonExp, keywords, transforms);
         initExpStmtTransforms(transforms); // 表达式语句 → $IR/exp（与 compile.hpp 同步，见 exp.md §9）
         return commonBlock;
     }

@@ -1017,6 +1017,28 @@ bool biu_scope_var_def(runtime_ctx *ctx, biu_ptr module, biu_ptr name,
 // 词法作用域的运行期形态 = closure 链：closure[0] 指向上层作用域的 closure
 //（layout.h）。名字只在编译期用于解析，运行期只认槽号。
 
+// 函数对象 → 原始函数描述对象（类型特化的描述对象穿透到 raw，与 biu_call 步骤 2 同款）。
+// 非函数对象 / 描述对象畸形 → NULL（**不置错**：让调用方决定错误语义）。
+static biu_object *ops_func_desc_of(biu_object *fnObj)
+{
+    if (fnObj == NULL || fnObj->head.type != GC_TYPE_OBJECT || fnObj->extendType != 0)
+        return NULL; // 类型对象自身 / 非对象
+    if (fnObj->type == NULL || ((biu_object *)fnObj->type)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    biu_object *desc = (biu_object *)fnObj->type;
+    if (desc->extendType == BIU_FUNC_EXTEND_TYPE)
+        return desc;
+    if (desc->extendType == BIU_TYPE_SPEC_EXTEND_TYPE && desc->size > BIU_TYPE_SPEC_RAW_FIELD)
+    {
+        biu_ptr rawPtr = biu_slot_ptr(desc->body[BIU_TYPE_SPEC_RAW_FIELD]);
+        if (rawPtr == NULL || ((biu_object *)rawPtr)->head.type != GC_TYPE_OBJECT ||
+            ((biu_object *)rawPtr)->extendType != BIU_FUNC_EXTEND_TYPE)
+            return NULL;
+        return (biu_object *)rawPtr;
+    }
+    return NULL;
+}
+
 biu_ptr biu_callee_closure(runtime_ctx *ctx, biu_ptr callee)
 {
     if (ctx == NULL)
@@ -1028,9 +1050,16 @@ biu_ptr biu_callee_closure(runtime_ctx *ctx, biu_ptr callee)
     }
     if (!ops_is_module(callee))
     {
-        // 函数对象 / 实例的 __closure 槽随嵌套函数（闭包捕获）落地，当前无此布局
-        ops_error(ctx);
-        return NULL;
+        // 函数对象（`def` 的产物，docs/grammar/def.md §5）：定义处 closure 记在描述对象的
+        // BIU_FUNC_CLOSURE_FIELD（由 biu_func_new 在定义点写入）。NULL = 定义处无 closure
+        //（链上一跳就是模块 closure），是合法值、不置错。
+        biu_object *desc = ops_func_desc_of((biu_object *)callee);
+        if (desc == NULL || desc->size <= BIU_FUNC_CLOSURE_FIELD)
+        {
+            ops_error(ctx); // 非函数对象 / 描述对象无 closure 槽（实例等）
+            return NULL;
+        }
+        return biu_slot_ptr(desc->body[BIU_FUNC_CLOSURE_FIELD]);
     }
     // module 的 __closure = 模块作用域 closure（import 执行期间会被替换 → 每次重新读）
     return biu_slot_ptr(((biu_object *)callee)->body[BIU_MODULE_VARS_FIELD]);
@@ -1954,4 +1983,201 @@ biu_ptr biu_iter_next(runtime_ctx *ctx, biu_ptr it)
     if (result == NULL)
         ops_error(ctx); // 缺方法 / 非函数对象 / 调用失败
     return result; // 元素可为 NULL（= builtin.None）
+}
+
+// ---- 13. 函数定义与闭包定义槽（ops.h §13，docs/grammar/def.md）----
+//
+// `def` 的两个落地动作：① 把函数体（module 级 func.func，BIU_FN 签名）包装成函数对象
+// （本组 biu_native_new + biu_func_new）；② 把它定义成 const 变量（复用 §7.2 / §11 的
+// 槽原语，被内层函数捕获时用 biu_closure_var_def 落 closure）。
+
+biu_ptr biu_native_new(runtime_ctx *ctx, biu_ptr fn_ptr)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL; // 无法置错
+    if (fn_ptr == NULL)
+    {
+        ops_error(ctx); // 函数指针缺失
+        return NULL;
+    }
+    biu_native *native = createGCNative(ctx->state, /*pin=*/false, (uintptr_t)fn_ptr);
+    if (native == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    return (biu_ptr)native;
+}
+
+// 参数 / 类型特化参数描述表校验：NULL（= 无）或长度整除 BIU_PARAM_STRIDE 的 biu_tuple。
+static bool ops_param_table_ok(runtime_ctx *ctx, biu_ptr table)
+{
+    if (table == NULL)
+        return true;
+    if (((biu_object *)table)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 描述表须为元组
+        return false;
+    }
+    if ((((biu_tuple *)table)->size % BIU_PARAM_STRIDE) != 0)
+    {
+        ops_error(ctx); // 描述表长度不是 stride 的整数倍
+        return false;
+    }
+    return true;
+}
+
+biu_ptr biu_func_new(runtime_ctx *ctx, biu_ptr name, biu_ptr spec_desc, biu_ptr arg_desc,
+                     biu_ptr fn_native, biu_ptr ret_type, biu_ptr closure)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL; // 无法置错
+    if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES)
+    {
+        ops_error(ctx); // 函数名须为 biu_bytes
+        return NULL;
+    }
+    if (!ops_param_table_ok(ctx, spec_desc) || !ops_param_table_ok(ctx, arg_desc))
+        return NULL; // error 已置
+    if (fn_native == NULL || ((biu_object *)fn_native)->head.type != GC_TYPE_NATIVE)
+    {
+        ops_error(ctx); // 函数指针须为 biu_native（见 biu_native_new）
+        return NULL;
+    }
+    if (ret_type != NULL && !biu_is_type_object(ret_type))
+    {
+        ops_error(ctx); // 返回值约束须为类型对象
+        return NULL;
+    }
+    biu_ptr funcMeta = biu_builtin_var(ctx, "Func");
+    if (funcMeta == NULL || ((biu_object *)funcMeta)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx); // builtin 未注册 / Func 锚点缺失
+        return NULL;
+    }
+    // 函数描述对象（docs/type_sys.md §2）：6 槽，见 ops.h §13 的槽位表。
+    biu_object *desc = createGCObject(ctx->state, /*pin=*/true, funcMeta, NULL, 6);
+    if (desc == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    desc->extendType = BIU_FUNC_EXTEND_TYPE;
+    object_set_field(desc, BIU_FUNC_NAME_FIELD, name, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_CLOSURE_FIELD, closure, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_SPEC_DESC_FIELD, spec_desc, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_PTR_FIELD, fn_native, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_RET_FIELD, ret_type, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, arg_desc, FIELD_TAG_COMMON);
+    // 函数对象（docs/runtime/layout.md §5.1）：1 槽（self 零初始化 = NULL，非成员方法）。
+    biu_object *fnObj = createGCObject(ctx->state, /*pin=*/false, (biu_ptr)desc, NULL, 1);
+    if (fnObj == NULL)
+    {
+        ops_error(ctx); // OOM
+        unpinGCItem(desc);
+        return NULL;
+    }
+    unpinGCItem(desc); // 已由 fnObj->type 保活
+    return (biu_ptr)fnObj;
+}
+
+biu_ptr biu_arg_at(runtime_ctx *ctx, biu_ptr args, int64_t index)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    if (args == NULL || ((biu_object *)args)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 实参载体须为元组
+        return NULL;
+    }
+    biu_tuple *t = (biu_tuple *)args;
+    if (index < 0 || (uint64_t)index >= t->size)
+    {
+        ops_error(ctx); // 实参下标越界
+        return NULL;
+    }
+    return t->value[index]; // 可 NULL（= builtin.None，合法）
+}
+
+biu_ptr biu_func_param(runtime_ctx *ctx, biu_ptr callee, int64_t index)
+{
+    if (ctx == NULL)
+        return NULL; // 无法置错
+    if (callee == NULL || ((biu_object *)callee)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx); // 非对象
+        return NULL;
+    }
+    biu_object *desc = ops_func_desc_of((biu_object *)callee);
+    if (desc == NULL || desc->size <= BIU_FUNC_ARG_DESC_FIELD)
+    {
+        ops_error(ctx); // 非函数对象 / 描述对象缺参数表槽
+        return NULL;
+    }
+    biu_ptr argPtr = biu_slot_ptr(desc->body[BIU_FUNC_ARG_DESC_FIELD]);
+    if (argPtr == NULL || ((biu_object *)argPtr)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 参数表缺失 / 非元组
+        return NULL;
+    }
+    biu_tuple *argDesc = (biu_tuple *)argPtr;
+    const size_t count = argDesc->size / BIU_PARAM_STRIDE;
+    if (index < 0 || (uint64_t)index >= count)
+    {
+        ops_error(ctx); // 参数下标越界
+        return NULL;
+    }
+    // 约束槽经 biu_slot_ptr 归一（防全 F / tag）；NULL = builtin.None 严格约束 → 原样返回，
+    // **不置错**（合法值，调用方以 ctx->error 区分）。
+    return biu_slot_ptr(argDesc->value[(size_t)index * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+}
+
+bool biu_closure_var_def(runtime_ctx *ctx, biu_ptr closure, size_t index, biu_ptr name,
+                         biu_ptr type, biu_ptr value, bool isConst)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return false; // 无法置错
+    biu_tuple *t = ops_closure_tuple(ctx, closure);
+    if (t == NULL)
+        return false; // error 已置
+    if (index > SIZE_MAX - (size_t)BIU_CLOSURE_VAR_BASE)
+    {
+        ops_error(ctx); // 偏移溢出防护
+        return false;
+    }
+    const size_t slot = (size_t)BIU_CLOSURE_VAR_BASE + index;
+    if (slot >= t->size)
+    {
+        ops_error(ctx); // 槽越界（生成代码与编译期分配不一致）
+        return false;
+    }
+    if (t->value[slot] != NULL)
+    {
+        ops_error(ctx); // 一个槽只定义一个变量
+        return false;
+    }
+    if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES)
+    {
+        ops_error(ctx); // 变量名须为 biu_bytes
+        return false;
+    }
+    // 约束语义与 biu_var_def 一致：NULL 保持本义 = builtin.None（省略约束由生成代码显式传 Any）
+    if (!biu_obj_is_type(ctx, value, type))
+    {
+        ops_error(ctx); // 初始化值不满足类型约束
+        return false;
+    }
+    biu_tuple *vd = biu_var_create(ctx->state, /*pin=*/true);
+    if (vd == NULL)
+    {
+        ops_error(ctx); // OOM
+        return false;
+    }
+    vd->value[BIU_VAR_NAME_FIELD] = name;
+    vd->value[BIU_VAR_TYPE_FIELD] = type;
+    vd->value[BIU_VAR_VALUE_FIELD] =
+        (biu_ptr)biu_field_create(value, isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
+    t->value[slot] = (biu_ptr)vd; // 写入 closure 槽即经 closure 链 / 帧保活
+    unpinGCItem(vd);
+    return true;
 }
