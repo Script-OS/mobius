@@ -1428,6 +1428,113 @@ namespace biuc
         state.loc = savedLoc;
     }
 
+    // $IR/enum（docs/grammar/enum.md §4）：在**定义点**构造 enum 类型对象与符号表，并把它
+    // 绑定成一个 **const** 变量（三种落点与 let / const / def 完全一致）。
+    //
+    // 求值栈规划（峰值见 irEnumPeak = 3）：
+    //   槽 0  枚举名（biu_bytes）
+    //   槽 1  符号名表（biu_tuple，长度 = 枚举项数；空枚举同样建 0 长度元组，不传 NULL）
+    //   槽 2  复用的枚举项名（逐个 biu_bytes_new 后立刻写进符号表；biu_frame_push 是
+    //        无条件覆写，故同一槽反复使用是安全的）
+    //
+    // 对象形状与 builtin.Bool 完全同构（ops.h §14 / builtin.c）：`type → builtin.Enum`、
+    // `extendType = BIU_ENUM_EXTEND_TYPE`、body[0] = 名、body[1] = 符号表；每项一个符号
+    // 对象（`type → builtin.Symbol`、body[0] = "E.A"、body[1] = 该 enum）。因此
+    // 「用户 enum 是 builtin.Enum 的实例」与「符号量属于其枚举」两条**既有**类型规则直接
+    // 生效（enum.md §5），生成代码不做任何类型判定。
+    inline void irGenerateEnum(IrGenState &state, const AST &node)
+    {
+        mlir::MLIRContext &ctx = state.ctx;
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position,
+                        "generateIR：$IR/enum 必须位于 $IR/func 的函数体内（定义变量需要栈帧）");
+
+        const std::u8string name = irEnumNameOf(node);
+        if (name.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/enum 缺少 enum 名");
+        const std::vector<std::u8string> items = irEnumItemsOf(node);
+
+        const mlir::Location savedLoc = state.loc;
+        const mlir::Location nodeLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
+            state.loc = nodeLoc;
+
+        mlir::Block *moduleBody = irModuleBodyOf(state.block);
+        if (moduleBody == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/enum 未挂接在 module 下");
+        irDeclareRuntimeFns(moduleBody);
+
+        mlir::Type ptr = irPtrType(ctx);
+        mlir::Type i1 = mlir::IntegerType::get(&ctx, 1);
+        constexpr size_t kName = 0, kSymbols = 1, kItem = 2, kScratch = 3;
+
+        irFramePush(state, kName, irBytesLiteral(state, name));
+        mlir::Value symbols = irTupleNewAt(state, kSymbols, items.size());
+        for (size_t i = 0; i < items.size(); ++i)
+        {
+            // 符号全名 = "<enum>.<item>"（与 builtin.Bool 的 builtin.Bool.False 同形；
+            // 运行期只用于诊断 / 内省，类型判定走 body[1] 的指针比较）
+            irFramePush(state, kItem, irBytesLiteral(state, name + u8"." + items[i]));
+            irTupleSetFromSlot(state, symbols, i, kItem);
+        }
+        mlir::Value enumObj = irCall(state, "biu_enum_new", /*hasResult=*/true,
+                                     mlir::ValueRange{state.ctxArg, irFrameRead(state, kName), symbols});
+
+        // 定义 **const** 变量（enum.md §3）：三种落点与 let / const / def 一致，
+        // 只是 isConst 恒 true（state.loc 已收窄到本语句的源码位置）。
+        mlir::Value anyValue = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                                      mlir::ValueRange{state.ctxArg,
+                                                       irI64(state.builder,
+                                                             static_cast<int64_t>(BIU_BUILTIN_ANY))});
+        const bool captured = irIsCapturedName(state.closurePlan, name);
+        if (state.moduleScope)
+        {
+            if (state.scope != nullptr && !state.scope->closureVarIndexOf(name).has_value())
+                throw error(*node.filename, node.position,
+                            "generateIR：模块级 enum 名「" + std::string(name.begin(), name.end()) +
+                                "」未在预扫描（irBindModuleScope）中登记");
+            irCallTyped(state.builder, "biu_scope_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
+                                         anyValue, enumObj, irBool(state.builder, true)},
+                        state.loc);
+        }
+        else if (captured)
+        {
+            const size_t closureSlot = state.nextClosureSlot;
+            irCallTyped(state.builder, "biu_closure_var_def", i1,
+                        mlir::ValueRange{state.ctxArg,
+                                         irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                                                mlir::ValueRange{state.ctxArg, state.frame}, nodeLoc),
+                                         irI64(state.builder, static_cast<int64_t>(closureSlot)),
+                                         irFrameRead(state, kName), anyValue, enumObj,
+                                         irBool(state.builder, true)},
+                        state.loc);
+            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
+                throw error(*node.filename, node.position,
+                            "generateIR：enum 名「" + std::string(name.begin(), name.end()) +
+                                "」在本函数 closure 中重复定义（闭包分析结果不一致）");
+            ++state.nextClosureSlot;
+        }
+        else
+        {
+            const size_t frameSlot = state.frameVarBase + state.nextVarSlot;
+            irCallTyped(state.builder, "biu_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.frame,
+                                         irI64(state.builder, static_cast<int64_t>(frameSlot)),
+                                         irFrameRead(state, kName), anyValue, enumObj,
+                                         irBool(state.builder, true)},
+                        state.loc);
+            if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
+                throw error(*node.filename, node.position,
+                            "generateIR：enum 名「" + std::string(name.begin(), name.end()) +
+                                "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
+            ++state.nextVarSlot;
+        }
+
+        irPopRange(state, 0, kScratch); // 语句边界：求值栈清空
+        state.loc = savedLoc;
+    }
+
     // 表驱动：$IR 规则 → 生成回调。handler 契约：按 node 生成 MLIR 节点并追加到
     // state.block（module body 或 func body——handler 自行决定挂载位置）。
     using IrGenHandler = void (*)(IrGenState &state, const AST &node);
@@ -1444,7 +1551,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 36> irGenTable = {{
+    inline const std::array<IrRuleEntry, 39> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -1482,6 +1589,10 @@ namespace biuc
         {RuleKey{IR_RULE_SET, u8"def_param_default"}, &irGenerateNoop}, // 同上（参数默认值表达式）
         {RuleKey{IR_RULE_SET, u8"def_ret"}, &irGenerateNoop},           // 同上（返回值约束表达式）
         {RuleKey{IR_RULE_SET, u8"def_body"}, &irGenerateNoop},          // 同上（函数体，由 irGenerateDef 展开）
+        // `enum`（docs/grammar/enum.md §4）：定义点构造 enum 类型对象 + 符号表，绑定 const 变量
+        {RuleKey{IR_RULE_SET, u8"enum"}, &irGenerateEnum},
+        {RuleKey{IR_RULE_SET, u8"enum_name"}, &irGenerateNoop},         // 仅作 $IR/enum 的载荷
+        {RuleKey{IR_RULE_SET, u8"enum_item"}, &irGenerateNoop},         // 同上（单个枚举项名）
     }};
 
     // 通用分派：parent 的直接 AST 子节点按 irGenTable 查回调生成 MLIR 节点并追加到
@@ -1554,6 +1665,15 @@ namespace biuc
                     if (name.empty())
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/def 缺少函数名");
+                    bound.emplace_back(name, /*isConst=*/true);
+                }
+                else if (irIsEnumNode(*stmt))
+                {
+                    // `enum` 的枚举名同样是模块级 const 变量（docs/grammar/enum.md §3）
+                    const std::u8string name = irEnumNameOf(*stmt);
+                    if (name.empty())
+                        throw error(*stmt->filename, stmt->position,
+                                    "generateIR：$IR/enum 缺少 enum 名");
                     bound.emplace_back(name, /*isConst=*/true);
                 }
             }

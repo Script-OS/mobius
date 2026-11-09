@@ -53,6 +53,7 @@
 #include <system_error>
 
 #include "control.hpp"
+#include "enum.hpp"      // $IR/enum 形状（irIsEnumNode / irEnumNameOf / irEnumItemsOf）
 #include "loop.hpp"      // $IR/loop 形状（irLoopBodyOf / irLoopCondOf / irLoopIterableOf）
 #include "exp.hpp"          // CommonExpId
 #include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
@@ -1206,6 +1207,12 @@ namespace biuc
                 if (!irIsCapturedName(plan, irDefNameOf(*child)))
                     ++count;
             }
+            else if (irIsEnumNode(*child))
+            {
+                // 嵌套 enum 的枚举名同样是本函数的局部 const 变量（docs/grammar/enum.md §3）
+                if (!irIsCapturedName(plan, irEnumNameOf(*child)))
+                    ++count;
+            }
         }
         return count;
     }
@@ -1323,6 +1330,14 @@ namespace biuc
         return std::max<size_t>(6, 5 + exprPeak);
     }
 
+    // `$IR/enum` 的求值栈峰值（docs/grammar/enum.md §4）：定义点装配只用 3 个固定槽
+    //   槽 0 枚举名 / 槽 1 符号名表 / 槽 2 复用的枚举项名（见 mlir_gen.hpp irGenerateEnum）。
+    // 枚举项数**不影响**峰值（槽 2 反复覆写），故恒为 3。
+    inline size_t irEnumPeak(const AST &)
+    {
+        return 3;
+    }
+
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
@@ -1340,6 +1355,8 @@ namespace biuc
                 peak = std::max(peak, irExpPeakOfLoop(*child));
             else if (irIsDefNode(*child))
                 peak = std::max(peak, irDefPeak(*child));
+            else if (irIsEnumNode(*child))
+                peak = std::max(peak, irEnumPeak(*child));
             else if (child->rule == RuleKey{IR_RULE_SET, u8"return"})
             {
                 // `$IR/return`（docs/grammar/return.md §4）：至多一个取值表达式，结果在

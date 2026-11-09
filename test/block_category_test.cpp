@@ -392,3 +392,24 @@ TEST_CASE("BlockCategory.ReturnDoesNotGlueIfChain", "[BlockCategory]")
     CHECK_FALSE(isGroupBlock(f.child(1)));
     CHECK(isGroupBlock(f.child(2)));
 }
+
+TEST_CASE("BlockCategory.EnumOwnGroup", "[BlockCategory]")
+{
+    // enum 定义语句（docs/grammar/enum.md §1）：category = 1 + tail = true → **每条 enum
+    // 自成一组**；与 def 同组号（1）但靠 tail 互不合并。
+    Fixture f("enum A:\n    X\ndef g() -> Any:\n    pass\nenum B:\n    Y\n");
+    CHECK(f.stmtRule(u8"enumStmt")->attr.category == 1);
+    CHECK(f.stmtRule(u8"enumStmt")->attr.tail);
+    // enumItem 挂在 enumBlock 下（不在 commonBlock 里），其属性由
+    // test/enum_test.cpp 的 Enum.Attributes 断言
+
+    f.runCategoryStage();
+    REQUIRE(f.childCount() == 3);
+    CHECK(isGroupBlock(f.child(0)));
+    CHECK(isGroupBlock(f.child(1)));
+    CHECK(isGroupBlock(f.child(2)));
+    // 每组只含自己那一条语句（tail 收尾，绝不合并）
+    CHECK(ruleNames(f.child(0)) == std::vector<std::u8string>{u8"enumStmt"});
+    CHECK(ruleNames(f.child(1)) == std::vector<std::u8string>{u8"defStmt"});
+    CHECK(ruleNames(f.child(2)) == std::vector<std::u8string>{u8"enumStmt"});
+}

@@ -1,0 +1,18 @@
+# enum 定义语句（docs/grammar/enum.md §1）：`enumBlock` 里**只能**写枚举项。
+# `enum` 在当前词法上下文中创建一个类型对象（type → builtin.Enum，
+# extendType = BIU_ENUM_EXTEND_TYPE），并把它定义成 **const** 变量。
+enum Color:
+    Red
+    Green
+    Blue
+
+enum Size:
+    Small
+    Large
+
+# 嵌套在 def 体内：enum 名是该函数的局部 const 变量（落栈帧）
+def host() -> Any:
+    enum Inner:
+        A
+        B
+    pass

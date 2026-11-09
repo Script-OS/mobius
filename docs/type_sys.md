@@ -484,6 +484,7 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 - 一个符号量只会属于一个枚举对象。
 - `biu_obj_is_type(符号量对象, builtin.Symbol)` 结果为真。
 - `builtin.Symbol` 是一个 class 对象，对象细节（成员名表等）见 [builtin.md](builtin.md) §3。
+- **用户 enum 的构造**：`enum E: A B` 经运行期原语 `biu_enum_new(name, symbol_names)`（`ops.h` §14，[grammar/enum.md](grammar/enum.md) §5）构造出 1 个枚举对象 + N 个符号对象，形状与 `builtin.Bool` / `builtin.Operator` **逐字段同构**：枚举对象 `type → builtin.Enum` + `extendType = BIU_ENUM_EXTEND_TYPE`，符号对象 `type → builtin.Symbol` + `extendType = BIU_SYMBOL_EXTEND_TYPE`、`body[1]` 指向该枚举。因此用户 enum 与 `builtin.Enum` 的关系是**实例 ↔ 元类型**，由 `biu_type_is_type` 的步骤 5b（`extendType != 0 && type == base`）判定；「符号量属于其枚举」由第 10 条判定。**本轮不新增或修改任何类型判定规则**。
 
 **独立符号量**：符号量对象允许独立定义、不从属于任何枚举对象，此时 `body[1]` 是 NULL。
 

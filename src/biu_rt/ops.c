@@ -2181,3 +2181,87 @@ bool biu_closure_var_def(runtime_ctx *ctx, biu_ptr closure, size_t index, biu_pt
     unpinGCItem(vd);
     return true;
 }
+
+// ---- 14. enum 类型对象构造（ops.h §14，docs/grammar/enum.md §5）----
+//
+// 形状与 builtin.Bool / builtin.Operator **逐字段同构**（builtin.c 的 boolObj / mkSymbol
+// 是唯一范式）：枚举对象 `type → builtin.Enum` + `extendType = BIU_ENUM_EXTEND_TYPE`，
+// 符号对象 `type → builtin.Symbol` + `extendType = BIU_SYMBOL_EXTEND_TYPE`。
+// 因此「用户 enum 是 builtin.Enum 的实例」（biu_type_is_type 步骤 5b）与
+// 「符号量属于其枚举」（同函数第 10 条）两条既有规则直接生效，本函数不引入任何新规则。
+biu_ptr biu_enum_new(runtime_ctx *ctx, biu_ptr name, biu_ptr symbol_names)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL; // 无法置错
+    if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES)
+    {
+        ops_error(ctx); // 枚举名须为 biu_bytes
+        return NULL;
+    }
+    if (((biu_bytes *)name)->size == 0)
+    {
+        ops_error(ctx); // 枚举名不能为空
+        return NULL;
+    }
+    if (symbol_names == NULL || ((biu_object *)symbol_names)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 符号名表须为 biu_tuple（空枚举传 size == 0 的元组，不用 NULL）
+        return NULL;
+    }
+    biu_tuple *names = (biu_tuple *)symbol_names;
+    for (size_t i = 0; i < names->size; i++)
+    {
+        biu_ptr item = names->value[i];
+        if (item == NULL || ((biu_object *)item)->head.type != GC_TYPE_BYTES ||
+            ((biu_bytes *)item)->size == 0)
+        {
+            ops_error(ctx); // 每个枚举项名须为非空 biu_bytes
+            return NULL;
+        }
+    }
+    biu_ptr enumMeta = biu_builtin_var(ctx, "Enum");
+    biu_ptr symbolMeta = biu_builtin_var(ctx, "Symbol");
+    if (enumMeta == NULL || ((biu_object *)enumMeta)->head.type != GC_TYPE_OBJECT ||
+        symbolMeta == NULL || ((biu_object *)symbolMeta)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx); // builtin 未注册 / Enum / Symbol 锚点缺失
+        return NULL;
+    }
+    // 枚举对象（docs/type_sys.md §11）：2 槽。先建并 pin —— 符号对象的 body[1] 引用它，
+    // 构造期间它必须存活；全部写完再 unpin（与 biu_func_new 的 pin/unpin 纪律一致）。
+    biu_object *enumObj = createGCObject(ctx->state, /*pin=*/true, enumMeta, NULL, 2);
+    if (enumObj == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    enumObj->extendType = BIU_ENUM_EXTEND_TYPE;
+    object_set_field(enumObj, BIU_ENUM_NAME_FIELD, name, FIELD_TAG_COMMON);
+    biu_tuple *symbols = createGCTuple(ctx->state, /*pin=*/true, names->size);
+    if (symbols == NULL)
+    {
+        ops_error(ctx); // OOM
+        unpinGCItem(enumObj);
+        return NULL;
+    }
+    for (size_t i = 0; i < names->size; i++)
+    {
+        biu_object *sym = createGCObject(ctx->state, /*pin=*/true, symbolMeta, NULL, 2);
+        if (sym == NULL)
+        {
+            ops_error(ctx); // OOM
+            unpinGCItem(symbols);
+            unpinGCItem(enumObj);
+            return NULL;
+        }
+        sym->extendType = BIU_SYMBOL_EXTEND_TYPE;
+        object_set_field(sym, BIU_SYMBOL_NAME_FIELD, names->value[i], FIELD_TAG_COMMON);
+        object_set_field(sym, BIU_SYMBOL_ENUM_FIELD, (biu_ptr)enumObj, FIELD_TAG_COMMON);
+        symbols->value[i] = (biu_ptr)sym; // 入表即经符号表保活
+        unpinGCItem(sym);
+    }
+    object_set_field(enumObj, BIU_ENUM_SYMBOLS_FIELD, (biu_ptr)symbols, FIELD_TAG_COMMON);
+    unpinGCItem(symbols); // 已由 enumObj->body[BIU_ENUM_SYMBOLS_FIELD] 保活
+    unpinGCItem(enumObj); // 返回后由调用方写入变量槽 / 帧 / closure 保活
+    return (biu_ptr)enumObj;
+}

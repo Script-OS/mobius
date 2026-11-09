@@ -18,6 +18,26 @@
 | `def/` | 函数定义语句 `def`：参数表 / 类型特化参数表 / 返回值约束 / 缩进函数体；参数默认值（thunk）与嵌套函数闭包捕获 | [docs/grammar/def.md](../docs/grammar/def.md) | `test/def_test.cpp`（`[def]`）+ `test/closure_test.cpp`（`[closure]`）+ `test/func_test.cpp`（`[func]`） |
 | `control/` | 控制流语句：条件控制 `if` / `elif` / `else`（[if.md](../docs/grammar/if.md)）、循环与块区域 `while` / `for` / `block` / `~>` / `break` / `continue`（[loop.md](../docs/grammar/loop.md)）；后续 `match` 同目录 | [docs/grammar/if.md](../docs/grammar/if.md) / [loop.md](../docs/grammar/loop.md) | `test/control_test.cpp`（`[control]`）+ `test/loop_test.cpp`（`[loop]`）+ `test/exp_lowering_test.cpp`（`[ExpLowering][if]` / `[ExpLowering][loop]`） |
 | `return/` | 返回语句 `return`：带值 / 裸 return（None）/ 落空返回；分支与循环体内返回、return 之后的死代码 | [docs/grammar/return.md](../docs/grammar/return.md) | `test/return_test.cpp`（`[return]`）+ `test/def_test.cpp` 的 `[return]` 段 + `test/call_test.cpp` 的返回约束校验用例 |
+| `enum/` | enum 定义语句 `enum`：`enumBlock` 专用块（**只能**写枚举项）/ 多条 enum / 嵌套在 `def` 体内 | [docs/grammar/enum.md](../docs/grammar/enum.md) | `test/enum_test.cpp`（`[enum]`）+ `test/block_category_test.cpp`（`[BlockCategory]`） |
+
+## `enum/` 的目录结构
+
+```
+enum/
+  package.yaml             # name: enum_demo（本包名）
+  demo_enum.biu            # enum Color / enum Size / def host 体内的嵌套 enum Inner
+```
+
+- `enum` 是**语句层**语法，且自带一个**专用 block** `enumBlock`（[docs/grammar/enum.md](../docs/grammar/enum.md) §1）：
+  块内**只能**写枚举项（`enumBlock` 不配置 expression 规则 → 其它语句一律 `block parse failed.`），
+  因此示例里不会出现 `let` / `if` / 表达式等写法。
+- `demo_enum.biu` 覆盖三种形态：**多条 enum 各自成组**（`category=1` + `tail`，与相邻 `def` 不合并）、
+  **嵌套在 `def` 体内**（enum 名是该函数的局部 `const` 变量，落栈帧）、以及枚举项的多寡。
+- **源码层写不出「空 enum 体」**（缩进块至少要有一条语句，而唯一可用语句是 `enumItem`）——
+  这是文法的直接后果，已记入规格的非目标（`enum.md` §6）；运行期原语 `biu_enum_new` 本身容忍
+  0 项符号表，由 `test/enum_test.cpp` 的 `Enum.RuntimeEmptySymbolTable` 直接驱动原语覆盖。
+- 示例只依赖 `builtin`，**自包含**，可经 MLIR JIT 真实执行：JIT 用例见
+  `test/enum_test.cpp`（`Enum.JitModuleLevel` / `Enum.TypeRelations` / `Enum.JitNestedInDef`）。
 
 ## `import/` 的目录结构
 

@@ -17,6 +17,8 @@
 
 **注意事项**：除 `macro_exp` 是 expression 规则（§2.6）外，`macro_block` / `macro_block_add` / `macro_stmt` 都是 **stmt 规则**（`StmtRule`），全部挂入通用语句块 `commonBlock`。文档中的文法规则名一律使用 snake_case（`macro_block`、`qualified_name` 等），符合 tokenizer 的 word 规则（`IdentifierRE`，见 [tokenizer.md](tokenizer.md) §4）。
 
+**内置 block 不止一个**：`commonBlock` 是文件级 / 函数体级的**通用**块；`enumBlock` 是 [enum.md](enum.md) §1 定义的**专用**块（只装配 `enumItem`，**不配置**默认 expression 规则），由 `initEnumStmt` 装配并注册进 `CompileContext::blocks`（`blocks[0]` 恒为 `commonBlock`）。`macro_block` 语句在运行期「新建一个 block」是未来工作（§3.2），`enumBlock` 是**内置**的第二个块，不是用户 macro 的产物。
+
 当前实现仍由 C++ 硬编码注册三条宏语句规则（`initMacrosStmt`），语义层的名字解析与类别绑定是未来工作。语法结构上的递归性由解析框架的 `StmtRule.subBlock` 机制提供（见 [parser.md](parser.md) §5），但**当前宏语句均无子块**——子块形式的语句语法属未来扩展（见 §3.2）。
 
 ---

@@ -647,6 +647,33 @@ extern "C"
     bool biu_closure_var_def(runtime_ctx *ctx, biu_ptr closure, size_t index, biu_ptr name,
                              biu_ptr type, biu_ptr value, bool isConst);
 
+    // ================================================================
+    // 14. enum 类型对象构造（docs/grammar/enum.md §5）
+    // ================================================================
+    //
+    // `enum E: A B` → 在当前词法上下文中**创建一个类型对象**并绑定为 const 变量。
+    // 对象形态与 builtin.Bool / builtin.Operator **完全同构**（builtin.c 是唯一范式）：
+    //   枚举对象 ＝ biu_object，2 槽、type → builtin.Enum、
+    //     extendType = BIU_ENUM_EXTEND_TYPE
+    //     body[BIU_ENUM_NAME_FIELD]    biu_bytes 名
+    //     body[BIU_ENUM_SYMBOLS_FIELD] biu_tuple 符号表（每项一个符号对象）
+    //   符号对象 ＝ biu_object，2 槽、type → builtin.Symbol、
+    //     extendType = BIU_SYMBOL_EXTEND_TYPE
+    //     body[BIU_SYMBOL_NAME_FIELD]  biu_bytes 全名（"<enum>.<item>"）
+    //     body[BIU_SYMBOL_ENUM_FIELD]  所属枚举对象
+    //
+    // 与 builtin.Enum 的关系是**实例 ↔ 元类型**：`biu_type_is_type` 步骤 5b
+    //（`extendType != 0 && type == base`）因此成立 —— 类型判定全部沿用既有规则，
+    // 本函数不引入任何新规则，也不改 type_sys.*。
+    //
+    //   name          biu_bytes（枚举名，非空）；
+    //   symbol_names  biu_tuple（元素为**非空** biu_bytes；允许 size == 0 = 空枚举）。
+    // 任一入参非法 / builtin 锚点缺失（Enum / Symbol）/ OOM → 置错 + NULL。
+    // 返回 pin=false 的枚举对象（写入变量槽 / 帧 / closure 后即经可达链保活）。
+    //
+    // 错误纪律同 §8/§9/§10/§11/§12/§13：**只置不清** ctx->error。
+    biu_ptr biu_enum_new(runtime_ctx *ctx, biu_ptr name, biu_ptr symbol_names);
+
 #ifdef __cplusplus
 }
 #endif

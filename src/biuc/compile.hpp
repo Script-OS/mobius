@@ -55,6 +55,7 @@
 #include "control.hpp"
 #include "def.hpp"
 #include "return.hpp"
+#include "enum.hpp"
 #include "loop.hpp"
 #include "block_category.hpp"
 #include "transform.hpp"
@@ -173,10 +174,27 @@ namespace biuc
                 std::nullopt, std::nullopt,
                 [](CompileContext &, AST &node) -> std::vector<AST> {
                     // 分组 block 按**分组编号**分派降级出口（编号与语句属性的 category 同源）：
+                    //   1 → defStmt / enumStmt（同组号，靠 tail 各自收尾；按**唯一子节点的
+                    //       规则**分派：$IR/def → 展平（def.md §2）、$IR/enum → 展平（enum.md §2））
                     //   2 → if-elif-else 链 → $IR/if（control.hpp）
                     //   3 → 循环/块区域（含可选标签）→ $IR/loop（loop.hpp）
                     if (node.subId == 1)
-                        return {irMakeDefFromGroup(node)}; // 函数定义（展平，docs/grammar/def.md §2）
+                    {
+                        const AST *only = nullptr;
+                        for (const auto &sub : node.subNodes)
+                            if (std::holds_alternative<AST>(sub))
+                            {
+                                only = &std::get<AST>(sub);
+                                break;
+                            }
+                        if (only == nullptr)
+                            throw error(*node.filename, node.position,
+                                        "分组 block（category = 1）缺少 def / enum 语句"
+                                        "（docs/grammar/enum.md §2）");
+                        if (irIsEnumNode(*only))
+                            return {irMakeEnumFromGroup(node)}; // enum 定义（展平，docs/grammar/enum.md §2）
+                        return {irMakeDefFromGroup(node)};      // 函数定义（展平，docs/grammar/def.md §2）
+                    }
                     if (node.subId == 2)
                         return {irMakeIfFromGroup(node)};
                     if (node.subId == 3)
@@ -184,7 +202,8 @@ namespace biuc
                     if (node.subId != 0)
                         throw error(*node.filename, node.position,
                                     "未知的分组编号（category = " + std::to_string(node.subId) +
-                                        "）：只有 1（函数定义）、2（条件控制）与 3（循环/块区域）有降级出口");
+                                        "）：只有 1（函数定义 / enum 定义）、2（条件控制）与 "
+                                        "3（循环/块区域）有降级出口");
                     if (node.parent == nullptr ||
                         node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
                         return {std::move(node)}; // 非顶层 commonBlock：恒等返回
@@ -256,8 +275,16 @@ namespace biuc
             // 含「只能在 def 函数体内」+ → $IR/return）。注册在 initDefStmt 之后 →
             // SyntaxConvert 应用最早；首 token 是关键字，与既有规则不重叠。
             initReturnStmt(commonBlock, commonExp, keywords, transforms);
+            // enum 定义语句与 enum 专用 block（docs/grammar/enum.md）：`enumBlock` 只装配
+            // enumItem（**没有** expression 规则）、`enumStmt` 属性 {1, true, true, true,
+            // true} + 缩进子块 = enumBlock；三阶段回调（语义检查 / 变量名注册（const）/
+            // → $IR/enum）。注册在 initReturnStmt 之后 → SyntaxConvert 应用最早；
+            // 首 token 是保留关键字 `enum`，与既有规则不重叠。返回的 enumBlock 注册进
+            // 语法解释环境的 block 表（第二个内置 block）。
+            BlockRule::Ptr enumBlock = initEnumStmt(commonBlock, keywords, transforms);
 
-            blocks.push_back(commonBlock);
+            blocks.push_back(commonBlock); // blocks[0] 恒为解析入口 commonBlock
+            blocks.push_back(enumBlock);
             expressions.push_back(commonExp);
         }
 

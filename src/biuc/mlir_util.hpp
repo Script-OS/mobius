@@ -404,6 +404,10 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_arg_at", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_func_param", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_closure_var_def", i1, {ptr, ptr, i64, ptr, ptr, ptr, i1});
+        // §14 enum 类型对象构造（docs/grammar/enum.md §5）：biu_enum_new(name, symbol_names)
+        //   → 枚举对象（type → builtin.Enum、extendType = BIU_ENUM_EXTEND_TYPE）；
+        //   symbol_names 为元素是「非空 biu_bytes」的元组（空枚举传 size == 0 的元组）。
+        irEnsureDecl(moduleBody, "biu_enum_new", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_set", voidTy, {ptr, ptr, ptr, ptr});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});
