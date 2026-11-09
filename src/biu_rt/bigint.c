@@ -410,6 +410,9 @@ void biu_int_install_prefill(GCState *state, biu_object *intClass, biu_object *f
     // 函数描述对象（type_sys.md §2）：type → builtin.Func，extendType = FUNC，
     // body[0] 名称、body[3] 原生函数指针；spec_desc / arg_desc 留空（预填充直调，
     // 不经 biu_call 的参数装配）。
+    // body[4]（返回约束）保持 NULL：按 docs/runtime/call.md §4，可调用描述对象的
+    // body[4] == NULL 表示「严格 builtin.None」，而 biu_int_prefill 成功路径**恒返回
+    // NULL**（零值预填充，见上），故 NULL 正是与本实现一致的约束，无需另赋值。
     biu_object *desc = createGCObject(state, false, (biu_ptr)funcMetatype, NULL, 6);
     if (desc == NULL)
         return;

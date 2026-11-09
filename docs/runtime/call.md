@@ -146,6 +146,27 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 - 类型检查使用 `biu_obj_is_type(ctx, obj, type)` 实现（§5），判定规则见 [type_sys.md](../type_sys.md) §16.1——已按类型系统规则实现（实例 → 其类 / 基类链 / 接口 duck-type / type_exp / 符号量所属枚举等）。
 - 检查不通过 → 装配失败（`BIU_CALL_ASSEMBLY_FAIL`：复位挂载、置错误、返回 NULL）。
 
+### 4.2.1 返回值约束校验（步骤 9）
+
+调用实现 `fn(ctx, callee, final)` 返回之后、复位帧挂载之前执行：
+
+- **取约束**：`ret = biu_slot_ptr(描述对象->body[BIU_FUNC_RET_FIELD])`。对**可调用**描述
+  对象，该槽 `NULL` = 严格 `builtin.None` —— 因此内建 / 宿主函数必须由构造方**显式声明**
+  返回约束（不关心返回类型时写 `Any`，**不能留空**；`biu_func_type_new` 的对象没有
+  函数指针、根本不可调用，走不到本节）。
+- **先消解**：与参数约束**同一个**消解函数、同一份 `env` / `selfObj` ——
+  `ret = biu_resolve_param_constraint_self(ctx, env, rawDesc, ret, selfObj)`。特化调用
+  （`callee` 的描述对象是 `typeSpec`）时按 env 把类型占位符换成实参类型；非特化时原样返回。
+- **再判定**：消解失败（`ret == NULL && ctx->error != NULL`）→ 结果置 None；否则
+  `biu_obj_is_type(ctx, result, ret)` —— 不满足 → 置错、结果置 None。
+- **没有特例**：`None`（NULL）能否通过完全由 §5 / [type_sys.md](../type_sys.md) §16.1 的
+  既有规则决定（`NULL` 是所有类型的扩展）。因此裸 `return` 与「执行到函数体结束」的
+  None 在具体类型约束下**通过**，而 `-> None`（该槽为 NULL）**拒绝**任何非 NULL 结果。
+- **只置不清**：调用前 `ctx->error` 已置（函数体内先前失败）时**不校验**、也不清除已有
+  错误，避免用返回值错误掩盖上游错误。
+- **保活**：消解与判定可能分配，故先把 `result` 挂到 `ctx->callerFrame->value[BIU_FRAME_ARGS]`
+  （步骤 4 起该槽承载 `final`，本就参与 GC 根扫描），结束后复位为 `NULL`。
+
 ### 4.3 错误语义
 
 - 出错：`biu_call` 返回 NULL，且 `ctx->error` 置为 call.c 内**静态哨兵**（仅作非 NULL 标志，绝非 GC 对象，不会被 GC 追踪）。

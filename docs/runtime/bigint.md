@@ -126,6 +126,11 @@ typedef struct biu_int_impl
 
 class `body[5]`（`BIU_CLASS_AST_FIELD`，成员预填充函数）装一个内建函数对象（描述对象 6 槽：名称 `builtin.Int.__prefill`、`body[3]` = `biu_native` 指向预填充函数、无 spec_desc / arg_desc；函数对象容量 1、self 槽空）。
 
+> **返回约束（`body[4]`）留 NULL 是正确的**：预填充函数的成功路径**恒返回 NULL**
+> （零值预填充，见下），而 `body[4] == NULL` 对可调用描述对象的语义正是「严格
+> `builtin.None`」（[call.md](call.md) §4.2.1）。该函数由 `biu_new` 直调、不经 `biu_call`
+> 的参数装配，故这一点同时与调用协议的返回值校验一致。
+
 `biu_new(ctx, builtin.Int, args, kwargs)` 在调用 `__init__` 之前经 `biu_run_prefill` 直调该函数（[type_sys.md](../type_sys.md) §5.5），预填充函数：
 
 - 从 `args[1]`（实例化用成员索引表）按名 `"$impl"` 定位槽位（不硬编码 0，兼容未来索引表重排）；

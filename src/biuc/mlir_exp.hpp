@@ -1340,6 +1340,17 @@ namespace biuc
                 peak = std::max(peak, irExpPeakOfLoop(*child));
             else if (irIsDefNode(*child))
                 peak = std::max(peak, irDefPeak(*child));
+            else if (child->rule == RuleKey{IR_RULE_SET, u8"return"})
+            {
+                // `$IR/return`（docs/grammar/return.md §4）：至多一个取值表达式，结果在
+                // 同一槽里求值后立即读回、断链并 llvm.return —— 不额外占槽，故峰值
+                // = 该表达式的峰值；裸 return（无子节点）贡献 0。
+                for (const AST *value : irAstChildren(*child))
+                {
+                    peak = std::max(peak, irExpPeak(*value));
+                    break; // 文法保证至多一个子节点
+                }
+            }
         }
         return peak;
     }

@@ -39,7 +39,7 @@
 | `body[1]`（`BIU_FUNC_CLOSURE_FIELD`，对应成员名 `__closure`） | **函数定义时的 closure**（闭包捕获环境，见 [layout.md](runtime/layout.md) §3；无捕获可为 NULL） |
 | `body[2]`（`BIU_FUNC_SPEC_DESC_FIELD`，对应成员名 `__spec_desc`） | **类型特化参数描述**：`biu_tuple`，格式与**参数描述对象**一致（§4）；当函数没有任何特化参数时为 NULL |
 | `body[3]`（`BIU_FUNC_PTR_FIELD`，对应成员名 `__ptr`） | `biu_native`，储存**实际的函数指针**（`BIU_FN`） |
-| `body[4]`（`BIU_FUNC_RET_FIELD`，对应成员名 `__ret`） | **返回值类型**（NULL = `builtin.None` 严格约束：仅 NULL 通过；无约束显式用 Any） |
+| `body[4]`（`BIU_FUNC_RET_FIELD`，对应成员名 `__ret`） | **返回值类型**（NULL = `builtin.None` 严格约束：仅 NULL 通过；无约束显式用 Any）。**由调用协议在返回点强制**（[call.md](runtime/call.md) §4.2.1 步骤 9：先按特化实参消解、再 `biu_obj_is_type` 判定），因此**可调用**描述对象必须由构造方显式声明该槽；唯一留 NULL 的正确情形是「该函数恒返回 None」（如 `builtin.Int.__prefill`）或对象**不可调用**（`biu_func_type_new` 无函数指针） |
 | `body[5]`（`BIU_FUNC_ARG_DESC_FIELD`，对应成员名 `__arg_desc`） | **参数描述对象**（§4；NULL = 零参数） |
 
 > **笔误修正说明**：用户原始规格中「body[4]」出现两次。按 `builtin.Func` 的成员名表（见 [builtin.md](builtin.md) §3）修正为：`body[3]`=函数指针、`body[4]`=返回值类型、`body[5]`=参数描述对象。

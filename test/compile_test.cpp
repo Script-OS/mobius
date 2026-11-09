@@ -196,7 +196,7 @@ TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 
     REQUIRE(ctx.blocks.size() == 1);
     REQUIRE(ctx.expressions.size() == 1);
-    REQUIRE(ctx.transforms.size() == 24); // builtin/moduleRoot + builtin/commonBlock + 3 条内置 macro + builtin/pass + builtin/expression-stmt + 4 条 import 规则 + 2 条变量定义规则（let / const）+ 1 条赋值语句规则 + 3 条条件控制语句规则（if / elif / else）+ 6 条循环/块区域规则（while / for / block / label / break / continue）+ 1 条函数定义规则（defStmt）
+    REQUIRE(ctx.transforms.size() == 25); // builtin/moduleRoot + builtin/commonBlock + 3 条内置 macro + builtin/pass + builtin/expression-stmt + 4 条 import 规则 + 2 条变量定义规则（let / const）+ 1 条赋值语句规则 + 3 条条件控制语句规则（if / elif / else）+ 6 条循环/块区域规则（while / for / block / label / break / continue）+ 1 条函数定义规则（defStmt）+ 1 条返回语句规则（returnStmt）
     REQUIRE(ctx.publics.empty());
 
     auto ast = ctx.parseTopLevel();
@@ -232,14 +232,14 @@ TEST_CASE("Compile.TransformTableExtensible", "[Compile]")
         std::nullopt,
         [](CompileContext &, AST &ast) { return std::vector<AST>{std::move(ast)}; }, // 恒等转换（新实现：syntaxConvert 回调返回替换节点向量，docs/compile.md §5）
     });
-    // 前 24 条为构造时注册的规则（builtin/moduleRoot + builtin/commonBlock 转换规则
+    // 前 25 条为构造时注册的规则（builtin/moduleRoot + builtin/commonBlock 转换规则
     // + 三条内置 macro 语句规则 + builtin/pass + builtin/expression-stmt + 四条 import
     // 语句规则 + 两条变量定义语句规则 let / const + 一条赋值语句规则 assignStmt
     // + 三条条件控制语句规则 ifStmt / elifStmt / elseStmt
     // + 六条循环/块区域规则 whileStmt / forStmt / blockStmt / labelStmt / breakStmt / continueStmt
-    // + 一条函数定义规则 defStmt），
-    // 第 25 条为手动追加的 pass 规则；按规则键查找 pass 条目（不依赖下标）。
-    REQUIRE(ctx.transforms.size() == 25);
+    // + 一条函数定义规则 defStmt + 一条返回语句规则 returnStmt），
+    // 第 26 条为手动追加的 pass 规则；按规则键查找 pass 条目（不依赖下标）。
+    REQUIRE(ctx.transforms.size() == 26);
     const TransformRule *passRule = nullptr;
     for (const auto &tr : ctx.transforms)
         if (std::get<1>(tr.rule) == u8"pass")
@@ -339,7 +339,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     // 与一条函数定义语句规则（builtin/defStmt，语义检查 + 变量名注册（const）+ SyntaxConvert
     // → $IR/def，docs/grammar/def.md §3）。
     CompileContext ctx = makeCtx("pass\n");
-    REQUIRE(ctx.transforms.size() == 24);
+    REQUIRE(ctx.transforms.size() == 25);
     std::set<std::u8string> macroNames;
     std::set<std::u8string> importNames;
     std::set<std::u8string> varRuleNames;
@@ -348,6 +348,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     std::set<std::u8string> controlRuleNames;
     std::set<std::u8string> loopRuleNames;
     std::set<std::u8string> defRuleNames;
+    std::set<std::u8string> returnRuleNames;
     const TransformRule *moduleRootRule = nullptr;
     const TransformRule *commonBlockRule = nullptr;
     for (const auto &tr : ctx.transforms)
@@ -463,6 +464,19 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
             REQUIRE(tr.syntaxConvert.has_value());
             continue;
         }
+        if (name == u8"returnStmt")
+        {
+            // 返回语句：语义检查（结构 + 只允许在 def 函数体内）+ SyntaxConvert（→ $IR/return）；
+            // **不设** block-category（category = 0 由语句规则自身携带，分组阶段只读属性）、
+            // 无变量名注册 / 无变量分析（docs/grammar/return.md §3）
+            returnRuleNames.insert(name);
+            REQUIRE(tr.semanticCheck.has_value());
+            REQUIRE(!tr.blockCategory.has_value());
+            REQUIRE(!tr.varRegister.has_value());
+            REQUIRE(!tr.varAnalysis.has_value());
+            REQUIRE(tr.syntaxConvert.has_value());
+            continue;
+        }
         macroNames.insert(std::get<1>(tr.rule));
         REQUIRE(tr.semanticCheck.has_value());
         REQUIRE(!tr.blockCategory.has_value());
@@ -480,6 +494,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     REQUIRE(loopRuleNames == std::set<std::u8string>{u8"whileStmt", u8"forStmt", u8"blockStmt",
                                                       u8"labelStmt", u8"breakStmt", u8"continueStmt"});
     REQUIRE(defRuleNames == std::set<std::u8string>{u8"defStmt"});
+    REQUIRE(returnRuleNames == std::set<std::u8string>{u8"returnStmt"});
     REQUIRE(expressionStmtSeen); // builtin/expression-stmt → $IR/exp 已注册
     REQUIRE(assignSeen);         // builtin/assignStmt → $IR/assign 已注册
     REQUIRE(moduleRootRule != nullptr);
@@ -914,5 +929,5 @@ TEST_CASE("Compile.SemanticCheckReturnsImportList", "[Compile]")
     CHECK(imports[0].parts == std::vector<std::u8string>{u8"imported"});
     // 语义检查后 runTransforms 正常进行（不再重复驱动语义检查阶段）
     REQUIRE_NOTHROW(ctx.runTransforms(ast));
-    CHECK(ctx.transforms.size() == 25); // 24 条内置规则 + 1 条自定义规则
+    CHECK(ctx.transforms.size() == 26); // 25 条内置规则 + 1 条自定义规则
 }

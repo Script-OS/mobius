@@ -131,6 +131,17 @@ namespace biuc
         bool hasOwnClosure = false;     // 本函数是否拥有自己的 closure（= 有被捕获变量）
         const IrClosurePlan *closurePlan = nullptr; // 捕获计划（名字 → closure 槽号）
 
+        // ---- `return` 语句（docs/grammar/return.md §4）----
+        // 调用方帧：函数入口 `biu_frame_current(ctx)` 的结果，由 irGenerateFunc /
+        // irGenerateDef 写入。`$IR/return` 就地用它做 `biu_frame_leave` 断链——
+        // 它是块支配的 SSA 值，任何块（含 if / loop 体内）都能直接使用。
+        mlir::Value callerFrame;
+        // 仅 `$IR/def` 的**用户函数体**为 true（模块 init 入口 / macro 入口 / 默认值
+        // thunk 均为 false）：`return` 只对用户函数有意义（模块入口的契约是返回
+        // module 对象），这是生成期的第二道防线（第一道在
+        // return.hpp 的 SemanticCheck）。
+        bool inDefBody = false;
+
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
                    IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr)
             : ctx(context), block(target), moduleName(name), builder(&context), debug(debugInfo),

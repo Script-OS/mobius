@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../src/biu_rt/call.h"
+#include "../src/biu_rt/bigint.h"  // biu_int_from_i64 / biu_int_impl_of（返回值约束校验用例）
 #include "../src/biu_rt/hash_map.h" // biu_hash_map_size（Call.CtxInit 用例断言）
 
 namespace
@@ -147,10 +148,14 @@ namespace
 
     // 工具：构造函数描述对象（biu_object；type→builtinFunc；布局见 docs/type_sys.md §2：
     // body[0]=biu_bytes 完整类型名、body[1]=closure（NULL）、body[2]=类型特化参数描述
-    // （specDesc，默认 NULL）、body[3]=biu_native 函数指针、body[4]=返回值类型（NULL）、
+    // （specDesc，默认 NULL）、body[3]=biu_native 函数指针、body[4]=返回值类型、
     // body[5]=参数描述对象）
+    //
+    // body[4] 必须由构造方显式声明（docs/runtime/call.md §4 第 9 步）：调用协议在返回点
+    // 用「消解 → biu_obj_is_type」校验返回值，而 NULL 表示**严格 builtin.None**。本文件的
+    // 夹具不关心返回类型 → 统一传 builtin.Any（传 NULL 会把「无约束」误表达成「必须是 None」）。
     biu_object *makeDescriptor(GCState *state, BIU_FN fn, biu_ptr builtinFunc, biu_tuple *paramDesc,
-                               biu_ptr specDesc = nullptr)
+                               biu_ptr specDesc = nullptr, biu_ptr retDesc = nullptr)
     {
         biu_object *desc = createGCObject(state, true, builtinFunc, nullptr, 6);
         desc->extendType = BIU_FUNC_EXTEND_TYPE; // 函数描述对象是类型（extendType ≠ 0，见 type_sys.md §2）
@@ -159,7 +164,7 @@ namespace
         object_set_field(desc, BIU_FUNC_SPEC_DESC_FIELD, specDesc, FIELD_TAG_COMMON);
         biu_native *nativeFn = createGCNative(state, true, reinterpret_cast<uintptr_t>(fn));
         object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)nativeFn, FIELD_TAG_COMMON);
-        // body[4] 返回值类型：本阶段留空（NULL）
+        object_set_field(desc, BIU_FUNC_RET_FIELD, retDesc, FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)paramDesc, FIELD_TAG_COMMON);
         return desc;
     }
@@ -271,7 +276,7 @@ TEST_CASE("Call.FunctionObjectLayout", "[call]")
     CallTestFixture f;
     biu_object *builtinFunc = createGCObject(f.state, true, nullptr, nullptr, 0); // builtin.Func 标记
     biu_tuple *paramDesc = makeParamDesc(f.state, {"a", "b"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr});
-    biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, paramDesc);
+    biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, paramDesc, nullptr, (biu_ptr)f.any);
     biu_object *self = createGCObject(f.state, true, nullptr, nullptr, 0);
     biu_object *callee = makeFunction(f.state, desc, (biu_ptr)self);
 
@@ -297,8 +302,10 @@ TEST_CASE("Call.FunctionObjectLayout", "[call]")
     REQUIRE(nativeFn != nullptr);
     CHECK(nativeFn->head.type == GC_TYPE_NATIVE);
     CHECK(nativeFn->value == reinterpret_cast<uintptr_t>(testFn));
-    // body[4] 返回值类型：本阶段 NULL
-    CHECK(biu_field_get_ptr(desc->body[BIU_FUNC_RET_FIELD]) == 0);
+    // body[4] 返回值约束：由构造方**显式声明**（docs/runtime/call.md §4 第 9 步）。
+    // 该槽为 NULL 时语义是「严格 builtin.None」，因此「不关心返回类型」必须写 Any，
+    // 不能留空 —— 本夹具因此把它设为 Any。
+    CHECK(biu_field_get_ptr(desc->body[BIU_FUNC_RET_FIELD]) == reinterpret_cast<uintptr_t>(f.any));
     // body[5] → 参数描述对象（biu_tuple，value 长度 3 的倍数）
     biu_tuple *pd = reinterpret_cast<biu_tuple *>(biu_field_get_ptr(desc->body[BIU_FUNC_ARG_DESC_FIELD]));
     CHECK(pd == paramDesc);
@@ -313,7 +320,7 @@ TEST_CASE("Call.PositionalFill", "[call]")
 {
     CallTestFixture f;
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b", "c"}, {(biu_ptr)f.any, (biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr, nullptr});
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_native *v0 = createGCNative(f.state, true, 10);
     biu_native *v1 = createGCNative(f.state, true, 20);
@@ -346,7 +353,7 @@ TEST_CASE("Call.OutOfRangeError", "[call]")
 {
     CallTestFixture f;
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr}); // N=2
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_tuple *args = createGCTuple(f.state, true, 3); // 3 个位置参数 > 2
     args->value[0] = (biu_ptr)createGCNative(f.state, true, 1);
@@ -366,7 +373,7 @@ TEST_CASE("Call.NamedFill", "[call]")
 {
     CallTestFixture f;
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b", "c"}, {(biu_ptr)f.any, (biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr, nullptr});
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_native *a0 = createGCNative(f.state, true, 10);
     biu_native *b0 = createGCNative(f.state, true, 20);
@@ -396,7 +403,7 @@ TEST_CASE("Call.UnknownNamedError", "[call]")
 {
     CallTestFixture f;
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr});
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_tuple *args = createGCTuple(f.state, true, 1);
     args->value[0] = (biu_ptr)createGCNative(f.state, true, 1);
@@ -416,7 +423,7 @@ TEST_CASE("Call.NamedOverwriteError", "[call]")
 {
     CallTestFixture f;
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr});
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_tuple *args = createGCTuple(f.state, true, 2); // 位置参数已填 a、b
     args->value[0] = (biu_ptr)createGCNative(f.state, true, 1);
@@ -439,7 +446,7 @@ TEST_CASE("Call.Defaults", "[call]")
     biu_native *facA = createGCNative(f.state, true, reinterpret_cast<uintptr_t>(defaultFactory));
     biu_native *facB = createGCNative(f.state, true, reinterpret_cast<uintptr_t>(defaultFactory));
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {(biu_ptr)facA, (biu_ptr)facB});
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_native *a0 = createGCNative(f.state, true, 10);
     biu_tuple *args = createGCTuple(f.state, true, 1); // 只填 a
@@ -473,7 +480,7 @@ TEST_CASE("Call.FactoryRunsGCWithUnfilledSlots", "[call]")
     biu_native *facC = createGCNative(f.state, true, reinterpret_cast<uintptr_t>(defaultFactory));
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b", "c"}, {(biu_ptr)f.any, (biu_ptr)f.any, (biu_ptr)f.any},
                                   {(biu_ptr)nullptr, (biu_ptr)facB, (biu_ptr)facC});
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_native *a0 = createGCNative(f.state, true, 10);
     biu_tuple *args = createGCTuple(f.state, true, 1); // 只填 a；b、c 槽位保持哨兵
@@ -507,7 +514,7 @@ TEST_CASE("Call.FactoryValuesSurviveLaterGC", "[call]")
     biu_native *facC = createGCNative(f.state, true, reinterpret_cast<uintptr_t>(gcingFactory));
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b", "c"}, {(biu_ptr)f.any, (biu_ptr)f.any, (biu_ptr)f.any},
                                   {(biu_ptr)nullptr, (biu_ptr)facB, (biu_ptr)facC});
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_native *a0 = createGCNative(f.state, true, 10);
     biu_tuple *args = createGCTuple(f.state, true, 1); // 只填 a；b、c 由默认值工厂补齐
@@ -538,7 +545,7 @@ TEST_CASE("Call.ExplicitNullSkipsDefault", "[call]")
     biu_native *facA = createGCNative(f.state, true, reinterpret_cast<uintptr_t>(defaultFactory));
     biu_native *facB = createGCNative(f.state, true, reinterpret_cast<uintptr_t>(defaultFactory));
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {(biu_ptr)facA, (biu_ptr)facB});
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_tuple *args = createGCTuple(f.state, true, 1); // 只填 a，且显式传 NULL
     args->value[0] = nullptr;
@@ -561,7 +568,7 @@ TEST_CASE("Call.MissingRequiredError", "[call]")
 {
     CallTestFixture f;
     biu_tuple *pd = makeParamDesc(f.state, {"a", "b"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr}); // 无默认值工厂
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_tuple *args = createGCTuple(f.state, true, 1); // 只填 a
     args->value[0] = (biu_ptr)createGCNative(f.state, true, 1);
@@ -578,7 +585,7 @@ TEST_CASE("Call.TypeCheckUnconstrained", "[call]")
 {
     CallTestFixture f;
     biu_tuple *pd = makeParamDesc(f.state, {"a"}, {(biu_ptr)f.any}, {nullptr}); // 无约束 = Any
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_tuple *args = createGCTuple(f.state, true, 1);
     args->value[0] = (biu_ptr)createGCNative(f.state, true, 5);
@@ -607,7 +614,7 @@ TEST_CASE("Call.TypeCheckEnforced", "[call]")
 
     biu_tuple *pd = makeParamDesc(f.state, {"a"}, {(biu_ptr)f.any}, {nullptr});
     pd->value[BIU_PARAM_TYPE_OFF] = (biu_ptr)classC; // 参数类型描述 = class C
-    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
 
     // 值类型匹配（C 的实例）→ 通过（恒等：biu_type_is_type(C, C)）
@@ -653,13 +660,13 @@ TEST_CASE("Call.TypeSpecializedSupported", "[call]")
     object_set_field(tvT, BIU_TYPE_VAR_NAME_FIELD, (biu_ptr)makeBytes(f.state, "T"), FIELD_TAG_COMMON);
     biu_tuple *specDesc = makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr});
     biu_tuple *pd = makeParamDesc(f.state, {"a"}, {(biu_ptr)tvT}, {nullptr}); // 参数约束 = type_var T
-    biu_object *gen = makeDescriptor(f.state, testFn, nullptr, pd, (biu_ptr)specDesc);
+    biu_object *gen = makeDescriptor(f.state, testFn, nullptr, pd, (biu_ptr)specDesc, (biu_ptr)f.any);
     biu_tuple *args = createGCTuple(f.state, true, 1);
     args->value[0] = (biu_ptr)instX;
 
     // 控制组：普通函数描述对象（spec_desc = NULL）→ 正常调用
     biu_tuple *pdPlain = makeParamDesc(f.state, {"a"}, {(biu_ptr)f.any}, {nullptr});
-    biu_object *descPlain = makeDescriptor(f.state, testFn, nullptr, pdPlain);
+    biu_object *descPlain = makeDescriptor(f.state, testFn, nullptr, pdPlain, nullptr, (biu_ptr)f.any);
     biu_object *calleePlain = makeFunction(f.state, descPlain, nullptr);
     biu_ptr r0 = biu_call(&f.ctx, (biu_ptr)calleePlain, (biu_ptr)args, nullptr);
     REQUIRE(r0 != nullptr);
@@ -723,7 +730,7 @@ TEST_CASE("Call.ArgsRootedDuringCall", "[call]")
     biu_tuple *bottom = f.frame; // pin 固定底部帧（size 8）
     biu_object *builtinFunc = createGCObject(f.state, true, nullptr, nullptr, 0);
     biu_tuple *pd = makeParamDesc(f.state, {"a"}, {(biu_ptr)f.any}, {nullptr});
-    biu_object *desc = makeDescriptor(f.state, gcingFn, (biu_ptr)builtinFunc, pd);
+    biu_object *desc = makeDescriptor(f.state, gcingFn, (biu_ptr)builtinFunc, pd, nullptr, (biu_ptr)f.any);
     size_t afterSetup = f.state->heap->used;
     CHECK(afterSetup > baseline);
 
@@ -777,7 +784,7 @@ TEST_CASE("Call.FrameLinkage", "[call]")
 {
     CallTestFixture f;
     biu_tuple *pd = makeParamDesc(f.state, {"a"}, {(biu_ptr)f.any}, {nullptr});
-    biu_object *desc = makeDescriptor(f.state, frameFn, nullptr, pd);
+    biu_object *desc = makeDescriptor(f.state, frameFn, nullptr, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_tuple *args = createGCTuple(f.state, true, 1);
 
@@ -803,7 +810,7 @@ TEST_CASE("Call.NullCalleeOrArgs", "[call]")
     CallTestFixture f;
     biu_object *builtinFunc = createGCObject(f.state, true, nullptr, nullptr, 0);
     biu_tuple *pd = makeParamDesc(f.state, {"a"}, {(biu_ptr)f.any}, {nullptr});
-    biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, pd);
+    biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, pd, nullptr, (biu_ptr)f.any);
     biu_object *callee = makeFunction(f.state, desc, nullptr);
     biu_tuple *args = createGCTuple(f.state, true, 1);
     biu_native *n = createGCNative(f.state, true, 123);
@@ -871,7 +878,7 @@ TEST_CASE("Call.SelfConstraint", "[call]")
     biu_object *instX = createGCObject(f.state, true, (biu_ptr)classX, nullptr, 0);
     biu_object *instY = createGCObject(f.state, true, (biu_ptr)classY, nullptr, 0);
     biu_tuple *paramDesc = makeParamDesc(f.state, {"a"}, {(biu_ptr)selfVar}, {nullptr});
-    biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, paramDesc);
+    biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, paramDesc, nullptr, (biu_ptr)f.any);
 
     // 1. 同 class 实参 → 约束 Self 解析为 classX → 通过并调用实现
     f.ctx.error = nullptr;
@@ -908,4 +915,206 @@ TEST_CASE("Call.SelfConstraint", "[call]")
     CHECK(biu_call(&f.ctx, (biu_ptr)plainFn, (biu_ptr)argsX, nullptr) == nullptr);
     CHECK(f.ctx.error != nullptr);
     CHECK(f.record.calls == 2);
+}
+
+// ---------------------------------------------------------------------------
+// 返回值约束校验（docs/runtime/call.md §4 第 9 步）
+//
+// 与参数约束**同源**：先按特化实参（env）与当前类型（selfObj）消解约束中的占位符，
+// 再用同一个谓词 biu_obj_is_type 判定。**没有任何特例** —— 显式值、裸 return 的 None、
+// 函数体自然结束的 None 一视同仁；None 能否通过完全由该谓词的既有规则决定。
+// ---------------------------------------------------------------------------
+namespace
+{
+    // 返回值约束校验用的可调用对象：返回值取自文件级变量。本夹具的 builtins 只注册了
+    // Any / TypeSpec 两个锚点（没有 Int / TypeVar），而返回值校验只依赖 extendType 结构与
+    // 指针同一性 —— 因此下面用**本地构造**的 class / class 实例，不依赖 builtin 锚点。
+    biu_ptr g_returnValue = nullptr;
+
+    biu_ptr returningStored(runtime_ctx *, biu_ptr, biu_ptr)
+    {
+        return g_returnValue;
+    }
+
+    biu_ptr returningNull(runtime_ctx *, biu_ptr, biu_ptr)
+    {
+        return nullptr; // builtin.None
+    }
+
+    // 本地类型环境：marker 作元类型，intClass / strClass 为两个互不兼容的 class，
+    // intInst / strInst 是各自的实例（充当「返回值的实际类型」）。
+    struct LocalTypes
+    {
+        biu_object *marker;
+        biu_object *intClass;
+        biu_object *strClass;
+        biu_object *intInst;
+        biu_object *strInst;
+
+        explicit LocalTypes(CallTestFixture &f)
+        {
+            marker = createGCObject(f.state, true, nullptr, nullptr, 0);
+            marker->extendType = BIU_CLASS_EXTEND_TYPE;
+            marker->type = (biu_ptr)marker;
+            intClass = createGCObject(f.state, true, (biu_ptr)marker, nullptr, 0);
+            intClass->extendType = BIU_CLASS_EXTEND_TYPE;
+            strClass = createGCObject(f.state, true, (biu_ptr)marker, nullptr, 0);
+            strClass->extendType = BIU_CLASS_EXTEND_TYPE;
+            intInst = createGCObject(f.state, true, (biu_ptr)intClass, nullptr, 0);
+            strInst = createGCObject(f.state, true, (biu_ptr)strClass, nullptr, 0);
+        }
+    };
+} // namespace
+
+TEST_CASE("Call.ReturnConstraintPasses", "[call]")
+{
+    // 返回值满足声明的约束 → 原样透传
+    CallTestFixture f;
+    LocalTypes t(f);
+    biu_tuple *noParams = createGCTuple(f.state, true, 0);
+    biu_object *desc = makeDescriptor(f.state, returningStored, nullptr, noParams, nullptr,
+                                      (biu_ptr)t.intClass);
+    biu_object *callee = makeFunction(f.state, desc, nullptr);
+
+    g_returnValue = (biu_ptr)t.intInst;
+    f.ctx.error = nullptr;
+    biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr);
+    g_returnValue = nullptr;
+    CHECK(f.ctx.error == nullptr);
+    CHECK(result == (biu_ptr)t.intInst); // 透传的就是原对象本身
+}
+
+TEST_CASE("Call.ReturnConstraintRejects", "[call]")
+{
+    // 返回值不满足约束 → 置错且结果为 None（不是「把错误类型的值交出去」）
+    CallTestFixture f;
+    LocalTypes t(f);
+    biu_tuple *noParams = createGCTuple(f.state, true, 0);
+    biu_object *desc = makeDescriptor(f.state, returningStored, nullptr, noParams, nullptr,
+                                      (biu_ptr)t.intClass);
+    biu_object *callee = makeFunction(f.state, desc, nullptr);
+
+    g_returnValue = (biu_ptr)t.strInst; // Str 实例 vs Int 约束
+    f.ctx.error = nullptr;
+    CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
+    g_returnValue = nullptr;
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Call.ReturnConstraintNoneSemantics", "[call]")
+{
+    // body[4] == NULL 对**可调用**描述对象 = 严格 builtin.None；具体类型约束则接受 None
+    // （NULL 是所有类型的扩展 —— 与参数检查同一条既有规则，本轮不引入特例）。
+    CallTestFixture f;
+    LocalTypes t(f);
+
+    SECTION("None 结果 + Int 约束 → 通过")
+    {
+        biu_object *desc = makeDescriptor(f.state, returningNull, nullptr, createGCTuple(f.state, true, 0),
+                                          nullptr, (biu_ptr)t.intClass);
+        biu_object *callee = makeFunction(f.state, desc, nullptr);
+        f.ctx.error = nullptr;
+        CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
+        CHECK(f.ctx.error == nullptr);
+    }
+
+    SECTION("None 结果 + None 约束 → 通过")
+    {
+        biu_object *desc = makeDescriptor(f.state, returningNull, nullptr, createGCTuple(f.state, true, 0),
+                                          nullptr, nullptr);
+        biu_object *callee = makeFunction(f.state, desc, nullptr);
+        f.ctx.error = nullptr;
+        CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
+        CHECK(f.ctx.error == nullptr);
+    }
+
+    SECTION("非 None 结果 + None 约束 → 报错")
+    {
+        biu_object *desc = makeDescriptor(f.state, returningStored, nullptr, createGCTuple(f.state, true, 0),
+                                          nullptr, nullptr);
+        biu_object *callee = makeFunction(f.state, desc, nullptr);
+        g_returnValue = (biu_ptr)t.intInst; // 非 None 结果
+        f.ctx.error = nullptr;
+        CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
+        g_returnValue = nullptr;
+        CHECK(f.ctx.error != nullptr);
+    }
+}
+
+TEST_CASE("Call.ReturnCheckRespectsEarlierError", "[call]")
+{
+    // 只置不清：调用前已置错时不执行返回值校验，也不清除已有错误
+    CallTestFixture f;
+    LocalTypes t(f);
+    biu_tuple *noParams = createGCTuple(f.state, true, 0);
+    // None 约束 + 非 None 结果：若校验被执行就会置错 —— 用预置错误区分两条路径
+    biu_object *desc = makeDescriptor(f.state, returningStored, nullptr, noParams, nullptr, nullptr);
+    biu_object *callee = makeFunction(f.state, desc, nullptr);
+
+    biu_ptr sentinel = (biu_ptr)f.any; // 任意非 NULL 对象充当错误标志
+    REQUIRE(sentinel != nullptr);
+    g_returnValue = (biu_ptr)t.intInst;
+    f.ctx.error = sentinel;
+    biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr);
+    g_returnValue = nullptr;
+    CHECK(result != nullptr);       // 结果未被校验改成 None
+    CHECK(f.ctx.error == sentinel); // 已有错误未被清除、也未被改写
+}
+
+TEST_CASE("Call.ReturnConstraintResolvedByTypeSpec", "[call]")
+{
+    // 特化调用：返回约束是 type_var T，**先消解为实参类型**再判定（与参数约束同源）
+    CallTestFixture f;
+    LocalTypes t(f);
+
+    auto makeGeneric = [&f](BIU_FN fn, biu_ptr typeVarT) {
+        biu_tuple *specDesc = makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr});
+        biu_tuple *noParams = createGCTuple(f.state, true, 0);
+        // 返回约束 = type_var T；spec_desc 非空 → 泛型，须先经 biu_type_spec 特化
+        return makeDescriptor(f.state, fn, nullptr, noParams, (biu_ptr)specDesc, typeVarT);
+    };
+    auto makeTypeVarT = [&f, &t]() {
+        biu_object *tv = createGCObject(f.state, true, (biu_ptr)t.marker, nullptr, 1);
+        tv->extendType = BIU_TYPE_VAR_EXTEND_TYPE;
+        object_set_field(tv, BIU_TYPE_VAR_NAME_FIELD, (biu_ptr)makeBytes(f.state, "T"), FIELD_TAG_COMMON);
+        return tv;
+    };
+
+    SECTION("T 消解为 intClass，返回 Int 实例 → 通过")
+    {
+        biu_object *tvT = makeTypeVarT();
+        biu_object *gen = makeGeneric(returningStored, (biu_ptr)tvT);
+        biu_tuple *typeArgs = createGCTuple(f.state, true, 1);
+        typeArgs->value[0] = (biu_ptr)t.intClass;
+        f.ctx.error = nullptr;
+        biu_ptr spec = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)typeArgs);
+        REQUIRE(spec != nullptr);
+        REQUIRE(f.ctx.error == nullptr);
+        biu_object *callee = makeFunction(f.state, (biu_object *)spec, nullptr);
+
+        g_returnValue = (biu_ptr)t.intInst;
+        f.ctx.error = nullptr;
+        CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) != nullptr);
+        g_returnValue = nullptr;
+        CHECK(f.ctx.error == nullptr);
+    }
+
+    SECTION("T 消解为 intClass，返回 Str 实例 → 报错")
+    {
+        biu_object *tvT = makeTypeVarT();
+        biu_object *gen = makeGeneric(returningStored, (biu_ptr)tvT);
+        biu_tuple *typeArgs = createGCTuple(f.state, true, 1);
+        typeArgs->value[0] = (biu_ptr)t.intClass;
+        f.ctx.error = nullptr;
+        biu_ptr spec = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)typeArgs);
+        REQUIRE(spec != nullptr);
+        REQUIRE(f.ctx.error == nullptr);
+        biu_object *callee = makeFunction(f.state, (biu_object *)spec, nullptr);
+
+        g_returnValue = (biu_ptr)t.strInst;
+        f.ctx.error = nullptr;
+        CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
+        g_returnValue = nullptr;
+        CHECK(f.ctx.error != nullptr);
+    }
 }

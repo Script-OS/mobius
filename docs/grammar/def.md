@@ -205,13 +205,16 @@ llvm.return <builtin.None>
   `NULL` = 定义处无 closure（合法，**不置错**）。
 * 调用：`biu_call` 按参数表做位置 / 命名填充、约束校验、默认值补齐，然后
   `fn(ctx, callee, args)`。
-* 返回值：本轮函数体统一返回 `builtin.None`（§7）。
+* 返回值：函数体内的 `return` 就地断链并 `llvm.return`（[return.md](return.md) §4）；
+  没写 `return`、执行到函数体结束 → 返回 `builtin.None`。**返回值对 `-> T` 的类型校验
+  不在函数体**，而在调用协议第 9 步（先按特化实参消解约束，再 `biu_obj_is_type` 判定，
+  见 [../runtime/call.md](../runtime/call.md) §4）。
 
 ## 7. 非目标（本版不实现）
 
-* `return` 语句 —— 函数体返回 `builtin.None`；`-> T` 只记入描述对象的返回值约束槽。
 * 类型特化参数在**函数体内**的引用（`{T}` 只用于调用点特化）、类型参数**默认值**
-  （编译期明确拒绝）。
+  （编译期明确拒绝）。**返回约束里也写不出 `T`**：约束在定义点求值，类型参数不在
+  定义点作用域内（[return.md](return.md) §6）。
 * 同一函数内不同作用域被捕获的**同名**变量（closure 层按名唯一 → 明确拒绝）。
 * 重载 / 同名签名分派、`async` / `await` 与函数体的关系、函数对象的方法化（`self` 绑定）。
 * 函数体常量折叠 / 内联 / 尾调用优化；`def` 名的导出（`publics` 不涉及）。
@@ -220,7 +223,7 @@ llvm.return <builtin.None>
 
 | 位置 | 内容 |
 |---|---|
-| `test/def_test.cpp`（`[def]`） | 文法形状 / 5 属性 / `$IR` 形状 / 分组展平 / 语义错误 / MLIR 结构 / JIT（位置实参、默认值、约束失败、缺参、返回 None、嵌套读、两级嵌套） |
+| `test/def_test.cpp`（`[def]`） | 文法形状 / 5 属性 / `$IR` 形状 / 分组展平 / 语义错误 / MLIR 结构 / JIT（位置实参、默认值、约束失败、缺参、返回 None、嵌套读、两级嵌套）；`[return]` 段：返回语句的 17 条 JIT 行为（见 [return.md](return.md) §7） |
 | `test/closure_test.cpp`（`[closure]`） | `irClosurePlanOf` 纯 AST 单测：不捕获 / 捕获局部·参数·嵌套函数名 / 两级嵌套 / 内层自有声明不捕获 / `for` 变量 / 默认值 thunk / 块作用域 / 外层名不重复捕获 / 遮蔽 |
 | `test/func_test.cpp`（`[func]`） | §13 五原语：`biu_native_new` / `biu_func_new`（6 槽布局、closure 槽、self 为空、非法入参）/ `biu_arg_at` / `biu_func_param` / `biu_closure_var_def`（const tag、槽占用、越界、约束校验）/ `biu_callee_closure` 对函数对象 |
 

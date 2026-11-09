@@ -54,6 +54,7 @@
 #include "assign.hpp"
 #include "control.hpp"
 #include "def.hpp"
+#include "return.hpp"
 #include "loop.hpp"
 #include "block_category.hpp"
 #include "transform.hpp"
@@ -250,6 +251,11 @@ namespace biuc
             // 应用最早：分组 block（category 1）组装成 $IR/def 时（commonBlock 规则，
             // 注册早 → 应用晚），其子节点已是 $IR/def。
             initDefStmt(commonBlock, commonExp, keywords, transforms);
+            // 返回语句（docs/grammar/return.md）：returnStmt（category = 0，无缩进子块），
+            // `Keyword("return") + (refExp | commonExp)(0, 1)`；三阶段回调（语义检查
+            // 含「只能在 def 函数体内」+ → $IR/return）。注册在 initDefStmt 之后 →
+            // SyntaxConvert 应用最早；首 token 是关键字，与既有规则不重叠。
+            initReturnStmt(commonBlock, commonExp, keywords, transforms);
 
             blocks.push_back(commonBlock);
             expressions.push_back(commonExp);

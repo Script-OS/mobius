@@ -1905,11 +1905,11 @@ TEST_CASE("TypeSys.CallOpMatch", "[type_sys]")
         makeParamDesc(f.state, {"left", "right"}, {(biu_ptr)selfVar, (biu_ptr)selfVar}, {nullptr, nullptr});
     // 实现（函数对象形态）：二元 A/B、一元 A
     biu_object *fnBinA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
-                                                                nullptr, paramsAny), nullptr);
+                                                                (biu_ptr)f.any, paramsAny), nullptr);
     biu_object *fnBinB = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplB),
-                                                                nullptr, paramsAny), nullptr);
+                                                                (biu_ptr)f.any, paramsAny), nullptr);
     biu_object *fnUnA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
-                                                               nullptr, paramsOneAny), nullptr);
+                                                               (biu_ptr)f.any, paramsOneAny), nullptr);
     biu_ptr opAdd = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Add");
     biu_ptr opNeg = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Neg");
     biu_ptr opIndex = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Index");
@@ -2038,7 +2038,7 @@ TEST_CASE("TypeSys.CallOpMatch", "[type_sys]")
         biu_object *x2 = inst(classX);
         // 类方法：self 槽 = 所属 class（由代码生成写入，运行时只读）
         biu_object *fnSelfA = f.makeFunction(
-            f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA), nullptr, paramsSelf),
+            f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA), (biu_ptr)f.any, paramsSelf),
             (biu_ptr)classX);
         biu_tuple *t = newTable();
         t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)selfVar, (biu_ptr)fnSelfA});
@@ -2101,7 +2101,7 @@ TEST_CASE("TypeSys.CallOpHash", "[type_sys]")
     // 一元实现：只收 1 个位置实参（被哈希对象）
     biu_tuple *paramsOneAny = makeParamDesc(f.state, {"value"}, {(biu_ptr)f.any}, {nullptr});
     biu_object *fnUnA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
-                                                               nullptr, paramsOneAny), nullptr);
+                                                               (biu_ptr)f.any, paramsOneAny), nullptr);
     biu_ptr opHash = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Hash");
 
     biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
@@ -2169,9 +2169,9 @@ TEST_CASE("TypeSys.CallOpErrors", "[type_sys]")
         makeParamDesc(f.state, {"left", "right"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr});
     biu_tuple *paramsOneAny = makeParamDesc(f.state, {"left"}, {(biu_ptr)f.any}, {nullptr});
     biu_object *fnBinA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
-                                                                nullptr, paramsAny), nullptr);
+                                                                (biu_ptr)f.any, paramsAny), nullptr);
     biu_object *fnUnA = f.makeFunction(f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
-                                                               nullptr, paramsOneAny), nullptr);
+                                                               (biu_ptr)f.any, paramsOneAny), nullptr);
     biu_ptr opAdd = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Add");
     biu_ptr opNeg = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Neg");
     auto reset = [&]() {
@@ -2343,7 +2343,7 @@ TEST_CASE("TypeSys.CallOpErrors", "[type_sys]")
         biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
         biu_object *x = inst(classX);
         biu_object *y = inst(classY);
-        biu_object *desc = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA), nullptr,
+        biu_object *desc = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA), (biu_ptr)f.any,
                                          paramsAny);
         biu_tuple *t = newTable();
         t->value[7] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)f.any, (biu_ptr)desc});

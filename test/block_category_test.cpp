@@ -363,3 +363,32 @@ TEST_CASE("BlockCategory.Idempotent", "[BlockCategory]")
     CHECK(f.child(0).subNodes.size() == 2);
     CHECK(ruleNames(f.child(0)) == std::vector<std::u8string>{u8"pass", u8"pass"});
 }
+
+TEST_CASE("BlockCategory.ReturnStaysUngrouped", "[BlockCategory]")
+{
+    // 返回语句（docs/grammar/return.md §1）：category = 0 → 不参与分组。
+    // 两条连续 return 不会被并成一个分组 block（否则 $IR/return 会藏进 commonBlock）。
+    Fixture f("return 1\nreturn 2\n");
+    CHECK(f.stmtRule(u8"returnStmt")->attr.category == 0);
+
+    f.runCategoryStage();
+    REQUIRE(f.childCount() == 2);
+    CHECK_FALSE(isGroupBlock(f.child(0)));
+    CHECK_FALSE(isGroupBlock(f.child(1)));
+    CHECK(std::get<1>(f.child(0).rule) == u8"returnStmt");
+    CHECK(std::get<1>(f.child(1).rule) == u8"returnStmt");
+}
+
+TEST_CASE("BlockCategory.ReturnDoesNotGlueIfChain", "[BlockCategory]")
+{
+    // return 夹在两段 if 链之间：return 原样留在列表里，两条 if 各自成组，
+    // 三者互不合并（顺序与数量都不变）
+    Fixture f("if True:\n    pass\nreturn 1\nif True:\n    pass\n");
+
+    f.runCategoryStage();
+    REQUIRE(f.childCount() == 3);
+    CHECK(isGroupBlock(f.child(0)));
+    CHECK(std::get<1>(f.child(1).rule) == u8"returnStmt");
+    CHECK_FALSE(isGroupBlock(f.child(1)));
+    CHECK(isGroupBlock(f.child(2)));
+}

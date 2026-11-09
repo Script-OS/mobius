@@ -269,6 +269,24 @@ namespace
             return true;
         }
 
+        // 任意 Int 对象的**数值**（返回值断言用；同样只取最低 limb）。
+        bool intValueOf(biu_ptr value, int64_t &out)
+        {
+            if (value == nullptr)
+                return false;
+            const biu_int_impl *impl = biu_int_impl_of(&ctx, value);
+            if (impl == nullptr)
+                return false;
+            if (impl->size == 0)
+            {
+                out = 0;
+                return true;
+            }
+            const int64_t magnitude = static_cast<int64_t>(impl->limbs[0]);
+            out = impl->size < 0 ? -magnitude : magnitude;
+            return true;
+        }
+
         // 本夹具持有的 JIT engine：**必须活到用例结束**——engine 一销毁，它编译出的
         // 机器码即被释放，之后经函数对象调用就是野指针（表现为置错或 SIGSEGV）。
         std::unique_ptr<mlir::ExecutionEngine> engine;
@@ -823,4 +841,336 @@ TEST_CASE("Def.CapturedConstWriteRejected", "[def]")
     UNSCOPED_INFO("message=" << message);
     CHECK(message != "<no exception>");
     CHECK(message.find("const") != std::string::npos);
+}
+
+// ===========================================================================
+// 8. 返回语句 returnStmt 的 JIT 行为（docs/grammar/return.md）
+//
+// 返回值**类型约束的校验在调用协议**（docs/runtime/call.md §4 第 9 步）：函数体只负责
+// 「求值 → 断链 → llvm.return」，因此下列用例全部通过 `biu_call` 观察行为。
+// ===========================================================================
+TEST_CASE("Return.JitWithValue", "[return]")
+{
+    // ① `-> Int` + `return 1` → 调用方拿到 1，且无错
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> Int:\n    return 1\n", "retvalue");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    biu_ptr result = f.call(fnObj, {});
+    CHECK(f.ctx.error == nullptr);
+    int64_t value = -1;
+    REQUIRE(f.intValueOf(result, value));
+    CHECK(value == 1);
+}
+
+TEST_CASE("Return.JitBare", "[return]")
+{
+    // ② 裸 return（`-> Any`）→ None
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> Any:\n    return\n", "retbare");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(f.call(fnObj, {}) == nullptr); // builtin.None
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("Return.JitFallthroughReturnsNone", "[return]")
+{
+    // ③ 没有 return、执行到函数体结束 → 同样返回 None（回归）
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> Any:\n    let x = 1\n", "retfall");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(f.call(fnObj, {}) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("Return.JitInsideIf", "[return]")
+{
+    // ④ 分支内 return：真 / 假两路各自返回正确的值
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "def f(a: Any) -> Int:\n"
+        "    if a:\n"
+        "        return 1\n"
+        "    return 2\n",
+        "retif");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+    biu_ptr trueVal = biu_builtin_var(&f.ctx, "True");
+    biu_ptr falseVal = biu_builtin_var(&f.ctx, "False");
+    REQUIRE(trueVal != nullptr);
+    REQUIRE(falseVal != nullptr);
+
+    f.ctx.error = nullptr;
+    int64_t taken = -1;
+    REQUIRE(f.intValueOf(f.call(fnObj, {trueVal}), taken));
+    CHECK(taken == 1);
+    CHECK(f.ctx.error == nullptr);
+
+    f.ctx.error = nullptr;
+    int64_t fallback = -1;
+    REQUIRE(f.intValueOf(f.call(fnObj, {falseVal}), fallback));
+    CHECK(fallback == 2);
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("Return.JitInsideWhile", "[return]")
+{
+    // ⑤ `while True` 体内 return → 直接从函数返回（不是退出循环后继续执行）
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "let after = 0\n"
+        "def f() -> Int:\n"
+        "    while True:\n"
+        "        return 3\n"
+        "    after = 1\n",
+        "retwhile");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    int64_t value = -1;
+    REQUIRE(f.intValueOf(f.call(fnObj, {}), value));
+    CHECK(value == 3);
+    CHECK(f.ctx.error == nullptr);
+    // return 之后的语句（循环后的 after = 1）不执行
+    int64_t after = -1;
+    REQUIRE(f.moduleVarInt(mod, "after", after));
+    CHECK(after == 0);
+}
+
+TEST_CASE("Return.JitNestedReturnsInnerOnly", "[return]")
+{
+    // ⑥ 嵌套 def 内的 return 只从**最内层**返回：外层继续执行
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "let seen = 0\n"
+        "def outer() -> Int:\n"
+        "    def inner() -> Int:\n"
+        "        return 7\n"
+        "    let got = inner()\n"
+        "    seen = got\n"
+        "    return 9\n",
+        "retnested");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr outer = f.moduleVarValue(mod, "outer");
+    REQUIRE(outer != nullptr);
+
+    f.ctx.error = nullptr;
+    int64_t value = -1;
+    REQUIRE(f.intValueOf(f.call(outer, {}), value));
+    CHECK(value == 9); // 外层返回自己的 9，不是内层的 7
+    CHECK(f.ctx.error == nullptr);
+    // 外层在内层返回后**继续执行**：seen 拿到 inner() 的结果
+    int64_t seen = -1;
+    REQUIRE(f.moduleVarInt(mod, "seen", seen));
+    CHECK(seen == 7);
+}
+
+TEST_CASE("Return.JitRefValue", "[return]")
+{
+    // ⑦ `return ref(getter, setter)` → 函数返回 **ref 对象本身**；`biu_call` 的调用方
+    // 看到的是**解 ref 后**的值（docs/grammar/ref.md §6 的既有规则）
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "def getter() -> Any:\n"
+        "    return 42\n"
+        "def setter(v: Any) -> Any:\n"
+        "    pass\n"
+        "def maker() -> Any:\n"
+        "    return ref(getter, setter)\n",
+        "retref");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr maker = f.moduleVarValue(mod, "maker");
+    REQUIRE(maker != nullptr);
+
+    f.ctx.error = nullptr;
+    int64_t value = -1;
+    REQUIRE(f.intValueOf(f.call(maker, {}), value));
+    CHECK(value == 42); // 解 ref 后的值
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("Return.JitCapturedValue", "[return]")
+{
+    // ⑧ return 一个来自**外层**函数的值：内层把捕获变量读入本帧局部后再返回
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "let seen = 0\n"
+        "def outer() -> Any:\n"
+        "    let base = 5\n"
+        "    def inner() -> Int:\n"
+        "        let v = base\n"
+        "        return v\n"
+        "    let got = inner()\n"
+        "    seen = got\n"
+        "    pass\n",
+        "retcaptured");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr outer = f.moduleVarValue(mod, "outer");
+    REQUIRE(outer != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(f.call(outer, {}) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+    int64_t seen = -1;
+    REQUIRE(f.moduleVarInt(mod, "seen", seen));
+    CHECK(seen == 5);
+}
+
+TEST_CASE("Return.JitDeadCodeSkipped", "[return]")
+{
+    // ⑨ return 之后的死代码不执行
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "let touched = 0\n"
+        "def f() -> Int:\n"
+        "    return 1\n"
+        "    touched = 2\n",
+        "retdead");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    int64_t value = -1;
+    REQUIRE(f.intValueOf(f.call(fnObj, {}), value));
+    CHECK(value == 1);
+    CHECK(f.ctx.error == nullptr);
+    int64_t touched = -1;
+    REQUIRE(f.moduleVarInt(mod, "touched", touched));
+    CHECK(touched == 0); // 死代码没有执行
+}
+
+TEST_CASE("Return.TopLevelRejected", "[return]")
+{
+    // ⑩ 顶层 return → 编译错误（模块入口契约是返回 module 对象）
+    const std::string message = compileErrorText("return 1\n");
+    CHECK(message != "<no exception>");
+    CHECK(message.find("def") != std::string::npos);
+}
+
+TEST_CASE("Return.JitConstraintRejectsWrongValue", "[return]")
+{
+    // ⑪ `-> Int` + `return True` → 调用点校验失败：置错且结果为 None
+    //（用 Bool 符号当「非 Int 值」——Str 字面量的表达式求值尚未实现，见 exp.md §9 覆盖矩阵）
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> Int:\n    return True\n", "retbad");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(f.call(fnObj, {}) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Return.JitAnyAcceptsAnyValue", "[return]")
+{
+    // ⑫ `-> Any` 接受任意值（用 Bool 符号作非 Int 值，理由同上）
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> Any:\n    return True\n", "retany");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    biu_ptr result = f.call(fnObj, {});
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(result != nullptr);
+    // 原样透传：调用方拿到的就是 True 锚点对象本身
+    CHECK(result == biu_builtin_var(&f.ctx, "True"));
+}
+
+TEST_CASE("Return.JitBareUnderConcreteConstraint", "[return]")
+{
+    // ⑬ `-> Int` + 空 return → 无错：None 能否满足约束完全由 biu_obj_is_type 的
+    // 既有规则决定（NULL 是所有类型的扩展），本实现不加任何特例
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> Int:\n    return\n", "retbareint");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(f.call(fnObj, {}) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("Return.JitNoneConstraintStrictOnBare", "[return]")
+{
+    // ⑭ `-> None` + 空 return → 通过（严格 None 与 None 相容）
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> None:\n    return\n", "retnone");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(f.call(fnObj, {}) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("Return.JitNoneConstraintRejectsValue", "[return]")
+{
+    // ⑮ `-> None` + `return 1` → 报错（严格 None 只接受 NULL）
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> None:\n    return 1\n", "retnonestrict");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(f.call(fnObj, {}) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("Return.JitFallthroughUnderConcreteConstraint", "[return]")
+{
+    // ⑯ `-> Int` + 无 return 的体 → 落空路径返回 None，同样经调用点校验并通过
+    DefFixture f;
+    biu_object *mod = f.jitRun("def f() -> Int:\n    pass\n", "retpassint");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
+
+    f.ctx.error = nullptr;
+    CHECK(f.call(fnObj, {}) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("Return.JitSpecCallReturnValue", "[return]")
+{
+    // ⑰ 泛型函数（带类型参数表）与 `return` 共存：定义与函数体生成正常。
+    //
+    // 两处**已知限制**（都不属本轮范围，但必须如实记录，见 docs/grammar/return.md §6）：
+    //   ① 源码层写不出 `-> T`——返回约束在**定义点**求值，而类型参数不在定义点作用域内
+    //      （与「类型参数在函数体内不可引用」同源，docs/grammar/def.md §7）；
+    //   ② 源码层 `f{Int}(...)` 的特化调用路径本轮不验证其运行时行为。
+    // 因此返回值约束的**消解 → 判定**这条机制由 `[call]` 的
+    // `Call.ReturnConstraintResolvedByTypeSpec` 直接覆盖（body[4] = type_var T，
+    // 经 biu_type_spec 特化后按实参类型判定），本用例只锁定「定义 + return 体可生成」。
+    CHECK_NOTHROW(compileText("def f{T}(a: Any) -> Any:\n    return a\n"));
+
+    // 返回约束是具体类型时，泛型函数的 return 体同样照常生成
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "def f{T}(a: Any) -> Any:\n"
+        "    return a\n",
+        "retspec");
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr fnObj = f.moduleVarValue(mod, "f");
+    REQUIRE(fnObj != nullptr);
 }

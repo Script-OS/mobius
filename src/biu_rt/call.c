@@ -296,8 +296,34 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
         final->value[j] = factory(ctx, callee, (biu_ptr)ctx->state->emptyTuple); // 写入即已填
     }
 
-    // ---- 8. 调用（args 自步骤 4 起已挂载）并复位 ----
+    // ---- 8. 调用（args 自步骤 4 起已挂载） ----
     biu_ptr result = fn(ctx, callee, (biu_ptr)final);
+
+    // ---- 9. 返回值约束校验（docs/runtime/call.md §4 第 9 步） ----
+    // 与步骤 5/6 的**参数**约束完全同源：先按特化实参（env）与当前类型（selfObj）消解
+    // 约束中的占位符，再用同一个谓词 biu_obj_is_type 判定。返回约束因此对普通调用
+    // （env == NULL，约束原样）与泛型特化调用（env 非空，`-> T` 解析为实参类型）
+    // 走同一条路径 —— 没有任何特例：显式值、裸 return 的 None、函数体自然结束的 None
+    // 一视同仁（None 能否通过完全由 biu_obj_is_type 的既有规则决定）。
+    //
+    // 只置不清：函数体内已置错（fn 失败）时不校验，避免掩盖上游错误。校验与消解
+    // 期间可能分配 → 先把 result 挂到既有 GC 根槽（步骤 4 起该槽承载 final，用完复位）。
+    if (ctx->error == NULL)
+    {
+        ctx->callerFrame->value[BIU_FRAME_ARGS] = result;
+        biu_ptr retDesc = (rawDesc->size > BIU_FUNC_RET_FIELD)
+                              ? biu_slot_ptr(rawDesc->body[BIU_FUNC_RET_FIELD])
+                              : NULL;
+        retDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, retDesc, selfObj);
+        if (retDesc == NULL && ctx->error != NULL)
+            result = NULL; // 约束消解失败（与参数路径同款判定）
+        else if (!biu_obj_is_type(ctx, result, retDesc))
+        {
+            biu_call_error(ctx); // 返回值不满足声明的返回类型约束
+            result = NULL;
+        }
+    }
+
     ctx->callerFrame->value[BIU_FRAME_ARGS] = NULL; // 不用时复位
     return result;
 }

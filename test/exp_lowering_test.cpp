@@ -880,6 +880,9 @@ namespace
         object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)mkBytes(f.state, "Add"), FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_PTR_FIELD,
                          (biu_ptr)createGCNative(f.state, /*pin=*/true, (uintptr_t)&mockAdd), FIELD_TAG_COMMON);
+        // body[4] 返回值约束（docs/runtime/call.md §4 第 9 步）：NULL = 严格 builtin.None，
+        // 而 mockAdd 返回其它对象 → 显式声明 Any（夹具不关心返回类型）。
+        object_set_field(desc, BIU_FUNC_RET_FIELD, anyT, FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
         biu_object *implFn = createGCObject(f.state, /*pin=*/true, (biu_ptr)desc, nullptr, 1);
 
@@ -1073,6 +1076,9 @@ namespace
         object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)mkBytes(f.state, name), FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_PTR_FIELD,
                          (biu_ptr)createGCNative(f.state, /*pin=*/true, (uintptr_t)fn), FIELD_TAG_COMMON);
+        // body[4] 返回值约束（docs/runtime/call.md §4 第 9 步）：NULL = 严格 builtin.None；
+        // 夹具的可调用对象返回任意值 → 显式声明 Any。
+        object_set_field(desc, BIU_FUNC_RET_FIELD, anyT, FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
         return createGCObject(f.state, /*pin=*/true, (biu_ptr)desc, nullptr, 1);
     }

@@ -17,6 +17,7 @@
 | `exp/`（组件） | ref 表达式组件 `refExp`（`ref(getter, setter)` / `ref(x)`），接在 `let` / `const` 的初始化槽 | [docs/grammar/ref.md](../docs/grammar/ref.md) | `test/ref_test.cpp`（`[ref]`） |
 | `def/` | 函数定义语句 `def`：参数表 / 类型特化参数表 / 返回值约束 / 缩进函数体；参数默认值（thunk）与嵌套函数闭包捕获 | [docs/grammar/def.md](../docs/grammar/def.md) | `test/def_test.cpp`（`[def]`）+ `test/closure_test.cpp`（`[closure]`）+ `test/func_test.cpp`（`[func]`） |
 | `control/` | 控制流语句：条件控制 `if` / `elif` / `else`（[if.md](../docs/grammar/if.md)）、循环与块区域 `while` / `for` / `block` / `~>` / `break` / `continue`（[loop.md](../docs/grammar/loop.md)）；后续 `match` 同目录 | [docs/grammar/if.md](../docs/grammar/if.md) / [loop.md](../docs/grammar/loop.md) | `test/control_test.cpp`（`[control]`）+ `test/loop_test.cpp`（`[loop]`）+ `test/exp_lowering_test.cpp`（`[ExpLowering][if]` / `[ExpLowering][loop]`） |
+| `return/` | 返回语句 `return`：带值 / 裸 return（None）/ 落空返回；分支与循环体内返回、return 之后的死代码 | [docs/grammar/return.md](../docs/grammar/return.md) | `test/return_test.cpp`（`[return]`）+ `test/def_test.cpp` 的 `[return]` 段 + `test/call_test.cpp` 的返回约束校验用例 |
 
 ## `import/` 的目录结构
 

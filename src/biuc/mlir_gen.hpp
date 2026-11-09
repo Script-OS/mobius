@@ -800,6 +800,60 @@ namespace biuc
         state.loc = saved;
     }
 
+    // $IR/return（返回语句，docs/grammar/return.md §4）：**就地**断链 + llvm.return。
+    //
+    // 生成形态（带返回值时）：
+    //   <求值取值子表达式>                    // 结果落求值栈（栈在语句边界恒为空 → 槽 0）
+    //   %v = biu_frame_read(ctx, frame, slot)
+    //   biu_frame_leave(ctx, %caller)         // 断链 + 还原 ctx->callerFrame
+    //   llvm.return %v
+    // 裸 return（无子节点）→ %v = null（builtin.None）。
+    //
+    // 三个要点：
+    //   ① **不弹求值槽**：帧随即被销毁，弹槽没有意义；保留值在槽里可保证它在
+    //      frame_leave 之前始终经帧可达（frame_leave 只断链、不分配 → 其间无 GC 窗口）。
+    //   ② 返回值的**类型约束校验不在生成代码里**：由调用协议在调用点完成
+    //      （消解 → biu_obj_is_type 判定，docs/runtime/call.md §4 第 9 步）——
+    //      所有调用路径（含宿主直调 / 运算符 / 方法）行为一致，生成代码也更短。
+    //   ③ llvm.return 是终结符 → 其后的语句由 irDispatch 的 irEnsureOpenBlock 放进新建
+    //      死块，函数收尾时按「无前驱」剪除（与 break / continue 之后同一机制，
+    //      docs/grammar/loop.md §4）。
+    //
+    // 为什么不需要 CFG 出口块：%caller 在函数入口取得（块支配的 SSA 值），任何块都能
+    // 直接用于 frame_leave，因此不需要把返回值经块参数汇合到统一出口。
+    inline void irGenerateReturn(IrGenState &state, const AST &node)
+    {
+        if (!state.inDefBody || !state.ctxArg || !state.frame || !state.callerFrame)
+            throw error(*node.filename, node.position,
+                        "generateIR：$IR/return 必须位于 def 函数体内（docs/grammar/return.md §3）");
+        const mlir::Location saved = state.loc;
+        const mlir::Location stmtLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(stmtLoc))
+            state.loc = stmtLoc;
+        irEnsureOpenBlock(state);
+
+        mlir::Value value;
+        const std::vector<const AST *> children = irAstChildren(node);
+        if (children.empty())
+        {
+            value = irNull(state.builder); // 裸 return → builtin.None
+        }
+        else
+        {
+            if (children.size() != 1)
+                throw error(*node.filename, node.position,
+                            "generateIR：$IR/return 至多一个取值表达式");
+            IrExpStack stack; // 语句边界的空求值栈：结果落在槽 0
+            const size_t slot = irLowerExp(state, stack, *children.front());
+            value = irFrameRead(state, slot);
+        }
+
+        irCall(state.builder, "biu_frame_leave", /*hasResult=*/false,
+               mlir::ValueRange{state.ctxArg, state.callerFrame}, state.loc);
+        state.builder.create<mlir::LLVM::ReturnOp>(state.loc, mlir::ValueRange{value});
+        state.loc = saved;
+    }
+
     // $IR/func → func.func：sym_name 按 subId 区分入口，function_type 符合 BIU_FN。
     // 函数体：3 个 !llvm.ptr 块参数（ctx / callee / args）；入口处建帧（容量按承载 block
     // 的表达式槽位峰值规划）、按表降级语句、出口断链并还原 ctx->callerFrame，末尾
@@ -942,6 +996,9 @@ namespace biuc
                                    mlir::ValueRange{body->getArgument(0),
                                                     irI64(entryBuilder, static_cast<int64_t>(peak + frameVars))},
                                    nodeLoc);
+        // 模块入口同样记录调用方帧（return.md §4）：模块作用域内不允许 `return`，此处
+        // 仅为让 IrGenState 的不变量「函数体状态必有 callerFrame」无例外成立。
+        state.callerFrame = callerFrame;
 
         // ---- 按需创建本函数作用域的 closure（docs/grammar/exp.md §9.8、def.md §5）----
         // 编译期判定有变量被内层函数捕获时才建：value[0] = 上层作用域 closure
@@ -1091,6 +1148,11 @@ namespace biuc
                                                     irI64(bb, static_cast<int64_t>(peak + frameVars))},
                                    nodeLoc);
         bodyState.setFuncArgs(body->getArgument(0), body->getArgument(1), frame);
+        // `return` 语句的两个前提（docs/grammar/return.md §4）：调用方帧（就地断链用）
+        // 与「本函数体属于用户函数」标记。默认值 thunk 不设 inDefBody——thunk 体是
+        // 表达式，语法上不含语句，`return` 不可能出现在其中。
+        bodyState.callerFrame = callerFrame;
+        bodyState.inDefBody = true;
 
         // 按需创建本函数自己的 closure（有被内层函数捕获的变量时）
         mlir::Value ownClosure;
@@ -1382,7 +1444,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 35> irGenTable = {{
+    inline const std::array<IrRuleEntry, 36> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -1402,6 +1464,7 @@ namespace biuc
         {RuleKey{IR_RULE_SET, u8"loop_body"}, &irGenerateNoop},    // 同上（语句体，由 irGenerateLoop 展开）
         {RuleKey{IR_RULE_SET, u8"break"}, &irGenerateBreak},       // break（docs/grammar/loop.md §5）
         {RuleKey{IR_RULE_SET, u8"continue"}, &irGenerateContinue}, // continue（同上）
+        {RuleKey{IR_RULE_SET, u8"return"}, &irGenerateReturn},     // 返回语句（docs/grammar/return.md §4）
         {RuleKey{IR_RULE_SET, u8"var_name"}, &irGenerateNoop},     // 仅作 $IR/var_def 的载荷
         {RuleKey{IR_RULE_SET, u8"var_type"}, &irGenerateNoop},     // 同上
         {RuleKey{IR_RULE_SET, u8"var_init"}, &irGenerateNoop},     // 同上

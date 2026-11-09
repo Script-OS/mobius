@@ -85,6 +85,9 @@ namespace
         object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)mkBytes(state, name), FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_PTR_FIELD,
                          (biu_ptr)createGCNative(state, true, reinterpret_cast<uintptr_t>(fn)), FIELD_TAG_COMMON);
+        // body[4] 返回值约束（docs/runtime/call.md §4 第 9 步）：NULL = 严格 builtin.None，
+        // 而本夹具的迭代协议函数返回其它对象 → 显式声明 Any。
+        object_set_field(desc, BIU_FUNC_RET_FIELD, any, FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)mkAnyParams(state, any, 0), FIELD_TAG_COMMON);
         return desc;
     }

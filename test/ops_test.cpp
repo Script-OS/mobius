@@ -254,6 +254,10 @@ namespace
             object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)makeBytes(state, name), FIELD_TAG_COMMON);
             biu_native *nativeFn = createGCNative(state, true, reinterpret_cast<uintptr_t>(fn));
             object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)nativeFn, FIELD_TAG_COMMON);
+            // body[4] 返回值约束：调用协议在返回点校验（docs/runtime/call.md §4 第 9 步），
+            // NULL 表示严格 builtin.None → 夹具不关心返回类型，显式声明 Any。
+            object_set_field(desc, BIU_FUNC_RET_FIELD, (biu_ptr)closureVar(builtinMod, "Any"),
+                             FIELD_TAG_COMMON);
             object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
             return createGCObject(state, true, (biu_ptr)desc, nullptr, 1);
         }
@@ -266,6 +270,9 @@ namespace
             object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)makeBytes(state, name), FIELD_TAG_COMMON);
             biu_native *nativeFn = createGCNative(state, true, reinterpret_cast<uintptr_t>(fn));
             object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)nativeFn, FIELD_TAG_COMMON);
+            // body[4] 返回值约束（docs/runtime/call.md §4 第 9 步）：不关心返回类型 → Any。
+            object_set_field(desc, BIU_FUNC_RET_FIELD, (biu_ptr)closureVar(builtinMod, "Any"),
+                             FIELD_TAG_COMMON);
             object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)createGCTuple(state, true, 0),
                              FIELD_TAG_COMMON);
             return createGCObject(state, true, (biu_ptr)desc, nullptr, 1);
@@ -1353,6 +1360,9 @@ namespace
             object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)makeBytes(f.state, "Compare"), FIELD_TAG_COMMON);
             object_set_field(desc, BIU_FUNC_PTR_FIELD,
                              (biu_ptr)createGCNative(f.state, true, (uintptr_t)mockCompare), FIELD_TAG_COMMON);
+            // body[4] 返回值约束（docs/runtime/call.md §4 第 9 步）：夹具不关心返回类型 → Any
+            // （NULL 会表示严格 builtin.None，与本实现不符）。
+            object_set_field(desc, BIU_FUNC_RET_FIELD, anyT, FIELD_TAG_COMMON);
             object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
             // 函数对象（layout.md §5.1）：self 槽留空（类方法条目由代码生成写 self；
             // 本用例锁定「分派不改写 self 槽」）
