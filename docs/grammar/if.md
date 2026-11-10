@@ -188,4 +188,4 @@ builtin/commonBlock(subId=2) { $IR/if_branch… }  →  $IR/if { $IR/if_branch�
 | `test/block_category_test.cpp`（`[BlockCategory]`） | `next` 准入（`NextStartsNewGroup`）、`head` / `tail` / `tailable` 违例 |
 | `test/compile_test.cpp`（`[Compile]`） | 三条规则各注册一条 `TransformRule`（语义检查 + 语法转换，无 block-category / 变量名注册 / 变量分析） |
 | `test/exp_lowering_test.cpp`（`[ExpLowering][if]`） | CFG 形状（`cf.cond_br` 层数）、真/假分支、非 Bool 运行时报错、elif 选择、嵌套 if、体内 `let` 的可见性与帧容量、示例 |
-| `grammar_test/control/demo_if.biu`（包 `control_demo`） | `let x = 0` / `if True:` / `x = 1` / `elif False:` / `x = 2` / `else:` / `x = 3`（JIT 后 `x == 1`） |
+| `grammar_test/control/demo_if.biu`（包 `control_demo`） | `let x: Any = 0` / `if True:` / `x = 1` / `elif False:` / `x = 2` / `else:` / `x = 3`（JIT 后 `x == 1`） |

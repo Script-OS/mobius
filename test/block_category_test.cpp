@@ -112,7 +112,7 @@ namespace
 // ---------------------------------------------------------------------------
 TEST_CASE("BlockCategory.DefaultNoOp", "[BlockCategory]")
 {
-    Fixture f("pass\npass\nlet a = 1\n");
+    Fixture f("pass\npass\nlet a: Any = 1\n");
     const size_t before = f.childCount();
     REQUIRE(before == 3);
 
@@ -169,7 +169,7 @@ TEST_CASE("BlockCategory.GroupNodeShape", "[BlockCategory]")
 TEST_CASE("BlockCategory.MixedWithDefault", "[BlockCategory]")
 {
     // 默认分组语句夹在中间 → 把同号分组打断（不跨越默认语句合并）
-    Fixture f("pass\nlet a = 1\npass\n");
+    Fixture f("pass\nlet a: Any = 1\npass\n");
     f.stmtRule(u8"pass")->attr.category = 2;
 
     f.runCategoryStage();
@@ -184,7 +184,7 @@ TEST_CASE("BlockCategory.MixedWithDefault", "[BlockCategory]")
 
 TEST_CASE("BlockCategory.SplitsOnDifferentCategory", "[BlockCategory]")
 {
-    Fixture f("pass\nlet a = 1\npass\n");
+    Fixture f("pass\nlet a: Any = 1\npass\n");
     f.stmtRule(u8"pass")->attr.category = 2;
     f.stmtRule(u8"letStmt")->attr.category = 3;
 

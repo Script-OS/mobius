@@ -118,7 +118,7 @@ TEST_CASE("Ref.ParseTwoArgs", "[ref]")
 {
     // ref(getter, setter)：SeqNode 结果 = ['ref', '(', getter, 逗号组, ')']
     // 注意：parseTop 返回**值**，先落成局部变量再取子树引用（否则引用悬垂）。
-    const AST root = parseTop("let r = ref(a, b)\n");
+    const AST root = parseTop("let r: Any = ref(a, b)\n");
     const AST &init = initExprOf(firstStmt(root));
     REQUIRE(subToken(init, 0) != nullptr);
     CHECK(subToken(init, 0)->data == u8"ref");
@@ -138,7 +138,7 @@ TEST_CASE("Ref.ParseTwoArgs", "[ref]")
 TEST_CASE("Ref.ParseOneArg", "[ref]")
 {
     // ref(x)：逗号组为空（RepeatNode 0 次）→ 语义上只有 getter
-    const AST root = parseTop("const r = ref(f)\n");
+    const AST root = parseTop("const r: Any = ref(f)\n");
     const AST &init = initExprOf(firstStmt(root));
     REQUIRE(subToken(init, 0) != nullptr);
     CHECK(subToken(init, 0)->data == u8"ref");
@@ -150,15 +150,15 @@ TEST_CASE("Ref.ParseOneArg", "[ref]")
 TEST_CASE("Ref.ParseErrors", "[ref]")
 {
     // 缺 ')'：ref 分支在 ')' 处失败 → 回退 commonExp 也失败（ref 是关键字，不是原子）
-    CHECK(parseError("let r = ref(a\n") != "<no exception>");
+    CHECK(parseError("let r: Any = ref(a\n") != "<no exception>");
     // 缺 '('：`ref` 后直接跟标识符
-    CHECK(parseError("let r = ref a\n") != "<no exception>");
+    CHECK(parseError("let r: Any = ref a\n") != "<no exception>");
     // 多余逗号：ref(a, b, c)
-    CHECK(parseError("let r = ref(a, b, c)\n") != "<no exception>");
+    CHECK(parseError("let r: Any = ref(a, b, c)\n") != "<no exception>");
     // 空参数列表
-    CHECK(parseError("let r = ref()\n") != "<no exception>");
+    CHECK(parseError("let r: Any = ref()\n") != "<no exception>");
     // `ref` 是保留关键字，不能作标识符 / 变量名
-    CHECK(parseError("let ref = 1\n") != "<no exception>");
+    CHECK(parseError("let ref: Any = 1\n") != "<no exception>");
 }
 
 // ---------------------------------------------------------------------------
@@ -167,7 +167,7 @@ TEST_CASE("Ref.ParseErrors", "[ref]")
 TEST_CASE("Ref.Normalize", "[ref]")
 {
     // 2 参数 → subId = Ref、rule = builtin/expression-stmt、subNodes = [getter, setter]
-    const AST root2 = compileSource("let r = ref(a, b)\n");
+    const AST root2 = compileSource("let r: Any = ref(a, b)\n");
     const auto defs2 = varDefsOf(root2);
     REQUIRE(defs2.size() == 1);
     const AST *init2 = payloadOf(*defs2[0], u8"var_init");
@@ -182,7 +182,7 @@ TEST_CASE("Ref.Normalize", "[ref]")
     REQUIRE(subAst(ref2, 1) != nullptr);
 
     // 1 参数 → subNodes 只有 getter
-    const AST root1 = compileSource("let r = ref(a)\n");
+    const AST root1 = compileSource("let r: Any = ref(a)\n");
     const auto defs1 = varDefsOf(root1);
     REQUIRE(defs1.size() == 1);
     const AST *init1 = payloadOf(*defs1[0], u8"var_init");
@@ -200,11 +200,11 @@ TEST_CASE("Ref.Normalize", "[ref]")
 TEST_CASE("Ref.InVarInitSlot", "[ref]")
 {
     // ref 形式：let / const 都接受（const 的初始化必备，ref(...) 满足）
-    CHECK_NOTHROW(compileSource("let r = ref(a, b)\n"));
-    CHECK_NOTHROW(compileSource("const k = ref(f)\n"));
+    CHECK_NOTHROW(compileSource("let r: Any = ref(a, b)\n"));
+    CHECK_NOTHROW(compileSource("const k: Any = ref(f)\n"));
 
     // 回退分支：普通表达式仍是原样（不是 Ref 节点）
-    const AST root = compileSource("let n = 1\n");
+    const AST root = compileSource("let n: Any = 1\n");
     const auto defs = varDefsOf(root);
     REQUIRE(defs.size() == 1);
     const AST *init = payloadOf(*defs[0], u8"var_init");
@@ -217,10 +217,10 @@ TEST_CASE("Ref.InVarInitSlot", "[ref]")
 
     // ref(...) 的两个参数位置是 **commonExp**（不是 refExp）：嵌套 ref 不合法
     // （ref.md §8 记录在案；组件只占据初始化槽这一个位置）
-    CHECK(parseError("let nested = ref(ref(a), b)\n") != "<no exception>");
+    CHECK(parseError("let nested: Any = ref(ref(a), b)\n") != "<no exception>");
 
     // ref 作成员名不可（关键字）——`a.ref` 解析失败
-    CHECK(parseError("let x = a.ref\n") != "<no exception>");
+    CHECK(parseError("let x: Any = a.ref\n") != "<no exception>");
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +230,7 @@ TEST_CASE("Ref.NotAnExpressionOperand", "[ref]")
 {
     // ref(...) 目前不是 commonExp 的一部分：不能作运算符操作数 / 函数实参 / 下标。
     // 这些形状解析期失败，是 ref.md §8 记录在案的行为。
-    CHECK(parseError("let x = ref(a) + 1\n") != "<no exception>");
-    CHECK(parseError("let x = f(ref(a))\n") != "<no exception>");
-    CHECK(parseError("let x = a[ref(b)]\n") != "<no exception>");
+    CHECK(parseError("let x: Any = ref(a) + 1\n") != "<no exception>");
+    CHECK(parseError("let x: Any = f(ref(a))\n") != "<no exception>");
+    CHECK(parseError("let x: Any = a[ref(b)]\n") != "<no exception>");
 }

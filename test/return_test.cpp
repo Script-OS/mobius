@@ -173,7 +173,7 @@ TEST_CASE("Return.ParseShapes", "[return]")
     CHECK_NOTHROW(parseAll("def f() -> Any:\n    return g(1, 2)\n"));
     CHECK_NOTHROW(parseAll("def f() -> Any:\n    return (1 + 2)\n"));
     // 与其它语句混排（return 不是缩进语句：其后必须换行）
-    CHECK_NOTHROW(parseAll("def f() -> Any:\n    let x = 1\n    return x\n"));
+    CHECK_NOTHROW(parseAll("def f() -> Any:\n    let x: Any = 1\n    return x\n"));
     // 顶层也能**解析**（位置限制由 SemanticCheck 报错，见 §4）
     CHECK_NOTHROW(parseAll("return 1\n"));
 }
@@ -181,10 +181,10 @@ TEST_CASE("Return.ParseShapes", "[return]")
 TEST_CASE("Return.KeywordReserved", "[return]")
 {
     // `return` 被登记为保留关键字 → 不能再作标识符（let 名字 / 参数名）
-    CHECK(parseError("let return = 1\n") != "<no exception>");
+    CHECK(parseError("let return: Any = 1\n") != "<no exception>");
     CHECK(parseError("def f(return: Int) -> Any:\n    pass\n") != "<no exception>");
     // `returned` 这类前缀相同的标识符不受影响
-    CHECK_NOTHROW(parseAll("let returned = 1\n"));
+    CHECK_NOTHROW(parseAll("let returned: Any = 1\n"));
     CHECK_NOTHROW(parseAll("def returned() -> Any:\n    return\n"));
 }
 

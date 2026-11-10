@@ -2255,7 +2255,7 @@ TEST_CASE("Ref.GetDefaultResolve", "[ops][ref]")
     biu_bytes *fortyTwo = makeBytes(f.state, "42");
     g_refStubValue = (biu_ptr)fortyTwo;
 
-    // 模块变量里存一个 ref（与 `let r = ref(getter)` 同一存放位置：var_desc 第 3 槽）
+    // 模块变量里存一个 ref（与 `let r: Any = ref(getter)` 同一存放位置：var_desc 第 3 槽）
     biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
     mod->extendType = BIU_MODULE_EXTEND_TYPE;
     object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "refmod"), FIELD_TAG_COMMON);

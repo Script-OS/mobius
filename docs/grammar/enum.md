@@ -53,7 +53,7 @@ enum E:
 
 ```
 enum E:
-    let x = 1          # ✗
+    let x: Any = 1     # ✗
 enum E:
     1 + 2              # ✗
 enum E:
@@ -89,8 +89,8 @@ enumStmt->attr = StmtAttr{ /*category=*/1, /*head=*/true, /*next=*/true,
 `enum` 在装配时被插入保留关键字表 → 不再可能是标识符：
 
 ```
-let enum = 1        # ✗ 解析失败
-let enums = 1       # ✓（前缀相同的标识符不受影响）
+let enum: Any = 1   # ✗ 解析失败（`enum` 是关键字）
+let enums: Any = 1  # ✓（前缀相同的标识符不受影响）
 ```
 
 **装配顺序**：`initEnumStmt` 在 `CompileContext` 构造中于 `initDefStmt` /

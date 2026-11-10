@@ -33,9 +33,11 @@ refExp = Keyword("ref") + Symbol("(") + commonExp + (Symbol(",") + commonExp)? +
 | `constStmt` | `refExp / commonExp` |
 
 `/` = 选择（`SelectNode`，第一分支优先）。两条分支互斥且与顺序无关：`refExp` 必以关键字
-`ref` 起首，`commonExp` 的原子表里没有它。因此 `let a = 1` 与 `let r = ref(a, b)` 都解析。
+`ref` 起首，`commonExp` 的原子表里没有它。因此 `let a: Int = 1` 与 `let r: Any = ref(a, b)`
+都解析。
 
-**类型约束槽仍用 `commonExp`**——`ref` 只涉及初始化值。
+**类型约束槽仍用 `commonExp`**——`ref` 只涉及初始化值（约束本身必写，见
+[var.md](var.md) §1）。
 
 ## 2. 语义
 
@@ -227,13 +229,14 @@ setter 的返回值不参与赋值语义，若恰为 ref 不该顺带触发一�
 示例程序：`grammar_test/exp/demo_ref.biu`
 
 ```
-let r = ref(getter, setter)
-const c = ref(r)
-let n = 42
+let r: Any = ref(getter, setter)
+const c: Any = ref(r)
+let n: Any = 42
 ```
 
-`getter` / `setter` 是外部注入的 mock（0 参数 native 函数），故该示例由测试夹具提供上下文；
-`let n = 42` 覆盖初始化槽的回退分支。
+`getter` / `setter` 是外部注入的 mock（0 参数 native 函数），故该示例由测试夹具提供上下文
+（因此它**不能**单独过 CLI——`biu build` 会报未定义标识符，这是既有约定）；
+`let n: Any = 42` 覆盖初始化槽的回退分支。类型约束必写（[var.md](var.md) §1），故三行都带 `: Any`。
 
 | 测试 | 覆盖 |
 |---|---|

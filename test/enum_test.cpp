@@ -407,7 +407,7 @@ TEST_CASE("Enum.ParseShapes", "[enum]")
     // 单条目 / 多项 / 与其它语句混排
     CHECK_NOTHROW(parseAll("enum One:\n    Only\n"));
     CHECK_NOTHROW(parseAll("enum Many:\n    A\n    B\n    C\n    D\n"));
-    CHECK_NOTHROW(parseAll("enum Color:\n    Red\nlet x = 1\n"));
+    CHECK_NOTHROW(parseAll("enum Color:\n    Red\nlet x: Any = 1\n"));
     // 嵌套在 def 体内（词法作用域 = 该函数）
     CHECK_NOTHROW(parseAll("def host() -> Any:\n    enum Inner:\n        A\n    pass\n"));
     // 缺正文块（没有 `:` + 缩进）→ 解析失败
@@ -418,7 +418,7 @@ TEST_CASE("Enum.BlockRejectsNonItems", "[enum]")
 {
     // enumBlock **只装配 enumItem**（没有 expression 规则）→ 非枚举项语句一律
     // `block parse failed.`（docs/grammar/enum.md §1）
-    CHECK(parseError("enum E:\n    let x = 1\n") != "<no exception>");
+    CHECK(parseError("enum E:\n    let x: Any = 1\n") != "<no exception>");
     CHECK(parseError("enum E:\n    if True:\n        pass\n") != "<no exception>");
     CHECK(parseError("enum E:\n    1 + 2\n") != "<no exception>");
     CHECK(parseError("enum E:\n    pass\n") != "<no exception>");
@@ -430,11 +430,11 @@ TEST_CASE("Enum.BlockRejectsNonItems", "[enum]")
 TEST_CASE("Enum.KeywordReserved", "[enum]")
 {
     // `enum` 被登记为保留关键字 → 不能再作标识符
-    CHECK(parseError("let enum = 1\n") != "<no exception>");
+    CHECK(parseError("let enum: Any = 1\n") != "<no exception>");
     CHECK(parseError("enum = 1\n") != "<no exception>");
     // 前缀相同的标识符不受影响
-    CHECK_NOTHROW(parseAll("let enums = 1\n"));
-    CHECK_NOTHROW(parseAll("let my_enum = 1\n"));
+    CHECK_NOTHROW(parseAll("let enums: Any = 1\n"));
+    CHECK_NOTHROW(parseAll("let my_enum: Any = 1\n"));
 }
 
 TEST_CASE("Enum.Attributes", "[enum]")
@@ -558,8 +558,8 @@ TEST_CASE("Enum.SemanticErrors", "[enum]")
 {
     // 同作用域重名：enum vs enum / let / const / def
     CHECK(compileErrorText("enum E:\n    A\nenum E:\n    B\n").find("已定义") != std::string::npos);
-    CHECK(compileErrorText("let E = 1\nenum E:\n    A\n").find("已定义") != std::string::npos);
-    CHECK(compileErrorText("const E = 1\nenum E:\n    A\n").find("已定义") != std::string::npos);
+    CHECK(compileErrorText("let E: Any = 1\nenum E:\n    A\n").find("已定义") != std::string::npos);
+    CHECK(compileErrorText("const E: Any = 1\nenum E:\n    A\n").find("已定义") != std::string::npos);
     CHECK(compileErrorText("def E() -> Any:\n    pass\nenum E:\n    A\n").find("已定义") != std::string::npos);
 
     // 枚举项重名（同一 enum 内）

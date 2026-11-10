@@ -101,7 +101,7 @@ TEST_CASE("Closure.NoCaptureWhenNotReferenced", "[closure]")
     // 内层函数存在但没读外层局部 → 外层不拥有 closure
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
-        "    let base = 1\n"
+        "    let base: Any = 1\n"
         "    def inner() -> Any:\n"
         "        pass\n"
         "    pass\n"));
@@ -115,8 +115,8 @@ TEST_CASE("Closure.NoCaptureOfOwnLocals", "[closure]")
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
         "    def inner() -> Any:\n"
-        "        let own = 1\n"
-        "        let copy = own\n"
+        "        let own: Any = 1\n"
+        "        let copy: Any = own\n"
         "        pass\n"
         "    pass\n"));
     CHECK_FALSE(plan.ownsClosure());
@@ -129,9 +129,9 @@ TEST_CASE("Closure.CapturesReferencedLocal", "[closure]")
 {
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
-        "    let base = 1\n"
+        "    let base: Any = 1\n"
         "    def inner() -> Any:\n"
-        "        let copy = base\n"
+        "        let copy: Any = base\n"
         "        pass\n"
         "    pass\n"));
     REQUIRE(plan.ownsClosure());
@@ -148,11 +148,11 @@ TEST_CASE("Closure.CapturesMultipleInDeclarationOrder", "[closure]")
     // 两个被捕获变量按声明顺序拿槽 0 / 1
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
-        "    let a = 1\n"
-        "    let b = 2\n"
+        "    let a: Any = 1\n"
+        "    let b: Any = 2\n"
         "    def inner() -> Any:\n"
-        "        let x = b\n"
-        "        let y = a\n"
+        "        let x: Any = b\n"
+        "        let y: Any = a\n"
         "        pass\n"
         "    pass\n"));
     REQUIRE(plan.captured.size() == 2);
@@ -168,7 +168,7 @@ TEST_CASE("Closure.CapturesParameter", "[closure]")
     const IrClosurePlan plan = irClosurePlanOf(
         firstDefBody("def outer(n: Int) -> Any:\n"
                      "    def inner() -> Any:\n"
-                     "        let v = n\n"
+                     "        let v: Any = n\n"
                      "        pass\n"
                      "    pass\n"),
         {u8"n"});
@@ -185,7 +185,7 @@ TEST_CASE("Closure.CapturesNestedDefName", "[closure]")
         "    def mid() -> Any:\n"
         "        pass\n"
         "    def user() -> Any:\n"
-        "        let f = mid\n"
+        "        let f: Any = mid\n"
         "        pass\n"
         "    pass\n"));
     REQUIRE(plan.ownsClosure());
@@ -201,10 +201,10 @@ TEST_CASE("Closure.TwoLevelNesting", "[closure]")
     // inner2（第二层）读 outer 的局部 → outer 仍须捕获（递归下探嵌套边界）
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
-        "    let base = 1\n"
+        "    let base: Any = 1\n"
         "    def inner() -> Any:\n"
         "        def inner2() -> Any:\n"
-        "            let v = base\n"
+        "            let v: Any = base\n"
         "            pass\n"
         "        pass\n"
         "    pass\n"));
@@ -217,10 +217,10 @@ TEST_CASE("Closure.IntermediateFunctionDoesNotCapture", "[closure]")
 {
     // inner2 读的是 outer 的变量，不是 inner 的 → inner 自己不捕获
     AST ir = compileText("def outer() -> Any:\n"
-                         "    let base = 1\n"
+                         "    let base: Any = 1\n"
                          "    def inner() -> Any:\n"
                          "        def inner2() -> Any:\n"
-                         "            let v = base\n"
+                         "            let v: Any = base\n"
                          "            pass\n"
                          "        pass\n"
                          "    pass\n");
@@ -251,10 +251,10 @@ TEST_CASE("Closure.CapturesForVariable", "[closure]")
 {
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
-        "    let items = 1\n"
+        "    let items: Any = 1\n"
         "    for it in items:\n"
         "        def inner() -> Any:\n"
-        "            let v = it\n"
+        "            let v: Any = it\n"
         "            pass\n"
         "    pass\n"));
     REQUIRE(plan.ownsClosure());
@@ -270,7 +270,7 @@ TEST_CASE("Closure.CapturesFromDefaultValueThunk", "[closure]")
     // 内层函数的参数默认值表达式也在内层求值 → 引用外层局部同样要捕获
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
-        "    let base = 1\n"
+        "    let base: Any = 1\n"
         "    def inner(a: Int = base) -> Any:\n"
         "        pass\n"
         "    pass\n"));
@@ -284,7 +284,7 @@ TEST_CASE("Closure.ParamConstraintEvaluatedOutside", "[closure]")
     // 参数**约束**在定义点（外层）求值 → 不作为内层捕获
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
-        "    let t = 1\n"
+        "    let t: Any = 1\n"
         "    def inner(a: t) -> Any:\n"
         "        pass\n"
         "    pass\n"));
@@ -300,10 +300,10 @@ TEST_CASE("Closure.CapturesFromIfBranch", "[closure]")
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
         "    def inner() -> Any:\n"
-        "        let v = local\n"
+        "        let v: Any = local\n"
         "        pass\n"
         "    if True:\n"
-        "        let local = 1\n"
+        "        let local: Any = 1\n"
         "    pass\n"));
     // 注意：inner 在 local 声明**之前**定义，但闭包捕获是按名字 + 声明出现顺序判定
     //（与分析器「栈内由内向外查找」一致）；这里 local 在 if 分支体内声明，属本函数。
@@ -318,9 +318,9 @@ TEST_CASE("Closure.CapturesFromIfBranchDeclaredFirst", "[closure]")
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
         "    if True:\n"
-        "        let local = 1\n"
+        "        let local: Any = 1\n"
         "        def inner() -> Any:\n"
-        "            let v = local\n"
+        "            let v: Any = local\n"
         "            pass\n"
         "    pass\n"));
     REQUIRE(plan.ownsClosure());
@@ -338,7 +338,7 @@ TEST_CASE("Closure.OuterNamesNotCaptured", "[closure]")
     const IrClosurePlan plan = irClosurePlanOf(
         firstDefBody("def outer() -> Any:\n"
                      "    def inner() -> Any:\n"
-                     "        let v = moduleVar\n"
+                     "        let v: Any = moduleVar\n"
                      "        pass\n"
                      "    pass\n"),
         {}, {u8"moduleVar"});
@@ -350,10 +350,10 @@ TEST_CASE("Closure.ShadowingPrefersInnermost", "[closure]")
     // 内层自己声明了同名变量 → 引用解析到内层的那一个，外层不被捕获
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def outer() -> Any:\n"
-        "    let x = 1\n"
+        "    let x: Any = 1\n"
         "    def inner() -> Any:\n"
-        "        let x = 2\n"
-        "        let v = x\n"
+        "        let x: Any = 2\n"
+        "        let v: Any = x\n"
         "        pass\n"
         "    pass\n"));
     CHECK_FALSE(plan.ownsClosure());
@@ -364,7 +364,7 @@ TEST_CASE("Closure.TopLevelFuncHasNoCaptures", "[closure]")
     // 顶层 `def`（模块作用域）：函数体里没有嵌套函数 → 不拥有 closure
     const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
         "def f(a: Int) -> Int:\n"
-        "    let s = a\n"
+        "    let s: Any = a\n"
         "    pass\n"));
     CHECK_FALSE(plan.ownsClosure());
 }

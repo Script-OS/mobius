@@ -8,7 +8,7 @@
 三条辅助结构与一条语句（macro stmt 表示法，见 `docs/grammar/macro.md`）：
 
 ```
-argItem     = Identifier() + (Symbol(":") + condExp)(0, 1) + (Symbol("=") + condExp)(0, 1)
+argItem     = Identifier() + (Symbol(":") + condExp)(1, 1) + (Symbol("=") + condExp)(0, 1)
 typeArgList = Symbol("{") + (argItem + (Symbol(",") + argItem)(0, inf))(0, 1) + Symbol("}")
 argList     = Symbol("(") + (argItem + (Symbol(",") + argItem)(0, inf))(0, 1) + Symbol(")")
 
@@ -16,8 +16,15 @@ macro stmt defStmt commonBlock Keyword("def") + Identifier() + typeArgList(0, 1)
                                 + argList + Symbol("->") + condExp
 ```
 
-* `argItem` —— 一个参数描述单元：参数名 + 可选约束 + 可选默认值。
-* `typeArgList` —— 类型特化参数列表，**可为空组 `{}`**（等价于不写）。
+* `argItem` —— 一个参数描述单元：参数名 + **必需的类型约束** + 可选默认值。
+  **值参数与类型特化参数共用同一个节点**，因此**两处的类型约束都必须写**：
+  * 值参数：`def f(a)` / `def f(a = 1)` / `def f(a: Int, b = 1)` → **解析期失败**；
+  * 类型特化参数：`def f{T}(a: T) -> T` → **解析期失败**，须写成
+    `def f{T: Any}(a: T) -> T`（或 `{T: Int}` 等具体约束）。
+  报错形态与既有文法违规同一通路：`block parse failed.`（带 `文件:行:列`）。不想要约束时
+  显式写 `Any`；默认值仍可选，但类型特化参数的默认值一律由语义检查拒绝（§3）。
+* `typeArgList` —— 类型特化参数列表，**可为空组 `{}`**（等价于不写）——
+  「约束必写」约束的是**每个参数项**，不是要求至少一项。
 * `argList` —— 一般参数列表，`()` 表示无参数。
 * 第二栏 `commonBlock` 表示**缩进子块就是函数体**（与 `while` / `for` / `block` 同款：
   `StmtRule::parse` 在 rootNode 之后消费 `:` + 换行 + 子块）。
@@ -50,8 +57,10 @@ $IR/def {
 }
 ```
 
-* 省略的部分**不伪造空节点**：无 `typeArgList` → 没有 `$IR/def_spec`；无约束 / 无默认值 →
-  没有对应载荷节点。
+* 省略的部分**不伪造空节点**：无 `typeArgList` → 没有 `$IR/def_spec`；无默认值 →
+  没有 `$IR/def_param_default`。**类型约束不可省**（`argItem` 的 `:` 组 `(1, 1)`，值参数与
+  类型特化参数共用同一节点），因此**两类参数都恒有 `$IR/def_param_type`**；缺它的形态只
+  可能来自宿主手写 `$IR`（此时生成期按 `builtin.Any` 兜底）。
 * 参数名是 `$IR/def_param` 的**首个裸 token**（不另设子节点）。
 * `$IR/def_body` 是**展平**的语句体（子块包装层被去掉，体语句保持原规则名，等待后续
   SyntaxConvert 轮次各自降级）。
@@ -223,7 +232,7 @@ llvm.return <builtin.None>
 
 | 位置 | 内容 |
 |---|---|
-| `test/def_test.cpp`（`[def]`） | 文法形状 / 5 属性 / `$IR` 形状 / 分组展平 / 语义错误 / MLIR 结构 / JIT（位置实参、默认值、约束失败、缺参、返回 None、嵌套读、两级嵌套）；`[return]` 段：返回语句的 17 条 JIT 行为（见 [return.md](return.md) §7） |
+| `test/def_test.cpp`（`[def]`） | 文法形状 / 5 属性 / **参数约束必写（值参数与类型特化参数都是）**（`def f(a)` / `def f(a = 1)` / `def f(a: Int, b = 1)` / `def f{T}(a: T) -> T` / `def f{T, U}(…)` → 解析失败；`def f()` / `def f{T: Any}(a: T) -> T` / `def f{T: Int}(…)` / `def f{}` / `def f(a: Int = 1)` 仍合法）/ `$IR` 形状（两类参数恒有 `$IR/def_param_type`）/ 分组展平 / 语义错误（类型参数重名、类型参数默认值拒绝）/ MLIR 结构 / JIT（位置实参、默认值、约束失败、缺参、返回 None、嵌套读、两级嵌套）；`[return]` 段：返回语句的 17 条 JIT 行为（见 [return.md](return.md) §7） |
 | `test/closure_test.cpp`（`[closure]`） | `irClosurePlanOf` 纯 AST 单测：不捕获 / 捕获局部·参数·嵌套函数名 / 两级嵌套 / 内层自有声明不捕获 / `for` 变量 / 默认值 thunk / 块作用域 / 外层名不重复捕获 / 遮蔽 |
 | `test/func_test.cpp`（`[func]`） | §13 五原语：`biu_native_new` / `biu_func_new`（6 槽布局、closure 槽、self 为空、非法入参）/ `biu_arg_at` / `biu_func_param` / `biu_closure_var_def`（const tag、槽占用、越界、约束校验）/ `biu_callee_closure` 对函数对象 |
 

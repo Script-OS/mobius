@@ -198,15 +198,16 @@ TEST_CASE("VarGrammar.LetForms", "[var]")
         CHECK(info->typeExpr != nullptr);
         CHECK(info->initExpr != nullptr);
     }
-    // `let x` —— 只有名字（第 ③④ 部分都省略）
+    // `let x: Any` —— 只有名字 + 约束（初始化省略）。**约束不可省略**：
+    // 源码 `let x` 现在解析失败（见 VarGrammar.ConstraintRequired）。
     {
-        const AST root = parseTop("let x\n");
+        const AST root = parseTop("let x: Any\n");
         const AST *stmt = firstStmt(root);
         REQUIRE(stmt != nullptr);
         const std::optional<VarStmtInfo> info = varStmtInfo(*stmt);
         REQUIRE(info.has_value());
         CHECK(info->name == u8"x");
-        CHECK(info->typeExpr == nullptr);
+        CHECK(info->typeExpr != nullptr);
         CHECK(info->initExpr == nullptr);
     }
     // `let x: Int` —— 有约束、无初始化
@@ -219,14 +220,14 @@ TEST_CASE("VarGrammar.LetForms", "[var]")
         CHECK(info->typeExpr != nullptr);
         CHECK(info->initExpr == nullptr);
     }
-    // `let x = 5` —— 有初始化、无约束
+    // `let x: Any = 5` —— 约束 + 初始化（约束必写，`Any` 由源码显式给出）
     {
-        const AST root = parseTop("let x = 5\n");
+        const AST root = parseTop("let x: Any = 5\n");
         const AST *stmt = firstStmt(root);
         REQUIRE(stmt != nullptr);
         const std::optional<VarStmtInfo> info = varStmtInfo(*stmt);
         REQUIRE(info.has_value());
-        CHECK(info->typeExpr == nullptr);
+        CHECK(info->typeExpr != nullptr);
         CHECK(info->initExpr != nullptr);
     }
 }
@@ -249,15 +250,15 @@ TEST_CASE("VarGrammar.ConstForms", "[var]")
         CHECK(info->typeExpr != nullptr);
         CHECK(info->initExpr != nullptr);
     }
-    // `const k = 5` —— 无约束也可，但初始化必须存在
+    // `const k: Any = 5` —— 约束必写（`const k = 5` 现在解析失败），初始化必须存在
     {
-        const AST root = parseTop("const k = 5\n");
+        const AST root = parseTop("const k: Any = 5\n");
         const AST *stmt = firstStmt(root);
         REQUIRE(stmt != nullptr);
         const std::optional<VarStmtInfo> info = varStmtInfo(*stmt);
         REQUIRE(info.has_value());
         CHECK(info->kind == VarKind::Const);
-        CHECK(info->typeExpr == nullptr);
+        CHECK(info->typeExpr != nullptr);
         CHECK(info->initExpr != nullptr);
     }
 }
@@ -275,6 +276,19 @@ TEST_CASE("VarGrammar.Malformed", "[var]")
                Catch::Matchers::ContainsSubstring("block parse failed."));
     CHECK_THAT(parseError("const = 5\n"),
                Catch::Matchers::ContainsSubstring("block parse failed."));
+    // **缺类型约束**（`:` 组 min = max = 1，docs/grammar/var.md §1）：
+    // `let x` / `let x = 5` / `const k = 5` 一律解析失败 —— 约束必须显式书写。
+    CHECK_THAT(parseError("let x\n"),
+               Catch::Matchers::ContainsSubstring("block parse failed."));
+    CHECK_THAT(parseError("let x = 5\n"),
+               Catch::Matchers::ContainsSubstring("block parse failed."));
+    CHECK_THAT(parseError("const k = 5\n"),
+               Catch::Matchers::ContainsSubstring("block parse failed."));
+    // 写了约束即合法（`let` 可无初始化、`const` 仍必须有）
+    CHECK_NOTHROW(parseTop("let x: Any\n"));
+    CHECK_NOTHROW(parseTop("let x: Int\n"));
+    CHECK_NOTHROW(parseTop("let x: Any = 5\n"));
+    CHECK_NOTHROW(parseTop("const k: Any = 5\n"));
 }
 
 // ---------------------------------------------------------------------------
@@ -300,14 +314,14 @@ TEST_CASE("VarGrammar.TypeExpressionBoundaries", "[var]")
 TEST_CASE("VarSemantic.DuplicateInScope", "[var]")
 {
     // 同块先后定义同名（let→let / let→const / const→let 一视同仁）
-    CHECK_THROWS_WITH(compileSource("let x = 1\nlet x = 2\n"),
+    CHECK_THROWS_WITH(compileSource("let x: Any = 1\nlet x: Any = 2\n"),
                       Catch::Matchers::ContainsSubstring("变量名在当前词法作用域中已定义：x"));
-    CHECK_THROWS_WITH(compileSource("let x = 1\nconst x = 2\n"),
+    CHECK_THROWS_WITH(compileSource("let x: Any = 1\nconst x: Any = 2\n"),
                       Catch::Matchers::ContainsSubstring("变量名在当前词法作用域中已定义：x"));
-    CHECK_THROWS_WITH(compileSource("const x = 1\nlet x = 2\n"),
+    CHECK_THROWS_WITH(compileSource("const x: Any = 1\nlet x: Any = 2\n"),
                       Catch::Matchers::ContainsSubstring("变量名在当前词法作用域中已定义：x"));
     // 不同名字不冲突
-    CHECK_NOTHROW(compileSource("let x = 1\nlet y = 2\n"));
+    CHECK_NOTHROW(compileSource("let x: Any = 1\nlet y: Any = 2\n"));
 }
 
 // ---------------------------------------------------------------------------
@@ -318,13 +332,13 @@ TEST_CASE("VarSemantic.ConflictsWithImportBinding", "[var]")
     // 模块级变量与 import 绑定同域（模块 closure），一条名字只能有一条 var_desc
     //（docs/grammar/var.md §2/§4）。两种源码顺序都必须查出来：
     //   (a) import 先 → 其 VarRegister 已登记 rootScope → let 查到
-    CHECK_THROWS_WITH(compileSource("import builtin\nlet builtin = 1\n"),
+    CHECK_THROWS_WITH(compileSource("import builtin\nlet builtin: Any = 1\n"),
                       Catch::Matchers::ContainsSubstring("模块作用域变量名与已定义的名字冲突：builtin"));
     //   (b) let 先 → 它把名字登记进 rootScope → import 自己的查重抓到
-    CHECK_THROWS_WITH(compileSource("let builtin = 1\nimport builtin\n"),
+    CHECK_THROWS_WITH(compileSource("let builtin: Any = 1\nimport builtin\n"),
                       Catch::Matchers::ContainsSubstring("import 名字与当前模块根 scope"));
     // 不同名照常共存，且 $IR 里两条语句都在
-    const AST root = compileSource("import builtin\nlet mine = 1\n");
+    const AST root = compileSource("import builtin\nlet mine: Any = 1\n");
     REQUIRE(varDefsOf(root).size() == 1);
 }
 
@@ -333,7 +347,7 @@ TEST_CASE("VarSemantic.ConflictsWithImportBinding", "[var]")
 // ---------------------------------------------------------------------------
 TEST_CASE("VarSemantic.NonExportedStillRegistered", "[var]")
 {
-    auto ctx = makeTextContext("let _p = 1\nconst _k: Int = 2\nlet pub = 3\n");
+    auto ctx = makeTextContext("let _p: Any = 1\nconst _k: Int = 2\nlet pub: Any = 3\n");
     auto ast = ctx->parseTopLevel();
     REQUIRE(ast.has_value());
     ctx->semanticCheck(*ast);
@@ -362,7 +376,7 @@ TEST_CASE("VarSemantic.NonExportedStillRegistered", "[var]")
 // ---------------------------------------------------------------------------
 TEST_CASE("VarTransform.IrShape", "[var]")
 {
-    const AST root = compileSource("let a = 1\nconst b: Int = 2\nlet c\nlet d: Int\n");
+    const AST root = compileSource("let a: Any = 1\nconst b: Int = 2\nlet c: Any\nlet d: Int\n");
     const std::vector<const AST *> defs = varDefsOf(root);
     REQUIRE(defs.size() == 4);
 
@@ -372,7 +386,8 @@ TEST_CASE("VarTransform.IrShape", "[var]")
     CHECK(defs[2]->subId == 0);
     CHECK(defs[3]->subId == 0);
 
-    // 载荷子节点：[var_name] (+ [var_type]) (+ [var_init])，省略的部分不伪造空节点
+    // 载荷子节点：[var_name] + [var_type]（**恒有**：约束必写） (+ [var_init])
+    // 省略的部分不伪造空节点 —— 现在只有 `var_init` 可以省略。
     auto payloadRules = [](const AST &node) {
         std::vector<std::u8string> out;
         for (const auto &sub : node.subNodes)
@@ -380,9 +395,9 @@ TEST_CASE("VarTransform.IrShape", "[var]")
                 out.push_back(std::get<1>(std::get<AST>(sub).rule));
         return out;
     };
-    CHECK(payloadRules(*defs[0]) == std::vector<std::u8string>{u8"var_name", u8"var_init"});
+    CHECK(payloadRules(*defs[0]) == std::vector<std::u8string>{u8"var_name", u8"var_type", u8"var_init"});
     CHECK(payloadRules(*defs[1]) == std::vector<std::u8string>{u8"var_name", u8"var_type", u8"var_init"});
-    CHECK(payloadRules(*defs[2]) == std::vector<std::u8string>{u8"var_name"});
+    CHECK(payloadRules(*defs[2]) == std::vector<std::u8string>{u8"var_name", u8"var_type"});
     CHECK(payloadRules(*defs[3]) == std::vector<std::u8string>{u8"var_name", u8"var_type"});
 
     // 名字 token
@@ -530,7 +545,7 @@ TEST_CASE("VarInit.RefComponent", "[var][ref]")
 {
     // ref 形式：$IR/var_init 的载荷是 Ref 组件节点（subId = CommonExpId::Ref）
     {
-        const AST root = compileSource("let r = ref(getter, setter)\n");
+        const AST root = compileSource("let r: Any = ref(getter, setter)\n");
         const auto defs = varDefsOf(root);
         REQUIRE(defs.size() == 1);
         const AST *init = payloadOf(*defs[0], u8"var_init");
@@ -545,7 +560,7 @@ TEST_CASE("VarInit.RefComponent", "[var][ref]")
 
     // 回退分支：普通表达式仍是 Int 原子（refExp 只占据 `ref(` 起首的位置）
     {
-        const AST root = compileSource("let n = 42\n");
+        const AST root = compileSource("let n: Any = 42\n");
         const auto defs = varDefsOf(root);
         REQUIRE(defs.size() == 1);
         const AST *init = payloadOf(*defs[0], u8"var_init");
@@ -557,7 +572,7 @@ TEST_CASE("VarInit.RefComponent", "[var][ref]")
 
     // const 的初始化同样接受 refExp（const 要求必须有初始化）
     {
-        const AST root = compileSource("const c = ref(r)\n");
+        const AST root = compileSource("const c: Any = ref(r)\n");
         const auto defs = varDefsOf(root);
         REQUIRE(defs.size() == 1);
         const AST *init = payloadOf(*defs[0], u8"var_init");

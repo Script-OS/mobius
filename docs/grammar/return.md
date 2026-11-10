@@ -217,5 +217,7 @@ def bare() -> Any:
     return
 
 def fallthrough() -> Any:
-    let x = 0
+    let x: Any = 0
 ```
+
+> 类型约束必写（[var.md](var.md) §1）：`let x = 0` 在解析期即失败。

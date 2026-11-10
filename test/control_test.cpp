@@ -260,7 +260,7 @@ TEST_CASE("Control.IrShape", "[control]")
 TEST_CASE("Control.IrBodyKeepsStatements", "[control]")
 {
     // 体内的 let / 表达式语句 / 嵌套 if 都在后续 SyntaxConvert 轮次降级
-    Fixture f("if True:\n    let y = 1\n    y\n    if False:\n        pass\n");
+    Fixture f("if True:\n    let y: Any = 1\n    y\n    if False:\n        pass\n");
     AST tree = f.compile();
 
     const AST *outer = findIr(tree, u8"if");
@@ -270,7 +270,7 @@ TEST_CASE("Control.IrBodyKeepsStatements", "[control]")
     const AST &body = irIfBodyOf(*branches[0]);
     const std::vector<std::u8string> names = ruleNames(body);
     REQUIRE(names.size() == 3);
-    CHECK(names[0] == u8"var_def");  // let y = 1
+    CHECK(names[0] == u8"var_def");  // let y: Any = 1
     CHECK(names[1] == u8"exp");      // 表达式语句 y
     CHECK(names[2] == u8"if");       // 嵌套 if 也已成 $IR/if
 

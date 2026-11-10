@@ -446,7 +446,12 @@ namespace biuc
         // 约束 / 默认值 / 返回约束表达式：commonExp 去掉 Range（`:` 归语句块，见 makeCondExp）
         const Expression::Ptr condExp = makeCondExp(commonExp);
 
-        // argItem = Identifier() + (':' condExp)? + ('=' condExp)?
+        // argItem = Identifier() + (':' condExp) + ('=' condExp)?
+        //   **值参数与类型特化参数共用同一节点，两处的类型约束都必写**（docs/grammar/def.md §1）
+        //   —— `def f(a)` / `def f(a = 1)` / `def f{T}(a: T) -> T` 在解析期即失败
+        //   （block parse failed.）。组内仍是 1 个 `SeqNode{ ':', condExp }`，故 argItem 的
+        //   3 子节点形状（名字 / 约束组 / 默认值组）不变，defItemOf 与 $IR 构造无需改动；
+        //   默认值仍可选（类型特化参数的默认值由语义检查拒绝）。
         auto argItem = SeqNode{{
             TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
             RepeatNode{
@@ -454,7 +459,7 @@ namespace biuc
                     TokenNode{Tokenizer::TokenType::Symbol, 0, u8":"},
                     condExp,
                 }},
-                0, 1},
+                1, 1},
             RepeatNode{
                 SeqNode{{
                     TokenNode{Tokenizer::TokenType::Symbol, 0, u8"="},
@@ -464,7 +469,8 @@ namespace biuc
         }};
 
         // 列表载荷（非空核心）：首项 + (',' 项)* + ','?——与 exp.hpp 的 plainItems 同构。
-        // 项间逗号必需（挂在后一元素上），尾逗号只允许在列表末尾。
+        // 项间逗号必需（挂在后一元素上），尾逗号只允许在列表末尾。`argList` 与
+        // `typeArgList` **共用同一份载荷**（同一个 argItem 节点）。
         auto listItems = SeqNode{{
             argItem,
             RepeatNode{

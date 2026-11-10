@@ -201,7 +201,7 @@ TEST_CASE("Assign.NotAnExpressionStmt", "[assign]")
 // ---------------------------------------------------------------------------
 TEST_CASE("Assign.IrShape", "[assign]")
 {
-    const AST root = compileSource("let x = 1\nx = 2\n");
+    const AST root = compileSource("let x: Any = 1\nx = 2\n");
     const auto assigns = assignsOf(root);
     REQUIRE(assigns.size() == 1);
     const AST &ir = *assigns[0];
@@ -217,7 +217,7 @@ TEST_CASE("Assign.IrNormalize", "[assign]")
 {
     // 括号目标：$IR 侧保持 SubExp（剥括号在代码生成阶段做——assign.md §3）
     {
-        const AST root = compileSource("let x = 1\n(x) = 2\n");
+        const AST root = compileSource("let x: Any = 1\n(x) = 2\n");
         const auto assigns = assignsOf(root);
         REQUIRE(assigns.size() == 1);
         CHECK(isExpId(std::get<AST>(assigns[0]->subNodes[0]), CommonExpId::SubExp));

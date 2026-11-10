@@ -85,24 +85,25 @@ exp/
   demo_is.biu              # Int() is Int                          （→ builtin.Bool.True）
   demo_logic.biu           # True and False / True xor True / False or True （逻辑三符）
   demo_bigint.biu          # 123456789012345678901234567890        （大整数字面量，十进制慢路径）
-  demo_let.biu             # let a = 1 / let b: Int / let c: Any = True  （变量定义三种写法）
+  demo_let.biu             # let a: Any = 1 / let b: Int / let c: Any = True  （变量定义三种写法）
   demo_const.biu           # const k: Int = 42                      （const：只读 + 必须初始化）
-  demo_ref.biu             # let r = ref(getter, setter) / const c = ref(r) / let n = 42 （ref 表达式组件）
-  demo_assign.biu          # let x = 1 / x = 2 / const k = 3 / x = k  （赋值语句：变量通路）
+  demo_ref.biu             # let r: Any = ref(getter, setter) / const c: Any = ref(r) / let n: Any = 42 （ref 表达式组件）
+  demo_assign.biu          # let x: Any = 1 / x = 2 / const k: Any = 3 / x = k  （赋值语句：变量通路）
 ```
 
 - `demo_ref.biu` 是 **ref 表达式组件**（`refExp`，[docs/grammar/ref.md](../docs/grammar/ref.md)）的示例：
   2 参数形式构造 `biu_ref`（getter + setter）、1 参数形式**保持 ref 结构**（内层按 keep-ref 求值，
-  非 ref 则运行期报错）、`let n = 42` 覆盖初始化槽的 `commonExp` 回退分支。它的 `getter` / `setter`
+  非 ref 则运行期报错）、`let n: Any = 42` 覆盖初始化槽的 `commonExp` 回退分支。它的 `getter` / `setter`
   是外部注入的 0 参数 mock（语言层还写不出函数定义），由 `test/exp_lowering_test.cpp` 的
   `ExpLowering.MlirRefExamples` 夹具注入模块 closure 后再 JIT 执行，因此与其他示例的
-  「完全自包含」略有不同。
+  「完全自包含」略有不同（它也是**唯一**一个不能单独过 `biu build` 的 exp 示例）。
 - `demo_let.biu` / `demo_const.biu` 是**变量定义语句**（`let` / `const`）的示例：
-  变量名在当前控制流级词法作用域内不重复、类型约束缺省为 `builtin.Any`、`const` 必须初始化
-  且此后只读、`let` 无初始化时取 `builtin.None`（[docs/grammar/var.md](../docs/grammar/var.md)）。
+  变量名在当前控制流级词法作用域内不重复、**类型约束必写**（不约束就显式写 `Any`）、
+  `const` 必须初始化且此后只读、`let` 无初始化时取 `builtin.None`
+  （[docs/grammar/var.md](../docs/grammar/var.md)）。
 - `demo_assign.biu` 是**赋值语句**（`assignStmt`，[docs/grammar/assign.md](../docs/grammar/assign.md)）的示例：
-  `let x = 1` 之后 `x = 2` / `x = k` 都是「变量目标」通路（按槽号直写模块 closure 的 `var_desc`，
-  不追加变量）；`const k = 3` 只作为**被读**的右值出现——给它赋值是编译期错误，故示例里不写。
+  `let x: Any = 1` 之后 `x = 2` / `x = k` 都是「变量目标」通路（按槽号直写模块 closure 的 `var_desc`，
+  不追加变量）；`const k: Any = 3` 只作为**被读**的右值出现——给它赋值是编译期错误，故示例里不写。
   赋值语句另两条通路（成员写 `biu_set`、经 ref 的 setter）需要外部注入的成员 / 函数对象，
   由 `test/exp_lowering_test.cpp` 的 `[ExpLowering][assign]` 用例覆盖。
 - 全部示例**自包含**，可经 MLIR JIT 真实执行；`test/exp_lowering_test.cpp`
@@ -130,9 +131,9 @@ exp/
 ```
 control/
   package.yaml             # name: control_demo（本包名）
-  demo_if.biu              # let x = 0 / if True: x = 1 / elif False: x = 2 / else: x = 3
-  demo_while.biu           # let n = 0 / while True: n = 1; break
-  demo_block.biu           # let x = 0 / ~> L block: x = 1; break L; x = 2（死代码）
+  demo_if.biu              # let x: Any = 0 / if True: x = 1 / elif False: x = 2 / else: x = 3
+  demo_while.biu           # let n: Any = 0 / while True: n = 1; break
+  demo_block.biu           # let x: Any = 0 / ~> L block: x = 1; break L; x = 2（死代码）
 ```
 
 - 控制流语句**单独成目录**（不放 `exp/`）：它们是**语句层**语法（`commonBlock` 的语句规则 +

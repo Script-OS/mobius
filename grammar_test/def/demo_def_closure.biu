@@ -1,8 +1,8 @@
 # 嵌套函数与闭包捕获（docs/grammar/def.md §5）：内层函数访问外层的局部变量时，该变量
 # 注册进外层函数的 closure，内层函数经 callee.__closure 沿链按深度读取。
 def outer(n: Int) -> Any:
-    let base = n
+    let base: Any = n
     def inner() -> Any:
-        let copy = base
+        let copy: Any = base
         pass
     pass

@@ -669,7 +669,7 @@ TEST_CASE("ExpLowering.MlirRefMemberRejected", "[ExpLowering][ref]")
     //
     // 错误优先级：形态检查**先于**子节点降级 → 即使 `a` 未定义（此例 ambientVars 为空），
     // 报的也是「不能是成员访问」而不是「未定义标识符」。
-    CHECK_THROWS_WITH(generateText(compileSource("let r = ref(a.b)\n"), "test.refmember"),
+    CHECK_THROWS_WITH(generateText(compileSource("let r: Any = ref(a.b)\n"), "test.refmember"),
                       Catch::Matchers::ContainsSubstring("不能是成员访问"));
 }
 
@@ -2106,16 +2106,16 @@ TEST_CASE("ExpLowering.MlirVarDef", "[ExpLowering][var]")
 {
     // 文件根 block 的 `let` / `const` 是**模块级**变量 → 落模块 closure
     // （biu_scope_var_def），**不占帧槽**（docs/grammar/var.md §2/§6）。
-    // 无约束 → 类型实参必须是 **biu_builtin_var_at(BIU_BUILTIN_ANY)**，绝不是 NULL
-    //（NULL 在 var_desc 类型槽里恒为 builtin.None，见 layout.h）。
+    // **约束必写**（var.md §1）→ 类型实参来自**源码表达式**（求值栈读回），
+    // 不再是 `biu_builtin_var_at(Any)` 兜底（那条只对宿主手写的 $IR 生效）。
     {
-        auto module = generateModule(compileSource("let a = 1\n"), "test.vardef");
+        auto module = generateModule(compileSource("let a: Any = 1\n"), "test.vardef");
         mlir::Block &body = initFuncBody(*module);
         const auto calls = collectCalls(body);
 
-        // 帧容量 = 求值栈峰值 1 + 帧变量 0（模块级变量不进帧）
+        // 帧容量 = 求值栈峰值 2 + 帧变量 0（类型 1 槽 + 初始化从下一槽起；模块级变量不进帧）
         REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
-        CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(1 + 0));
+        CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(2 + 0));
         CHECK(countCalls(calls, "biu_var_def") == 0); // 帧路径不用
 
         const auto defs = callsOf(calls, "biu_scope_var_def");
@@ -2127,30 +2127,34 @@ TEST_CASE("ExpLowering.MlirVarDef", "[ExpLowering][var]")
         REQUIRE(isConstOp != nullptr);
         CHECK(mlir::cast<mlir::IntegerAttr>(isConstOp->getAttr("value")).getUInt() == 0); // let
 
-        // 类型实参 = biu_builtin_var_at(Any)（编译期义务：缺省约束显式填 Any）
+        // 类型实参 = 源码写的 `Any`（求值栈槽 0 读回），不是 Any 兜底
         auto typeCall = defs[0].operands[3].getDefiningOp<mlir::LLVM::CallOp>();
         REQUIRE(typeCall != nullptr);
-        CHECK(typeCall.getCalleeAttr().getValue() == "biu_builtin_var_at");
-        CHECK(constI64(typeCall.getOperands()[1]) == (int64_t)BIU_BUILTIN_ANY);
+        CHECK(typeCall.getCalleeAttr().getValue() == "biu_frame_read");
 
         // 值实参 = 初始化表达式的结果（来自求值栈槽）
         auto valueCall = defs[0].operands[4].getDefiningOp<mlir::LLVM::CallOp>();
         REQUIRE(valueCall != nullptr);
         CHECK(valueCall.getCalleeAttr().getValue() == "biu_frame_read");
+
+        // 临时槽（类型 0、初始化 1）在语句末尾弹出
+        CHECK(slotsOf(callsOf(calls, "biu_frame_pop")) == std::vector<int64_t>{1, 0});
     }
 
-    // `let b`：无初始化 → 值实参是 NULL（llvm.mlir.zero），类型仍是 Any
+    // `let b: Any`：无初始化 → 值实参是 NULL（llvm.mlir.zero），类型来自源码约束
     {
-        auto module = generateModule(compileSource("let b\n"), "test.vardef");
+        auto module = generateModule(compileSource("let b: Any\n"), "test.vardef");
         mlir::Block &body = initFuncBody(*module);
         const auto calls = collectCalls(body);
-        CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(0 + 0));
+        // 类型表达式占 1 槽（无初始化 → 峰值 1）
+        CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(1 + 0));
         const auto defs = callsOf(calls, "biu_scope_var_def");
         REQUIRE(defs.size() == 1);
         CHECK(defs[0].operands[4].getDefiningOp<mlir::LLVM::ZeroOp>() != nullptr); // value = NULL
         auto typeCall = defs[0].operands[3].getDefiningOp<mlir::LLVM::CallOp>();
         REQUIRE(typeCall != nullptr);
-        CHECK(constI64(typeCall.getOperands()[1]) == (int64_t)BIU_BUILTIN_ANY);
+        CHECK(typeCall.getCalleeAttr().getValue() == "biu_frame_read"); // 源码写的 Any
+        CHECK(slotsOf(callsOf(calls, "biu_frame_pop")) == std::vector<int64_t>{0});
     }
 
     // `const k: Int = 1`：isConst = true；类型实参来自源码（求值栈读回），不是 Any
@@ -2172,6 +2176,53 @@ TEST_CASE("ExpLowering.MlirVarDef", "[ExpLowering][var]")
         // 临时槽（类型 0、初始化 1）在语句末尾弹出
         CHECK(slotsOf(callsOf(calls, "biu_frame_pop")) == std::vector<int64_t>{1, 0});
     }
+}
+
+TEST_CASE("ExpLowering.MlirVarDefTypeFallback", "[ExpLowering][var]")
+{
+    // **`$IR` 兜底契约**（docs/grammar/var.md §5.2）：宿主可以手写不带 `$IR/var_type` 的
+    // `$IR/var_def`——源码路径不会产生这种形态（类型约束必写，§1），但嵌入方可以直接喂
+    // `$IR`。此时生成器必须显式填 `biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)`，
+    // var_desc 的类型槽**绝不是 NULL**（NULL 在 var_desc 里恒为 `builtin.None`）。
+    AST ir = compileSource("let x: Int = 1\n");
+
+    // 摘掉 `$IR/var_def` 的 `$IR/var_type` 载荷，模拟宿主手写 `$IR`
+    bool stripped = false;
+    auto strip = [&stripped](auto &&self, AST &node) -> void {
+        if (node.rule == RuleKey{IR_RULE_SET, u8"var_def"})
+        {
+            for (auto it = node.subNodes.begin(); it != node.subNodes.end(); ++it)
+                if (std::holds_alternative<AST>(*it) &&
+                    std::get<AST>(*it).rule == RuleKey{IR_RULE_SET, u8"var_type"})
+                {
+                    node.subNodes.erase(it);
+                    stripped = true;
+                    break;
+                }
+            return;
+        }
+        for (auto &sub : node.subNodes)
+            if (std::holds_alternative<AST>(sub))
+                self(self, std::get<AST>(sub));
+    };
+    strip(strip, ir);
+    REQUIRE(stripped);
+
+    auto module = generateModule(ir, "test.vardef_fallback");
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+
+    const auto defs = callsOf(calls, "biu_scope_var_def");
+    REQUIRE(defs.size() == 1);
+    auto typeCall = defs[0].operands[3].getDefiningOp<mlir::LLVM::CallOp>();
+    REQUIRE(typeCall != nullptr);
+    CHECK(typeCall.getCalleeAttr().getValue() == "biu_builtin_var_at");
+    CHECK(constI64(typeCall.getOperands()[1]) == (int64_t)BIU_BUILTIN_ANY);
+
+    // 类型槽不再参与求值栈：只剩初始化表达式占 1 槽（对比 `let x: Any = 1` 的峰值 2）
+    REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
+    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(1 + 0));
+    CHECK(countCalls(calls, "biu_builtin_var_at") == 1); // 只来自兜底，不来自源码
 }
 
 TEST_CASE("ExpLowering.MlirVarExamples", "[ExpLowering][var]")
@@ -2208,7 +2259,7 @@ TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
     // let 有初始化：值真的落进帧变量槽，按槽号读回
     g_captured = nullptr;
     g_captureCalls = 0;
-    REQUIRE(jitRunSource(f, "let a = 1\ncap(a)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "let a: Any = 1\ncap(a)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     REQUIRE(g_captureCalls == 1);
     const biu_int_impl *aImpl = biu_int_impl_of(&f.ctx, g_captured);
@@ -2218,7 +2269,7 @@ TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
     // let 无初始化：缺省值 = builtin.None（NULL）
     g_captured = f.builtinVar("Int"); // 先置非 NULL，确认真的被改写成 NULL
     g_captureCalls = 0;
-    REQUIRE(jitRunSource(f, "let b\ncap(b)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "let b: Any\ncap(b)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     REQUIRE(g_captureCalls == 1);
     CHECK(g_captured == nullptr);
@@ -2268,12 +2319,12 @@ TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
 TEST_CASE("ExpLowering.MlirModuleScopeSlots", "[ExpLowering][var]")
 {
     // 编译期槽号 = 模块 closure 的追加顺序，两类名字共用同一序列：
-    //   let a = 1       → 槽 0
+    //   let a: Any = 1       → 槽 0
     //   import builtin  → 槽 1（绑定名 builtin）
-    //   let b = 2       → 槽 2
+    //   let b: Any = 2       → 槽 2
     // 读 `a` / `b` 生成 biu_closure_var_at（**不是** frame 路径），下标即上表——这条
     // 断言同时验证「预扫描顺序 == 生成顺序」。
-    auto module = generateModule(compileSource("let a = 1\nimport builtin\nlet b = 2\na\nb\n"),
+    auto module = generateModule(compileSource("let a: Any = 1\nimport builtin\nlet b: Any = 2\na\nb\n"),
                                  "test.modscope");
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);
@@ -2292,9 +2343,10 @@ TEST_CASE("ExpLowering.MlirModuleScopeSlots", "[ExpLowering][var]")
     CHECK(constI64(varAt[0].operands[2]) == 0);
     CHECK(constI64(varAt[1].operands[2]) == 2);
 
-    // 模块级变量不占帧槽：帧容量 = 求值栈峰值 1 + 帧变量 0
+    // 模块级变量不占帧槽：帧容量 = 求值栈峰值 2 + 帧变量 0
+    //（显式约束的 `let a: Any = 1`：类型占槽 0、初始化从槽 1 起 → 峰值 2）
     REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
-    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(1 + 0));
+    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(2 + 0));
 }
 
 TEST_CASE("ExpLowering.JitModuleScopeVars", "[ExpLowering][var]")
@@ -2303,7 +2355,7 @@ TEST_CASE("ExpLowering.JitModuleScopeVars", "[ExpLowering][var]")
     // （此前它们落在 init 栈帧里，随 biu_frame_leave 断链一起失联。）
     ExpFixture f;
     biu_object *mod = f.makeModuleShell("exp_demo.modscope");
-    REQUIRE(jitRunSource(f, "let a = 1\nconst k: Int = 42\nlet _p = 7\n", "exp_demo.modscope", mod) ==
+    REQUIRE(jitRunSource(f, "let a: Any = 1\nconst k: Int = 42\nlet _p: Any = 7\n", "exp_demo.modscope", mod) ==
             (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
 
@@ -2349,9 +2401,10 @@ TEST_CASE("ExpLowering.JitModuleScopeVars", "[ExpLowering][var]")
 
 TEST_CASE("ExpLowering.MlirRef", "[ExpLowering][ref]")
 {
-    // `let r = ref(getter, setter)`：getter → 槽 0、setter → 槽 1，
-    // biu_ref_new(ctx, read 0, read 1) 覆写槽 0，随后 pop 槽 1（ref.md §4.1）。
-    auto module = generateModule(compileSource("let r = ref(getter, setter)\n"), "exp_demo.ref",
+    // `let r: Any = ref(getter, setter)`：类型约束占槽 0（**约束必写**，var.md §1）、
+    // getter → 槽 1、setter → 槽 2，biu_ref_new(ctx, read 1, read 2) 覆写槽 1，
+    // 随后 pop 槽 2（ref.md §4.1）。
+    auto module = generateModule(compileSource("let r: Any = ref(getter, setter)\n"), "exp_demo.ref",
                                  {u8"getter", u8"setter"});
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);
@@ -2363,7 +2416,7 @@ TEST_CASE("ExpLowering.MlirRef", "[ExpLowering][ref]")
     CHECK(newCalls[0].operands[1].getDefiningOp() != nullptr);
     CHECK(newCalls[0].operands[2].getDefiningOp() != nullptr);
 
-    // 结果覆写槽 0、setter 槽 1 随即出栈：biu_ref_new 之后紧跟 push(0) + pop(1)
+    // 结果覆写槽 1、setter 槽 2 随即出栈：biu_ref_new 之后紧跟 push(1) + pop(2)
     // （biu_frame_push/pop(ctx, frame, slot, ...) —— 槽号在实参 2）
     size_t newIdx = calls.size();
     for (size_t i = 0; i < calls.size(); ++i)
@@ -2371,25 +2424,26 @@ TEST_CASE("ExpLowering.MlirRef", "[ExpLowering][ref]")
             newIdx = i;
     REQUIRE(newIdx + 2 < calls.size());
     CHECK(calls[newIdx + 1].callee == "biu_frame_push");
-    CHECK(constI64(calls[newIdx + 1].operands[2]) == 0);
+    CHECK(constI64(calls[newIdx + 1].operands[2]) == 1);
     CHECK(calls[newIdx + 2].callee == "biu_frame_pop");
-    CHECK(constI64(calls[newIdx + 2].operands[2]) == 1);
+    CHECK(constI64(calls[newIdx + 2].operands[2]) == 2);
 
-    // 帧容量 = 语句峰值（getter 于 0、setter 于 1 → 峰值 2）+ 帧变量 0
+    // 帧容量 = 语句峰值（类型于 0、getter 于 1、setter 于 2 → 峰值 3）+ 帧变量 0
     REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
-    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(2 + 0));
+    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(3 + 0));
 
-    // 2 参数形式**不**做校验（不需要 biu_ref_check）；两个实参都是 Var 读，故各带
-    // 一次 biu_ref_resolve（默认解 ref，ref.md §6）——ref 对象本身不被解。
+    // 2 参数形式**不**做校验（不需要 biu_ref_check）；getter / setter 都是 Var 读，故各带
+    // 一次 biu_ref_resolve（默认解 ref，ref.md §6）——ref 对象本身不被解。类型约束 `Any`
+    // 同样是 Var 读，也各带一次 → 共 3 次。
     CHECK(countCalls(calls, "biu_ref_check") == 0);
-    CHECK(countCalls(calls, "biu_ref_resolve") == 2);
+    CHECK(countCalls(calls, "biu_ref_resolve") == 3);
 }
 
 TEST_CASE("ExpLowering.MlirRefKeepRef", "[ExpLowering][ref]")
 {
-    // `let r = ref(mk())`：内层 FuncCall 走 **keep_ref** 变体，再经 biu_ref_check
+    // `let r: Any = ref(mk())`：内层 FuncCall 走 **keep_ref** 变体，再经 biu_ref_check
     // 校验结果确实是 ref（ref.md §4.2）。
-    auto module = generateModule(compileSource("let r = ref(mk())\n"), "exp_demo.refkeep", {u8"mk"});
+    auto module = generateModule(compileSource("let r: Any = ref(mk())\n"), "exp_demo.refkeep", {u8"mk"});
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);
 
@@ -2398,21 +2452,22 @@ TEST_CASE("ExpLowering.MlirRefKeepRef", "[ExpLowering][ref]")
     CHECK(countCalls(calls, "biu_ref_check") == 1);
     CHECK(countCalls(calls, "biu_ref_new") == 0); // 1 参数形式不新建对象
 
-    // 峰值 = 内层 FuncCall 的峰值（callee 1 槽 + 位置实参元组 1 槽 = 2；校验在同槽
-    // 覆写，不额外占槽）→ 容量 = 2 + 帧变量 0
+    // 峰值 = 类型约束占 1 槽（槽 0）+ 内层 FuncCall 的峰值（callee 于槽 1 + 位置实参
+    // 元组于槽 2 = 2 槽；校验在同槽覆写，不额外占槽）→ 容量 = 3 + 帧变量 0
     REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
-    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(2 + 0));
+    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(3 + 0));
 }
 
 TEST_CASE("ExpLowering.MlirRefKeepRefVar", "[ExpLowering][ref]")
 {
-    // `let r = ref(a)`：内层是 Var → 槽原语本就给裸值，**不**插入 biu_ref_resolve；
+    // `let r: Any = ref(a)`：内层是 Var → 槽原语本就给裸值，**不**插入 biu_ref_resolve；
     // 而普通 Var 读（`a` 作表达式语句）一定插入 biu_ref_resolve（ref.md §4.3）。
-    auto module = generateModule(compileSource("let r = ref(a)\n"), "exp_demo.refvar", {u8"a"});
+    auto module = generateModule(compileSource("let r: Any = ref(a)\n"), "exp_demo.refvar", {u8"a"});
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);
     CHECK(countCalls(calls, "biu_closure_var_at") == 1); // 读 a（裸值）
-    CHECK(countCalls(calls, "biu_ref_resolve") == 0);
+    // `a` 走 keep-ref → 不 resolve；唯一的 resolve 来自类型约束 `Any`（约束必写，var.md §1）
+    CHECK(countCalls(calls, "biu_ref_resolve") == 1);
     CHECK(countCalls(calls, "biu_ref_check") == 1);
 
     // 对照：普通 Var 读 → 槽原语 + biu_ref_resolve（默认解 ref）
@@ -2438,7 +2493,7 @@ TEST_CASE("ExpLowering.JitRef", "[ExpLowering][ref]")
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "setter"),
                              (biu_ptr)makeFuncObject(f, "setter", {}, &mockReturnNone), /*isConst=*/false));
 
-    REQUIRE(jitRunSource(f, "let r = ref(getter, setter)\nconst c = ref(r)\n", "exp_demo.ref", mod) ==
+    REQUIRE(jitRunSource(f, "let r: Any = ref(getter, setter)\nconst c: Any = ref(r)\n", "exp_demo.ref", mod) ==
             (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
 
@@ -2475,7 +2530,7 @@ TEST_CASE("ExpLowering.JitRefCheckFails", "[ExpLowering][ref]")
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "n"),
                              f.builtinVar("Int"), /*isConst=*/false));
 
-    REQUIRE(jitRunSource(f, "let bad = ref(n)\n", "exp_demo.refbad", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "let bad: Any = ref(n)\n", "exp_demo.refbad", mod) == (biu_ptr)mod);
     // 被拒绝 → 存进槽里的是 builtin.None（NULL），而不是 n 那个 Int 对象
     CHECK(moduleVarRaw(mod, "bad") == nullptr);
     CHECK(biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "n")) == f.builtinVar("Int"));
@@ -2484,9 +2539,9 @@ TEST_CASE("ExpLowering.JitRefCheckFails", "[ExpLowering][ref]")
 TEST_CASE("ExpLowering.MlirRefExamples", "[ExpLowering][ref]")
 {
     // 示例程序 grammar_test/exp/demo_ref.biu（ref.md §9）：
-    //   let r = ref(getter, setter)  → biu_ref_new
-    //   const c = ref(r)             → biu_ref_check（保持结构）
-    //   let n = 42                   → 初始化槽的回退分支（普通表达式）
+    //   let r: Any = ref(getter, setter)  → biu_ref_new
+    //   const c: Any = ref(r)             → biu_ref_check（保持结构）
+    //   let n: Any = 42                   → 初始化槽的回退分支（普通表达式）
     auto module = generateModule(compileExample("demo_ref"), "exp_demo.demo_ref",
                                  {u8"getter", u8"setter"});
     mlir::Block &body = initFuncBody(*module);
@@ -2494,7 +2549,10 @@ TEST_CASE("ExpLowering.MlirRefExamples", "[ExpLowering][ref]")
     CHECK(countCalls(calls, "biu_scope_var_def") == 3); // 三个模块级变量
     CHECK(countCalls(calls, "biu_ref_new") == 1);       // 2 参数形式
     CHECK(countCalls(calls, "biu_ref_check") == 1);     // 1 参数形式
-    CHECK(countCalls(calls, "biu_ref_resolve") == 2);   // getter / setter 两次 Var 读
+    // getter / setter 两次 Var 读，外加三条语句各自类型约束 `Any` 的一次 Var 读
+    //（约束必写，var.md §1）→ 共 5 次；`ref(r)` 里的 `r` 走 keep-ref、`42` 是字面量，
+    // 两者都不插入 resolve。
+    CHECK(countCalls(calls, "biu_ref_resolve") == 5);
     CHECK(countCalls(calls, "biu_int_from_i64") == 1);  // n = 42
 
     // JIT 真实执行：模块 closure 预置 getter / setter（示例的外部依赖，由夹具注入）
@@ -2536,9 +2594,10 @@ TEST_CASE("ExpLowering.MlirRefExamples", "[ExpLowering][ref]")
 
 TEST_CASE("ExpLowering.MlirAssignVar", "[ExpLowering][assign]")
 {
-    // `let x = 1` + `x = 2`：模块级变量落模块 closure，赋值按**槽号**直写
-    //（biu_closure_var_set，index = 0）；目标不占求值栈槽，故帧容量仍是 1（= 峰值）。
-    auto module = generateModule(compileSource("let x = 1\nx = 2\n"), "exp_demo.assign");
+    // `let x: Any = 1` + `x = 2`：模块级变量落模块 closure，赋值按**槽号**直写
+    //（biu_closure_var_set，index = 0）；目标不占求值栈槽。
+    // 类型约束必写（var.md §1）→ let 的求值栈：类型占槽 0、初始化从槽 1 起 → 峰值 2。
+    auto module = generateModule(compileSource("let x: Any = 1\nx = 2\n"), "exp_demo.assign");
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);
 
@@ -2551,11 +2610,12 @@ TEST_CASE("ExpLowering.MlirAssignVar", "[ExpLowering][assign]")
     // 赋值语句的收尾：值槽 pop 一次（槽 0），不再 push 任何语句值
     CHECK(countCalls(calls, "biu_frame_var_set") == 0); // 帧路径不参与
     REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
-    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == 1);
+    CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == 2);
 
-    // 求值栈纪律：两条语句各 push / pop 一次槽 0
-    CHECK(slotsOf(callsOf(calls, "biu_frame_push")) == std::vector<int64_t>{0, 0});
-    CHECK(slotsOf(callsOf(calls, "biu_frame_pop")) == std::vector<int64_t>{0, 0});
+    // 求值栈纪律：let 压 类型 0 / 值 1（各先 push 后按 Var 读回），赋值语句压值 0；
+    // 弹栈顺序与压栈相反 —— let 弹 {1, 0}，赋值弹 {0}。
+    CHECK(slotsOf(callsOf(calls, "biu_frame_push")) == std::vector<int64_t>{0, 0, 1, 0});
+    CHECK(slotsOf(callsOf(calls, "biu_frame_pop")) == std::vector<int64_t>{1, 0, 0});
 
     // 目标在编译期解析后**不再读**变量（不生成 biu_closure_var_at）
     CHECK(countCalls(calls, "biu_closure_var_at") == 0);
@@ -2615,8 +2675,8 @@ TEST_CASE("ExpLowering.MlirAssignRef", "[ExpLowering][assign]")
 
 TEST_CASE("ExpLowering.MlirAssignConstRejected", "[ExpLowering][assign]")
 {
-    // `const k = 1` + `k = 2` → **编译期**报错（assign.md §3.1）；不生成 MLIR
-    CHECK_THROWS_WITH(generateText(compileSource("const k = 1\nk = 2\n"), "exp_demo.assign_const"),
+    // `const k: Any = 1` + `k = 2` → **编译期**报错（assign.md §3.1）；不生成 MLIR
+    CHECK_THROWS_WITH(generateText(compileSource("const k: Any = 1\nk = 2\n"), "exp_demo.assign_const"),
                       Catch::Matchers::ContainsSubstring("不能给 const 变量赋值"));
 }
 
@@ -2630,7 +2690,7 @@ TEST_CASE("ExpLowering.MlirAssignBuiltinRejected", "[ExpLowering][assign]")
 TEST_CASE("ExpLowering.MlirAssignParenTarget", "[ExpLowering][assign]")
 {
     // `(x) = 2`：外层括号在分类前剥掉 → 仍走 Var 通路（不是 ref 通路）
-    auto module = generateModule(compileSource("let x = 1\n(x) = 2\n"), "exp_demo.assign_paren");
+    auto module = generateModule(compileSource("let x: Any = 1\n(x) = 2\n"), "exp_demo.assign_paren");
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);
     CHECK(countCalls(calls, "biu_closure_var_set") == 1);
@@ -2639,7 +2699,7 @@ TEST_CASE("ExpLowering.MlirAssignParenTarget", "[ExpLowering][assign]")
 
 TEST_CASE("ExpLowering.JitAssignVar", "[ExpLowering][assign]")
 {
-    // 端到端：`let x = 1` 后 `x = 2` → 模块 closure 的 var_desc 值槽被改写，
+    // 端到端：`let x: Any = 1` 后 `x = 2` → 模块 closure 的 var_desc 值槽被改写，
     // 读回（biu_get / cap(x)）都是新的值。
     ExpFixture f;
     biu_object *mod = f.makeModuleShell("exp_demo.assign_jit");
@@ -2647,7 +2707,7 @@ TEST_CASE("ExpLowering.JitAssignVar", "[ExpLowering][assign]")
                              (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture),
                              /*isConst=*/false));
     g_captured = nullptr;
-    REQUIRE(jitRunSource(f, "let x = 1\nx = 2\ncap(x)\n", "exp_demo.assign_jit", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "let x: Any = 1\nx = 2\ncap(x)\n", "exp_demo.assign_jit", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
 
     // cap(x) 收到的是赋值后的 2（变量槽确实被改写，不是新建变量）
@@ -2699,10 +2759,10 @@ TEST_CASE("ExpLowering.JitAssignRefSetter", "[ExpLowering][assign]")
     REQUIRE(impl != nullptr);
     CHECK(impl->limbs[0] == 5);
 
-    // 变量目标不走 setter：`let v = keeper()` 之后 `v = 7` 是**覆盖变量**
+    // 变量目标不走 setter：`let v: Any = keeper()` 之后 `v = 7` 是**覆盖变量**
     //（Var 通路，assign.md §3.1），setter 不应再被调用。
     g_refSetterCalls = 0;
-    REQUIRE(jitRunSource(f, "let v = keeper()\nv = 7\n", "exp_demo.assign_ref", mod) == (biu_ptr)mod);
+    REQUIRE(jitRunSource(f, "let v: Any = keeper()\nv = 7\n", "exp_demo.assign_ref", mod) == (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     CHECK(g_refSetterCalls == 0);
     const biu_int_impl *vImpl = biu_int_impl_of(&f.ctx, moduleVarRaw(mod, "v"));
@@ -2724,7 +2784,7 @@ TEST_CASE("ExpLowering.JitAssignNonRefTarget", "[ExpLowering][assign]")
                              /*isConst=*/false));
 
     g_captured = nullptr;
-    REQUIRE(jitRunSource(f, "let v = 1\nplain() = 5\ncap(v)\n", "exp_demo.assign_nonref", mod) ==
+    REQUIRE(jitRunSource(f, "let v: Any = 1\nplain() = 5\ncap(v)\n", "exp_demo.assign_nonref", mod) ==
             (biu_ptr)mod);
     // v 未被触碰（赋值目标是 plain() 的返回值，不是 v）
     REQUIRE(g_captured != nullptr);
@@ -2736,11 +2796,11 @@ TEST_CASE("ExpLowering.JitAssignNonRefTarget", "[ExpLowering][assign]")
 TEST_CASE("ExpLowering.MlirAssignExamples", "[ExpLowering][assign]")
 {
     // 示例 grammar_test/exp/demo_assign.biu（assign.md §6）：
-    //   let x = 1 / x = 2 / const k = 3 / x = k
+    //   let x: Any = 1 / x = 2 / const k: Any = 3 / x = k
     auto module = generateModule(compileExample("demo_assign"), "exp_demo.demo_assign");
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);
-    CHECK(countCalls(calls, "biu_scope_var_def") == 2); // let x / const k
+    CHECK(countCalls(calls, "biu_scope_var_def") == 2); // let x / const k: Any
     CHECK(countCalls(calls, "biu_closure_var_set") == 2); // x = 2 / x = k
 
     // JIT 真实执行：x 最终等于 k 的值 3
@@ -2901,7 +2961,7 @@ TEST_CASE("ExpLowering.JitIfBodyVar", "[ExpLowering][if]")
                              /*isConst=*/false));
     g_captured = nullptr;
     g_captureCalls = 0;
-    REQUIRE(jitRunSource(f, "if True:\n    let y = 2\n    cap(y)\n", "exp_demo.if_bodyvar", mod) ==
+    REQUIRE(jitRunSource(f, "if True:\n    let y: Any = 2\n    cap(y)\n", "exp_demo.if_bodyvar", mod) ==
             (biu_ptr)mod);
     CHECK(f.ctx.error == nullptr);
     CHECK(g_captureCalls == 1);
@@ -2916,14 +2976,14 @@ TEST_CASE("ExpLowering.JitIfBodyVar", "[ExpLowering][if]")
 TEST_CASE("ExpLowering.JitIfBodyVarNotVisible", "[ExpLowering][if]")
 {
     // 分支体是独立的控制流级作用域：体外引用体内变量 → 编译期「未定义的标识符」
-    CHECK_THROWS_WITH(generateText(compileSource("if True:\n    let y = 2\ny\n"), "exp_demo.if_scope"),
+    CHECK_THROWS_WITH(generateText(compileSource("if True:\n    let y: Any = 2\ny\n"), "exp_demo.if_scope"),
                       Catch::Matchers::ContainsSubstring("未定义的标识符"));
 }
 
 TEST_CASE("ExpLowering.MlirIfExamples", "[ExpLowering][if]")
 {
     // 示例 grammar_test/control/demo_if.biu（if.md §7）：
-    //   let x = 0 / if True: x = 1 / elif False: x = 2 / else: x = 3
+    //   let x: Any = 0 / if True: x = 1 / elif False: x = 2 / else: x = 3
     const std::string text = generateText(compileExample("demo_if", "control"),
                                           "control_demo.demo_if");
     CHECK(text.find("cf.cond_br") != std::string::npos);
@@ -3331,7 +3391,7 @@ TEST_CASE("LoopLowering.ForVarNotModuleClosure", "[ExpLowering][loop]")
 TEST_CASE("LoopLowering.MlirDemoWhile", "[ExpLowering][loop]")
 {
     // 示例 grammar_test/control/demo_while.biu（loop.md §7）：
-    //   let n = 0 / while True: n = 1; break
+    //   let n: Any = 0 / while True: n = 1; break
     ExpFixture f;
     const std::string text = generateText(compileExample("demo_while", "control"),
                                           "control_demo.demo_while");
@@ -3365,7 +3425,7 @@ TEST_CASE("LoopLowering.JitDemoWhile", "[ExpLowering][loop]")
 TEST_CASE("LoopLowering.JitDemoBlock", "[ExpLowering][loop]")
 {
     // 示例 grammar_test/control/demo_block.biu（loop.md §7）：
-    //   let x = 0 / ~> L block: x = 1; break L; x = 2（死代码）
+    //   let x: Any = 0 / ~> L block: x = 1; break L; x = 2（死代码）
     // 真执行：块跑一次、break L 跳出、x = 2 不执行
     ExpFixture f;
     biu_ptr callerFrameBefore = biu_frame_current(&f.ctx);
@@ -3392,7 +3452,7 @@ TEST_CASE("LoopLowering.JitLoopBodyVar", "[ExpLowering][loop]")
     g_captureCalls = 0;
     g_stepCalls = 0;
     g_stepLimit = 2;
-    jitRunLoop(f, "while step():\n    let y = 7\n    cap(y)\n", "exp_demo.loop_bodyvar",
+    jitRunLoop(f, "while step():\n    let y: Any = 7\n    cap(y)\n", "exp_demo.loop_bodyvar",
                [&](biu_object *m) {
                    defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
                    defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));

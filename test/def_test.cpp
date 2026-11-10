@@ -415,19 +415,32 @@ namespace
 // ===========================================================================
 TEST_CASE("Def.ParseBasicShapes", "[def]")
 {
-    // 无参、无约束
+    // 无参（`()` 空列表仍合法 —— 「约束必写」只约束**每个参数项**，不是要求至少一个参数）
     CHECK_NOTHROW(parseAll("def f() -> Any:\n    pass\n"));
     // 单参带约束
     CHECK_NOTHROW(parseAll("def f(a: Int) -> Any:\n    pass\n"));
-    // 多参 + 默认值
-    CHECK_NOTHROW(parseAll("def f(a: Int, b = 1, c: Int = 2) -> Any:\n    pass\n"));
-    // 类型特化参数
-    CHECK_NOTHROW(parseAll("def f{T}(a: T) -> T:\n    pass\n"));
-    CHECK_NOTHROW(parseAll("def f{T, U}(a: T, b: U) -> Any:\n    pass\n"));
+    // 多参 + 默认值（默认值可选，但每个参数仍必须带约束）
+    CHECK_NOTHROW(parseAll("def f(a: Int, b: Any = 1, c: Int = 2) -> Any:\n    pass\n"));
+    CHECK_NOTHROW(parseAll("def f(a: Int = 1) -> Any:\n    pass\n"));
+    // 类型特化参数：**约束同样必写**（与值参数共用同一个 argItem 节点）
+    CHECK_NOTHROW(parseAll("def f{T: Any}(a: T) -> T:\n    pass\n"));
+    CHECK_NOTHROW(parseAll("def f{T: Any, U: Any}(a: T, b: U) -> Any:\n    pass\n"));
+    CHECK_NOTHROW(parseAll("def f{T: Int}(a: T) -> T:\n    pass\n"));
     // 尾逗号
     CHECK_NOTHROW(parseAll("def f(a: Int,) -> Any:\n    pass\n"));
-    // 空类型参数表
+    // 空类型参数表（「约束必写」约束每个**参数项**，不是要求至少一项）
     CHECK_NOTHROW(parseAll("def f{}(a: Int) -> Any:\n    pass\n"));
+
+    // **值参数缺类型约束 → 解析失败**（`argItem` 的 `:` 组 min = max = 1，docs/grammar/def.md §1）
+    CHECK(parseError("def f(a) -> Any:\n    pass\n") != "<no exception>");
+    CHECK(parseError("def f(a = 1) -> Any:\n    pass\n") != "<no exception>");
+    CHECK(parseError("def f(a: Int, b = 1) -> Any:\n    pass\n") != "<no exception>");
+
+    // **类型特化参数缺类型约束 → 同样解析失败**（同一个 argItem）
+    CHECK(parseError("def f{T}(a: T) -> T:\n    pass\n") != "<no exception>");
+    CHECK(parseError("def f{T}(a: Any) -> Any:\n    pass\n") != "<no exception>");
+    CHECK(parseError("def f{T, U}(a: Any) -> Any:\n    pass\n") != "<no exception>");
+    CHECK(parseError("def f{T: Any, U}(a: Any) -> Any:\n    pass\n") != "<no exception>");
 
     // 缺返回值约束 / 缺参数表 → 解析失败
     CHECK(parseError("def f():\n    pass\n") != "<no exception>");
@@ -441,7 +454,7 @@ TEST_CASE("Def.KeywordReserved", "[def]")
     // `def` 是保留关键字，不能再作标识符
     CHECK(parseError("def def() -> Any:\n    pass\n") != "<no exception>");
     // 也不能作 let / const 的变量名
-    CHECK(parseError("let def = 1\n") != "<no exception>");
+    CHECK(parseError("let def: Any = 1\n") != "<no exception>");
 }
 
 TEST_CASE("Def.Attributes", "[def]")
@@ -468,7 +481,7 @@ TEST_CASE("Def.Attributes", "[def]")
 // ===========================================================================
 TEST_CASE("Def.IrShape", "[def]")
 {
-    AST ir = compileText("def f(a: Int, b = 1) -> Int:\n    pass\n");
+    AST ir = compileText("def f(a: Int, b: Any = 1) -> Int:\n    pass\n");
     const AST *def = stmtAt(ir, 0);
     REQUIRE(def != nullptr);
     CHECK(std::get<1>(def->rule) == u8"def");
@@ -488,13 +501,13 @@ TEST_CASE("Def.IrShape", "[def]")
     CHECK(irDefExprOf(*params[0], u8"def_param_type") != nullptr);   // a 有约束
     CHECK(irDefExprOf(*params[0], u8"def_param_default") == nullptr);
     CHECK(irDefParamNameOf(*params[1]) == u8"b");
-    CHECK(irDefExprOf(*params[1], u8"def_param_type") == nullptr);   // b 无约束
+    CHECK(irDefExprOf(*params[1], u8"def_param_type") != nullptr);   // b 的约束**恒有**（`b: Any`）
     CHECK(irDefExprOf(*params[1], u8"def_param_default") != nullptr); // b 有默认值
 }
 
 TEST_CASE("Def.IrShapeTypeParams", "[def]")
 {
-    AST ir = compileText("def f{T, U}(a: T) -> U:\n    pass\n");
+    AST ir = compileText("def f{T: Any, U: Any}(a: T) -> U:\n    pass\n");
     const AST *def = stmtAt(ir, 0);
     REQUIRE(def != nullptr);
     const AST *spec = defPart(*def, u8"def_spec");
@@ -503,6 +516,9 @@ TEST_CASE("Def.IrShapeTypeParams", "[def]")
     REQUIRE(typeParams.size() == 2);
     CHECK(irDefParamNameOf(*typeParams[0]) == u8"T");
     CHECK(irDefParamNameOf(*typeParams[1]) == u8"U");
+    // 类型特化参数的约束**恒在**（与值参数一致；源码省略 `:` 在解析期即失败）
+    CHECK(irDefExprOf(*typeParams[0], u8"def_param_type") != nullptr);
+    CHECK(irDefExprOf(*typeParams[1], u8"def_param_type") != nullptr);
 }
 
 TEST_CASE("Def.GroupFlattensToSingleDef", "[def]")
@@ -527,14 +543,14 @@ TEST_CASE("Def.SemanticErrors", "[def]")
     // 参数重名
     CHECK_THAT(compileErrorText("def f(a: Int, a: Int) -> Any:\n    pass\n"),
                Catch::Matchers::ContainsSubstring("函数参数名重复"));
-    // 类型参数重名
-    CHECK_THAT(compileErrorText("def f{T, T}() -> Any:\n    pass\n"),
+    // 类型参数重名（约束必写，故两处都带 `: Any`）
+    CHECK_THAT(compileErrorText("def f{T: Any, T: Any}() -> Any:\n    pass\n"),
                Catch::Matchers::ContainsSubstring("类型特化参数名重复"));
     // 类型参数默认值：本轮不支持
-    CHECK_THAT(compileErrorText("def f{T = Int}() -> Any:\n    pass\n"),
+    CHECK_THAT(compileErrorText("def f{T: Any = Int}() -> Any:\n    pass\n"),
                Catch::Matchers::ContainsSubstring("类型特化参数的默认值尚未实现"));
     // 与同块 let 重名
-    CHECK_THAT(compileErrorText("let f = 1\ndef f() -> Any:\n    pass\n"),
+    CHECK_THAT(compileErrorText("let f: Any = 1\ndef f() -> Any:\n    pass\n"),
                Catch::Matchers::ContainsSubstring("已定义"));
     // 与先前 def 重名
     CHECK_THAT(compileErrorText("def f() -> Any:\n    pass\n\ndef f() -> Any:\n    pass\n"),
@@ -546,7 +562,7 @@ TEST_CASE("Def.SemanticErrors", "[def]")
 // ===========================================================================
 TEST_CASE("Def.MlirStructure", "[def]")
 {
-    AST ir = compileText("def f(a: Int, b = 1) -> Int:\n    pass\n");
+    AST ir = compileText("def f(a: Int, b: Any = 1) -> Int:\n    pass\n");
     auto module = generateModule(ir, "def_demo.struct");
     const std::string text = moduleText(*module);
 
@@ -566,8 +582,8 @@ TEST_CASE("Def.MlirStructure", "[def]")
 
 TEST_CASE("Def.MlirClosureCapture", "[def]")
 {
-    AST ir = compileText("def outer() -> Any:\n    let base = 1\n    def inner() -> Any:\n"
-                         "        let v = base\n        pass\n    pass\n");
+    AST ir = compileText("def outer() -> Any:\n    let base: Any = 1\n    def inner() -> Any:\n"
+                         "        let v: Any = base\n        pass\n    pass\n");
     auto module = generateModule(ir, "def_demo.closure");
     const std::string text = moduleText(*module);
 
@@ -585,7 +601,7 @@ TEST_CASE("Def.MlirClosureCapture", "[def]")
 TEST_CASE("Def.JitCallPositional", "[def]")
 {
     DefFixture f;
-    biu_object *mod = f.jitRun("def add(a: Int, b: Int) -> Int:\n    let s = a + b\n    pass\n",
+    biu_object *mod = f.jitRun("def add(a: Int, b: Int) -> Int:\n    let s: Any = a + b\n    pass\n",
                                "callpos");
     REQUIRE(f.ctx.error == nullptr);
 
@@ -603,7 +619,7 @@ TEST_CASE("Def.JitCallPositional", "[def]")
 TEST_CASE("Def.JitDefaultArgument", "[def]")
 {
     DefFixture f;
-    biu_object *mod = f.jitRun("def f(a: Int, b: Int = 9) -> Int:\n    let s = a + b\n    pass\n",
+    biu_object *mod = f.jitRun("def f(a: Int, b: Int = 9) -> Int:\n    let s: Any = a + b\n    pass\n",
                                "default");
     REQUIRE(f.ctx.error == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
@@ -650,9 +666,9 @@ TEST_CASE("Def.JitNestedReadsOuterLocal", "[def]")
     DefFixture f;
     biu_object *mod = f.jitRun(
         "def outer(n: Int) -> Any:\n"
-        "    let base = n\n"
+        "    let base: Any = n\n"
         "    def inner() -> Any:\n"
-        "        let copy = base\n"
+        "        let copy: Any = base\n"
         "        pass\n"
         "    pass\n",
         "nestedread");
@@ -671,10 +687,10 @@ TEST_CASE("Def.JitNestedTwoLevels", "[def]")
     DefFixture f;
     biu_object *mod = f.jitRun(
         "def outer(n: Int) -> Any:\n"
-        "    let base = n\n"
+        "    let base: Any = n\n"
         "    def inner() -> Any:\n"
         "        def inner2() -> Any:\n"
-        "            let v = base\n"
+        "            let v: Any = base\n"
         "            pass\n"
         "        pass\n"
         "    pass\n",
@@ -693,9 +709,9 @@ TEST_CASE("Def.JitInnerReadsOuterLocalCaptured", "[def]")
     DefFixture f;
     biu_object *mod = f.jitRun(
         "def outer() -> Any:\n"
-        "    let base = 7\n"
+        "    let base: Any = 7\n"
         "    def inner() -> Any:\n"
-        "        let copy = base\n"
+        "        let copy: Any = base\n"
         "        pass\n"
         "    inner()\n"
         "    pass\n",
@@ -712,9 +728,9 @@ TEST_CASE("Def.JitInnerWritesOuterLocal", "[def]")
     // 内层函数**写**外层局部：写走 closure 槽（biu_closure_var_set）
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "let seen = 0\n"
+        "let seen: Any = 0\n"
         "def outer() -> Any:\n"
-        "    let base = 1\n"
+        "    let base: Any = 1\n"
         "    def inner() -> Any:\n"
         "        base = 42\n"
         "        pass\n"
@@ -738,10 +754,10 @@ TEST_CASE("Def.JitClosureSurvivesFrame", "[def]")
     // 闭包跨帧存活：outer 把内层函数对象赋给模块级变量后返回，之后调用仍读到捕获值
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "let holder = 0\n"
-        "let seen = 0\n"
+        "let holder: Any = 0\n"
+        "let seen: Any = 0\n"
         "def outer() -> Any:\n"
-        "    let base = 7\n"
+        "    let base: Any = 7\n"
         "    def inner() -> Any:\n"
         "        seen = base\n"
         "        pass\n"
@@ -770,8 +786,8 @@ TEST_CASE("Def.JitInnerReadsModuleVar", "[def]")
     // 内层函数读**模块级**变量：经 closure 链根的模块 closure 访问，不需重复捕获
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "let g = 9\n"
-        "let seen = 0\n"
+        "let g: Any = 9\n"
+        "let seen: Any = 0\n"
         "def outer() -> Any:\n"
         "    def inner() -> Any:\n"
         "        seen = g\n"
@@ -795,9 +811,9 @@ TEST_CASE("Def.JitDefaultThunkCapturesOuter", "[def]")
     // 默认值 thunk 也是嵌套函数边界：`b: Int = base` 能捕获外层局部
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "let holder = 0\n"
+        "let holder: Any = 0\n"
         "def outer() -> Any:\n"
-        "    let base = 5\n"
+        "    let base: Any = 5\n"
         "    def inner(b: Int = base) -> Any:\n"
         "        pass\n"
         "    holder = inner\n"
@@ -824,7 +840,7 @@ TEST_CASE("Def.CapturedConstWriteRejected", "[def]")
     // 因此这里要跑 generateIR，而不是只看前端 compileText 是否抛。
     AST finalAst = compileText(
         "def outer() -> Any:\n"
-        "    const k = 1\n"
+        "    const k: Any = 1\n"
         "    def inner() -> Any:\n"
         "        k = 2\n"
         "        pass\n"
@@ -884,7 +900,7 @@ TEST_CASE("Return.JitFallthroughReturnsNone", "[return]")
 {
     // ③ 没有 return、执行到函数体结束 → 同样返回 None（回归）
     DefFixture f;
-    biu_object *mod = f.jitRun("def f() -> Any:\n    let x = 1\n", "retfall");
+    biu_object *mod = f.jitRun("def f() -> Any:\n    let x: Any = 1\n", "retfall");
     REQUIRE(f.ctx.error == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
@@ -930,7 +946,7 @@ TEST_CASE("Return.JitInsideWhile", "[return]")
     // ⑤ `while True` 体内 return → 直接从函数返回（不是退出循环后继续执行）
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "let after = 0\n"
+        "let after: Any = 0\n"
         "def f() -> Int:\n"
         "    while True:\n"
         "        return 3\n"
@@ -956,11 +972,11 @@ TEST_CASE("Return.JitNestedReturnsInnerOnly", "[return]")
     // ⑥ 嵌套 def 内的 return 只从**最内层**返回：外层继续执行
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "let seen = 0\n"
+        "let seen: Any = 0\n"
         "def outer() -> Int:\n"
         "    def inner() -> Int:\n"
         "        return 7\n"
-        "    let got = inner()\n"
+        "    let got: Any = inner()\n"
         "    seen = got\n"
         "    return 9\n",
         "retnested");
@@ -1008,13 +1024,13 @@ TEST_CASE("Return.JitCapturedValue", "[return]")
     // ⑧ return 一个来自**外层**函数的值：内层把捕获变量读入本帧局部后再返回
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "let seen = 0\n"
+        "let seen: Any = 0\n"
         "def outer() -> Any:\n"
-        "    let base = 5\n"
+        "    let base: Any = 5\n"
         "    def inner() -> Int:\n"
-        "        let v = base\n"
+        "        let v: Any = base\n"
         "        return v\n"
-        "    let got = inner()\n"
+        "    let got: Any = inner()\n"
         "    seen = got\n"
         "    pass\n",
         "retcaptured");
@@ -1035,7 +1051,7 @@ TEST_CASE("Return.JitDeadCodeSkipped", "[return]")
     // ⑨ return 之后的死代码不执行
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "let touched = 0\n"
+        "let touched: Any = 0\n"
         "def f() -> Int:\n"
         "    return 1\n"
         "    touched = 2\n",
@@ -1162,12 +1178,12 @@ TEST_CASE("Return.JitSpecCallReturnValue", "[return]")
     // 因此返回值约束的**消解 → 判定**这条机制由 `[call]` 的
     // `Call.ReturnConstraintResolvedByTypeSpec` 直接覆盖（body[4] = type_var T，
     // 经 biu_type_spec 特化后按实参类型判定），本用例只锁定「定义 + return 体可生成」。
-    CHECK_NOTHROW(compileText("def f{T}(a: Any) -> Any:\n    return a\n"));
+    CHECK_NOTHROW(compileText("def f{T: Any}(a: Any) -> Any:\n    return a\n"));
 
     // 返回约束是具体类型时，泛型函数的 return 体同样照常生成
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "def f{T}(a: Any) -> Any:\n"
+        "def f{T: Any}(a: Any) -> Any:\n"
         "    return a\n",
         "retspec");
     REQUIRE(f.ctx.error == nullptr);

@@ -133,7 +133,7 @@ $IR/assign
 `setter == NULL` → **运行期报错**「ref 的 setter 无效」；否则以「值」为唯一位置实参调用
 setter，结果丢弃。
 
-> 注意 `Var` 目标**不走**这条路：`let v = keeper()` 之后 `v = 7` 是**覆盖变量**（§3.1），
+> 注意 `Var` 目标**不走**这条路：`let v: Any = keeper()` 之后 `v = 7` 是**覆盖变量**（§3.1），
 > 不会调用 `v` 里那个 ref 的 setter。经 setter 赋值只发生在「目标本身求值出一个 ref」时。
 
 ## 4. 代码生成（MLIR）
@@ -195,11 +195,13 @@ bool biu_ref_assign(runtime_ctx *ctx, biu_ptr target, biu_ptr value);
 示例程序：`grammar_test/exp/demo_assign.biu`
 
 ```
-let x = 1
+let x: Any = 1
 x = 2
-const k = 3
+const k: Any = 3
 x = k
 ```
+
+> 类型约束必写（[var.md](var.md) §1）：`let x = 1` / `const k = 3` 这种写法在**解析期**失败。
 
 | 测试 | 覆盖 |
 |---|---|

@@ -15,8 +15,8 @@
 记号见 §2.1、原子词形见 §2.7）：
 
 ```
-macro stmt letStmt   None Keyword("let") + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + (refExp | commonExp))(0, 1)
-macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + (refExp | commonExp))(1, 1)
+macro stmt letStmt   None Keyword("let") + Identifier() + (Symbol(":") + commonExp)(1, 1) + (Symbol("=") + (refExp | commonExp))(0, 1)
+macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commonExp)(1, 1) + (Symbol("=") + (refExp | commonExp))(1, 1)
 ```
 
 **内层括号必需**：`+` 的优先级**高于** `|`（[macro.md](macro.md) §2.6 的优先级 2 vs 3），
@@ -63,7 +63,7 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
 |---|---|---|
 | ① 种类 | `Keyword("let")` / `Keyword("const")` | `let` = 一般可读写变量；`const` = read-only 变量，**仅在本次初始化过程中可写** |
 | ② 变量名 | `Identifier()` | 在当前**控制流级词法作用域**内不得重复；模块级还与模块根 scope 查重（§4） |
-| ③ 类型约束 | `(Symbol(":") + commonExp)(0, 1)` | 可选。描述变量的具体约束；**省略时按编译期义务填 `builtin.Any`**（§5.2） |
+| ③ 类型约束 | `(Symbol(":") + commonExp)(1, 1)` | **必须写**（源码不允许省略）。描述变量的具体约束；省略 `:` 的源码在解析期失败（`block parse failed.`）。放弃约束请显式写 `Any`（§5.2） |
 | ④ 初始化 | `(Symbol("=") + (refExp \| commonExp))(0, 1)`（`letStmt`）/ `(Symbol("=") + (refExp \| commonExp))(1, 1)`（`constStmt`） | `let` 可选（省略 → 值 = `builtin.None`）；`const` **必需**。值为 **`refExp` 组件优先**（`ref(...)`），否则回退 `commonExp`，见 [ref.md](ref.md) §7 |
 
 规则键：`builtin/letStmt`、`builtin/constStmt`（与 `builtin/import*`、`builtin/pass` 同级）。
@@ -79,12 +79,13 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
   `commonExp` 从新位置开始；因此 `let x: a : b` 的类型约束是 `Range(a, b)`。
 - `=` **不在** commonExp 的运算符表里，所以类型约束的 `commonExp` 自然在 `=` 处截断
   （`let x: Int = 1` → 约束 `Int`、初始化 `1`）。
-- 畸形语句（`const k` 缺 `=`、`let = 1` 缺名）在**解析期**失败：`block parse failed.`
-  ——与 import 的畸形语句同一约定（无规则匹配即语法错误）。
-- 可选组一律用 `RepeatNode`：类型组恒 `RepeatNode{…, 0, 1}`；初始化组 `letStmt` 为
+- 畸形语句（`const k` 缺 `=`、`let = 1` 缺名、**`let x` / `let x = 5` / `const k = 5` 缺类型约束**）
+  在**解析期**失败：`block parse failed.` ——与 import 的畸形语句同一约定（无规则匹配即语法错误）。
+- 各组一律用 `RepeatNode`：**类型组恒 `RepeatNode{…, 1, 1}`（必写）**；初始化组 `letStmt` 为
   `RepeatNode{…, 0, 1}`、`constStmt` 为 `RepeatNode{…, 1, 1}`。两条语句因此具有**相同的
   AST 形状**（SeqNode 的 4 个子节点：种类 token / 名 token / 类型组 / 初始化组），语义提取
-  与 `$IR` 构造共用一套代码。
+  与 `$IR` 构造共用一套代码。类型组由可选改为必写**没有改变这个形状**（仍是 1 个
+  `SeqNode{ ':', commonExp }`），故 `varStmtInfo` / `varGroupExpression` / `$IR` 构造零改动。
 - `ref` 注册为**保留关键字**（由 `makeRefExp` 完成，装配双点自动同步），因此 `ref` 不能作
   变量名 / 成员名；初始化槽的两条分支（`refExp` 与 `commonExp`）互斥，与顺序无关。
 
@@ -148,8 +149,8 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
    两个不同块里的同名变量拿到**不同的帧槽**（函数级序数单调递增，不复用）。
 3. **不重名只在当前块内要求**：同一块内前后重复定义 → 编译错误（§3）；
    嵌套块里同名 → 允许（遮蔽）。
-4. **名字绑定发生在源码顺序上**：`let x` 之后的名字才解析到它；`let x = x` 右侧的 `x`
-   仍解析到外层，`let x` 之前的 `x` 同样解析到外层（与 C++ 一致）。
+4. **名字绑定发生在源码顺序上**：`let x: Int` 之后的名字才解析到它；`let x: Int = x` 右侧的
+   `x` 仍解析到外层，`let x: Int` 之前的 `x` 同样解析到外层（与 C++ 一致）。
 5. **与模块作用域的关系**：文件根 block 就是模块作用域，模块级 `let` / `const` 与
    `import` 绑定**同域**（都进模块 closure），因此**同名报错**——两种源码顺序都会被查出
    （`import` 先 → 变量定义侧查到；变量先 → `import` 侧查到）。嵌套 block 内的变量才与
@@ -171,9 +172,12 @@ block 栈在函数体块之外，现在还多出 **`if` 分支体**一层（`$IR
 ```
 $IR/var_def   subId 0 = let / 1 = const
    subNodes[0] = $IR/var_name  （1 个 Word token = 变量名）
-   subNodes[1] = $IR/var_type  （可选；子节点[0] = 类型约束表达式 AST）   ← 源码有 ":" 才有
+   subNodes[1] = $IR/var_type  （子节点[0] = 类型约束表达式 AST）  ← 源码侧恒在（约束必写）
    subNodes[2] = $IR/var_init  （可选；子节点[0] = 初始化表达式 AST）     ← 源码有 "=" 才有
 ```
+
+> `$IR/var_type` 对**源码路径恒在**；只有宿主手写 `$IR/var_def` 时才可能缺它 ——
+> 此时生成器按 §5.2 的兜底填 `builtin.Any`。
 
 - **有无靠子节点规则名判定**（`$IR/var_type` / `$IR/var_init`），不用 `subId` 位掩码，
   与 `$IR/import_pkg` / `$IR/import_seg` / `$IR/import_bind` 的载荷风格一致；将来追加
@@ -202,26 +206,32 @@ $IR/var_def   subId 0 = let / 1 = const
 模块级路径**不再写栈帧**——这是「`init` 返回后变量仍存在」的原因。帧容量公式随之变为
 「求值栈峰值 + （模块级路径下 0，否则该 block 的 `$IR/var_def` 数）」。
 
-### 5.2 「无约束 = Any」是编译期义务
+### 5.2 「无约束 = Any」只剩 `$IR` 兜底
 
 var_desc 的**类型约束槽里 `NULL` 就是 `builtin.None`**（=「只允许 None」的约束，交给
 `biu_obj_is_type` 的既有语义），**不承担「Any」的含义**
 （[runtime/layout.md](../runtime/layout.md) §4）。因此：
 
-- 源码写 `let x` / `let x = …`（省略 `:`）→ **生成代码必须显式产出**
-  `biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)` 作为 `type` 实参；
+- **源码层不可达**：类型约束必写（§1 的 `(1, 1)`），`let x` / `let x = …` 在**解析期**就
+  失败。要「不约束」必须显式写 `Any`，它是一条普通的 `commonExp` → 生成代码把它**当作
+  表达式求值**（`biu_builtin_var_at` + 求值栈），与 `Int` / `None` 走同一条路径。
+- **`$IR` 层仍是兜底**：宿主可以手写 `$IR/var_def` 而不带 `$IR/var_type` 载荷，此时
+  `irGenerateVarDef` 产出 `biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)` 作为 `type` 实参。
+  这条分支保留（嵌入方契约不变），只是 `compile.hpp` 的源码路径不再产生它。
 - 运行期**不存在** `type == NULL → Any` 的分支。
 
-这条分工的效果（都有测试守护）：
+效果（都有测试守护）：
 
 | 源码 | 类型约束槽 | 结果 |
 |---|---|---|
-| `let x = 1` | `builtin.Any` 对象 | 通过 |
+| `let x: Any = 1` | `builtin.Any` 对象 | 通过 |
+| `let x: Any`（无初始化） | `builtin.Any` | 通过（值 `None` 对任意类型恒真） |
 | `let x: Int`（无初始化） | `builtin.Int` | 通过（值 `None` 对任意类型恒真） |
 | `let x: Any = True` | `builtin.Any` | 通过 |
 | `let x: Int = True` | `builtin.Int` | **置错**（约束真的生效） |
 | `let e: None`（无初始化） | `NULL`（= `builtin.None`） | 通过 |
 | `let e: None = 1` | `NULL` | **置错**（None 约束只接受 None） |
+| `let x = 1` / `const k = 5` / `let x` | — | **解析期失败**（约束必写） |
 
 `biu_scope_define`（import 绑定）与 builtin init 入口的 16 个导出变量，由**各自的构造器**
 显式填 `builtin.Any`；那是构造器自己声明的默认值，同样不是对 `NULL` 的重解释。
@@ -236,7 +246,7 @@ var_desc 的**类型约束槽里 `NULL` 就是 `builtin.None`**（=「只允许 
   初始化可写」在**赋值语句落地之前就已成立**。
 
 赋值语句在此之上还多一层**编译期**拦截：`LexicalScope::VarBinding::isConst`（`const` 定义与
-import 绑定为 `true`）使 `const k = 1` 之后的 `k = 2` 直接报编译错误，而不是等到运行期
+import 绑定为 `true`）使 `const k: Int = 1` 之后的 `k = 2` 直接报编译错误，而不是等到运行期
 （[assign.md](assign.md) §3.1）。
 
 ---
@@ -284,16 +294,19 @@ biu_frame_enter(ctx, peak + frameVars)       // 内部再加 BIU_FRAME_VAR_BASE
 示例程序（`grammar_test/exp/`）：
 
 ```
-demo_let.biu      let a = 1 / let b: Int / let c: Any = True     （三种写法）
+demo_let.biu      let a: Any = 1 / let b: Int / let c: Any = True  （三种写法：约束 + 初始化 /
+                                                                   仅约束 / 约束 + 初始化）
 demo_const.biu    const k: Int = 42                              （const 必须初始化）
 ```
+
+> 类型约束**必写**（§1）：上面每个示例都带 `:`，`let a = 1` 这种写法已不合法。
 
 测试：
 
 | 文件 | 覆盖 |
 |---|---|
-| `test/var_test.cpp`（`[var]`） | 文法四种组合 / `const` 两组合 / 畸形语句 / 类型里的 `:` 边界；同块重名；模块级与 `import` 绑定的双向重名（两种源码顺序）；非导出（`_p` / `_k`）变量照样分配、且不进 `publics`；`$IR/var_def` 的 `subId` 与载荷子节点存在性组合；运行期 `biu_var_def` / `biu_frame_var_value` 三槽、const tag、类型约束（含 `None` 约束）、非法入参 |
-| `test/exp_lowering_test.cpp`（`[var]` 5 用例） | MLIR 结构：模块级走 `biu_scope_var_def`、帧容量 = `peak + 0`、缺省约束是 `biu_builtin_var_at(ANY)` 而**不是** NULL、`const` 的 `isConst` 立即量、临时槽弹出顺序；**模块 closure 槽序**（`let a` / `import builtin` / `let b` → 0/1/2）；JIT 真实执行：**`init` 返回后 `biu_get` 仍取回值**、非导出变量同样可取、`const` 拒绝覆盖；示例程序跑通 |
+| `test/var_test.cpp`（`[var]`） | 文法四种组合 / `const` 两组合 / 畸形语句（**含缺类型约束 `let x` / `let x = 5` / `const k = 5` → 解析失败**）/ 类型里的 `:` 边界；同块重名；模块级与 `import` 绑定的双向重名（两种源码顺序）；非导出（`_p` / `_k`）变量照样分配、且不进 `publics`；`$IR/var_def` 的 `subId` 与载荷子节点存在性组合（**`var_type` 恒在**）；运行期 `biu_var_def` / `biu_frame_var_value` 三槽、const tag、类型约束（含 `None` 约束）、非法入参 |
+| `test/exp_lowering_test.cpp`（`[var]` 5 用例） | MLIR 结构：模块级走 `biu_scope_var_def`、帧容量 = `peak + 0`、**类型实参来自源码约束表达式（求值栈读回）**、`const` 的 `isConst` 立即量、临时槽弹出顺序；**模块 closure 槽序**（`let a: Any` / `import builtin` / `let b: Any` → 0/1/2）；JIT 真实执行：**`init` 返回后 `biu_get` 仍取回值**、非导出变量同样可取、`const` 拒绝覆盖；示例程序跑通 |
 | `test/scope_test.cpp`（`[Scope]`） | 块作用域栈 push / pop、内层遮蔽外层、外层不可见内层、同块重名拒绝 / 不同块同名允许；与 closure / builtin 兜底的查找顺序；`closureVarIndexOf` 只查 closure 层 |
 | `test/ops_test.cpp`（`[ops]`） | `biu_scope_var_def`：三槽内容、约束**真的执行**（`Int` 约束 + `True` 值 → 置错）、`NULL` 类型槽 = `builtin.None`（不是 Any）、同名重复拒绝、非法入参、GC 后仍可达；与 `biu_scope_define` 的不对称（后者填 Any 且不检查） |
 | `test/builtin_test.cpp`（`[builtin]`） | 16 个导出变量的 var_desc 恒 3 槽、类型约束槽 = `builtin.Any` 对象（不是 NULL） |

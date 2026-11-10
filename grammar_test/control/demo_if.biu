@@ -1,4 +1,4 @@
-let x = 0
+let x: Any = 0
 if True:
     x = 1
 elif False:

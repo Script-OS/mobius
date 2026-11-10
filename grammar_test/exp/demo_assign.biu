@@ -1,4 +1,4 @@
-let x = 1
+let x: Any = 1
 x = 2
-const k = 3
+const k: Any = 3
 x = k

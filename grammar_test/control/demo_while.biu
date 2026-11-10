@@ -1,7 +1,7 @@
 # 循环语句（docs/grammar/loop.md §1/§5）：先校验条件，为真则执行体，回到条件；
 # 体里的 break 提前退出。本示例自包含（只依赖 builtin 导出变量与 let / 赋值），
 # 可被 [ExpLowering][loop] 直接 JIT 执行。
-let n = 0
+let n: Any = 0
 while True:
     n = 1
     break

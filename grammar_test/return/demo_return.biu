@@ -15,7 +15,7 @@ def bare() -> Any:
     return
 
 def fallthrough() -> Any:
-    let x = 0
+    let x: Any = 0
 
 # `return` 允许出现在任意嵌套的语句体里（只要求祖先链上有 defStmt）
 def fromBranch(flag: Any) -> Int:

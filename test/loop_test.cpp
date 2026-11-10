@@ -336,7 +336,7 @@ TEST_CASE("Loop.IrShapeBreakContinue", "[loop]")
 TEST_CASE("Loop.BodyStatementsLowered", "[loop]")
 {
     // 体内语句各自降级（let → $IR/var_def、表达式语句 → $IR/exp、嵌套 while → $IR/loop）
-    LoopFixture f("while True:\n    let x = 1\n    cap(x)\n    while False:\n        pass\n");
+    LoopFixture f("while True:\n    let x: Any = 1\n    cap(x)\n    while False:\n        pass\n");
     const AST root = f.compile();
     const AST *body = initCarrier(root);
     REQUIRE(body != nullptr);
@@ -354,14 +354,14 @@ TEST_CASE("Loop.BodyStatementsLowered", "[loop]")
 TEST_CASE("Loop.ForVarShadowRejected", "[loop]")
 {
     // for 的迭代变量在体内可见 → 体内同名的 let 是重复定义（SemanticCheck 阶段报错）
-    LoopFixture f("for v in items:\n    let v = 1\n    cap(v)\n");
+    LoopFixture f("for v in items:\n    let v: Any = 1\n    cap(v)\n");
     CHECK_THAT(f.compileError(), ContainsSubstring("变量名在当前词法作用域中已定义：v"));
 }
 
 TEST_CASE("Loop.ForVarShadowNestedAllowed", "[loop]")
 {
     // 体内**嵌套块**里的同名 let 不算重名（内层遮蔽外层）：不抛错
-    LoopFixture f("for v in items:\n    if True:\n        let v = 1\n        cap(v)\n");
+    LoopFixture f("for v in items:\n    if True:\n        let v: Any = 1\n        cap(v)\n");
     CHECK(f.compileError() == "<no exception>");
 }
 
@@ -379,7 +379,7 @@ TEST_CASE("Loop.BreakOutsideLoopRejected", "[loop]")
 TEST_CASE("Loop.KeywordReserved", "[loop]")
 {
     // while / for / in / block / break / continue 都是关键字，不能作变量名
-    for (const char *text : {"let while = 1\n", "let for = 1\n", "let block = 1\n", "let break = 1\n"})
+    for (const char *text : {"let while: Any = 1\n", "let for: Any = 1\n", "let block: Any = 1\n", "let break: Any = 1\n"})
     {
         INFO("source: " << text);
         CHECK(parseError(text) != "<no exception>");

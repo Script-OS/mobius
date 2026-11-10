@@ -6,13 +6,14 @@
 //
 // 两条语句（macro stmt 表示法，见 docs/grammar/var.md §1 与 macro.md §2.2–§2.5；
 // RuleKey 第二段 == 产生式名）：
-//   macro stmt letStmt   None Keyword("let")   + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + (refExp / commonExp))(0, 1)
-//   macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commonExp)(0, 1) + (Symbol("=") + (refExp / commonExp))(1, 1)
+//   macro stmt letStmt   None Keyword("let")   + Identifier() + (Symbol(":") + commonExp)(1, 1) + (Symbol("=") + (refExp / commonExp))(0, 1)
+//   macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commonExp)(1, 1) + (Symbol("=") + (refExp / commonExp))(1, 1)
 //
 // 四个部分（var.md §1）：
 //   ① let / const —— const = read-only（值槽打 FIELD_TAG_CONST，仅本次初始化可写）
 //   ② 变量名 —— 在当前**控制流级词法作用域**内不得重名；模块级还与模块根 scope 查重（var.md §4）
-//   ③ 可选类型约束 —— 省略时由**生成代码**显式填 builtin.Any（编译期义务，var.md §5）
+//   ③ **类型约束 —— 必写**（`:` 组 min = max = 1）：源码不允许省略，`let x = 1` 在解析期即失败；
+//      「无约束 = builtin.Any」只剩 `$IR` 兜底（宿主手写 $IR/var_def 时生成代码才走该分支，var.md §5.2）
 //   ④ 初始化 —— let 可省（缺省 builtin.None）；const 必备。值为 refExp 组件优先：
 //      `ref(...)` 构造 / 传递 ref，否则回退 commonExp（docs/grammar/ref.md §7）
 //
@@ -176,13 +177,18 @@ namespace biuc
         // 可选组一律用 RepeatNode（let 的 '=' 组 min = 0，const 的 '=' 组 min = 1）——
         // 两条语句因此具有**相同的 AST 形状**（4 个 SeqNode 子节点），语义提取与
         // $IR 构造共用一套代码（varStmtInfo / varGroupExpression）。
+        //
+        // **类型约束是必写的**（docs/grammar/var.md §1）：`min = max = 1`。组内仍是
+        // 1 个 `SeqNode{ ':', commonExp }`，故 4 子节点的 AST 形状与 varStmtInfo 完全
+        // 不受影响 —— 省略 `:` 的源码在解析期即失败（block parse failed.）。
+        // 「无约束 = Any」只剩 `$IR` 兜底（宿主可手写 $IR/var_def），源码层不可达。
         auto typeGroup = [&commonExp]() {
             return RepeatNode{
                 SeqNode{{
                     TokenNode{Tokenizer::TokenType::Symbol, 0, u8":"},
                     commonExp,
                 }},
-                0, 1};
+                1, 1};
         };
         // 初始化槽 = `refExp / commonExp`（docs/grammar/ref.md §7）：makeRefExp 返回的
         // SelectNode 第一分支是 ref(...)，第二分支回退到 commonExp——`let r = ref(a, b)`

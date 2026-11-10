@@ -1,5 +1,5 @@
 # 参数默认值（docs/grammar/def.md §4.3）：每个带默认值的参数生成一个无参 thunk，
 # 由 biu_call 在省略该实参时以 (ctx, callee, emptyTuple) 调用它取默认值。
 def f(a: Int, b: Int = 9) -> Int:
-    let s = a + b
+    let s: Any = a + b
     pass

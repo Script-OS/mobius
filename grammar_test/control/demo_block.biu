@@ -1,6 +1,6 @@
 # 块区域与标签（docs/grammar/loop.md §1/§5）：`~> L` 给块区域命名，`break L` 提前
 # 跳出；break 之后的语句是死代码（生成期照常降级，函数收尾时随不可达块一起剪除）。
-let x = 0
+let x: Any = 0
 ~> L
 block:
     x = 1
