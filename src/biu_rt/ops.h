@@ -674,6 +674,34 @@ extern "C"
     // 错误纪律同 §8/§9/§10/§11/§12/§13：**只置不清** ctx->error。
     biu_ptr biu_enum_new(runtime_ctx *ctx, biu_ptr name, biu_ptr symbol_names);
 
+    // ================================================================
+    // 15. interface 类型对象构造（docs/grammar/interface.md §5）
+    // ================================================================
+    //
+    // `interface I: …` → 在当前词法上下文中**创建一个类型对象**并绑定为 const 变量。
+    // 对象形态与 builtin 的接口对象**完全同构**（builtin.c 的 mkInterface / mkIfaceDesc
+    // 是唯一范式）：
+    //   接口对象 ＝ biu_object，2 槽、type → builtin.Interface、
+    //     extendType = BIU_INTERFACE_EXTEND_TYPE
+    //     body[BIU_INTERFACE_NAME_FIELD]  biu_bytes 名
+    //     body[BIU_INTERFACE_DESC_FIELD]  biu_tuple 描述表
+    //   描述表 ＝ biu_tuple，长度 2n：
+    //     value[2i]   biu_bytes 成员名
+    //     value[2i+1] biu_field(ptr = 类型约束, tag = 可读写性)
+    //
+    // duck-typing 判定（type_sys.c 的 biu_obj_interface_check）经 biu_slot_ptr 掩掉 tag，
+    // 因此本函数产出的对象无需任何 type_sys.* 改动即可参与 `is` 判定。
+    //
+    //   name       biu_bytes（接口名，非空）；
+    //   desc       biu_tuple（长度**偶数**）：偶数槽 = 非空 biu_bytes 成员名、
+    //              奇数槽 = 成员类型约束（**可为 NULL** = builtin.None 严格约束）；
+    //   constMask  第 i 位 = 成员 i 是否只读（1 → FIELD_TAG_CONST / 0 → FIELD_TAG_COMMON）。
+    // 任一入参非法 / builtin 锚点缺失（Interface）/ OOM → 置错 + NULL。
+    // 返回 pin=false 的接口对象（写入变量槽 / 帧 / closure 后即经可达链保活）。
+    //
+    // 错误纪律同 §8–§14：**只置不清** ctx->error。
+    biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t constMask);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2265,3 +2265,93 @@ biu_ptr biu_enum_new(runtime_ctx *ctx, biu_ptr name, biu_ptr symbol_names)
     unpinGCItem(enumObj); // 返回后由调用方写入变量槽 / 帧 / closure 保活
     return (biu_ptr)enumObj;
 }
+
+// ---- 15. interface 类型对象构造（ops.h §15，docs/grammar/interface.md §5）----
+//
+// 产出的对象与 builtin.c 的 mkInterface / mkIfaceDesc **逐字段一致**：
+//   itf->type = builtin.Interface、extendType = BIU_INTERFACE_EXTEND_TYPE、
+//   body[0] = 名、body[1] = 描述表（2n：成员名 + biu_field(约束, 可读写性 tag)）。
+// 因此 biu_obj_interface_check / biu_fill_composite 无需任何改动即可工作。
+biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t constMask)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL; // 无法置错
+    if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES)
+    {
+        ops_error(ctx); // 接口名须为 biu_bytes
+        return NULL;
+    }
+    if (((biu_bytes *)name)->size == 0)
+    {
+        ops_error(ctx); // 接口名不能为空
+        return NULL;
+    }
+    if (desc == NULL || ((biu_object *)desc)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 描述表须为 biu_tuple（空接口传 size == 0 的元组，不用 NULL）
+        return NULL;
+    }
+    biu_tuple *rawDesc = (biu_tuple *)desc;
+    if (rawDesc->size % 2 != 0)
+    {
+        ops_error(ctx); // 描述表长度必须是 2 的倍数（成员名 + 约束）
+        return NULL;
+    }
+    const size_t count = rawDesc->size / 2;
+    for (size_t i = 0; i < count; i++)
+    {
+        biu_ptr memberName = rawDesc->value[i * 2];
+        if (memberName == NULL || ((biu_object *)memberName)->head.type != GC_TYPE_BYTES ||
+            ((biu_bytes *)memberName)->size == 0)
+        {
+            ops_error(ctx); // 每个成员名须为非空 biu_bytes
+            return NULL;
+        }
+        // 约束可为 NULL（= builtin.None 严格约束，biu_field_create 对 NULL 只留 tag）；
+        // 非 NULL 时必须是**对象**（类型），否则判定路径无从比对。
+        biu_ptr constraint = biu_slot_ptr(rawDesc->value[i * 2 + 1]);
+        if (constraint != NULL && ((biu_object *)constraint)->head.type != GC_TYPE_OBJECT)
+        {
+            ops_error(ctx); // 成员约束不是类型对象
+            return NULL;
+        }
+    }
+    biu_ptr interfaceMeta = biu_builtin_var(ctx, "Interface");
+    if (interfaceMeta == NULL || ((biu_object *)interfaceMeta)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx); // builtin 未注册 / Interface 锚点缺失
+        return NULL;
+    }
+    // 接口对象（docs/type_sys.md §12）：2 槽。先建并 pin —— 描述表在构造期间必须存活；
+    // 全部写完再逆序 unpin（与 biu_enum_new 的 pin/unpin 纪律一致）。
+    biu_object *itf = createGCObject(ctx->state, /*pin=*/true, interfaceMeta, NULL, 2);
+    if (itf == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    itf->extendType = BIU_INTERFACE_EXTEND_TYPE;
+    object_set_field(itf, BIU_INTERFACE_NAME_FIELD, name, FIELD_TAG_COMMON);
+
+    // 真正的描述表：成员名原样 + biu_field(约束, tag)。tag 的可读写性由 constMask 的
+    // 第 i 位决定（1 = FIELD_TAG_CONST 只读 / 0 = FIELD_TAG_COMMON 可写）。
+    biu_tuple *newDesc = createGCTuple(ctx->state, /*pin=*/true, rawDesc->size);
+    if (newDesc == NULL)
+    {
+        ops_error(ctx); // OOM
+        unpinGCItem(itf);
+        return NULL;
+    }
+    for (size_t i = 0; i < count; i++)
+    {
+        newDesc->value[i * 2] = rawDesc->value[i * 2]; // 成员名（biu_bytes）原样
+        const bool isConst = (((uint64_t)constMask >> i) & 1u) != 0;
+        newDesc->value[i * 2 + 1] =
+            (biu_ptr)biu_field_create(biu_slot_ptr(rawDesc->value[i * 2 + 1]),
+                                      isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
+    }
+    object_set_field(itf, BIU_INTERFACE_DESC_FIELD, (biu_ptr)newDesc, FIELD_TAG_COMMON);
+    unpinGCItem(newDesc); // 已由 itf->body[BIU_INTERFACE_DESC_FIELD] 保活
+    unpinGCItem(itf);     // 返回后由调用方写入变量槽 / 帧 / closure 保活
+    return (biu_ptr)itf;
+}

@@ -1,0 +1,33 @@
+# interface 定义语句（docs/grammar/interface.md §1）：`interfaceBlock` 里**只能**写
+# 接口成员 —— 属性 `let` / `const` 名 : 类型，或方法 `def` 名 (参数) -> 返回。
+# `interface` 在当前词法上下文中创建一个类型对象（type → builtin.Interface，
+# extendType = BIU_INTERFACE_EXTEND_TYPE），并把它定义成 **const** 变量。
+
+# 属性成员：`let` 可写、`const` 只读；两者的成员槽 tag 不同（描述表里的可读写性位）
+interface Named:
+    const name: Any
+    let count: Int
+
+# 方法成员：与 defStmt 的参数表同形，但**没有函数体**（接口方法只有签名）。
+# 描述表只保存 `->` 之后的返回约束，参数只留在 $IR 里。
+interface Comparable:
+    def compare(other: Any) -> Bool
+    def id() -> Int
+
+# 参数表：名 + `:` 约束（必写）；**不接受默认值**、**不接受尾逗号**（都是文法层拒绝，
+# 写了即 block parse failed.）；**没有类型特化参数**（`def m{T: Any}()` 同样解析期失败）、
+# **没有函数体**。
+interface Shouter:
+    def shout() -> Any
+    def add(a: Int, b: Int) -> Int
+
+# 模块级的接口名同样是 **const** 变量，与 def / enum 一致
+interface Marker:
+    def tag() -> Any
+
+# 嵌套在 def 体内：interface 名是该函数的局部 const 变量（落栈帧）
+def host() -> Any:
+    interface Inner:
+        const only: Int
+        def run(x: Int) -> Bool
+    pass

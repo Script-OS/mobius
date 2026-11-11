@@ -26,6 +26,11 @@ macro stmt defStmt commonBlock Keyword("def") + Identifier() + typeArgList(0, 1)
 * `typeArgList` —— 类型特化参数列表，**可为空组 `{}`**（等价于不写）——
   「约束必写」约束的是**每个参数项**，不是要求至少一项。
 * `argList` —— 一般参数列表，`()` 表示无参数。
+* **两个列表都不接受尾逗号**：载荷是 `SeqNode{ 首项, (',' 项)* }`（只有两个节点），
+  故 `def f(a: Int,)` / `def f(a: Int, b: Any,)` / `def f{T,}(a: T)` / `def f{T: Any,}(a: T)`
+  全部在解析期失败（`block parse failed.`）—— 与上面 §1.1 的形式文法
+  `(argItem + (Symbol(",") + argItem)(0, inf))(0, 1)` 完全一致。
+  （`commonExp` 自己的列表是另一套规则，尾逗号仍合法，见 [exp.md](exp.md) §6。）
 * 第二栏 `commonBlock` 表示**缩进子块就是函数体**（与 `while` / `for` / `block` 同款：
   `StmtRule::parse` 在 rootNode 之后消费 `:` + 换行 + 子块）。
 * `condExp` = `makeCondExp(commonExp)`（`control.hpp`）：`commonExp` 去掉二元 `Range`

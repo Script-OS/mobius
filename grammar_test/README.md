@@ -19,6 +19,7 @@
 | `control/` | 控制流语句：条件控制 `if` / `elif` / `else`（[if.md](../docs/grammar/if.md)）、循环与块区域 `while` / `for` / `block` / `~>` / `break` / `continue`（[loop.md](../docs/grammar/loop.md)）；后续 `match` 同目录 | [docs/grammar/if.md](../docs/grammar/if.md) / [loop.md](../docs/grammar/loop.md) | `test/control_test.cpp`（`[control]`）+ `test/loop_test.cpp`（`[loop]`）+ `test/exp_lowering_test.cpp`（`[ExpLowering][if]` / `[ExpLowering][loop]`） |
 | `return/` | 返回语句 `return`：带值 / 裸 return（None）/ 落空返回；分支与循环体内返回、return 之后的死代码 | [docs/grammar/return.md](../docs/grammar/return.md) | `test/return_test.cpp`（`[return]`）+ `test/def_test.cpp` 的 `[return]` 段 + `test/call_test.cpp` 的返回约束校验用例 |
 | `enum/` | enum 定义语句 `enum`：`enumBlock` 专用块（**只能**写枚举项）/ 多条 enum / 嵌套在 `def` 体内 | [docs/grammar/enum.md](../docs/grammar/enum.md) | `test/enum_test.cpp`（`[enum]`）+ `test/block_category_test.cpp`（`[BlockCategory]`） |
+| `interface/` | interface 定义语句 `interface`：`interfaceBlock` 专用块（**只能**写 `iVar` / `iFunc`）/ 属性成员 `let` / `const` / 方法成员 `def 名 (参数) -> 返回`（**无类型特化参数、无参数默认值、无尾逗号、无函数体**）/ 嵌套在 `def` 体内 | [docs/grammar/interface.md](../docs/grammar/interface.md) | `test/interface_test.cpp`（`[interface]`）+ `test/block_category_test.cpp`（`[BlockCategory]`） |
 
 ## `enum/` 的目录结构
 

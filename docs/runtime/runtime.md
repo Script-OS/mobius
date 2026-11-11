@@ -164,7 +164,16 @@
   `"<enum>.<item>"`、`body[1]` 所属枚举）。因此 `biu_obj_is_type` / `biu_type_is_type` 的
   **既有**规则直接判定「用户 enum 是 `builtin.Enum` 的实例」（步骤 5b）与「符号量属于其枚举」
   （第 10 条），**不新增任何类型规则**；构造期 pin/unpin 纪律同 `biu_func_new`；
-- 六函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；§8 / §9 / §11 / §14 原语只置不清（它们参与线性生成代码）；GC 纪律与返回对象契约见 ops.h。
+- interface 类型对象构造（**ops.h §15**，规格 [grammar/interface.md](../grammar/interface.md) §5）：
+  `biu_interface_new(ctx, name, desc, constMask)` —— `name` 为非空 `biu_bytes`；`desc` 为
+  **偶数长度**的 `biu_tuple`（偶数槽 = 非空 `biu_bytes` 成员名、奇数槽 = 成员类型约束，约束
+  **可为 `NULL`** = `builtin.None` 严格约束）；`constMask` 的第 i 位 = 成员 i 是否只读
+  （`1` → `FIELD_TAG_CONST`、`0` → `FIELD_TAG_COMMON`）。产出 1 个接口对象，形状与
+  `builtin.c` 的 `mkInterface` / `mkIfaceDesc` **逐字段一致**（`type → builtin.Interface` +
+  `extendType = BIU_INTERFACE_EXTEND_TYPE`、`body[0]` 名、`body[1]` 描述表），故
+  `biu_obj_interface_check` / `biu_fill_composite` **零改动**即可工作。tag 决策留在运行期
+  （生成代码只传普通指针 + 立即量），构造期 pin/unpin 纪律同 `biu_enum_new`；
+- 六函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；§8 / §9 / §11 / §14 / §15 原语只置不清（它们参与线性生成代码）；GC 纪律与返回对象契约见 ops.h。
 
 > **ops 契约（分派表 / iface 寻址 / module 与 import 语义 / 错误与 GC 纪律 / ref 原语 / 赋值原语）详见 `src/biu_rt/ops.h` 头注释**；测试基准 `test/ops_test.cpp`（含 `[ops][ref]` 与 `[ops][assign]` 的原语用例）。
 
@@ -173,7 +182,7 @@
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_scope_var_def / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_var_def / biu_frame_var_value / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor / biu_ref_new / biu_ref_resolve / biu_ref_check / biu_call_keep_ref / biu_invoke_keep_ref / biu_frame_var_set / biu_closure_var_set / biu_ref_assign / biu_enum_new 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_scope_var_def / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_var_def / biu_frame_var_value / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor / biu_ref_new / biu_ref_resolve / biu_ref_check / biu_call_keep_ref / biu_invoke_keep_ref / biu_frame_var_set / biu_closure_var_set / biu_ref_assign / biu_enum_new / biu_interface_new 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / gmp（libgmp.so.10）/ pthread
 ```
 

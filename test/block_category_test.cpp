@@ -413,3 +413,26 @@ TEST_CASE("BlockCategory.EnumOwnGroup", "[BlockCategory]")
     CHECK(ruleNames(f.child(1)) == std::vector<std::u8string>{u8"defStmt"});
     CHECK(ruleNames(f.child(2)) == std::vector<std::u8string>{u8"enumStmt"});
 }
+
+TEST_CASE("BlockCategory.InterfaceOwnGroup", "[BlockCategory]")
+{
+    // interface 定义语句（docs/grammar/interface.md §1）：category = 1 + tail = true →
+    // **每条 interface 自成一组**；与 def / enum 同组号（1）但靠 tail 互不合并。
+    Fixture f("interface A:\n    let a: Int\n"
+              "def g() -> Any:\n    pass\n"
+              "interface B:\n    def m() -> Int\n");
+    CHECK(f.stmtRule(u8"interfaceStmt")->attr.category == 1);
+    CHECK(f.stmtRule(u8"interfaceStmt")->attr.tail);
+    // iVar / iFunc 挂在 interfaceBlock 下（不在 commonBlock 里），其属性由
+    // test/interface_test.cpp 的 Interface.Attributes 断言
+
+    f.runCategoryStage();
+    REQUIRE(f.childCount() == 3);
+    CHECK(isGroupBlock(f.child(0)));
+    CHECK(isGroupBlock(f.child(1)));
+    CHECK(isGroupBlock(f.child(2)));
+    // 每组只含自己那一条语句（tail 收尾，绝不合并）
+    CHECK(ruleNames(f.child(0)) == std::vector<std::u8string>{u8"interfaceStmt"});
+    CHECK(ruleNames(f.child(1)) == std::vector<std::u8string>{u8"defStmt"});
+    CHECK(ruleNames(f.child(2)) == std::vector<std::u8string>{u8"interfaceStmt"});
+}

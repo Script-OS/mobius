@@ -510,6 +510,18 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 
 - `builtin.Interface` 是一个 class 对象，对象细节（成员名表等）见 [builtin.md](builtin.md) §3。
 
+**描述表可读写性 tag 的语言层含义**：源码层 `interface` 定义的属性成员
+（[grammar/interface.md](grammar/interface.md) §1.2 / §5.2）已落地其编码 —— `const` 成员
+写 `FIELD_TAG_CONST`（1，只读）、`let` 成员写 `FIELD_TAG_COMMON`（0，可写）、方法成员恒写
+`FIELD_TAG_CONST`。生成代码只传一个 `int64_t` 位掩码（第 i 位 = 成员 i 是否只读），tag 的
+装配由原语 `biu_interface_new`（`src/biu_rt/ops.h` §15）完成，故 `$IR` 无需也无法构造
+`biu_field`。注意 `biu_slot_ptr` 会掩掉 tag，因此 **tag 目前不参与 duck-type 判定**，用途是
+内省与后续的接口级写检查。
+
+**源码层构造路径**：`interface I: …` → `$IR/interface` → 代码生成调用
+`biu_interface_new(ctx, name, desc, constMask)`，产物与本文件的「`builtin.c` 的
+`mkInterface` / `mkIfaceDesc`」逐字段一致（见 [grammar/interface.md](grammar/interface.md) §5.2）。
+
 **判定语义（duck-type）**：
 
 - 接口的实际判断遵从 **duck-type** 原则：如果一个实例包含接口要求的**全部成员**，且实例的成员均满足类型约束，就认为这个实例**满足这个接口的约束**。

@@ -1535,8 +1535,145 @@ namespace biuc
         state.loc = savedLoc;
     }
 
-    // 表驱动：$IR 规则 → 生成回调。handler 契约：按 node 生成 MLIR 节点并追加到
-    // state.block（module body 或 func body——handler 自行决定挂载位置）。
+    // $IR/interface（docs/grammar/interface.md §4）：定义点构造接口类型对象并绑定 const 变量。
+    //
+    // 求值栈规划（峰值见 irInterfacePeak = 3 + 成员约束表达式的峰值）：
+    //   槽 0  接口名（biu_bytes）
+    //   槽 1  描述表（biu_tuple，长度 = 2 × 成员数；空接口同样建 0 长度元组，不传 NULL）
+    //   槽 2  复用的成员名（逐个 biu_bytes_new 后立刻写进描述表；biu_frame_push 是
+    //        无条件覆写，故同一槽反复使用是安全的）
+    //   槽 3… 成员约束表达式（iVar 的类型 / iFunc 的**返回**类型）逐个在此起点求值
+    //
+    // 对象形状与 builtin 的接口对象完全同构（ops.h §15 / builtin.c 的 mkInterface +
+    // mkIfaceDesc）：`type → builtin.Interface`、`extendType = BIU_INTERFACE_EXTEND_TYPE`、
+    // body[0] = 名、body[1] = 描述表；描述表的成员槽由 biu_interface_new 按 constMask
+    // 打上可读写性 tag。因此「接口是 builtin.Interface 的实例」与 duck-typing 判定全部
+    // 沿用**既有**类型规则（type_sys.* 零改动）。
+    inline void irGenerateInterface(IrGenState &state, const AST &node)
+    {
+        mlir::MLIRContext &ctx = state.ctx;
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position,
+                        "generateIR：$IR/interface 必须位于 $IR/func 的函数体内（定义变量需要栈帧）");
+
+        const std::u8string name = irInterfaceNameOf(node);
+        if (name.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/interface 缺少接口名");
+        const std::vector<const AST *> members = irInterfaceMembersOf(node);
+
+        const mlir::Location savedLoc = state.loc;
+        const mlir::Location nodeLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
+            state.loc = nodeLoc;
+
+        mlir::Block *moduleBody = irModuleBodyOf(state.block);
+        if (moduleBody == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/interface 未挂接在 module 下");
+        irDeclareRuntimeFns(moduleBody);
+
+        mlir::Type ptr = irPtrType(ctx);
+        mlir::Type i1 = mlir::IntegerType::get(&ctx, 1);
+        constexpr size_t kName = 0, kDesc = 1, kMemberName = 2, kConstraint = 3;
+
+        irFramePush(state, kName, irBytesLiteral(state, name));
+        mlir::Value desc = irTupleNewAt(state, kDesc, members.size() * 2);
+
+        // 成员约束表达式：从槽 3 起求值，读回后写进描述表（槽位随求值栈峰值复用）
+        auto evalConstraint = [&state](const AST &expr) -> mlir::Value {
+            IrExpStack stack;
+            stack.depth = kConstraint;
+            irLowerExp(state, stack, expr);
+            mlir::Value value = irFrameRead(state, kConstraint);
+            irPopRange(state, kConstraint, stack.depth);
+            return value;
+        };
+        auto setSlotValue = [&state](mlir::Value tuple, size_t index, mlir::Value value) {
+            irCall(state, "biu_tuple_set", /*hasResult=*/false,
+                   mlir::ValueRange{state.ctxArg, tuple,
+                                    irI64(state.builder, static_cast<int64_t>(index)), value});
+        };
+
+        uint64_t constMask = 0;
+        for (size_t i = 0; i < members.size(); ++i)
+        {
+            const AST &member = *members[i];
+            const std::u8string memberName = irInterfaceMemberNameOf(member);
+            if (memberName.empty())
+                throw error(*member.filename, member.position,
+                            "generateIR：$IR/interface_member 缺少成员名");
+            irFramePush(state, kMemberName, irBytesLiteral(state, memberName));
+            setSlotValue(desc, i * 2, irFrameRead(state, kMemberName));
+            const AST *constraint = irInterfaceMemberConstraintOf(member);
+            if (constraint == nullptr)
+                throw error(*member.filename, member.position,
+                            irInterfaceMemberIsFunc(member)
+                                ? "generateIR：$IR/interface_member 缺少 $IR/interface_member_ret"
+                                : "generateIR：$IR/interface_member 缺少 $IR/interface_member_type");
+            setSlotValue(desc, i * 2 + 1, evalConstraint(*constraint));
+            // 可读写性：iVar 的 let/const 取自 $IR/interface_member_tag，iFunc 恒只读
+            if (irInterfaceMemberIsConst(member))
+                constMask |= (uint64_t)1 << i;
+        }
+
+        mlir::Value interfaceObj = irCall(
+            state, "biu_interface_new", /*hasResult=*/true,
+            mlir::ValueRange{state.ctxArg, irFrameRead(state, kName), desc,
+                             irI64(state.builder, static_cast<int64_t>(constMask))});
+
+        // 定义 **const** 变量（interface.md §3）：三种落点与 let / const / def / enum 一致，
+        // 只是 isConst 恒 true（state.loc 已收窄到本语句的源码位置）。
+        mlir::Value anyValue = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                                      mlir::ValueRange{state.ctxArg,
+                                                       irI64(state.builder,
+                                                             static_cast<int64_t>(BIU_BUILTIN_ANY))});
+        const bool captured = irIsCapturedName(state.closurePlan, name);
+        if (state.moduleScope)
+        {
+            if (state.scope != nullptr && !state.scope->closureVarIndexOf(name).has_value())
+                throw error(*node.filename, node.position,
+                            "generateIR：模块级 interface 名「" + std::string(name.begin(), name.end()) +
+                                "」未在预扫描（irBindModuleScope）中登记");
+            irCallTyped(state.builder, "biu_scope_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
+                                         anyValue, interfaceObj, irBool(state.builder, true)},
+                        state.loc);
+        }
+        else if (captured)
+        {
+            const size_t closureSlot = state.nextClosureSlot;
+            irCallTyped(state.builder, "biu_closure_var_def", i1,
+                        mlir::ValueRange{state.ctxArg,
+                                         irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                                                mlir::ValueRange{state.ctxArg, state.frame}, nodeLoc),
+                                         irI64(state.builder, static_cast<int64_t>(closureSlot)),
+                                         irFrameRead(state, kName), anyValue, interfaceObj,
+                                         irBool(state.builder, true)},
+                        state.loc);
+            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
+                throw error(*node.filename, node.position,
+                            "generateIR：interface 名「" + std::string(name.begin(), name.end()) +
+                                "」在本函数 closure 中重复定义（闭包分析结果不一致）");
+            ++state.nextClosureSlot;
+        }
+        else
+        {
+            const size_t frameSlot = state.frameVarBase + state.nextVarSlot;
+            irCallTyped(state.builder, "biu_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.frame,
+                                         irI64(state.builder, static_cast<int64_t>(frameSlot)),
+                                         irFrameRead(state, kName), anyValue, interfaceObj,
+                                         irBool(state.builder, true)},
+                        state.loc);
+            if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
+                throw error(*node.filename, node.position,
+                            "generateIR：interface 名「" + std::string(name.begin(), name.end()) +
+                                "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
+            ++state.nextVarSlot;
+        }
+
+        irPopRange(state, 0, kDesc + 1); // 语句边界：名字 / 描述表出栈（成员槽已逐个弹出）
+        state.loc = savedLoc;
+    }
     using IrGenHandler = void (*)(IrGenState &state, const AST &node);
 
     // 一条 $IR 规则的表项：RuleKey → handler（风格同 transform.hpp TransformRule）。
@@ -1551,7 +1688,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 39> irGenTable = {{
+    inline const std::array<IrRuleEntry, 46> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -1593,6 +1730,15 @@ namespace biuc
         {RuleKey{IR_RULE_SET, u8"enum"}, &irGenerateEnum},
         {RuleKey{IR_RULE_SET, u8"enum_name"}, &irGenerateNoop},         // 仅作 $IR/enum 的载荷
         {RuleKey{IR_RULE_SET, u8"enum_item"}, &irGenerateNoop},         // 同上（单个枚举项名）
+        // `interface`（docs/grammar/interface.md §4）：定义点构造接口对象 + 描述表，
+        // 绑定 const 变量
+        {RuleKey{IR_RULE_SET, u8"interface"}, &irGenerateInterface},
+        {RuleKey{IR_RULE_SET, u8"interface_name"}, &irGenerateNoop},        // 仅作 $IR/interface 的载荷
+        {RuleKey{IR_RULE_SET, u8"interface_member"}, &irGenerateNoop},      // 同上（单个成员）
+        {RuleKey{IR_RULE_SET, u8"interface_member_name"}, &irGenerateNoop}, // 同上（成员名）
+        {RuleKey{IR_RULE_SET, u8"interface_member_tag"}, &irGenerateNoop},  // 同上（let / const）
+        {RuleKey{IR_RULE_SET, u8"interface_member_type"}, &irGenerateNoop}, // 同上（属性类型约束）
+        {RuleKey{IR_RULE_SET, u8"interface_member_ret"}, &irGenerateNoop},  // 同上（方法返回约束）
     }};
 
     // 通用分派：parent 的直接 AST 子节点按 irGenTable 查回调生成 MLIR 节点并追加到
@@ -1674,6 +1820,16 @@ namespace biuc
                     if (name.empty())
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/enum 缺少 enum 名");
+                    bound.emplace_back(name, /*isConst=*/true);
+                }
+                else if (irIsInterfaceNode(*stmt))
+                {
+                    // `interface` 的接口名同样是模块级 const 变量
+                    //（docs/grammar/interface.md §3）
+                    const std::u8string name = irInterfaceNameOf(*stmt);
+                    if (name.empty())
+                        throw error(*stmt->filename, stmt->position,
+                                    "generateIR：$IR/interface 缺少接口名");
                     bound.emplace_back(name, /*isConst=*/true);
                 }
             }

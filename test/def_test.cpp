@@ -426,8 +426,12 @@ TEST_CASE("Def.ParseBasicShapes", "[def]")
     CHECK_NOTHROW(parseAll("def f{T: Any}(a: T) -> T:\n    pass\n"));
     CHECK_NOTHROW(parseAll("def f{T: Any, U: Any}(a: T, b: U) -> Any:\n    pass\n"));
     CHECK_NOTHROW(parseAll("def f{T: Int}(a: T) -> T:\n    pass\n"));
-    // 尾逗号
-    CHECK_NOTHROW(parseAll("def f(a: Int,) -> Any:\n    pass\n"));
+    // **尾逗号 → 解析失败**（`defListPayload` 没有尾逗号节点，与 docs/grammar/def.md §1 的
+    // 形式文法 `(argItem + ("," argItem)*)?` 一致，见 interface.md §1.2）
+    CHECK(parseError("def f(a: Int,) -> Any:\n    pass\n") != "<no exception>");
+    CHECK(parseError("def f(a: Int, b: Any,) -> Any:\n    pass\n") != "<no exception>");
+    CHECK(parseError("def f{T,}(a: T) -> T:\n    pass\n") != "<no exception>");
+    CHECK(parseError("def f{T: Any,}(a: T) -> T:\n    pass\n") != "<no exception>");
     // 空类型参数表（「约束必写」约束每个**参数项**，不是要求至少一项）
     CHECK_NOTHROW(parseAll("def f{}(a: Int) -> Any:\n    pass\n"));
 

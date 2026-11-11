@@ -119,7 +119,8 @@ namespace biuc
     }
 
     // 载荷（plainItems 的 SeqNode 结果）→ 按源码顺序的各项 argItem AST。
-    //   plainItems = argItem + (',' argItem)* + ','?  →  subNodes = [首项, 重复节点, 尾逗号节点]
+    //   plainItems = argItem + (',' argItem)*  →  subNodes = [首项, 重复节点]
+    //   （**没有尾逗号节点** —— `def` 与 `iFunc` 的参数表都不接受尾逗号）
     // 空列表（`()` / `{}`）→ 空数组。
     inline std::vector<const AST *> defListItems(const AST *inner)
     {
@@ -150,10 +151,13 @@ namespace biuc
 
     // 一个 argItem 的 AST → DefItem。
     //   subNodes = [名字 token, 约束组（RepeatNode 结果）, 默认值组（RepeatNode 结果）]
+    //            = [名字 token, 约束组（RepeatNode 结果）]           ← allowDefault = false
     // 组内表达式用 varGroupExpression 取（可选组 → 组内表达式，与 let/const 同一判据）。
+    // 2 子节点形态只由**接口方法**产出（iFunc 的参数不接受默认值，见
+    // docs/grammar/interface.md §1.2）：默认值组缺失 → defaultExpr 恒 nullptr。
     inline std::optional<DefItem> defItemOf(const AST &item)
     {
-        if (item.subNodes.size() < 3)
+        if (item.subNodes.size() < 2)
             return std::nullopt;
         if (!std::holds_alternative<TokenStream::Token>(item.subNodes[0]))
             return std::nullopt;
@@ -163,7 +167,8 @@ namespace biuc
             return std::nullopt;
         if (std::holds_alternative<AST>(item.subNodes[1]))
             out.typeExpr = varGroupExpression(std::get<AST>(item.subNodes[1]));
-        if (std::holds_alternative<AST>(item.subNodes[2]))
+        if (item.subNodes.size() > 2 &&
+            std::holds_alternative<AST>(item.subNodes[2]))
             out.defaultExpr = varGroupExpression(std::get<AST>(item.subNodes[2]));
         return out;
     }
@@ -435,6 +440,80 @@ namespace biuc
         return out;
     }
 
+    // ---- 参数表装配件（defStmt 与 interface 的 iFunc 共用）----
+    //
+    // `iFunc`（docs/grammar/interface.md §1）的形态是
+    //   Keyword("def") + Identifier() + argList + Symbol("->") + commonExp
+    // —— 与 `defStmt` 的**参数表完全同形**（它没有 typeArgList，也没有函数体），
+    // 故三份片段在此定义一次、两处共用，避免文法在两处漂移。
+    // 语义零变化：initDefStmt 只是改为调用它们。
+    //
+    // 调用方负责传入自己的 condExp（`makeCondExp(commonExp)`，去掉 Range）：
+    // 参数里的 `:` / `=` 必须是语句级符号，不能被 Range 运算符吞掉。
+
+    // argItem = Identifier() + (':' condExp) + ('=' condExp)?
+    //   **值参数与类型特化参数共用同一节点，两处的类型约束都必写**（docs/grammar/def.md §1）
+    //   —— `def f(a)` / `def f(a = 1)` / `def f{T}(a: T) -> T` 在解析期即失败
+    //   （block parse failed.）。默认值仍可选（类型特化参数的默认值由语义检查拒绝）。
+    //
+    //   `allowDefault == false` → 去掉末尾的默认值组，argItem 只剩**2 个子节点**
+    //   （名字 / 约束组）。接口方法走这一支：`iFunc` 的参数**不接受默认值**，
+    //   写在解析期即 `block parse failed.`（docs/grammar/interface.md §1.2/§3.6），
+    //   因此 interface.hpp 侧不需要任何默认值校验代码。defItemOf 同步支持 2/3 子节点。
+    inline SeqNode defArgItemNode(const Expression::Ptr &condExp, bool allowDefault = true)
+    {
+        SeqNode argItem{{
+            TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
+            RepeatNode{
+                SeqNode{{
+                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8":"},
+                    condExp,
+                }},
+                1, 1},
+        }};
+        if (allowDefault)
+            argItem.nodes.push_back(RepeatNode{
+                SeqNode{{
+                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8"="},
+                    condExp,
+                }},
+                0, 1});
+        return argItem;
+    }
+
+    // 列表载荷（非空核心）：首项 + (',' 项)* —— **不接受尾逗号**（docs/grammar/def.md §1）。
+    // 项间逗号必需（挂在后一元素上），列表末尾**不允许**再挂一个 `,`：
+    // `def f(a: Int,)` / `def f{T,}(a: T)` 在解析期即 `block parse failed.`。
+    // 这与 def.md 的形式文法一致（`(argItem + ("," argItem)*)?`，本来就没有 `','?`）。
+    // `argList` 与 `typeArgList` **共用同一份载荷**（同一个 argItem 节点）。
+    inline SeqNode defListPayload(const Expression::Ptr &condExp, bool allowDefault = true)
+    {
+        const SeqNode argItem = defArgItemNode(condExp, allowDefault);
+        return SeqNode{{
+            argItem,
+            RepeatNode{
+                SeqNode{{
+                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
+                    argItem,
+                }},
+                0, std::string::npos},
+        }};
+    }
+
+    // 列表体 = 非空核心 / 空；再包一对分界符（`( … )` / `{ … }`）
+    inline SeqNode defMakeList(const Expression::Ptr &condExp, const char8_t *open,
+                               const char8_t *close, bool allowDefault = true)
+    {
+        return SeqNode{{
+            TokenNode{Tokenizer::TokenType::Symbol, 0, open},
+            SelectNode{{
+                defListPayload(condExp, allowDefault),
+                SeqNode{{}}, // 空列表 `()` / `{}`
+            }},
+            TokenNode{Tokenizer::TokenType::Symbol, 0, close},
+        }};
+    }
+
     // ---- 装配入口（compile.hpp ctor 与 test/grammar_test_util.hpp 双点同步）----
 
     inline void initDefStmt(BlockRule::Ptr &commonBlock,
@@ -446,57 +525,10 @@ namespace biuc
         // 约束 / 默认值 / 返回约束表达式：commonExp 去掉 Range（`:` 归语句块，见 makeCondExp）
         const Expression::Ptr condExp = makeCondExp(commonExp);
 
-        // argItem = Identifier() + (':' condExp) + ('=' condExp)?
-        //   **值参数与类型特化参数共用同一节点，两处的类型约束都必写**（docs/grammar/def.md §1）
-        //   —— `def f(a)` / `def f(a = 1)` / `def f{T}(a: T) -> T` 在解析期即失败
-        //   （block parse failed.）。组内仍是 1 个 `SeqNode{ ':', condExp }`，故 argItem 的
-        //   3 子节点形状（名字 / 约束组 / 默认值组）不变，defItemOf 与 $IR 构造无需改动；
-        //   默认值仍可选（类型特化参数的默认值由语义检查拒绝）。
-        auto argItem = SeqNode{{
-            TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
-            RepeatNode{
-                SeqNode{{
-                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8":"},
-                    condExp,
-                }},
-                1, 1},
-            RepeatNode{
-                SeqNode{{
-                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8"="},
-                    condExp,
-                }},
-                0, 1},
-        }};
-
-        // 列表载荷（非空核心）：首项 + (',' 项)* + ','?——与 exp.hpp 的 plainItems 同构。
-        // 项间逗号必需（挂在后一元素上），尾逗号只允许在列表末尾。`argList` 与
-        // `typeArgList` **共用同一份载荷**（同一个 argItem 节点）。
-        auto listItems = SeqNode{{
-            argItem,
-            RepeatNode{
-                SeqNode{{
-                    TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
-                    argItem,
-                }},
-                0, std::string::npos},
-            RepeatNode{
-                TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
-                0, 1},
-        }};
-
-        // 列表体 = 非空核心 / 空；再包一对分界符
-        auto makeList = [&listItems](const char8_t *open, const char8_t *close) {
-            return SeqNode{{
-                TokenNode{Tokenizer::TokenType::Symbol, 0, open},
-                SelectNode{{
-                    listItems,
-                    SeqNode{{}}, // 空列表 `()` / `{}`
-                }},
-                TokenNode{Tokenizer::TokenType::Symbol, 0, close},
-            }};
-        };
-        auto argList = makeList(u8"(", u8")");
-        auto typeArgList = makeList(u8"{", u8"}");
+        // 参数表：argItem / 列表载荷 / 列表体由文件级 builder 提供（与 interface 的
+        // iFunc 共用同一份文法，见 defArgItemNode / defListPayload / defMakeList）
+        auto argList = defMakeList(condExp, u8"(", u8")");
+        auto typeArgList = defMakeList(condExp, u8"{", u8"}");
 
         // macro stmt defStmt commonBlock Keyword("def") + Identifier()
         //     + typeArgList(0, 1) + argList + Symbol("->") + condExp

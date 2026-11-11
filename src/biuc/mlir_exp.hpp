@@ -54,6 +54,7 @@
 
 #include "control.hpp"
 #include "enum.hpp"      // $IR/enum 形状（irIsEnumNode / irEnumNameOf / irEnumItemsOf）
+#include "interface.hpp" // $IR/interface 形状（irIsInterfaceNode / irInterfaceNameOf / 成员访问器）
 #include "loop.hpp"      // $IR/loop 形状（irLoopBodyOf / irLoopCondOf / irLoopIterableOf）
 #include "exp.hpp"          // CommonExpId
 #include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
@@ -1213,6 +1214,13 @@ namespace biuc
                 if (!irIsCapturedName(plan, irEnumNameOf(*child)))
                     ++count;
             }
+            else if (irIsInterfaceNode(*child))
+            {
+                // 嵌套 interface 的接口名同样是本函数的局部 const 变量
+                //（docs/grammar/interface.md §3）
+                if (!irIsCapturedName(plan, irInterfaceNameOf(*child)))
+                    ++count;
+            }
         }
         return count;
     }
@@ -1338,6 +1346,22 @@ namespace biuc
         return 3;
     }
 
+    // `$IR/interface` 的求值栈峰值（docs/grammar/interface.md §4）：定义点装配用
+    //   槽 0 接口名 / 槽 1 描述表 / 槽 2 复用的成员名 / 槽 3 起求值成员约束
+    //（见 mlir_gen.hpp irGenerateInterface）。成员约束表达式各自从槽 3 起求值，
+    // 故峰值 = 3 + max(成员约束峰值)；空接口只需槽 0/1 → 2。
+    inline size_t irInterfacePeak(const AST &node)
+    {
+        const std::vector<const AST *> members = irInterfaceMembersOf(node);
+        if (members.empty())
+            return 2; // 接口名（槽 0）+ 描述表（槽 1）
+        size_t constraintPeak = 0;
+        for (const AST *member : members)
+            if (const AST *constraint = irInterfaceMemberConstraintOf(*member))
+                constraintPeak = std::max(constraintPeak, irExpPeak(*constraint));
+        return 3 + constraintPeak;
+    }
+
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
@@ -1357,6 +1381,8 @@ namespace biuc
                 peak = std::max(peak, irDefPeak(*child));
             else if (irIsEnumNode(*child))
                 peak = std::max(peak, irEnumPeak(*child));
+            else if (irIsInterfaceNode(*child))
+                peak = std::max(peak, irInterfacePeak(*child));
             else if (child->rule == RuleKey{IR_RULE_SET, u8"return"})
             {
                 // `$IR/return`（docs/grammar/return.md §4）：至多一个取值表达式，结果在

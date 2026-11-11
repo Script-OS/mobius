@@ -56,6 +56,7 @@
 #include "def.hpp"
 #include "return.hpp"
 #include "enum.hpp"
+#include "interface.hpp" // interface 定义语句与 interfaceBlock（docs/grammar/interface.md）
 #include "loop.hpp"
 #include "block_category.hpp"
 #include "transform.hpp"
@@ -189,10 +190,12 @@ namespace biuc
                             }
                         if (only == nullptr)
                             throw error(*node.filename, node.position,
-                                        "分组 block（category = 1）缺少 def / enum 语句"
-                                        "（docs/grammar/enum.md §2）");
+                                        "分组 block（category = 1）缺少 def / enum / interface 语句"
+                                        "（docs/grammar/interface.md §2）");
                         if (irIsEnumNode(*only))
                             return {irMakeEnumFromGroup(node)}; // enum 定义（展平，docs/grammar/enum.md §2）
+                        if (irIsInterfaceNode(*only))
+                            return {irMakeInterfaceFromGroup(node)}; // interface 定义（展平，interface.md §2）
                         return {irMakeDefFromGroup(node)};      // 函数定义（展平，docs/grammar/def.md §2）
                     }
                     if (node.subId == 2)
@@ -283,8 +286,19 @@ namespace biuc
             // 语法解释环境的 block 表（第二个内置 block）。
             BlockRule::Ptr enumBlock = initEnumStmt(commonBlock, keywords, transforms);
 
+            // interface 定义语句与 interface 专用 block（docs/grammar/interface.md）：
+            // `interfaceBlock` 只装配 iVar / iFunc（**没有** expression 规则）、
+            // `interfaceStmt` 属性 {1, true, true, true, true} + 缩进子块 = interfaceBlock；
+            // 三阶段回调（语义检查 / 变量名注册（const）/ → $IR/interface）。注册在
+            // initEnumStmt 之后 → SyntaxConvert 应用最早；首 token 是保留关键字
+            // `interface`，与既有规则不重叠。返回的 interfaceBlock 注册进语法解释环境的
+            // block 表（第三个内置 block）。
+            BlockRule::Ptr interfaceBlock =
+                initInterfaceStmt(commonBlock, commonExp, keywords, transforms);
+
             blocks.push_back(commonBlock); // blocks[0] 恒为解析入口 commonBlock
             blocks.push_back(enumBlock);
+            blocks.push_back(interfaceBlock);
             expressions.push_back(commonExp);
         }
 

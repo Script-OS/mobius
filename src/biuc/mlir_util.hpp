@@ -408,6 +408,12 @@ namespace biuc
         //   → 枚举对象（type → builtin.Enum、extendType = BIU_ENUM_EXTEND_TYPE）；
         //   symbol_names 为元素是「非空 biu_bytes」的元组（空枚举传 size == 0 的元组）。
         irEnsureDecl(moduleBody, "biu_enum_new", ptr, {ptr, ptr, ptr});
+        // §15 interface 类型对象构造（docs/grammar/interface.md §5）：
+        //   biu_interface_new(name, desc, constMask) → 接口对象
+        //   （type → builtin.Interface、extendType = BIU_INTERFACE_EXTEND_TYPE）
+        //   desc = 2n 元组（成员名 bytes + 类型约束，约束可为 NULL）；
+        //   constMask 第 i 位 = 成员 i 是否只读（只读 → FIELD_TAG_CONST）。
+        irEnsureDecl(moduleBody, "biu_interface_new", ptr, {ptr, ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_set", voidTy, {ptr, ptr, ptr, ptr});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});
