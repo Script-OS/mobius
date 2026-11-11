@@ -43,9 +43,37 @@
 任一为真即视为实现。② 是方法成员能通过判定的唯一途径，因此 `for` 的迭代对象/迭代器
 只要能按类成员表声明「`next` 的约束是 `Any`、`done` 的约束是 `Bool`」即可。
 
-> 语言目前还没有类 / 接口的**定义语法**，所以真实的自定义迭代器只能由**宿主**
-> （嵌入方 / 测试夹具）构造。这正是 [loop.md](loop.md) §7 里 `for` 的端到端用例必须
-> 由测试夹具注入 mock 对象的原因。
+### 1.2 用 `interface` 声明这两个接口
+
+**接口**已有定义语法（[interface.md](interface.md)）；**类**仍没有，也没有对象实例化
+（`biu_new`）。所以「自定义迭代器只能由宿主构造」这句话现在只对**实例**成立，接口类型本身
+已经可以用源码写出——下面的写法与 builtin 的两个接口对象**结构等价**：
+
+```biu
+interface Iterator:
+    def next() -> Any
+    def done() -> Bool
+
+interface Iterable:
+    def iter() -> Iterator
+```
+
+| 维度 | `builtin.*`（`builtin.c:298-309`） | 源码 `interface` | 是否一致 |
+|---|---|---|---|
+| 成员名 | `next` / `done`；`iter` | 同 | ✓ |
+| 约束槽（= 返回值类型） | `Any` / `Bool`；`builtin.Iterator` | `Any` / `Bool`；`Iterator` | ✓ |
+| 成员 tag | 全部 `FIELD_TAG_CONST`（`mkIfaceDesc` 硬编码） | `iFunc` 恒只读 → `FIELD_TAG_CONST` | ✓ |
+| 对象形状 | `type → builtin.Interface`、`extendType = 7`、`body[0]` 名、`body[1]` 描述表 | 同 | ✓ |
+
+**结构等价 ≠ 同一个对象**。有三点要注意：
+
+1. `body[0]` 存的是**裸名** `"Iterator"`（builtin 是 `"builtin.Iterator"`）——仅影响内省显示。
+2. 模块级声明会**遮蔽**同名内置导出变量。`biu_iter_new` 判定时用的是
+   `biu_builtin_var_at` 的**内置锚点**（`ops.c:1905-1940`），所以自定义接口要驱动 `for`，
+   成员约束必须与内置逐字一致：`next → Any`、`done → Bool`、`iter → Iterator`。
+3. **实例仍然建不出来**：方法成员的判定只能走上面的 ②（类成员索引表 ↔ 接口约束），而
+   **类定义语法与对象实例化都还没有** → 端到端的 `for` 用例仍由测试夹具注入 mock 对象
+   （[loop.md](loop.md) §7）。
 
 ---
 

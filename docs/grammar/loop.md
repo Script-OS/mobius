@@ -260,7 +260,8 @@ block：  <入口>: cf.br ^body
 * 循环变量捕获进闭包（`needsClosure` 仍恒 false）。
 * 块级变量的「作用域结束即释放」（帧是函数级的）。
 * `Iterable` → `Iterator` 的跨循环缓存、循环不变量外提等优化。
-* 类 / 接口的定义语法：自定义迭代器目前只能由宿主构造（[iter.md](iter.md) §1.1）。
+* 类定义语法与对象实例化（`biu_new`）：自定义迭代器只能由宿主构造
+  （**接口本身**的定义语法已实现，见 [interface.md](interface.md)；[iter.md](iter.md) §1.2）。
 
 ---
 
