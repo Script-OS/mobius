@@ -404,6 +404,10 @@ biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t 
 
 ## 6. 非目标
 
+> 注：`interface` **可以被装饰器装饰**（`@dec` + `interface …`），装饰结果仍以接口名绑为
+> const 变量、对象形状不变（`extendType` 仍是 `BIU_INTERFACE_EXTEND_TYPE`）。
+> 详见 [decorator.md](decorator.md)。
+
 * **接口继承 / 接口之间的 `is` 关系**：沿用既有 `biu_type_is_type` / `biu_obj_is_type`
   规则，不新增判定通路。
 * **按签名校验方法成员**：描述表只存返回约束（§5.2 的备选方案留待单独评估）—— `iFunc`

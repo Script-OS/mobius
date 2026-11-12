@@ -292,6 +292,9 @@ enumMembers, 2)`，成员 `__name` / `__symbols`）；用户 `enum E` 是它的*
 
 ## 6. 非目标
 
+> 注：`enum` **可以被装饰器装饰**（`@dec` + `enum …`），装饰结果仍以枚举名绑为 const
+> 变量、对象形状不变。详见 [decorator.md](decorator.md)。
+
 * **枚举项访问语法 `E.A`**：`builtin.Enum` 的成员索引只有 `__name` / `__symbols`，
   `ops_locate_member` 只查该表，故 `E.A` 当前不可达（`E.__symbols` 可达）。本轮**不**改
   成员解析规则。

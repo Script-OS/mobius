@@ -1,0 +1,66 @@
+# 装饰器（docs/grammar/decorator.md §1）：`@` + 表达式，写在一个**定义**之前。
+#
+# 文法：macro stmt decoratorStmt None Symbol("@") + commonExp
+#   属性 {category=1, head=true, next=true, tail=false, tailable=false}
+#   → 装饰器与它装饰的定义（def / enum / interface）同属一个 category 1 分组；
+#     `tailable=false` 表示「装饰器后面必须还有定义」——`@dec` 单独结尾在
+#     BlockCategory 阶段即报错。
+#
+# 语义（§3，与 Python 一致）：
+#   求值顺序 = 源码顺序（外 → 内）；应用顺序 = 自下而上（内 → 外）。
+#     @outer(a)
+#     @inner
+#     def foo() -> None: ...
+#   ⇒  foo = outer(a)(inner(<foo 的定义对象>))
+#   装饰结果仍以**定义名**绑定为 const 变量（这里就是 foo）。
+
+# 恒等装饰器：原样返回被装饰对象
+def identity(f: Any) -> Any:
+    return f
+
+# 带参装饰器：maker(v) 返回一个「吃掉被装饰对象、返回 v 本身」的装饰器
+def maker(v: Any) -> Any:
+    def deco(target: Any) -> Any:
+        return v
+    return deco
+
+# 单层装饰
+@identity
+def shout() -> Any:
+    return 1
+
+# 多层叠加：a1 / a2 都是恒等装饰器，链上顺序可直接观察（求值外→内、应用内→外）
+def a1(f: Any) -> Any:
+    return f
+
+def a2(f: Any) -> Any:
+    return f
+
+@a1
+@a2
+def stacked() -> Any:
+    return 2
+
+# 带实参的装饰器表达式（commonExp，任意表达式均可）
+@maker(3)
+def tagged() -> Any:
+    return 0
+
+# enum 同样可被装饰（§4：可装饰对象 = def / enum / interface）
+@identity
+enum Color:
+    red
+    green
+
+# interface 同样可被装饰
+@identity
+interface Shouter:
+    let name: Any
+    def shout() -> Any
+
+# 非目标（§5）：装饰器是否为函数**不在编译期检查** —— 由 biu_invoke 在运行期分派
+# （class / class 的 type_spec → biu_new；其余 → biu_call）。故下面这种写法能通过编译，
+# 错误留到运行期。此处只作说明，不在示例里写出来以免运行期报错。
+#
+# 也不支持：装饰 let / const（category 0，无法与装饰器同组）、装饰 class（类还没有
+# 定义语法）、编译期 / 内置装饰器（如 @inline，本轮未实现）。

@@ -55,6 +55,7 @@
 #include "control.hpp"
 #include "enum.hpp"      // $IR/enum 形状（irIsEnumNode / irEnumNameOf / irEnumItemsOf）
 #include "interface.hpp" // $IR/interface 形状（irIsInterfaceNode / irInterfaceNameOf / 成员访问器）
+#include "decorator.hpp" // $IR/decorated 形状（irIsDecoratedNode / irDecoratorsOf / …）
 #include "loop.hpp"      // $IR/loop 形状（irLoopBodyOf / irLoopCondOf / irLoopIterableOf）
 #include "exp.hpp"          // CommonExpId
 #include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
@@ -1221,6 +1222,31 @@ namespace biuc
                 if (!irIsCapturedName(plan, irInterfaceNameOf(*child)))
                     ++count;
             }
+            else if (irIsDecoratedNode(*child))
+            {
+                // 装饰器链（docs/grammar/decorator.md §4）：N 个**帧临时槽**（装饰器值跨
+                // 「定义生成」存活；它们恒不捕获，故全部计入）+ 内层定义的局部变量名。
+                count += irDecoratorsOf(*child).size();
+                const AST *definition = irDecoratedDefinitionOf(*child);
+                if (definition != nullptr)
+                {
+                    if (irIsDefNode(*definition))
+                    {
+                        if (!irIsCapturedName(plan, irDefNameOf(*definition)))
+                            ++count;
+                    }
+                    else if (irIsEnumNode(*definition))
+                    {
+                        if (!irIsCapturedName(plan, irEnumNameOf(*definition)))
+                            ++count;
+                    }
+                    else if (irIsInterfaceNode(*definition))
+                    {
+                        if (!irIsCapturedName(plan, irInterfaceNameOf(*definition)))
+                            ++count;
+                    }
+                }
+            }
         }
         return count;
     }
@@ -1243,6 +1269,34 @@ namespace biuc
             return 0;
         // 隐藏迭代器槽恒占 1；迭代变量槽被捕获时落 closure（不占帧槽）。
         return irIsCapturedName(plan, irLoopVarNameOf(loop)) ? 1 : 2;
+    }
+
+    // 装饰器链占用的**帧临时槽**数（docs/grammar/decorator.md §4）。
+    // 与变量槽不同，这些槽**模块作用域也必须计入**：装饰器值要跨「定义生成」存活
+    //（定义生成器会把求值栈清回 0，栈上放不住），而模块 init 入口同样有自己的帧。
+    inline size_t irDecoratorTempCountOfBlock(const AST &block);
+
+    inline size_t irDecoratorTempCountOfIf(const AST &ifNode)
+    {
+        size_t count = 0;
+        for (const AST *branch : irIfBranches(ifNode))
+            count += irDecoratorTempCountOfBlock(irIfBodyOf(*branch));
+        return count;
+    }
+
+    inline size_t irDecoratorTempCountOfBlock(const AST &block)
+    {
+        size_t count = 0;
+        for (const AST *child : irAstChildren(block))
+        {
+            if (irIsDecoratedNode(*child))
+                count += irDecoratorsOf(*child).size();
+            else if (irIsIfNode(*child))
+                count += irDecoratorTempCountOfIf(*child);
+            else if (irIsLoopNode(*child))
+                count += irDecoratorTempCountOfBlock(irLoopBodyOf(*child));
+        }
+        return count;
     }
 
     inline size_t irVarDefCountOfBlock(const AST &block, const IrClosurePlan *plan)
@@ -1269,7 +1323,8 @@ namespace biuc
     inline size_t irFrameVarCountOfBlock(const AST &block, bool moduleScope,
                                          const IrClosurePlan *plan = nullptr)
     {
-        size_t total = moduleScope ? 0 : irDirectVarDefCountOfBlock(block, plan);
+        size_t total = (moduleScope ? 0 : irDirectVarDefCountOfBlock(block, plan)) +
+                       irDecoratorTempCountOfBlock(block);
         for (const AST *child : irAstChildren(block))
         {
             if (irIsIfNode(*child))
@@ -1362,6 +1417,27 @@ namespace biuc
         return 3 + constraintPeak;
     }
 
+    // `$IR/decorated` 的求值栈峰值（docs/grammar/decorator.md §4）：装饰器表达式与内层
+    // 定义**各自在空栈上求值**（装饰器结果随即转存进帧临时槽，不占求值栈），故峰值取
+    // max 而非求和 —— 与 `$IR/if` 的各分支同理。
+    inline size_t irDecoratedPeak(const AST &decorated)
+    {
+        size_t peak = 0;
+        for (const AST *dec : irDecoratorsOf(decorated))
+            if (const AST *expr = irDecoratorExpressionOf(*dec))
+                peak = std::max(peak, irExpPeak(*expr));
+        if (const AST *definition = irDecoratedDefinitionOf(decorated))
+        {
+            if (irIsDefNode(*definition))
+                peak = std::max(peak, irDefPeak(*definition));
+            else if (irIsEnumNode(*definition))
+                peak = std::max(peak, irEnumPeak(*definition));
+            else if (irIsInterfaceNode(*definition))
+                peak = std::max(peak, irInterfacePeak(*definition));
+        }
+        return peak;
+    }
+
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
@@ -1383,6 +1459,12 @@ namespace biuc
                 peak = std::max(peak, irEnumPeak(*child));
             else if (irIsInterfaceNode(*child))
                 peak = std::max(peak, irInterfacePeak(*child));
+            else if (irIsDecoratedNode(*child))
+            {
+                // `$IR/decorated`（docs/grammar/decorator.md §4）：装饰器表达式与内层定义
+                // 各自在空栈上求值 → 取 max（见 irDecoratedPeak）
+                peak = std::max(peak, irDecoratedPeak(*child));
+            }
             else if (child->rule == RuleKey{IR_RULE_SET, u8"return"})
             {
                 // `$IR/return`（docs/grammar/return.md §4）：至多一个取值表达式，结果在

@@ -101,6 +101,21 @@ namespace biuc
         const AST *node = nullptr;         // 该区域的 $IR 节点（报错位置）
     };
 
+    // 装饰器的「延迟绑定」（docs/grammar/decorator.md §4）：定义在 $IR/decorated 内生成时
+    // **只产出对象、不写值**——落点（模块 closure / 函数 closure / 栈帧）与槽号记录在此，
+    // 由 irGenerateDecorated 在装饰链自下而上算完之后再写入运行期。
+    //
+    // 编译期的名字登记（scope->bindFrameVar / bindClosureVar、模块预扫描）**照旧发生**，
+    // 因此后续语句仍能解析到该名字；被推迟的只是运行期那次写值。
+    struct DeferredBind
+    {
+        bool active = false;
+        std::u8string name;    // 定义名（装饰后仍以这个名字绑定）
+        int place = 0;         // 0 = 模块 closure / 1 = 函数 closure / 2 = 栈帧
+        size_t index = 0;      // closure 槽号或帧变量序数（place == 0 时无意义）
+        mlir::Value value;     // 定义产出的对象（装饰链的起点）
+    };
+
     // 生成上下文：一条「生成目标」的全部可变状态。语句 handler 与表达式 lowering 都
     // 通过它取得目标 block、函数入口参数与求值栈帧——不再从 block 参数反推。
     struct IrGenState
@@ -141,6 +156,11 @@ namespace biuc
         // module 对象），这是生成期的第二道防线（第一道在
         // return.hpp 的 SemanticCheck）。
         bool inDefBody = false;
+
+        // ---- 装饰器（docs/grammar/decorator.md §4）----
+        // 非空时，定义生成器**只产出对象、不写值**：把名字与落点记录到 *deferred，
+        // 由 irGenerateDecorated 在装饰链算完后写入。默认 nullptr → 既有行为逐字不变。
+        DeferredBind *deferred = nullptr;
 
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
                    IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr)

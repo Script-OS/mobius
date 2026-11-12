@@ -196,7 +196,7 @@ TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 
     REQUIRE(ctx.blocks.size() == 3); // commonBlock + enumBlock（docs/grammar/enum.md §1）+ interfaceBlock（docs/grammar/interface.md §1）
     REQUIRE(ctx.expressions.size() == 1);
-    REQUIRE(ctx.transforms.size() == 27); // builtin/moduleRoot + builtin/commonBlock + 3 条内置 macro + builtin/pass + builtin/expression-stmt + 4 条 import 规则 + 2 条变量定义规则（let / const）+ 1 条赋值语句规则 + 3 条条件控制语句规则（if / elif / else）+ 6 条循环/块区域规则（while / for / block / label / break / continue）+ 1 条函数定义规则（defStmt）+ 1 条返回语句规则（returnStmt）+ 1 条 enum 定义规则（enumStmt）+ 1 条 interface 定义规则（interfaceStmt）
+    REQUIRE(ctx.transforms.size() == 28); // builtin/moduleRoot + builtin/commonBlock + 3 条内置 macro + builtin/pass + builtin/expression-stmt + 4 条 import 规则 + 2 条变量定义规则（let / const）+ 1 条赋值语句规则 + 3 条条件控制语句规则（if / elif / else）+ 6 条循环/块区域规则（while / for / block / label / break / continue）+ 1 条函数定义规则（defStmt）+ 1 条返回语句规则（returnStmt）+ 1 条 enum 定义规则（enumStmt）+ 1 条 interface 定义规则（interfaceStmt）
     REQUIRE(ctx.publics.empty());
 
     auto ast = ctx.parseTopLevel();
@@ -240,7 +240,7 @@ TEST_CASE("Compile.TransformTableExtensible", "[Compile]")
     // + 一条函数定义规则 defStmt + 一条返回语句规则 returnStmt
     // + 一条 enum 定义规则 enumStmt + 一条 interface 定义规则 interfaceStmt），
     // 第 28 条为手动追加的 pass 规则；按规则键查找 pass 条目（不依赖下标）。
-    REQUIRE(ctx.transforms.size() == 28);
+    REQUIRE(ctx.transforms.size() == 29);
     const TransformRule *passRule = nullptr;
     for (const auto &tr : ctx.transforms)
         if (std::get<1>(tr.rule) == u8"pass")
@@ -340,7 +340,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     // 与一条函数定义语句规则（builtin/defStmt，语义检查 + 变量名注册（const）+ SyntaxConvert
     // → $IR/def，docs/grammar/def.md §3）。
     CompileContext ctx = makeCtx("pass\n");
-    REQUIRE(ctx.transforms.size() == 27);
+    REQUIRE(ctx.transforms.size() == 28);
     std::set<std::u8string> macroNames;
     std::set<std::u8string> importNames;
     std::set<std::u8string> varRuleNames;
@@ -352,6 +352,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     std::set<std::u8string> returnRuleNames;
     std::set<std::u8string> enumRuleNames;
     std::set<std::u8string> interfaceRuleNames;
+    std::set<std::u8string> decoratorRuleNames;
     const TransformRule *moduleRootRule = nullptr;
     const TransformRule *commonBlockRule = nullptr;
     for (const auto &tr : ctx.transforms)
@@ -507,6 +508,19 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
             REQUIRE(tr.syntaxConvert.has_value());
             continue;
         }
+        if (name == u8"decoratorStmt")
+        {
+            // 装饰器语句：语义检查（结构：`@` token + 一个表达式）+ SyntaxConvert
+            // （→ $IR/decorator）；**不设** block-category（分组由 commonBlock 规则统一做）、
+            // 无变量名注册 / 变量分析（装饰器不引入名字，docs/grammar/decorator.md §1）
+            decoratorRuleNames.insert(name);
+            REQUIRE(tr.semanticCheck.has_value());
+            REQUIRE(!tr.blockCategory.has_value());
+            REQUIRE(!tr.varRegister.has_value());
+            REQUIRE(!tr.varAnalysis.has_value());
+            REQUIRE(tr.syntaxConvert.has_value());
+            continue;
+        }
         macroNames.insert(std::get<1>(tr.rule));
         REQUIRE(tr.semanticCheck.has_value());
         REQUIRE(!tr.blockCategory.has_value());
@@ -527,6 +541,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     REQUIRE(returnRuleNames == std::set<std::u8string>{u8"returnStmt"});
     REQUIRE(enumRuleNames == std::set<std::u8string>{u8"enumStmt"});
     REQUIRE(interfaceRuleNames == std::set<std::u8string>{u8"interfaceStmt"});
+    REQUIRE(decoratorRuleNames == std::set<std::u8string>{u8"decoratorStmt"});
     REQUIRE(expressionStmtSeen); // builtin/expression-stmt → $IR/exp 已注册
     REQUIRE(assignSeen);         // builtin/assignStmt → $IR/assign 已注册
     REQUIRE(moduleRootRule != nullptr);
@@ -961,5 +976,5 @@ TEST_CASE("Compile.SemanticCheckReturnsImportList", "[Compile]")
     CHECK(imports[0].parts == std::vector<std::u8string>{u8"imported"});
     // 语义检查后 runTransforms 正常进行（不再重复驱动语义检查阶段）
     REQUIRE_NOTHROW(ctx.runTransforms(ast));
-    CHECK(ctx.transforms.size() == 28); // 27 条内置规则 + 1 条自定义规则
+    CHECK(ctx.transforms.size() == 29); // 27 条内置规则 + 1 条自定义规则
 }

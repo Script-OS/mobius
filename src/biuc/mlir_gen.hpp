@@ -62,6 +62,7 @@
 
 #include "mlir_util.hpp" // IrGenState + 生成辅助（含 parser.hpp / transform.hpp）
 #include "mlir_exp.hpp"  // 表达式求值 lowering（帧即求值栈）
+#include "decorator.hpp" // $IR/decorated 形状（docs/grammar/decorator.md §2/§4）
 
 namespace biuc
 {
@@ -219,6 +220,20 @@ namespace biuc
     // $IR/pass 与 $IR/macro_*：无生成代码（pass 为无操作；macro 的运行期注册语义留空，
     // docs/compile.md §6.2）。
     inline void irGenerateNoop(IrGenState &, const AST &) {}
+
+    // 记录「延迟绑定」（docs/grammar/decorator.md §4）：定义在 $IR/decorated 内生成时只产出
+    // 对象，落点与值记在这里，等装饰链自下而上算完再由 irGenerateDecorated 写入运行期。
+    //   place: 0 = 模块 closure（biu_scope_var_def）/ 1 = 函数 closure（biu_closure_var_def）
+    //          / 2 = 栈帧（biu_var_def，index 为**绝对**帧槽 = frameVarBase + 序数）
+    inline void irDeferBind(IrGenState &state, const std::u8string &name, int place,
+                            size_t index, mlir::Value value)
+    {
+        state.deferred->active = true;
+        state.deferred->name = name;
+        state.deferred->place = place;
+        state.deferred->index = index;
+        state.deferred->value = value;
+    }
 
     // $IR/var_def（变量定义与初始化，docs/grammar/var.md §5/§6）：let / const 语句。
     //
@@ -1386,22 +1401,28 @@ namespace biuc
                 throw error(*node.filename, node.position,
                             "generateIR：模块级函数名「" + std::string(name.begin(), name.end()) +
                                 "」未在预扫描（irBindModuleScope）中登记");
-            irCallTyped(state.builder, "biu_scope_var_def", i1,
-                        mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
-                                         anyValue, fnObj, irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/0, /*index=*/0, fnObj);
+            else
+                irCallTyped(state.builder, "biu_scope_var_def", i1,
+                            mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
+                                             anyValue, fnObj, irBool(state.builder, true)},
+                            state.loc);
         }
         else if (captured)
         {
             const size_t closureSlot = state.nextClosureSlot;
-            irCallTyped(state.builder, "biu_closure_var_def", i1,
-                        mlir::ValueRange{state.ctxArg,
-                                         irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
-                                                mlir::ValueRange{state.ctxArg, state.frame}, state.loc),
-                                         irI64(state.builder, static_cast<int64_t>(closureSlot)),
-                                         irFrameRead(state, kName), anyValue, fnObj,
-                                         irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/1, closureSlot, fnObj);
+            else
+                irCallTyped(state.builder, "biu_closure_var_def", i1,
+                            mlir::ValueRange{state.ctxArg,
+                                             irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                                                    mlir::ValueRange{state.ctxArg, state.frame}, state.loc),
+                                             irI64(state.builder, static_cast<int64_t>(closureSlot)),
+                                             irFrameRead(state, kName), anyValue, fnObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
             if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
                 throw error(*node.filename, node.position,
                             "generateIR：函数名「" + std::string(name.begin(), name.end()) +
@@ -1411,12 +1432,15 @@ namespace biuc
         else
         {
             const size_t frameSlot = state.frameVarBase + state.nextVarSlot;
-            irCallTyped(state.builder, "biu_var_def", i1,
-                        mlir::ValueRange{state.ctxArg, state.frame,
-                                         irI64(state.builder, static_cast<int64_t>(frameSlot)),
-                                         irFrameRead(state, kName), anyValue, fnObj,
-                                         irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/2, frameSlot, fnObj);
+            else
+                irCallTyped(state.builder, "biu_var_def", i1,
+                            mlir::ValueRange{state.ctxArg, state.frame,
+                                             irI64(state.builder, static_cast<int64_t>(frameSlot)),
+                                             irFrameRead(state, kName), anyValue, fnObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
             if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
                 throw error(*node.filename, node.position,
                             "generateIR：函数名「" + std::string(name.begin(), name.end()) +
@@ -1493,22 +1517,28 @@ namespace biuc
                 throw error(*node.filename, node.position,
                             "generateIR：模块级 enum 名「" + std::string(name.begin(), name.end()) +
                                 "」未在预扫描（irBindModuleScope）中登记");
-            irCallTyped(state.builder, "biu_scope_var_def", i1,
-                        mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
-                                         anyValue, enumObj, irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/0, /*index=*/0, enumObj);
+            else
+                irCallTyped(state.builder, "biu_scope_var_def", i1,
+                            mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
+                                             anyValue, enumObj, irBool(state.builder, true)},
+                            state.loc);
         }
         else if (captured)
         {
             const size_t closureSlot = state.nextClosureSlot;
-            irCallTyped(state.builder, "biu_closure_var_def", i1,
-                        mlir::ValueRange{state.ctxArg,
-                                         irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
-                                                mlir::ValueRange{state.ctxArg, state.frame}, nodeLoc),
-                                         irI64(state.builder, static_cast<int64_t>(closureSlot)),
-                                         irFrameRead(state, kName), anyValue, enumObj,
-                                         irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/1, closureSlot, enumObj);
+            else
+                irCallTyped(state.builder, "biu_closure_var_def", i1,
+                            mlir::ValueRange{state.ctxArg,
+                                             irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                                                    mlir::ValueRange{state.ctxArg, state.frame}, nodeLoc),
+                                             irI64(state.builder, static_cast<int64_t>(closureSlot)),
+                                             irFrameRead(state, kName), anyValue, enumObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
             if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
                 throw error(*node.filename, node.position,
                             "generateIR：enum 名「" + std::string(name.begin(), name.end()) +
@@ -1518,12 +1548,15 @@ namespace biuc
         else
         {
             const size_t frameSlot = state.frameVarBase + state.nextVarSlot;
-            irCallTyped(state.builder, "biu_var_def", i1,
-                        mlir::ValueRange{state.ctxArg, state.frame,
-                                         irI64(state.builder, static_cast<int64_t>(frameSlot)),
-                                         irFrameRead(state, kName), anyValue, enumObj,
-                                         irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/2, frameSlot, enumObj);
+            else
+                irCallTyped(state.builder, "biu_var_def", i1,
+                            mlir::ValueRange{state.ctxArg, state.frame,
+                                             irI64(state.builder, static_cast<int64_t>(frameSlot)),
+                                             irFrameRead(state, kName), anyValue, enumObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
             if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
                 throw error(*node.filename, node.position,
                             "generateIR：enum 名「" + std::string(name.begin(), name.end()) +
@@ -1633,22 +1666,28 @@ namespace biuc
                 throw error(*node.filename, node.position,
                             "generateIR：模块级 interface 名「" + std::string(name.begin(), name.end()) +
                                 "」未在预扫描（irBindModuleScope）中登记");
-            irCallTyped(state.builder, "biu_scope_var_def", i1,
-                        mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
-                                         anyValue, interfaceObj, irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/0, /*index=*/0, interfaceObj);
+            else
+                irCallTyped(state.builder, "biu_scope_var_def", i1,
+                            mlir::ValueRange{state.ctxArg, state.calleeArg, irFrameRead(state, kName),
+                                             anyValue, interfaceObj, irBool(state.builder, true)},
+                            state.loc);
         }
         else if (captured)
         {
             const size_t closureSlot = state.nextClosureSlot;
-            irCallTyped(state.builder, "biu_closure_var_def", i1,
-                        mlir::ValueRange{state.ctxArg,
-                                         irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
-                                                mlir::ValueRange{state.ctxArg, state.frame}, nodeLoc),
-                                         irI64(state.builder, static_cast<int64_t>(closureSlot)),
-                                         irFrameRead(state, kName), anyValue, interfaceObj,
-                                         irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/1, closureSlot, interfaceObj);
+            else
+                irCallTyped(state.builder, "biu_closure_var_def", i1,
+                            mlir::ValueRange{state.ctxArg,
+                                             irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                                                    mlir::ValueRange{state.ctxArg, state.frame}, nodeLoc),
+                                             irI64(state.builder, static_cast<int64_t>(closureSlot)),
+                                             irFrameRead(state, kName), anyValue, interfaceObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
             if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
                 throw error(*node.filename, node.position,
                             "generateIR：interface 名「" + std::string(name.begin(), name.end()) +
@@ -1658,12 +1697,15 @@ namespace biuc
         else
         {
             const size_t frameSlot = state.frameVarBase + state.nextVarSlot;
-            irCallTyped(state.builder, "biu_var_def", i1,
-                        mlir::ValueRange{state.ctxArg, state.frame,
-                                         irI64(state.builder, static_cast<int64_t>(frameSlot)),
-                                         irFrameRead(state, kName), anyValue, interfaceObj,
-                                         irBool(state.builder, true)},
-                        state.loc);
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/2, frameSlot, interfaceObj);
+            else
+                irCallTyped(state.builder, "biu_var_def", i1,
+                            mlir::ValueRange{state.ctxArg, state.frame,
+                                             irI64(state.builder, static_cast<int64_t>(frameSlot)),
+                                             irFrameRead(state, kName), anyValue, interfaceObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
             if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
                 throw error(*node.filename, node.position,
                             "generateIR：interface 名「" + std::string(name.begin(), name.end()) +
@@ -1674,6 +1716,119 @@ namespace biuc
         irPopRange(state, 0, kDesc + 1); // 语句边界：名字 / 描述表出栈（成员槽已逐个弹出）
         state.loc = savedLoc;
     }
+    // 把装饰后的最终值按 DeferredBind 记录的落点写成 **const** 变量（三种落点与
+    // def / enum / interface 完全同款，docs/grammar/decorator.md §4）。
+    inline void irBindDeferredValue(IrGenState &state, const DeferredBind &binding,
+                                    mlir::Value value, mlir::Location nodeLoc)
+    {
+        mlir::Type i1 = mlir::IntegerType::get(&state.ctx, 1);
+        mlir::Value anyValue = irCall(state.builder, "biu_builtin_var_at", /*hasResult=*/true,
+                                      mlir::ValueRange{state.ctxArg,
+                                                       irI64(state.builder,
+                                                             static_cast<int64_t>(BIU_BUILTIN_ANY))},
+                                      nodeLoc);
+        mlir::Value nameBytes = irBytesLiteral(state, binding.name);
+        if (binding.place == 0)
+            irCallTyped(state.builder, "biu_scope_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.calleeArg, nameBytes, anyValue,
+                                         value, irBool(state.builder, true)},
+                        nodeLoc);
+        else if (binding.place == 1)
+            irCallTyped(state.builder, "biu_closure_var_def", i1,
+                        mlir::ValueRange{state.ctxArg,
+                                         irCall(state.builder, "biu_frame_closure", /*hasResult=*/true,
+                                                mlir::ValueRange{state.ctxArg, state.frame}, nodeLoc),
+                                         irI64(state.builder, static_cast<int64_t>(binding.index)),
+                                         nameBytes, anyValue, value,
+                                         irBool(state.builder, true)},
+                        nodeLoc);
+        else
+            irCallTyped(state.builder, "biu_var_def", i1,
+                        mlir::ValueRange{state.ctxArg, state.frame,
+                                         irI64(state.builder, static_cast<int64_t>(binding.index)),
+                                         nameBytes, anyValue, value,
+                                         irBool(state.builder, true)},
+                        nodeLoc);
+    }
+
+    // $IR/decorated（docs/grammar/decorator.md §4）：装饰器链。
+    //
+    // 形状：[N × $IR/decorator, 1 × 定义]，装饰器按**源码顺序**（外 → 内）排列。
+    // 生成分四步，前两步的顺序与 Python 一致：
+    //   ① 按源码顺序（外 → 内）逐个求值装饰器表达式，结果写进**帧临时槽**
+    //      （frameVarBase + nextVarSlot 起的 N 个槽）：定义生成器会把求值栈清回 0，
+    //      栈上放不住，故必须另占帧槽（容量由 irDirectVarDefCountOfBlock 计入）；
+    //   ② 生成被装饰的定义对象 —— state.deferred 生效时**只产出对象、不写值**
+    //      （编译期的名字登记照旧发生，后续语句仍能解析该名字）；
+    //   ③ **自下而上**（内 → 外）应用：cur = dec(ctx, (cur,), NULL)；
+    //   ④ 把最终值按 deferred 记录的落点写成 **const**（与 def / enum / interface 同款）。
+    inline void irGenerateDecorated(IrGenState &state, const AST &node)
+    {
+        if (state.deferred != nullptr)
+            throw error(*node.filename, node.position,
+                        "generateIR：装饰器链不能嵌套在另一个装饰器链内");
+
+        const std::vector<const AST *> decorators = irDecoratorsOf(node);
+        const AST *definition = irDecoratedDefinitionOf(node);
+        if (definition == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/decorated 缺少被装饰的定义");
+        if (decorators.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/decorated 缺少装饰器");
+
+        mlir::Block *moduleBody = irModuleBodyOf(state.block);
+        if (moduleBody == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/decorated 未挂接在 module 下");
+        irDeclareRuntimeFns(moduleBody);
+
+        const mlir::Location nodeLoc = state.nodeLoc(node);
+
+        // ① 求值装饰器（源码顺序：外 → 内），逐个写进帧临时槽
+        const size_t count = decorators.size();
+        const size_t tempBase = state.frameVarBase + state.nextVarSlot;
+        state.nextVarSlot += count;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const AST *expr = irDecoratorExpressionOf(*decorators[i]);
+            if (expr == nullptr)
+                throw error(*decorators[i]->filename, decorators[i]->position,
+                            "generateIR：$IR/decorator 缺少装饰器表达式");
+            IrExpStack stack;
+            irLowerExp(state, stack, *expr);         // 结果落在槽 0
+            mlir::Value value = irFrameRead(state, 0);
+            irFramePush(state, tempBase + i, value); // 先存后弹：不留 GC 空窗
+            irPopRange(state, 0, stack.depth);
+        }
+
+        // ② 生成定义对象（deferred 生效 → 只产出对象、不写值）：
+        //    装饰器子节点在此会被 irDispatch 按 no-op 跳过，定义节点自行生成。
+        DeferredBind binding;
+        DeferredBind *saved = state.deferred;
+        state.deferred = &binding;
+        irDispatch(state, node);
+        state.deferred = saved;
+        if (!binding.active)
+            throw error(*definition->filename, definition->position,
+                        "generateIR：$IR/decorated 的定义未产出可绑定的对象");
+
+        // ③ 自下而上应用：内层装饰器先作用，外层后作用（@outer / @inner → outer(inner(obj))）
+        mlir::Value current = binding.value;
+        for (size_t i = count; i-- > 0;)
+        {
+            mlir::Value decorator = irFrameRead(state, tempBase + i);
+            mlir::Value args = irCall(state.builder, "biu_tuple_new", /*hasResult=*/true,
+                                      mlir::ValueRange{state.ctxArg, irI64(state.builder, 1)}, nodeLoc);
+            irCall(state, "biu_tuple_set", /*hasResult=*/false,
+                   mlir::ValueRange{state.ctxArg, args, irI64(state.builder, 0), current});
+            current = irCall(state.builder, "biu_invoke", /*hasResult=*/true,
+                             mlir::ValueRange{state.ctxArg, decorator, args,
+                                              irNull(state.builder)},
+                             nodeLoc);
+        }
+
+        // ④ 写入最终值（const），落点由定义记录
+        irBindDeferredValue(state, binding, current, nodeLoc);
+    }
+
     using IrGenHandler = void (*)(IrGenState &state, const AST &node);
 
     // 一条 $IR 规则的表项：RuleKey → handler（风格同 transform.hpp TransformRule）。
@@ -1688,7 +1843,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 46> irGenTable = {{
+    inline const std::array<IrRuleEntry, 48> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -1739,6 +1894,10 @@ namespace biuc
         {RuleKey{IR_RULE_SET, u8"interface_member_tag"}, &irGenerateNoop},  // 同上（let / const）
         {RuleKey{IR_RULE_SET, u8"interface_member_type"}, &irGenerateNoop}, // 同上（属性类型约束）
         {RuleKey{IR_RULE_SET, u8"interface_member_ret"}, &irGenerateNoop},  // 同上（方法返回约束）
+        // 装饰器（docs/grammar/decorator.md §4）：`$IR/decorated` 求值并应用装饰链，
+        // `$IR/decorator` 只是它的载荷（表达式由 irGenerateDecorated 自行求值）
+        {RuleKey{IR_RULE_SET, u8"decorated"}, &irGenerateDecorated},
+        {RuleKey{IR_RULE_SET, u8"decorator"}, &irGenerateNoop},             // 仅作 $IR/decorated 的载荷
     }};
 
     // 通用分派：parent 的直接 AST 子节点按 irGenTable 查回调生成 MLIR 节点并追加到
@@ -1830,6 +1989,26 @@ namespace biuc
                     if (name.empty())
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/interface 缺少接口名");
+                    bound.emplace_back(name, /*isConst=*/true);
+                }
+                else if (irIsDecoratedNode(*stmt))
+                {
+                    // 被装饰的定义仍以**定义名**绑定为模块级 const 变量
+                    //（docs/grammar/decorator.md §4）：装饰器自身不引入名字。
+                    const AST *definition = irDecoratedDefinitionOf(*stmt);
+                    if (definition == nullptr)
+                        throw error(*stmt->filename, stmt->position,
+                                    "generateIR：$IR/decorated 缺少被装饰的定义");
+                    std::u8string name;
+                    if (irIsDefNode(*definition))
+                        name = irDefNameOf(*definition);
+                    else if (irIsEnumNode(*definition))
+                        name = irEnumNameOf(*definition);
+                    else if (irIsInterfaceNode(*definition))
+                        name = irInterfaceNameOf(*definition);
+                    if (name.empty())
+                        throw error(*definition->filename, definition->position,
+                                    "generateIR：$IR/decorated 的被装饰定义缺少名字");
                     bound.emplace_back(name, /*isConst=*/true);
                 }
             }

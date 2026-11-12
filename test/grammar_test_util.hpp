@@ -106,6 +106,9 @@ namespace biuc
         // interface 定义语句与 interface 专用 block（docs/grammar/interface.md）：同款调用、
         // 同款顺序（最后 → 逆序匹配最先尝试）；文法测试不消费 blocks，忽略返回的 interfaceBlock。
         (void)initInterfaceStmt(commonBlock, commonExp, keywords, transforms);
+        // 装饰器语句（docs/grammar/decorator.md）：与 compile.hpp 同款调用、同款顺序
+        //（最后注册 → 逆序匹配最先尝试）。
+        initDecoratorStmt(commonBlock, commonExp, keywords, transforms);
         initExpStmtTransforms(transforms); // 表达式语句 → $IR/exp（与 compile.hpp 同步，见 exp.md §9）
         return commonBlock;
     }

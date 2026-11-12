@@ -57,6 +57,7 @@
 #include "return.hpp"
 #include "enum.hpp"
 #include "interface.hpp" // interface 定义语句与 interfaceBlock（docs/grammar/interface.md）
+#include "decorator.hpp" // 装饰器语句与 $IR/decorated（docs/grammar/decorator.md）
 #include "loop.hpp"
 #include "block_category.hpp"
 #include "transform.hpp"
@@ -181,20 +182,38 @@ namespace biuc
                     //   3 → 循环/块区域（含可选标签）→ $IR/loop（loop.hpp）
                     if (node.subId == 1)
                     {
-                        const AST *only = nullptr;
+                        // category 1 的组 = [N × $IR/decorator, 1 × 定义]（docs/grammar/decorator.md §2）：
+                        // 装饰器可叠加多层；定义必须在最后且唯一（已由 decoratorStmt 的
+                        // tailable=false 与定义的 tail=true 在 BlockCategory 阶段保证，
+                        // 这里再防御性校验一次）。
+                        std::vector<const AST *> decorators;
+                        const AST *definition = nullptr;
                         for (const auto &sub : node.subNodes)
-                            if (std::holds_alternative<AST>(sub))
+                        {
+                            if (!std::holds_alternative<AST>(sub))
+                                continue;
+                            const AST &part = std::get<AST>(sub);
+                            if (irIsDecoratorNode(part))
                             {
-                                only = &std::get<AST>(sub);
-                                break;
+                                decorators.push_back(&part);
+                                continue;
                             }
-                        if (only == nullptr)
+                            if (definition != nullptr)
+                                throw error(*part.filename, part.position,
+                                            "分组 block（category = 1）只能含一条定义"
+                                            "（def / enum / interface）（docs/grammar/decorator.md §1）");
+                            definition = &part;
+                        }
+                        if (definition == nullptr)
                             throw error(*node.filename, node.position,
                                         "分组 block（category = 1）缺少 def / enum / interface 语句"
                                         "（docs/grammar/interface.md §2）");
-                        if (irIsEnumNode(*only))
+                        // 含装饰器 → 组装 $IR/decorated（装饰链在代码生成阶段应用）
+                        if (!decorators.empty())
+                            return {irMakeDecoratedFromGroup(node)};
+                        if (irIsEnumNode(*definition))
                             return {irMakeEnumFromGroup(node)}; // enum 定义（展平，docs/grammar/enum.md §2）
-                        if (irIsInterfaceNode(*only))
+                        if (irIsInterfaceNode(*definition))
                             return {irMakeInterfaceFromGroup(node)}; // interface 定义（展平，interface.md §2）
                         return {irMakeDefFromGroup(node)};      // 函数定义（展平，docs/grammar/def.md §2）
                     }
@@ -295,6 +314,14 @@ namespace biuc
             // block 表（第三个内置 block）。
             BlockRule::Ptr interfaceBlock =
                 initInterfaceStmt(commonBlock, commonExp, keywords, transforms);
+
+            // 装饰器语句（docs/grammar/decorator.md）：`macro stmt decoratorStmt None
+            // Symbol("@") + commonExp`，属性 {category=1, head, next, tail=false,
+            // tailable=false} → 与它装饰的定义（def / enum / interface）同属一个 category 1
+            // 分组，可叠加多层。**最后注册** → parse 最先尝试（`@` 不是任何其它规则的首
+            // token）；SyntaxConvert 也最先应用，于是分组出口看到的子节点已经是
+            // `$IR/decorator`（compile.hpp 的 category 1 分支据此组装 `$IR/decorated`）。
+            initDecoratorStmt(commonBlock, commonExp, keywords, transforms);
 
             blocks.push_back(commonBlock); // blocks[0] 恒为解析入口 commonBlock
             blocks.push_back(enumBlock);
