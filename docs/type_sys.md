@@ -240,7 +240,7 @@ biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
 - 命名 `type_var` 作约束时落到 §16.1 步骤 12「仅恒等」，分派不会命中；类型特化对象作约束时同样只按同一性命中。
 - 实现参数描述里的 `Self` 依赖条目自身的 Self 上下文槽（类方法 → 所属 class）：条目该槽为空时不消解，字面写 `Self` 的约束按原样参与判定（即实例不通过）。
 - `Compare` 可分派，且「`Compare` 结果 → 六个比较运算符」的推导**已实现**——求值入口是 ops 组件的 `biu_compare`（六个比较符号 → 分派 `Compare` → 取 `builtin.Int` 结果载荷 `size` 的符号 → `builtin.Bool.True` / `False`），见 `src/biu_rt/ops.h` §6 与 [runtime.md](runtime/runtime.md) §2；`builtin.Int` **自身**的 `Compare` 实现（`__op_table` 填充）与算术仍留后续轮次（[runtime/bigint.md](runtime/bigint.md)、[exp.md](grammar/exp.md) §6.4）。
-- `op_impl_list` 的构造 / 写入属代码生成阶段（`src/biuc` 尚未生成 `__op_table`）。
+- `op_impl_list` 的构造 / 写入由生成阶段经 `biu_op_impl_add` 完成（`@op(Operator.<名>)` 声明，见 [grammar/class.md](grammar/class.md) §6.3）；运行期原语按实现函数的**声明参数约束**组三元组，并在写入前再次校验 arity 与 `Self`。
 
 ### 5.3 成员索引表格式
 
@@ -616,6 +616,7 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | `biu_self_type_var(ctx)` | `ops.c` | `Self` 占位符的构造（§8.1：名字槽 NULL 的 `type_var`） |
 | `biu_func_obj_self_source(fn)` | `type_sys.h`（内联） | 函数对象的 Self 上下文来源：`body[1]` 非 NULL 优先，否则回退 `body[0]`；非函数对象 / 容量不足 → NULL（§8.2） |
 | `biu_func_obj_bind_self_type(ctx, fn, self_source)` | `ops.c` | 写类方法函数对象的 Self 上下文槽 `body[1]`（tag = COMMON）；self 槽 `body[0]` 不变；允许 NULL 解绑（`ops.h` §13） |
+| `biu_op_impl_add(ctx, cls, index, fn)` | `type_sys.c` | 运算符实现登记（[grammar/class.md](grammar/class.md) §6.3）：按 `fn` 的声明参数约束组 `(左, 右, 实现)` 并懒建 / 追加 `class.__op_table[index]`；校验 class / 索引 / 函数对象 / arity / `Self`，失败置错且不写入 |
 | `biu_invoke(ctx, callee, args, kwargs)` | `ops.c` | 语言层调用入口：`biu_class_of` 非 NULL → `biu_new`，否则 → `biu_call`（[call.md](runtime/call.md) §2.1） |
 | `biu_bool_is_type(ctx, obj, type)` | `ops.c` | `is` 的求值：`biu_obj_is_type` 的判定结果映射为 `builtin.Bool.True` / `False` **符号量** |
 | `biu_fill_type_var(ctx, env, target)` | `type_sys.c` | 占位符消去（§8.2；三参签名说明见 §8.2） |
@@ -674,8 +675,8 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | 接口描述表可读写性 tag 语义 | tag 字段定义见 [gc.md](runtime/gc.md) §2.4；读写性语义（读/写/读写）由语言层后续定义 |
 | 成员预填充函数内容 | **已实现**：`src/biuc` 的 `irGenerateClass` 为每个类合成一个成员预填充函数（`BIU_FN`，`args[0]` = 实例、`args[1]` = 实例化中类的成员索引表），按源码顺序对每个实例成员求值并 `biu_member_def` 写入实例槽，见 [grammar/class.md](grammar/class.md) §5 |
 | 运算符重载分派与求值 | **已实现**（§5.2.2 `biu_call_op`）：查 `__op_table` → 逆序匹配 `op_impl_list` → 类方法调用（self 槽 = 条目自身，不改写；全部操作数作位置实参——二元 2 个、一元 1 个）。剩余留空项见下两行 |
-| `op_impl_list` 的构造 / 写入 | 属代码生成阶段（`src/biuc` 尚未生成 `__op_table`）；runtime 侧只做读取与校验 |
-| `Hash` 运算符 | **部分实现**（枚举值 + 索引槽）：`builtin.Operator.Hash`（位置 21）、`__op_table[15]`、`arity = 1`、`biu_call_op` 可分派；**无 `commonExp` 语法、不参与优先级排序**（[exp.md](grammar/exp.md) §5）。留空：重载声明语法、返回值（哈希值）协议、`hash_map` 消费方接线 |
+| `op_impl_list` 的构造 / 写入 | **已实现**：前端 `@op(Operator.<名>)` 声明运算符实现（[grammar/class.md](grammar/class.md) §6.3），生成端在把实现写进类成员槽后调用 **`biu_op_impl_add(cls, index, fn)`**——按 `fn` 的声明参数约束组三元组、懒建 / 追加 `__op_table[index]`，并校验 arity / `Self` / 索引范围。`__op_table` 不随 `mixin` 合并 |
+| `Hash` 运算符 | **部分实现**（枚举值 + 索引槽）：`builtin.Operator.Hash`（位置 21）、`__op_table[15]`、`arity = 1`、`biu_call_op` 可分派；**无 `commonExp` 语法、不参与优先级排序**（[exp.md](grammar/exp.md) §5）。重载声明已可用（`@op(Operator.Hash)`，一元）；留空：返回值（哈希值）协议、`hash_map` 消费方接线 |
 | 比较协议结果推导 | **已实现**：ops 的 `biu_compare`（`src/biu_rt/ops.h` §6、[runtime.md](runtime/runtime.md) §2）承接六个比较符号 → `Compare` 分派 → `builtin.Int` 结果符号 → `builtin.Bool.True`/`False`；六个比较符号本身仍不占 `__op_table` 索引，`biu_call_op` 对它们置错（须经 `biu_compare`）。留空：`builtin.Int` 自身的 `Compare` 实现（`__op_table` 填充）与其算术（[exp.md](grammar/exp.md) §6.4） |
 | `Self` 在无当前类型处无法解析 | 不带名字的 `type_var` = 当前类型（§8.1）；**构造已实现**（`biu_self_type_var(ctx)`，`ops.h` §9；`Self` 表达式求值即调用它，[grammar/exp.md](grammar/exp.md) §9.5）。**类方法**的 `Self` 上下文槽（`body[1]`）= 所属 class，因此参数 / 返回约束中的裸 `Self` 可解析；实例方法从 `body[0]` 的实例推导。仍留空的是「无当前类型上下文」时的行为：`biu_resolve_param_constraint_self` 在 `env == NULL` 且 `selfSource` 给不出 class 时无解（裸 `Self` 原样返回，复合约束中 `Self` 保留原样）；普通函数 / 嵌套函数的 Self 上下文为空，行为与实现前一致 |
 | `builtin.None` / `builtin.Any` 对象 | 除 None（保持 C NULL 占位）外，builtin 内容对象（Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 元类型实体 + Bool 枚举 + False/True 符号 + `builtin.Int` class）已由 `biu_module$init$builtin` 构造并经 module 对象 closure 变量环境访问（[builtin.md](builtin.md) §3/§5；`builtin.Int` 见 [runtime/bigint.md](runtime/bigint.md)）；Any 经 `ctx->builtins`（init 填充的 builtin module 对象）按名解析 |

@@ -505,8 +505,160 @@ bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable)
     return true;
 }
 
-// ---- 运算符重载分派与求值（§5.2.2） ----
+// ---- 运算符实现登记（docs/grammar/class.md §6.3） ----
 
+// 函数对象 / 描述对象 → 其**函数描述对象**（与 ops.c 的 ops_func_desc_of 同义；
+// 类型特化的描述对象取原始类型）。非函数 → NULL。
+static biu_object *biu_op_desc_of(biu_ptr fn)
+{
+    if (fn == NULL || ((biu_object *)fn)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    biu_object *o = (biu_object *)fn;
+    if (biu_is_func_desc(fn))
+        return o;
+    if (biu_is_type_spec(fn))
+    {
+        biu_ptr raw = biu_spec_raw(o);
+        return (raw != NULL && biu_is_func_desc(raw)) ? (biu_object *)raw : NULL;
+    }
+    biu_ptr descPtr = o->type;
+    if (descPtr == NULL || ((biu_object *)descPtr)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    if (biu_is_func_desc(descPtr))
+        return (biu_object *)descPtr;
+    if (biu_is_type_spec(descPtr))
+    {
+        biu_ptr raw = biu_spec_raw((biu_object *)descPtr);
+        return (raw != NULL && biu_is_func_desc(raw)) ? (biu_object *)raw : NULL;
+    }
+    return NULL;
+}
+
+// 运算符实现登记（声明见 type_sys.h）：按 fn 的**声明参数约束**组三元组并追加到
+// class __op_table[index]。校验失败 → 置错且不写入（表 / 列表的懒建只在通过校验后发生）。
+void biu_op_impl_add(runtime_ctx *ctx, biu_ptr cls, size_t index, biu_ptr fn)
+{
+    if (ctx == NULL)
+        return; // 无法置错
+    ctx->error = NULL;
+    if (ctx->state == NULL)
+    {
+        biu_type_sys_error(ctx);
+        return;
+    }
+    if (!biu_is_class(cls))
+    {
+        biu_type_sys_error(ctx); // 目标必须是 class 对象
+        return;
+    }
+    if (index >= (size_t)BIU_OP_COUNT)
+    {
+        biu_type_sys_error(ctx); // 索引越界（生成代码传入了非法常量）
+        return;
+    }
+    biu_object *desc = biu_op_desc_of(fn);
+    if (desc == NULL || desc->size <= BIU_FUNC_ARG_DESC_FIELD)
+    {
+        biu_type_sys_error(ctx); // 实现必须是函数对象 / 函数描述对象
+        return;
+    }
+    biu_ptr argPtr = biu_slot_ptr(desc->body[BIU_FUNC_ARG_DESC_FIELD]);
+    if (argPtr == NULL || ((biu_object *)argPtr)->head.type != GC_TYPE_TUPLE)
+    {
+        biu_type_sys_error(ctx); // 参数描述表缺失 / 非元组
+        return;
+    }
+    biu_tuple *argDesc = (biu_tuple *)argPtr;
+    const int arity = biu_op_arity_of_index((int)index);
+    const size_t count = argDesc->size / BIU_PARAM_STRIDE;
+    if ((size_t)arity != count)
+    {
+        biu_type_sys_error(ctx); // 参数个数必须等于运算符 arity（一元 1 / 二元 2）
+        return;
+    }
+    // 约束槽经 biu_slot_ptr 归一（防全 F / tag）；NULL = builtin.None。
+    biu_ptr left = biu_slot_ptr(argDesc->value[BIU_PARAM_TYPE_OFF]);
+    biu_ptr right = arity == 2
+                        ? biu_slot_ptr(argDesc->value[BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF])
+                        : NULL;
+    if ((arity == 1 && !biu_is_self_type(left)) ||
+        (arity == 2 && !biu_is_self_type(left) && !biu_is_self_type(right)))
+    {
+        // 至少一个参数的约束必须是 Self（§5.2.1 规则 5：承载侧据此匹配）
+        biu_type_sys_error(ctx);
+        return;
+    }
+
+    biu_object *c = (biu_object *)cls;
+    biu_ptr tablePtr = c->size > BIU_CLASS_OP_TABLE_FIELD
+                           ? biu_slot_ptr(c->body[BIU_CLASS_OP_TABLE_FIELD])
+                           : NULL;
+    biu_tuple *table = NULL;
+    bool freshTable = false;
+    if (tablePtr == NULL)
+    {
+        table = createGCTuple(ctx->state, /*pin=*/true, BIU_OP_COUNT);
+        if (table == NULL)
+        {
+            biu_type_sys_error(ctx); // OOM
+            return;
+        }
+        for (int i = 0; i < BIU_OP_COUNT; i++)
+            table->value[i] = NULL;
+        freshTable = true;
+    }
+    else
+    {
+        if (((biu_object *)tablePtr)->head.type != GC_TYPE_TUPLE ||
+            ((biu_tuple *)tablePtr)->size != BIU_OP_COUNT)
+        {
+            biu_type_sys_error(ctx); // __op_table 结构非法（长度必须恰为 BIU_OP_COUNT）
+            return;
+        }
+        table = (biu_tuple *)tablePtr;
+    }
+
+    biu_ptr listPtr = biu_slot_ptr(table->value[index]);
+    biu_tuple *list = NULL;
+    size_t size = 0;
+    if (listPtr != NULL)
+    {
+        if (((biu_object *)listPtr)->head.type != GC_TYPE_TUPLE ||
+            ((biu_tuple *)listPtr)->size % BIU_OP_IMPL_STRIDE != 0)
+        {
+            biu_type_sys_error(ctx); // op_impl_list 结构非法
+            if (freshTable)
+                unpinGCItem(table);
+            return;
+        }
+        list = (biu_tuple *)listPtr;
+        size = list->size;
+    }
+
+    biu_tuple *grown = createGCTuple(ctx->state, /*pin=*/true, size + BIU_OP_IMPL_STRIDE);
+    if (grown == NULL)
+    {
+        biu_type_sys_error(ctx); // OOM
+        if (freshTable)
+            unpinGCItem(table);
+        return;
+    }
+    for (size_t i = 0; i < size; i++)
+        grown->value[i] = list->value[i];
+    grown->value[size + BIU_OP_IMPL_LEFT_OFF] = left;
+    grown->value[size + BIU_OP_IMPL_RIGHT_OFF] = right;
+    grown->value[size + BIU_OP_IMPL_FUNC_OFF] = fn;
+    // 注意：table 是 **biu_tuple**（value[] 布局），不能用 object_set_field（那是 biu_object
+    // 的 body[] 布局）——直接写 value 槽（与 builtin.c 装配元组的写法一致）。
+    table->value[index] = (biu_ptr)grown;
+    if (freshTable)
+        object_set_field(c, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)table, FIELD_TAG_COMMON);
+    unpinGCItem(grown); // 已由 table 保活
+    if (freshTable)
+        unpinGCItem(table); // 已由 class body[6] 保活
+}
+
+// ---- 运算符重载分派与求值（§5.2.2） ----
 // 单侧检索（规则 1/2/3/4）：在承载侧操作数 owner 所属 class 的 __op_table[index] 中
 // 逆序匹配 op_impl_list 组。ownerPos / otherPos 是承载侧 / 另一侧在组内的槽偏移
 // （BIU_OP_IMPL_LEFT_OFF / BIU_OP_IMPL_RIGHT_OFF）。返回命中的实现槽；NULL = 该侧无匹配。

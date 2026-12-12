@@ -268,6 +268,18 @@ extern "C"
     // 实现槽须为函数对象或函数描述对象。任一不符 → 置 ctx->error 并返回 false。
     bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable);
 
+    // 运算符实现登记（docs/grammar/class.md §6.3）：把 fn 按其**声明参数约束**登记为
+    // class __op_table[index] 的一条 `(左操作数类型, 右操作数类型, 实现)` 三元组。
+    //   左 / 右 = 参数描述表（BIU_FUNC_ARG_DESC_FIELD，步长 BIU_PARAM_STRIDE）里对应
+    //   参数的约束槽（`Self` 原样保留为无名 type_var）；一元运算符右槽 = NULL
+    //   （builtin.None，与 §5.2.1 规则 6 一致）。
+    // 校验（任一不符 → 置 ctx->error、不写入）：ctx / state 缺失；cls 非 class；
+    //   index 越界；fn 非函数对象 / 函数描述对象；参数个数 != biu_op_arity_of_index；
+    //   前 arity 个参数约束中没有一个 `Self`（biu_is_self_type）。
+    // 写入语义：__op_table 懒建（NULL → BIU_OP_COUNT 槽、全 NULL），op_impl_list 懒建 /
+    //   追加（保留既有顺序；§5.2.2 从表尾向前匹配 ⇒ **后登记者优先**）。无返回值。
+    void biu_op_impl_add(runtime_ctx *ctx, biu_ptr cls, size_t index, biu_ptr fn);
+
     // 运算符重载分派与求值（docs/type_sys.md §5.2.2）：按运算符枚举符号查
     // __op_table → 逆序匹配 op_impl_list → 以「类方法调用」执行实现并返回结果。
     //   op     builtin.Operator.<名> 符号量（biu_op_index_of_symbol 可识别者）；

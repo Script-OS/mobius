@@ -1,0 +1,40 @@
+# 运算符实现装饰器 @op(Operator.<名>)（docs/grammar/class.md §6.3）
+#
+# `op` 是 builtin 导出的**函数对象**（type → 函数描述对象、参数 operator: builtin.Operator），
+# 因此 `@op(...)` 在文法上就是一次合法的函数调用。编译器在**装饰器位置**识别它之后：
+#   1. 从运行期装饰链里摘除（不产生 biu_invoke），按实参在**编译期**定位 __op_table 槽位；
+#   2. 落点按**类成员**处理（与 @classmethod 同款）：self 槽为 NULL、Self 上下文 = 所属 class；
+#   3. 生成端调用 biu_op_impl_add 把实现登记进 class.__op_table —— 此后 `a + b` / `-a` /
+#      `a < b` 经 biu_call_op / biu_compare 分派到它。
+#
+# 约束（违反者均为编译期错误，错误用例见 test/class_test.cpp 的 Class.OpDecoratorRejects）：
+#   * 只能修饰**类体中**的 def；不能是 __init__；同一个 def 上至多一个 @op；
+#   * 实参必须是 Operator.<名>（builtin.Operator 的成员）且**占 __op_table 槽位**——
+#     六个比较符经 Compare 协议统一实现、不占槽位，故写 @op(Operator.Compare) 而不是 LT/LE/...；
+#   * 参数个数 = 运算符 arity（一元 1、二元 2）；
+#   * **至少一个参数的约束是 Self**（承载侧据此匹配；Self 上下文 = 所属 class）。
+
+class Number:
+    let value: Int = 0
+
+    # 二元：arity 2 → 两个参数；返回左操作数（承载侧）
+    @op(Operator.Add)
+    def add(other: Self, rhs: Self) -> Self:
+        return other
+
+    # 一元：arity 1 → 一个参数；__op_table 右槽固定为 None
+    @op(Operator.Neg)
+    def neg(other: Self) -> Self:
+        return other
+
+    # 六比较符共用 Compare：实现返回 builtin.Int，取其载荷符号推导 True / False
+    @op(Operator.Compare)
+    def compare(other: Self, rhs: Self) -> Int:
+        return 0
+
+# 模块级使用：每个运算符表达式都经类对象的 __op_table 分派
+let a: Any = Number()
+let sum: Any = a + a      # Add → 返回左操作数（同一实例）
+let negated: Any = -a     # Neg → 返回操作数本身
+let less: Any = a < a     # Compare 结果符号 0 → LT 为 False
+let lessEq: Any = a <= a  # Compare 结果符号 0 → LE 为 True

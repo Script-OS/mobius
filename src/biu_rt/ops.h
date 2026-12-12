@@ -584,6 +584,18 @@ extern "C"
     // self_source 允许为 NULL（显式解绑；此后 Self 从 self 槽推导）。无返回值。
     void biu_func_obj_bind_self_type(runtime_ctx *ctx, biu_ptr fn, biu_ptr self_source);
 
+    // 运算符实现装饰器 `op(operator: Operator)` 的**运行期躯干**
+    //（docs/grammar/class.md §6.3）：`op` 是 builtin 导出的**真实函数对象**
+    //（type → 函数描述对象、extendType = BIU_FUNC_EXTEND_TYPE），编译器在**装饰器位置**
+    // 识别 `@op(Operator.<名>)` 后把它从运行期装饰链里摘掉（槽位由实参在编译期定位），
+    // 因此本函数只在 `op(...)` 被当作普通函数**直接调用**时执行：
+    //   args 恰 1 个位置实参，且必须是 builtin.Operator 的成员符号、占 __op_table 槽位
+    //   （六个比较运算符经 Compare 协议统一实现、不占槽位 → 置错）；成功**原样返回**
+    //   该符号量（恒等）。
+    // 校验：ctx / state 缺失、args 非 biu_tuple、实参个数 != 1、实参不是可重载运算符
+    //   → 置错并返回 NULL。入口清 ctx->error（ops 惯例）。
+    biu_ptr biu_op_marker(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
+
     // ---- §12：迭代协议原语（docs/grammar/iter.md）----
     //
     // 迭代协议由两个 builtin 接口描述（builtin.Iterable / builtin.Iterator，

@@ -1875,14 +1875,17 @@ namespace biuc
             throw error(*node.filename, node.position,
                         "generateIR：装饰器链不能嵌套在另一个装饰器链内");
 
-        const std::vector<const AST *> decorators = irDecoratorsOf(node);
+        const std::vector<const AST *> decorators = irRuntimeDecoratorsOf(node);
+        // `@op(Operator.<名>)`（docs/grammar/class.md §6.3）：槽位在分组出口已定位，
+        // 生成期只做「必须是类成员」的落点校验 + __op_table 登记；它**不进运行期链**。
+        const std::optional<int> opIndex = irOpIndexOfDecorated(node);
         const AST *definition = irDecoratedDefinitionOf(node);
         if (definition == nullptr)
             throw error(*node.filename, node.position, "generateIR：$IR/decorated 缺少被装饰的定义");
         // subId >= 1 表示分组里出现过内置标记 `@classmethod`（docs/grammar/class.md §6）：
         // 标记不参与运行期装饰链，故「只有 @classmethod」时装饰器列表为空是合法的 ——
         // 此时直接产出定义对象并按落点绑定（下面的应用循环 count == 0 自然跳过）。
-        if (decorators.empty() && node.subId == 0)
+        if (decorators.empty() && node.subId == 0 && !opIndex.has_value())
             throw error(*node.filename, node.position, "generateIR：$IR/decorated 缺少装饰器");
 
         mlir::Block *moduleBody = irModuleBodyOf(state.block);
@@ -1941,7 +1944,26 @@ namespace biuc
         if (state.deferred == nullptr &&
             irBindMemberDefinition(state, binding.name, current, /*isConst=*/true,
                                    binding.bindSelf))
+        {
+            // ⑤ `@op`：登记到类对象的 __op_table（docs/grammar/class.md §6.3）。
+            //    `@op` 只允许用于类体中的 def（类方法）—— 成员模式由 state.memberOwner 判定；
+            //    实现对象取**装饰链最终值**（`@op @dec def` 登记的是装饰后的对象），非函数对象
+            //    由运行期原语拒绝。函数对象的参数约束此时已可经其描述对象读取，无需重复求值。
+            if (opIndex.has_value())
+            {
+                if (state.memberOwner == nullptr)
+                    throw error(*node.filename, node.position,
+                                "@op 只允许用于类体中的 def（类方法，docs/grammar/class.md §6.3）");
+                irCall(state, "biu_op_impl_add", /*hasResult=*/false,
+                       mlir::ValueRange{state.ctxArg, state.memberOwner,
+                                        irI64(state.builder, static_cast<int64_t>(*opIndex)),
+                                        current});
+            }
             return;
+        }
+        if (opIndex.has_value())
+            throw error(*node.filename, node.position,
+                        "@op 只允许用于类体中的 def（类方法，docs/grammar/class.md §6.3）");
         irBindDeferredValue(state, binding, current, nodeLoc);
     }
 
@@ -2039,6 +2061,8 @@ namespace biuc
         auto isClassMember = [&innerOf](const AST &m) -> bool {
             if (irIsClassmethodMarked(m))
                 return true; // @classmethod
+            if (irIsOpMarked(m))
+                return true; // @op(Operator.<名>)：运算符实现（docs/grammar/class.md §6.3）
             const AST *inner = innerOf(m);
             if (inner == nullptr)
                 return false;

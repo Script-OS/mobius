@@ -24,6 +24,7 @@
 
 #include "call.h" // runtime_ctx / BIU_FN（含 type_sys.h / layout.h / gc.h 依赖）
 #include "bigint.h" // builtin.Int（载荷定义 / 构造 / biu_new 零值预填充，docs/runtime/bigint.md）
+#include "ops.h"    // biu_op_marker（运算符实现装饰器 op 的运行期躯干，ops.h §6）
 #include "layout.h"
 #include "runtime.h"
 #include <string.h>
@@ -137,6 +138,48 @@ static biu_tuple *mkVarDesc(GCState *state, const char *name, biu_ptr type, biu_
     vd->value[BIU_VAR_TYPE_FIELD] = type;
     vd->value[BIU_VAR_VALUE_FIELD] = value;
     return vd;
+}
+
+// 运算符实现装饰器 `op(operator: Operator)`（docs/grammar/class.md §6.3）：builtin 导出的
+// **真实函数对象**（constraint 2：不是符号量）。形状:
+//   描述对象（type_sys.md §2）6 槽：name = builtin.op、spec_desc = NULL、
+//     body[3] = biu_native → biu_op_marker、body[4] = Any、body[5] = 参数表 1 项
+//     `operator: builtin.Operator`（无默认值）；
+//   函数对象（layout.md §5.1）BIU_FUNC_OBJ_SIZE 槽，self / Self 上下文两槽留空。
+// 编译器在装饰器位置静态识别并摘除它（槽位由实参在编译期定位）；直接调用时由
+// biu_op_marker 校验实参是可重载运算符枚举成员并原样返回（ops.h §6）。
+static biu_object *mkOpDecorator(GCState *state, biu_ptr funcMetatype, biu_ptr operatorType,
+                                 biu_ptr anyType)
+{
+    biu_object *desc = createGCObject(state, /*pin=*/true, funcMetatype, NULL, 6);
+    if (desc == NULL)
+        return NULL;
+    desc->extendType = BIU_FUNC_EXTEND_TYPE;
+    object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin.op"),
+                     FIELD_TAG_COMMON);
+    biu_tuple *argDesc = createGCTuple(state, /*pin=*/true, BIU_PARAM_STRIDE);
+    biu_native *native = createGCNative(state, /*pin=*/true, (uintptr_t)biu_op_marker);
+    if (argDesc == NULL || native == NULL)
+    {
+        if (argDesc != NULL)
+            unpinGCItem(argDesc);
+        if (native != NULL)
+            unpinGCItem(native);
+        unpinGCItem(desc);
+        return NULL;
+    }
+    argDesc->value[BIU_PARAM_NAME_OFF] = (biu_ptr)mkBytes(state, "operator");
+    argDesc->value[BIU_PARAM_TYPE_OFF] = operatorType;
+    argDesc->value[BIU_PARAM_DEFAULT_OFF] = NULL;
+    object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)native, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_RET_FIELD, anyType, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)argDesc, FIELD_TAG_COMMON);
+    biu_object *fn = createGCObject(state, /*pin=*/false, (biu_ptr)desc, NULL,
+                                    BIU_FUNC_OBJ_SIZE);
+    unpinGCItem(argDesc);
+    unpinGCItem(native); // 已经由 desc->body[3] 保活
+    unpinGCItem(desc);   // 已经由 fn->type 保活
+    return fn;
 }
 
 // 初始化入口（layout.md §6.2）：
@@ -366,6 +409,13 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_CLASSMETHOD] =
         (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_CLASSMETHOD), (biu_ptr)anyObj,
                            (biu_ptr)classmethodMarker);
+    // 运算符实现装饰器（docs/grammar/class.md §6.3）：**真实函数对象**（不是符号量）——
+    // 与 classmethod 不同，它必须可按「函数调用」的形式出现在装饰器位置。
+    biu_object *opDecorator = mkOpDecorator(state, (biu_ptr)funcType, (biu_ptr)operatorObj,
+                                            (biu_ptr)anyObj);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_OP] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_OP), (biu_ptr)anyObj,
+                           (biu_ptr)opDecorator);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
     // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为

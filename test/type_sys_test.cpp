@@ -27,6 +27,7 @@
 
 #include "../src/biu_rt/call.h"    // 完整 runtime_ctx 定义（type_sys.h 经 call.h 引入）
 #include "../src/biu_rt/hash_map.h" // biu_hash_map_*（vTable 缓存用例断言用）
+#include "../src/biuc/op.hpp"       // 前端运算符名表（与运行时 biu_op_index_table 交叉校验）
 
 namespace
 {
@@ -2361,4 +2362,169 @@ TEST_CASE("TypeSys.CallOpErrors", "[type_sys]")
         CHECK(g_opA.arg0 == (biu_ptr)x);
         CHECK(g_opA.arg1 == (biu_ptr)y);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8. 运算符实现登记 biu_op_impl_add（docs/grammar/class.md §6.3）
+// ---------------------------------------------------------------------------
+
+namespace
+{
+    // 参数描述表（§4）：n 项，每项 名 / 约束 / 默认值（默认值留 NULL）
+    biu_tuple *mkParamDescTable(GCState *s, const std::vector<biu_ptr> &constraints)
+    {
+        biu_tuple *t = createGCTuple(s, true, constraints.size() * BIU_PARAM_STRIDE);
+        for (size_t i = 0; i < constraints.size(); ++i)
+        {
+            t->value[i * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = (biu_ptr)makeBytes(s, "p");
+            t->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = constraints[i];
+        }
+        return t;
+    }
+} // namespace
+
+TEST_CASE("OpImplAdd.Register", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_ptr selfVar = (biu_ptr)f.makeTypeVar(f.state, nullptr); // 不带名字 = Self
+    REQUIRE(selfVar != nullptr);
+
+    biu_object *cls = f.makeClass(f.state, "C", nullptr, nullptr);
+    REQUIRE(cls != nullptr);
+
+    // 二元（Add，arity 2）：参数约束 (Self, Any) → 三元组 (Self, Any, fn)
+    biu_tuple *params2 = mkParamDescTable(f.state, {selfVar, (biu_ptr)f.any});
+    biu_object *desc2 = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                       (biu_ptr)f.any, params2);
+    biu_object *fn2 = f.makeFunction(f.state, desc2, nullptr);
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_IDX_ADD, (biu_ptr)fn2);
+    REQUIRE(f.ctx.error == nullptr);
+
+    biu_ptr listPtr = biu_op_impl_list((biu_ptr)cls, BIU_OP_IDX_ADD);
+    REQUIRE(listPtr != nullptr);
+    biu_tuple *list = (biu_tuple *)listPtr;
+    REQUIRE(list->size == BIU_OP_IMPL_STRIDE);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_LEFT_OFF]) == selfVar);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF]) == (biu_ptr)f.any);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_FUNC_OFF]) == (biu_ptr)fn2);
+
+    // 懒建的表结构必须通过 §5.2.1 的格式校验
+    biu_ptr table = biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD]);
+    REQUIRE(table != nullptr);
+    CHECK(((biu_object *)table)->head.type == GC_TYPE_TUPLE);
+    CHECK(((biu_tuple *)table)->size == BIU_OP_COUNT);
+    CHECK(biu_op_table_check(&f.ctx, table));
+    CHECK(f.ctx.error == nullptr);
+
+    // 追加：保留既有顺序（§5.2.2 逆序匹配 ⇒ 后登记者优先）
+    biu_object *desc2b = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplB),
+                                        (biu_ptr)f.any, params2);
+    biu_object *fn2b = f.makeFunction(f.state, desc2b, nullptr);
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_IDX_ADD, (biu_ptr)fn2b);
+    CHECK(f.ctx.error == nullptr);
+    list = (biu_tuple *)biu_op_impl_list((biu_ptr)cls, BIU_OP_IDX_ADD);
+    REQUIRE(list->size == 2 * BIU_OP_IMPL_STRIDE);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_FUNC_OFF]) == (biu_ptr)fn2);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_STRIDE + BIU_OP_IMPL_FUNC_OFF]) == (biu_ptr)fn2b);
+
+    // 一元（Neg，arity 1）：右槽必须为 NULL（builtin.None）
+    biu_tuple *params1 = mkParamDescTable(f.state, {selfVar});
+    biu_object *desc1 = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                       (biu_ptr)f.any, params1);
+    biu_object *fn1 = f.makeFunction(f.state, desc1, nullptr);
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_IDX_NEG, (biu_ptr)fn1);
+    CHECK(f.ctx.error == nullptr);
+    list = (biu_tuple *)biu_op_impl_list((biu_ptr)cls, BIU_OP_IDX_NEG);
+    REQUIRE(list != nullptr);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_LEFT_OFF]) == selfVar);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF]) == nullptr);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_FUNC_OFF]) == (biu_ptr)fn1);
+    CHECK(biu_op_table_check(&f.ctx, biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD])));
+}
+
+TEST_CASE("OpImplAdd.Rejects", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_ptr selfVar = (biu_ptr)f.makeTypeVar(f.state, nullptr); // 不带名字 = Self
+    REQUIRE(selfVar != nullptr);
+    biu_object *cls = f.makeClass(f.state, "C", nullptr, nullptr);
+    REQUIRE(cls != nullptr);
+    biu_object *notClass = createGCObject(f.state, true, nullptr, nullptr, 0);
+
+    biu_tuple *params2 = mkParamDescTable(f.state, {selfVar, (biu_ptr)f.any});
+    biu_object *desc2 = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                       (biu_ptr)f.any, params2);
+    biu_object *fn2 = f.makeFunction(f.state, desc2, nullptr);
+    biu_tuple *params1 = mkParamDescTable(f.state, {selfVar});
+    biu_object *desc1 = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                       (biu_ptr)f.any, params1);
+    biu_object *fn1 = f.makeFunction(f.state, desc1, nullptr);
+    // 两个参数都没有 Self 约束
+    biu_tuple *paramsNoSelf = mkParamDescTable(f.state, {(biu_ptr)f.any, (biu_ptr)f.any});
+    biu_object *descNoSelf = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA),
+                                            (biu_ptr)f.any, paramsNoSelf);
+    biu_object *fnNoSelf = f.makeFunction(f.state, descNoSelf, nullptr);
+
+    // 目标不是 class
+    biu_op_impl_add(&f.ctx, (biu_ptr)notClass, BIU_OP_IDX_ADD, (biu_ptr)fn2);
+    CHECK(f.ctx.error != nullptr);
+    // 索引越界
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_COUNT, (biu_ptr)fn2);
+    CHECK(f.ctx.error != nullptr);
+    // 实现不是函数对象 / 描述对象
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_IDX_ADD, (biu_ptr)notClass);
+    CHECK(f.ctx.error != nullptr);
+    // 参数个数 != arity（Add 要 2 个，给了 1 个）
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_IDX_ADD, (biu_ptr)fn1);
+    CHECK(f.ctx.error != nullptr);
+    // 一元运算符给了 2 个参数
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_IDX_NEG, (biu_ptr)fn2);
+    CHECK(f.ctx.error != nullptr);
+    // 至少一个参数约束必须是 Self
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_IDX_ADD, (biu_ptr)fnNoSelf);
+    CHECK(f.ctx.error != nullptr);
+
+    // 全部失败路径都不写入（__op_table 仍为 NULL，无残留半成品）
+    CHECK(biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD]) == nullptr);
+}
+
+TEST_CASE("OpDecorator.NameTable", "[type_sys]")
+{
+    // 前端名字 / arity 表（src/biuc/op.hpp）与运行时 biu_op_index_table 必须逐项一致：
+    // 任何一侧单方面增删运算符，这里先失败（另一侧在编译期由 static_assert 冻结个数）。
+    REQUIRE(BIU_OP_COUNT == 16);
+    for (int i = 0; i < BIU_OP_COUNT; ++i)
+    {
+        INFO("index: " << i);
+        REQUIRE(biuc::opIndexNames[i] != nullptr);
+        CHECK(std::string(biuc::opIndexNames[i]) == biu_op_index_table[i].name);
+        CHECK(biuc::opIndexArities[i] == biu_op_index_table[i].arity);
+        const std::u8string_view name(
+            reinterpret_cast<const char8_t *>(biuc::opIndexNames[i]),
+            std::char_traits<char>::length(biuc::opIndexNames[i]));
+        CHECK(biuc::opIndexByName(name) == i);
+        CHECK(biuc::opIsCompareName(name) == false);
+        CHECK(std::string(biuc::opIndexName(i)) == biu_op_index_table[i].name);
+        CHECK(biuc::opArityOfIndex(i) == biu_op_index_table[i].arity);
+    }
+    // 六比较符：是 builtin.Operator 成员，但**不占** __op_table 槽位
+    for (const char *name : biuc::opCompareNames)
+    {
+        INFO("compare: " << name);
+        const std::u8string_view view(reinterpret_cast<const char8_t *>(name),
+                                      std::char_traits<char>::length(name));
+        CHECK(biuc::opIsCompareName(view));
+        CHECK(biuc::opIndexByName(view) == -1);
+    }
+    CHECK(biuc::opIndexByName(u8"Nope") == -1);
+    CHECK(biuc::opIsCompareName(u8"Nope") == false);
+    CHECK(biuc::opIndexName(-1) == nullptr);
+    CHECK(biuc::opIndexName(BIU_OP_COUNT) == nullptr);
+    CHECK(biuc::opArityOfIndex(-1) == 0);
+    CHECK(biuc::opArityOfIndex(BIU_OP_COUNT) == 0);
 }

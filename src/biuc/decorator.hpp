@@ -40,7 +40,9 @@
 // 符号 `@`，不是任何表达式/语句的起始 token，与既有规则无歧义。
 // test/grammar_test_util.hpp 的 makeStandardBlock 同步调用（装配双点纪律）。
 
+#include "def.hpp"     // irDefParamsOf / irDefExprOf（@op 的参数个数 / Self 约束校验）
 #include "exp.hpp"     // normalizeCommonExpVarLike（VarLike 节点规整）
+#include "op.hpp"      // @op(Operator.<名>) 识别与名字表（docs/grammar/class.md §6.3）
 #include "parser.hpp"
 #include "transform.hpp"
 
@@ -138,6 +140,47 @@ namespace biuc
         return nullptr;
     }
 
+    // ---- @op 标记（运算符实现，docs/grammar/class.md §6.3）----
+    //
+    // `@op(Operator.<名>)` 与 `@classmethod` 一样由编译器在分组出口静态识别，但**保留**
+    // `$IR/decorator` 子节点（生成阶段据此定位 __op_table 槽位）；运行期装饰链必须滤掉它。
+
+    // $IR/decorated → 运行期装饰链（源码顺序：外 → 内），**滤掉 @op**。
+    inline std::vector<const AST *> irRuntimeDecoratorsOf(const AST &decorated)
+    {
+        std::vector<const AST *> out;
+        for (const AST *dec : irDecoratorsOf(decorated))
+        {
+            const AST *expr = irDecoratorExpressionOf(*dec);
+            if (expr != nullptr && decoratorExpressionIsOpCall(*expr))
+                continue; // @op 由编译期处理，绝不进 biu_invoke
+            out.push_back(dec);
+        }
+        return out;
+    }
+
+    // $IR/decorated → `@op(Operator.<名>)` 的 __op_table 槽位；无标记 / 非法 → nullopt
+    // （非法形态已在分组出口报错，这里只做防御）。
+    inline std::optional<int> irOpIndexOfDecorated(const AST &decorated)
+    {
+        for (const AST *dec : irDecoratorsOf(decorated))
+        {
+            const AST *expr = irDecoratorExpressionOf(*dec);
+            if (expr == nullptr)
+                continue;
+            const OpDecoratorInfo info = opDecoratorInfo(*expr);
+            if (info.kind == OpDecoratorKind::Valid)
+                return info.index;
+        }
+        return std::nullopt;
+    }
+
+    // 该成员节点是否带 **@op** 标记（类成员落点；docs/grammar/class.md §6.3）。
+    inline bool irIsOpMarked(const AST &member)
+    {
+        return irIsDecoratedNode(member) && irOpIndexOfDecorated(member).has_value();
+    }
+
     // 装饰器表达式是否就是**裸标识符** `classmethod`（docs/grammar/class.md §6）。
     // 判据：整棵表达式子树只有 1 个 token 且文本为 `classmethod` —— `@a.b` / `@f(x)` /
     // `@classmethod(x)` 都有更多 token，因此不会被误判。
@@ -219,8 +262,15 @@ namespace biuc
         // 进入运行期装饰链（那里会用 biu_invoke 逐个调用装饰器）。编译器在此把它认出来、
         // 从链里摘掉，并用 `$IR/decorated.subId = 1` 记录「本定义是类方法」，
         // 供生成阶段做**纯编译期**的成员落点判定。
-        std::vector<const AST *> runtimeDecorators;
+        //
+        // `@op(Operator.<名>)`（docs/grammar/class.md §6.3）同样在编译期识别，但**保留**
+        // `$IR/decorator` 子节点（生成阶段据实参定位 __op_table 槽位）；只有**运行期链**
+        // 滤掉它（`irRuntimeDecoratorsOf`）。约束在此一次性校验：只能修饰 def、不能是
+        // `__init__`、同一 def 至多一个、实参是占槽位的运算符枚举、参数个数 = arity、
+        // 至少一个参数的约束是 `Self`。
+        std::vector<const AST *> keptDecorators; // 源码顺序（外 → 内），含 @op
         bool classmethodMarked = false;
+        bool opMarked = false;
         for (const AST *dec : decorators)
         {
             const AST *expr = irDecoratorExpressionOf(*dec);
@@ -240,11 +290,85 @@ namespace biuc
                 classmethodMarked = true;
                 continue; // 不进运行期装饰链
             }
-            runtimeDecorators.push_back(dec);
+
+            if (expr != nullptr)
+            {
+                const OpDecoratorInfo opInfo = opDecoratorInfo(*expr);
+                if (opInfo.kind != OpDecoratorKind::NotOp)
+                {
+                    if (opMarked)
+                        throw error(*dec->filename, dec->position,
+                                    "同一个 def 上 @op 至多出现一次"
+                                    "（docs/grammar/class.md §6.3）");
+                    if (!(std::get<0>(definition->rule) == IR_RULE_SET &&
+                          std::get<1>(definition->rule) == u8"def"))
+                        throw error(*dec->filename, dec->position,
+                                    "@op 只能修饰 def 语句（docs/grammar/class.md §6.3）");
+                    if (decoratorDefinitionNameOf(*definition) == u8"__init__")
+                        throw error(*dec->filename, dec->position,
+                                    "__init__ 不允许被装饰为运算符实现（@op）"
+                                    "（docs/grammar/class.md §6.3）");
+                    switch (opInfo.kind)
+                    {
+                    case OpDecoratorKind::BadArity:
+                        throw error(*dec->filename, dec->position,
+                                    "@op 装饰器必须接受 1 个位置实参（运算符枚举，"
+                                    "如 op(Operator.Add)）（docs/grammar/class.md §6.3）");
+                    case OpDecoratorKind::Compare:
+                        throw error(*dec->filename, dec->position,
+                                    "运算符「" +
+                                        std::string(opInfo.name.begin(), opInfo.name.end()) +
+                                        "」不占 __op_table 槽位（六比较符经 Compare 协议统一实现，"
+                                        "请写 @op(Operator.Compare)）"
+                                        "（docs/grammar/class.md §6.3）");
+                    case OpDecoratorKind::Unknown:
+                        throw error(*dec->filename, dec->position,
+                                    opInfo.name.empty()
+                                        ? "@op 装饰器的实参必须是 Operator.<名>（builtin.Operator "
+                                          "的成员）（docs/grammar/class.md §6.3）"
+                                        : "「" +
+                                              std::string(opInfo.name.begin(), opInfo.name.end()) +
+                                              "」不是可重载的运算符（builtin.Operator 成员，"
+                                              "docs/grammar/class.md §6.3）");
+                    case OpDecoratorKind::Valid:
+                        break;
+                    case OpDecoratorKind::NotOp:
+                        break; // 不可达（上面已判）
+                    }
+
+                    // 参数个数 = arity（一元 1 / 二元 2）
+                    const std::vector<const AST *> params = irDefParamsOf(*definition, 1);
+                    const int arity = opArityOfIndex(opInfo.index);
+                    if ((int)params.size() != arity)
+                        throw error(*dec->filename, dec->position,
+                                    "运算符「" + std::string(opIndexName(opInfo.index)) +
+                                        "」要求 " + std::to_string(arity) + " 个参数，当前 def 有 " +
+                                        std::to_string(params.size()) + " 个"
+                                        "（docs/grammar/class.md §6.3）");
+                    // 至少一个参数的约束是 `Self`（承载侧 / 另一操作数的当前类型）
+                    bool hasSelf = false;
+                    for (const AST *param : params)
+                        if (const AST *typeExpr = irDefExprOf(*param, u8"def_param_type"))
+                            if (opIsSelfConstraint(*typeExpr))
+                            {
+                                hasSelf = true;
+                                break;
+                            }
+                    if (!hasSelf)
+                        throw error(*dec->filename, dec->position,
+                                    "被 @op 装饰的函数至少有一个参数的约束必须是 Self"
+                                    "（docs/grammar/class.md §6.3）");
+
+                    opMarked = true;
+                    keptDecorators.push_back(dec); // 保留：生成阶段据此定位槽位
+                    continue;
+                }
+            }
+            keptDecorators.push_back(dec);
         }
 
-        // 装饰器全被摘掉且没有 classmethod 标记 → 空装饰链（防御）
-        if (runtimeDecorators.empty() && !classmethodMarked)
+        // 装饰器全被摘掉且没有 classmethod / op 标记 → 空装饰链（防御）
+        if (keptDecorators.empty() && !classmethodMarked)
             throw error(*group.filename, group.position,
                         "generateIR：$IR/decorated 至少需要一个装饰器");
 
@@ -253,7 +377,7 @@ namespace biuc
         out.subId = classmethodMarked ? 1 : 0;
         out.filename = group.filename;
         out.position = group.position;
-        for (const AST *dec : runtimeDecorators)
+        for (const AST *dec : keptDecorators)
         {
             AST copy = *dec;
             copy.parent = nullptr; // 父链由后续 linkParents 重建

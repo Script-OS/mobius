@@ -118,6 +118,7 @@ merged(D) = 归并( body[3](B1), body[3](B2), …, 自身成员表 )      // B1,
 | `$IR/def` | 实例成员（方法） |
 | `$IR/decorated(subId = 0)` 包着 `def` | 实例成员（方法，装饰链照常应用） |
 | **`$IR/decorated(subId >= 1)`** | **类成员**（类方法） |
+| **`$IR/decorated` 内含 `@op(...)`** | **类成员**（运算符实现，§6.3） |
 | `$IR/enum` / `$IR/interface` / `$IR/class`（含被装饰的） | **类成员**（嵌套类型） |
 
 `classmethod` 是 builtin 导出的**标记对象**（不是函数），编译器识别后把它从运行期
@@ -150,6 +151,12 @@ void biu_func_obj_bind_self(runtime_ctx *ctx, biu_ptr fn, biu_ptr self);
 // 生成代码在写类成员槽时调用；self 槽（body[0]）不受影响，类方法仍为 NULL。
 // 允许 self_source = NULL（显式解绑）；fn 容量不足 / 非函数对象 → 置错。
 void biu_func_obj_bind_self_type(runtime_ctx *ctx, biu_ptr fn, biu_ptr self_source);
+
+// 运算符实现登记（§6.3）：按 fn 的**声明参数约束**组
+// (左操作数类型, 右操作数类型, 实现) 三元组，懒建 / 追加到 class __op_table[index]；
+// 一元运算符右槽 = NULL（builtin.None）。参数个数 != arity、约束里没有 Self、
+// 索引越界、fn 非函数 → 置错且不写入。
+void biu_op_impl_add(runtime_ctx *ctx, biu_ptr cls, size_t index, biu_ptr fn);
 ```
 
 函数对象因此固定为 **2 槽**（`BIU_FUNC_OBJ_SIZE`）：`body[0]` = self、`body[1]` = Self
@@ -256,6 +263,46 @@ mlir::Value memberOwner;   // 非空 → 类成员写  biu_member_def(ctx, membe
 `@classmethod @dec def m()`：`classmethod` 被摘除，`dec` 照常参与运行期装饰链，
 结果仍按「类成员」落点写入（装饰链在定义点求值，落点由编译期标记决定）。
 
+`@op(...)` 同理：它同样不参与运行期链，可与 `@classmethod` 叠加（标记幂等），
+落点恒为类成员（§6.3）。
+
+### 6.3 运算符实现装饰器 `op(operator: Operator)`
+
+`builtin.op` 是 builtin 导出的**真实函数对象**（`type` → 函数描述对象、
+`extendType = BIU_FUNC_EXTEND_TYPE`，参数 1 项 `operator: builtin.Operator`）——
+与 `classmethod`（符号量、不可调用）不同，`@op(...)` 在文法上就是一次合法函数调用。
+编译器在**装饰器位置**识别 `op(Operator.<名>)` 后：
+
+1. 从**运行期装饰链**摘除（不产生 `biu_invoke`），但保留 `$IR/decorator` 子节点
+   （生成阶段据此定位槽位）；
+2. 按实参里的成员名在**编译期**定位 `__op_table` 槽位（`op_enum.h` 的 `biu_op_index`；
+   前端名字表与运行时 `biu_op_index_table` 逐项一致，由 `[type_sys]` 的
+   `OpDecorator.NameTable` 交叉校验）；
+3. 落点按**类成员**处理，`self` 槽保持 NULL、`Self` 上下文槽 = 所属 class
+   （`biu_func_obj_bind_self_type`）；**不要求**另写 `@classmethod`（写了也接受）。
+
+生成阶段在该成员写进类成员槽之后调用
+`biu_op_impl_add(ctx, cls, index, fn)`：按 `fn` 的**声明参数约束**组
+`(左操作数类型, 右操作数类型, 实现)` 三元组、懒建 / 追加到 `class.__op_table[index]`
+（一元运算符右槽 = `builtin.None`）。此后 `a + b` / `-a` / `a < b` 经既有
+`biu_call_op` / `biu_compare` 分派到该实现（[type_sys.md](../type_sys.md) §5.2.2）。
+
+| 规则 | 处理 |
+|---|---|
+| `@op` 只能修饰 `def` | 修饰 `enum` / `interface` / `class` → 编译期报错 |
+| `@op` **直接**修饰 `__init__` | 编译期报错 |
+| 同一 `def` 上 `@op` 至多一次 | 编译期报错 |
+| 实参个数必须为 1 且为位置式 | `op()` / `op(a, b)` / `op(operator = ...)` → 编译期报错 |
+| 实参必须是 `Operator.<名>` | 非 `builtin.Operator` 成员 / 未知名 → 编译期报错 |
+| 实参必须占 `__op_table` 槽位 | **六比较符**（`LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ`）经 `Compare` 协议统一实现、不占槽位 → 报错并提示改用 `Operator.Compare` |
+| 参数个数 = arity | 一元 1、二元 2；不符 → 编译期报错 |
+| **至少一个参数的约束是 `Self`** | 无 → 编译期报错（括号包裹的 `(Self)` 也算） |
+| 只能用于**类方法**（类体中的 `def`） | 模块级 / 函数内使用 → 生成期报错（`irGenerateDecorated`） |
+
+`biu_op_impl_add` 在运行期**再次**校验参数个数 / `Self` 约束 / 索引范围（防宿主或装配
+缺陷），失败置错且**不写入** `__op_table`（无半成品）。`__op_table` 与类成员索引表一样
+**不随 `mixin` 合并**：实现只属于声明它的类。
+
 ## 7. 实例化流程
 
 `biu_new`（[type_sys.md](../type_sys.md) §5.4 / §5.6）：
@@ -306,6 +353,8 @@ self；且 `p.m()` 目前**不会**把实例作为隐式实参传给方法体（
 | 类名与同块 `def` / `enum` / `interface` / `let` / `const` / `class` 查重 | `SemanticCheck` |
 | 类体出现非成员语句 | 解析期（`block parse failed.`） |
 | `@classmethod` 误用（非 `def` / `__init__`） | `SyntaxConvert`（分组出口） |
+| `@op` 误用（非 `def` / `__init__` / 实参非法 / arity / 无 `Self` 约束 / 重复） | `SyntaxConvert`（分组出口） |
+| `@op` 用在类体之外 | 生成期（`irGenerateDecorated`） |
 
 类名以 **const** 登记进模块根 `scope`（`VarRegister`），与 `def` / `enum` / `interface` 同款。
 
@@ -313,7 +362,8 @@ self；且 `p.m()` 目前**不会**把实例作为隐式实参传给方法体（
 
 * **泛型类的实例化**：`class C{T}` 只解析并记录 `spec_desc`（写入 `body[2]`），
   占位符在预填充按名查找下的消解**未实现**。
-* **运算符重载表 `__op_table`**：类对象 `body[6]` 恒为 NULL（既有留空项）。
+* **`__op_table` 的继承**：`@op` 把实现登记到**声明它的类**（`body[6]`），不随 `mixin`
+  合并（与类成员索引表同款）；`builtin.Int` 自身的 `Compare` / 算术实现仍留空。
 * **第三方装饰器复用 `classmethod`**：`classmethod` 是**标记对象**、由编译器静态识别，
   因此「某个装饰器内部返回 / 产生 classmethod 标记」无法被识别 —— 这是本轮刻意的取舍。
 * **`mixin` 与 `__init__` 的高级语义**（如 `super().__init__`）：本轮 `mixin` 只做成员预填充。
@@ -331,11 +381,12 @@ self；且 `p.m()` 目前**不会**把实例作为隐式实参传给方法体（
 
 | 位置 | 内容 |
 |---|---|
-| `grammar_test/class/demo_class.biu` | 示例：实例成员 / 实例方法 / 类方法 / `mixin` / 嵌套 `enum`、`interface`、`class` / 无 `__init__` |
-| `test/class_test.cpp` | `[class]` 标签（编译期 / MLIR 产物级）：文法、属性、`$IR`、语义检查、`biu_member_def` 调用与 `biu_invoke` 计数、实例方法 `biu_func_obj_bind_self` / 类方法 `biu_func_obj_bind_self_type` 的生成 |
-| `test/class_runtime_test.cpp` | `[class-runtime]` 标签（**执行级**）：`biu_class_new` / `biu_member_def` 的形状与错误路径、运行期 `const` 只读、`classmethod` 是对象不是函数；JIT 端到端（实例成员预填充、无 `__init__`、mixin、类方法落点、**类方法 self=NULL 且 Self 上下文=所属类**、嵌套类型、const 写被拒） |
+| `grammar_test/class/demo_class.biu` | 示例：实例成员 / 实例方法 / 类方法 / `mixin` / 嵌套 `enum`、`interface`、`class` / 无 `__init__`；末尾含一段 `@op` 片段（成员落点） |
+| `grammar_test/op/demo_op.biu` | 示例（`@op` 的可执行 oracle）：`Operator.Add`（二元）/ `Operator.Neg`（一元）/ `Operator.Compare`，以及 `a + a` / `-a` / `a < a`（→ `False`）/ `a <= a`（→ `True`）四条使用语句；由 `ClassRuntime.JitOpDemo` 读取并 JIT 执行 |
+| `test/class_test.cpp` | `[class]` 标签（编译期 / MLIR 产物级）：文法、属性、`$IR`、语义检查、`biu_member_def` 调用与 `biu_invoke` 计数、实例方法 `biu_func_obj_bind_self` / 类方法 `biu_func_obj_bind_self_type` 的生成、`@op` 的摘链 / 落点 / `biu_op_impl_add` 生成与全部拒绝路径 |
+| `test/class_runtime_test.cpp` | `[class-runtime]` 标签（**执行级**）：`biu_class_new` / `biu_member_def` 的形状与错误路径、运行期 `const` 只读、`classmethod` 是对象不是函数；JIT 端到端（实例成员预填充、无 `__init__`、mixin、类方法落点、**类方法 self=NULL 且 Self 上下文=所属类**、**`@op` 经 `__op_table` 分派 `+` / `-` / `<`**、嵌套类型、const 写被拒） |
 | `test/compile_test.cpp` | `classStmt` / `mixinStmt` 的 `TransformRule` 形态与计数 |
-| `test/builtin_test.cpp` | `classmethod` 作为第 19 个 builtin 导出变量 |
+| `test/builtin_test.cpp` | `classmethod` 作为第 19 个 builtin 导出变量（符号量）；`op` 作为第 20 个（**函数对象**，`Builtin.OpDecorator`） |
 
 ## 11. 交叉引用
 

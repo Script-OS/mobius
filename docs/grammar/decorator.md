@@ -65,7 +65,7 @@ $IR/decorated
 
 | 节点 | `subId` | 载荷 |
 |---|---|---|
-| `$IR/decorated` | 0 / 1 | `subId = 0`：N 个 `$IR/decorator` 子节点 + 1 个定义子节点；`subId = 1`：链中含 `@classmethod` 标记（已摘除，见 [class.md](class.md) §6） |
+| `$IR/decorated` | 0 / 1 | `subId = 0`：N 个 `$IR/decorator` 子节点 + 1 个定义子节点；`subId = 1`：链中含 `@classmethod` 标记（已摘除，见 [class.md](class.md) §6）。`@op(...)` 不占用 `subId`——它以**保留的** `$IR/decorator` 子节点表示（运行期应用时按形状滤掉，见 [class.md](class.md) §6.3） |
 | `$IR/decorator` | 0 | 1 个表达式子节点（该装饰器的 `commonExp`，代码生成时求值） |
 
 不含装饰器时行为**完全不变**：仍直接展平成 `$IR/def` / `$IR/enum` / `$IR/interface`
@@ -153,8 +153,12 @@ const foo = outer(a)(inner(_foo))
   的载荷形态保留了扩口 —— 后续可在 `SyntaxConvert` 阶段识别装饰器名字做编译期改写。
 * **内置标记装饰器**：`@classmethod` 是 builtin 导出的**符号量对象**（不是函数），由编译器
   识别后从运行期装饰链里**摘除**，只留 `$IR/decorated.subId = 1` 作为编译期标记 —— 因此
-  它不产生 `biu_invoke`（见 [class.md](class.md) §6）。这属于「编译期装饰器」的首个实例；
-  其它编译期装饰器（如 `@inline`）仍未实现。
+  它不产生 `biu_invoke`（见 [class.md](class.md) §6）。`@op(Operator.<名>)` 同理：`op` 是
+  **函数对象**（所以 `@op(...)` 是合法调用形式），编译器识别后把它从运行期链摘除、按实参
+  在编译期定位 `__op_table` 槽位；但它**保留** `$IR/decorator` 子节点（生成阶段据此取槽位，
+  理由见 [class.md](class.md) §6.3）。示例程序：`grammar_test/op/demo_op.biu`（由
+  `test/class_runtime_test.cpp` 的 `ClassRuntime.JitOpDemo` 读取并执行）。这两者属于「编译期
+  装饰器」的现行实例；其它编译期装饰器（如 `@inline`）仍未实现。
 * 装饰 `let` / `const` / 语句块。
 * **装饰器的静态类型检查**：装饰器是否为函数只在运行期由 `biu_invoke` / `biu_call`
   判定（`biu_call_error` 置 `ctx->error`）。故 `@1` 这类写法能通过编译。

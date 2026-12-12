@@ -166,6 +166,21 @@ namespace
         return count;
     }
 
+    // 生成期的错误（`@op` 的「只能用于类方法」在 irGenerateDecorated 判定）需要走一遍
+    // 代码生成才能观察到 —— 与 compileErrorText 同款包装，只是把 generateIR 也纳入。
+    std::string generateErrorText(const std::string &text, const std::string &moduleName)
+    {
+        try
+        {
+            (void)moduleTextOf(text, moduleName);
+            return "<no exception>";
+        }
+        catch (const std::runtime_error &e)
+        {
+            return e.what();
+        }
+    }
+
     // ------------------------------------------------------------------
     // 3. 文法
     // ------------------------------------------------------------------
@@ -466,5 +481,104 @@ namespace
         CHECK(countOf(text, "llvm.call @biu_class_new") == 2);
         // mixin 列表以元组传入 biu_class_new 的第 6 个实参（存在 tuple_set 装配）
         CHECK(countOf(text, "llvm.call @biu_tuple_set") > 0);
+    }
+
+    // ------------------------------------------------------------------
+    // 6. `@op(Operator.<名>)`（docs/grammar/class.md §6.3）
+    // ------------------------------------------------------------------
+
+    TEST_CASE("Class.OpDecoratorGenerates", "[class]")
+    {
+        const std::string text = moduleTextOf(
+            "class C:\n"
+            "    @op(Operator.Add)\n"
+            "    def add(o: Self, other: Self) -> Self:\n"
+            "        return o\n",
+            "cls_op_add");
+        // @op 由编译器摘除：不进运行期装饰链（不产生 biu_invoke）
+        CHECK(countOf(text, "llvm.call @biu_invoke") == 0);
+        // 类成员落点：Self 上下文槽绑定所属 class，self 槽不绑定
+        CHECK(countOf(text, "llvm.call @biu_func_obj_bind_self_type(") == 1);
+        CHECK(countOf(text, "llvm.call @biu_func_obj_bind_self(") == 0);
+        // 登记到 __op_table（每类只构造一次 class 对象）
+        CHECK(countOf(text, "llvm.call @biu_op_impl_add(") == 1);
+        CHECK(countOf(text, "llvm.call @biu_class_new") == 1);
+    }
+
+    TEST_CASE("Class.OpDecoratorWithRuntimeDecorator", "[class]")
+    {
+        // 叠加普通装饰器：只有它进运行期链，@op 仍被摘除
+        const std::string text = moduleTextOf(
+            "def deco(f: Any) -> Any:\n    return f\n"
+            "class C:\n"
+            "    @op(Operator.Add)\n"
+            "    @deco\n"
+            "    def add(o: Self, other: Self) -> Self:\n"
+            "        return o\n",
+            "cls_op_deco");
+        CHECK(countOf(text, "llvm.call @biu_invoke") == 1);
+        CHECK(countOf(text, "llvm.call @biu_op_impl_add(") == 1);
+    }
+
+    TEST_CASE("Class.OpDecoratorRejects", "[class]")
+    {
+        // 只能修饰 def
+        CHECK(compileErrorText("@op(Operator.Add)\nenum E:\n    A\n") != "<no exception>");
+        // `__init__` 不允许
+        CHECK(compileErrorText(
+                  "class C:\n"
+                  "    @op(Operator.Add)\n"
+                  "    def __init__(o: Self, p: Self) -> Self:\n"
+                  "        return o\n") != "<no exception>");
+        // 实参个数必须恰为 1（含空/多参/具名）
+        CHECK(compileErrorText(
+                  "class C:\n    @op()\n    def m(o: Self) -> Any:\n        return 1\n") !=
+              "<no exception>");
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.Add, Operator.Sub)\n"
+                  "    def m(o: Self) -> Any:\n        return 1\n") != "<no exception>");
+        CHECK(compileErrorText(
+                  "class C:\n    @op(operator = Operator.Add)\n"
+                  "    def m(o: Self, p: Self) -> Any:\n        return 1\n") != "<no exception>");
+        // 实参不是 Operator.<名> / 未知成员
+        CHECK(compileErrorText(
+                  "class C:\n    @op(1)\n    def m(o: Self) -> Any:\n        return 1\n") !=
+              "<no exception>");
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.Nope)\n"
+                  "    def m(o: Self, p: Self) -> Any:\n        return 1\n") != "<no exception>");
+        // 六比较符不占槽位
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.LT)\n"
+                  "    def m(o: Self, p: Self) -> Any:\n        return 1\n") != "<no exception>");
+        // 参数个数 != arity（Add 要 2 个）
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.Add)\n"
+                  "    def m(o: Self) -> Any:\n        return 1\n") != "<no exception>");
+        // 一元运算符要 1 个
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.Neg)\n"
+                  "    def m(o: Self, p: Self) -> Any:\n        return 1\n") != "<no exception>");
+        // 至少一个参数的约束必须是 Self
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.Add)\n"
+                  "    def m(o: Any, p: Any) -> Any:\n        return 1\n") != "<no exception>");
+        // 同一个 def 上至多一个 @op
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.Add)\n    @op(Operator.Sub)\n"
+                  "    def m(o: Self, p: Self) -> Any:\n        return 1\n") != "<no exception>");
+        // 只能在类体（类方法）：模块级 def 上是生成期错误
+        CHECK(generateErrorText(
+                  "@op(Operator.Add)\ndef m(o: Self, p: Self) -> Any:\n    return 1\n",
+                  "cls_op_top") != "<no exception>");
+
+        // 合法：括号包裹的 Self 也算；@op 单独使用即隐含类方法落点
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.Add)\n"
+                  "    def m(o: (Self), p: Any) -> Any:\n        return 1\n") ==
+              "<no exception>");
+        CHECK(compileErrorText(
+                  "class C:\n    @op(Operator.Hash)\n"
+                  "    def h(o: Self) -> Any:\n        return 1\n") == "<no exception>");
     }
 } // namespace

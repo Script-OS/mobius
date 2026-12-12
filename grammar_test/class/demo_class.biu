@@ -63,3 +63,26 @@ class Container:
 # 但实例槽留空 —— biu_new 读到 NULL 即跳过（等价于一个空 __init__）。
 class Empty:
     let only: Int = 0
+
+# 运算符实现：@op(Operator.<名>) 是**编译期**装饰器（docs/grammar/class.md §6.3）。
+#   op 是 builtin 导出的**函数对象**（所以 op(...) 是合法的调用形式）；编译器识别后把它
+#   从运行期装饰链里摘掉，按实参在编译期定位 __op_table 槽位，生成端再调用
+#   biu_op_impl_add 把实现登记进 class.__op_table —— 此后 `a + b` / `-a` / `a < b`
+#   经 biu_call_op / biu_compare 分派到它。
+#   约束（均为编译期）：只能修饰类体中的 def；实参必须是占槽位的 Operator 成员
+#   （六比较符经 Compare 协议统一实现 → 用 Operator.Compare）；参数个数 = arity；
+#   至少一个参数的约束是 Self。落点按类成员，self 槽为 NULL、Self 上下文 = 所属 class。
+class Number:
+    let value: Int = 0
+
+    @op(Operator.Add)
+    def add(other: Self, rhs: Self) -> Self:
+        return other
+
+    @op(Operator.Neg)
+    def neg(other: Self) -> Self:
+        return other
+
+    @op(Operator.Compare)
+    def compare(other: Self, rhs: Self) -> Int:
+        return 0

@@ -935,7 +935,7 @@ TEST_CASE("Import.BuiltinRoot", "[ops]")
 
     // module 布局：body[0] = 名、16 个变量、type = builtin.Module
     CHECK(bytesEqCStr(biu_slot_ptr(m1->body[BIU_MODULE_NAME_FIELD]), "builtin"));
-    CHECK(f.moduleVarCount(m1) == 19); // 19 个 builtin 导出变量（builtin_var_enum.h）
+    CHECK(f.moduleVarCount(m1) == 20); // 20 个 builtin 导出变量（builtin_var_enum.h）
     biu_ptr moduleType = f.closureVar(m1, "Module");
     CHECK(m1->type == moduleType);
     CHECK(((biu_ptr)m1)->gcInfo.unpin == true); // 缓存可用 → 静止 unpin（经根表可达）
@@ -1680,6 +1680,54 @@ TEST_CASE("Compare.ErrorResetAndGCSurvive", "[ops]")
     biu_ptr r3 = biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y);
     REQUIRE(r3 != nullptr);
     CHECK(r3 == s.falseSym()); // LE 且 sign == 1 → False
+}
+
+// ---------------------------------------------------------------------------
+// 6.2 运算符实现装饰器 `op(operator: Operator)` 的运行期躯干（ops.h §6、class.md §6.3）
+// ---------------------------------------------------------------------------
+TEST_CASE("Op.Marker", "[ops]")
+{
+    OpsTestFixture f;
+    biu_ptr addSym = biu_op_symbol_at(&f.ctx, BIU_OP_POS_ADD);
+    REQUIRE(addSym != nullptr);
+
+    // 恒等：op(Operator.Add) → 该符号量
+    biu_tuple *args = biu_tuple_new(&f.ctx, 1);
+    REQUIRE(args != nullptr);
+    biu_tuple_set(&f.ctx, (biu_ptr)args, 0, addSym);
+    CHECK(biu_op_marker(&f.ctx, nullptr, (biu_ptr)args) == addSym);
+    CHECK(f.ctx.error == nullptr);
+
+    // 实参个数 != 1 → 置错
+    f.ctx.error = nullptr;
+    CHECK(biu_op_marker(&f.ctx, nullptr, (biu_ptr)f.state->emptyTuple) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 六比较符不占 __op_table 槽位 → 置错
+    biu_ptr ltSym = biu_op_symbol_at(&f.ctx, BIU_OP_POS_LT);
+    REQUIRE(ltSym != nullptr);
+    biu_tuple_set(&f.ctx, (biu_ptr)args, 0, ltSym);
+    f.ctx.error = nullptr;
+    CHECK(biu_op_marker(&f.ctx, nullptr, (biu_ptr)args) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 非运算符（NULL）→ 置错
+    biu_tuple_set(&f.ctx, (biu_ptr)args, 0, nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_op_marker(&f.ctx, nullptr, (biu_ptr)args) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // args 非元组 / ctx 缺失 → 置错 / NULL
+    f.ctx.error = nullptr;
+    CHECK(biu_op_marker(&f.ctx, nullptr, addSym) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_op_marker(nullptr, nullptr, (biu_ptr)args) == nullptr);
+
+    // 入口清错：预置旧 error 后成功调用 → NULL
+    biu_tuple_set(&f.ctx, (biu_ptr)args, 0, addSym);
+    f.ctx.error = (biu_ptr)&f.ctx;
+    CHECK(biu_op_marker(&f.ctx, nullptr, (biu_ptr)args) == addSym);
+    CHECK(f.ctx.error == nullptr);
 }
 
 // ---------------------------------------------------------------------------

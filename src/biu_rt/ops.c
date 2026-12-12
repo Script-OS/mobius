@@ -596,6 +596,37 @@ void biu_func_obj_bind_self_type(runtime_ctx *ctx, biu_ptr fn, biu_ptr self_sour
                      FIELD_TAG_COMMON);
 }
 
+// 运算符实现装饰器 `op(operator: Operator)` 的运行期躯干（docs/grammar/class.md §6.3）：
+//   装饰器位置上编译器把它从运行期链摘除，因此本函数只在 `op(x)` 被直接调用时执行 ——
+//   校验 x 是可重载运算符枚举成员（占 __op_table 槽位）并原样返回，供宿主 / 测试用。
+biu_ptr biu_op_marker(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    (void)callee;
+    if (ctx == NULL)
+        return NULL;
+    ctx->error = NULL; // ops 入口清错（ops.h §4）
+    if (ctx->state == NULL || args == NULL ||
+        ((biu_object *)args)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    biu_tuple *a = (biu_tuple *)args;
+    if (a->size != 1)
+    {
+        ops_error(ctx); // op 只接受 1 个位置实参（运算符枚举，docs/grammar/class.md §6.3）
+        return NULL;
+    }
+    biu_ptr op = biu_slot_ptr(a->value[0]);
+    if (biu_op_index_of_symbol(op) < 0)
+    {
+        // 非 builtin.Operator 成员 / 六比较符（经 Compare 协议统一实现、不占槽位）
+        ops_error(ctx);
+        return NULL;
+    }
+    return op;
+}
+
 void biu_set_fast(runtime_ctx *ctx, biu_ptr obj, size_t index, biu_ptr value)
 {
     if (ctx == NULL)

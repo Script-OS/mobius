@@ -64,11 +64,11 @@ namespace
         return b->size == len && memcmp(b->value, s, len) == 0;
     }
 
-    // closure 变量环境的 16 个变量名（builtin.md §3 表序；末尾 Int 为 builtin.Int class）
+    // closure 变量环境的 20 个变量名（builtin.md §3 表序；末尾 op 为运算符实现装饰器）
     static const char *const kVarNames[] = {
         "None", "Any", "Class", "Func", "TypeSpec", "TypeVar", "Enum",
         "Symbol", "Interface", "TypeExp", "Module", "Bool", "False", "True",
-        "Operator", "Int", "Iterable", "Iterator", "classmethod",
+        "Operator", "Int", "Iterable", "Iterator", "classmethod", "op",
     };
 
     // 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx
@@ -520,4 +520,42 @@ TEST_CASE("Builtin.VarIndexContract", "[builtin]")
     f.ctx.builtins = nullptr;
     CHECK(biu_builtin_var_at(&f.ctx, BIU_BUILTIN_INT) == nullptr);
     CHECK(biu_builtin_var(&f.ctx, "Int") == nullptr);
+}
+
+TEST_CASE("Builtin.OpDecorator", "[builtin]")
+{
+    // `op` 是 builtin 导出的**真实函数对象**（docs/grammar/class.md §6.3）——
+    // 与 `classmethod`（符号量、不可调用）不同，`@op(...)` 必须是合法的函数调用形式。
+    BuiltinTestFixture f;
+    biu_object *mod = f.makeModuleShell();
+    BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    REQUIRE(f.ctx.error == nullptr);
+
+    biu_object *opFn = (biu_object *)f.closureVar(mod, "op");
+    REQUIRE(opFn != nullptr);
+    CHECK(opFn->head.type == GC_TYPE_OBJECT);
+    CHECK(opFn->extendType == 0); // 函数对象不是类型对象（layout.md §5.1）
+    CHECK(opFn->size == BIU_FUNC_OBJ_SIZE);
+    CHECK(biu_slot_ptr(opFn->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+    CHECK(biu_slot_ptr(opFn->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
+
+    // type → 6 槽函数描述对象（不是 builtin.Symbol 之类）
+    biu_object *desc = (biu_object *)opFn->type;
+    REQUIRE(desc != nullptr);
+    CHECK(desc->head.type == GC_TYPE_OBJECT);
+    CHECK(desc->extendType == BIU_FUNC_EXTEND_TYPE);
+    CHECK(desc->size == 6);
+    CHECK(bytesEqCStr(biu_slot_ptr(desc->body[BIU_FUNC_NAME_FIELD]), "builtin.op"));
+    CHECK(biu_slot_ptr(desc->body[BIU_FUNC_PTR_FIELD]) != nullptr);
+
+    // 参数表 1 项 `operator: builtin.Operator`（无默认值）；返回约束 Any
+    biu_ptr argPtr = biu_slot_ptr(desc->body[BIU_FUNC_ARG_DESC_FIELD]);
+    REQUIRE(argPtr != nullptr);
+    CHECK(((biu_object *)argPtr)->head.type == GC_TYPE_TUPLE);
+    biu_tuple *argDesc = (biu_tuple *)argPtr;
+    REQUIRE(argDesc->size == BIU_PARAM_STRIDE);
+    CHECK(bytesEqCStr(biu_slot_ptr(argDesc->value[BIU_PARAM_NAME_OFF]), "operator"));
+    CHECK(biu_slot_ptr(argDesc->value[BIU_PARAM_TYPE_OFF]) == f.closureVar(mod, "Operator"));
+    CHECK(biu_slot_ptr(argDesc->value[BIU_PARAM_DEFAULT_OFF]) == nullptr);
+    CHECK(biu_slot_ptr(desc->body[BIU_FUNC_RET_FIELD]) == f.closureVar(mod, "Any"));
 }

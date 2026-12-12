@@ -21,7 +21,29 @@
 | `enum/` | enum 定义语句 `enum`：`enumBlock` 专用块（**只能**写枚举项）/ 多条 enum / 嵌套在 `def` 体内 | [docs/grammar/enum.md](../docs/grammar/enum.md) | `test/enum_test.cpp`（`[enum]`）+ `test/block_category_test.cpp`（`[BlockCategory]`） |
 | `interface/` | interface 定义语句 `interface`：`interfaceBlock` 专用块（**只能**写 `iVar` / `iFunc`）/ 属性成员 `let` / `const` / 方法成员 `def 名 (参数) -> 返回`（**无类型特化参数、无参数默认值、无尾逗号、无函数体**）/ 嵌套在 `def` 体内 | [docs/grammar/interface.md](../docs/grammar/interface.md) | `test/interface_test.cpp`（`[interface]`）+ `test/block_category_test.cpp`（`[BlockCategory]`） |
 | `decorator/` | 装饰器 `@` + 表达式：单层 / 多层叠加（求值外→内、应用内→外）/ 带实参的装饰器 / 装饰 `def`、`enum`、`interface`；装饰器后必须有定义（`tailable = false`） | [docs/grammar/decorator.md](../docs/grammar/decorator.md) | `test/decorator_test.cpp`（`[decorator]`） |
-| `class/` | 类定义 `class` + `classBlock` 专用块：实例成员（`let` / `const` / 实例方法）/ 类方法 `@classmethod` / `mixin(...)` 基类列表 / 嵌套 `enum`、`interface`、`class` / 未定义 `__init__` | [docs/grammar/class.md](../docs/grammar/class.md) | `test/class_test.cpp`（`[class]`） |
+| `class/` | 类定义 `class` + `classBlock` 专用块：实例成员（`let` / `const` / 实例方法）/ 类方法 `@classmethod` / 运算符实现 `@op(Operator.<名>)`（`+` / `-` / `<` 等经 `__op_table` 分派）/ `mixin(...)` 基类列表 / 嵌套 `enum`、`interface`、`class` / 未定义 `__init__` | [docs/grammar/class.md](../docs/grammar/class.md) | `test/class_test.cpp`（`[class]`）+ `test/class_runtime_test.cpp`（`[class-runtime]`） |
+| `op/` | 运算符实现装饰器 `@op(Operator.<名>)`：二元 `Add` / 一元 `Neg` / `Compare`（六比较符统一实现）与 `+` / `-` / `<` / `<=` 的 `__op_table` 分派 | [docs/grammar/class.md](../docs/grammar/class.md) §6.3 | `test/class_runtime_test.cpp`（`[class-runtime]` 的 `ClassRuntime.JitOpDemo`） |
+
+## `op/` 的目录结构
+
+```
+op/
+  package.yaml             # name: op_demo（本包名）
+  demo_op.biu              # class Number：Add / Neg / Compare + 四条使用语句
+```
+
+- `@op(Operator.<名>)` 把类体中的 `def` 声明为**运算符实现**（[docs/grammar/class.md](../docs/grammar/class.md) §6.3）：
+  `op` 是 builtin 导出的**函数对象**，编译器在装饰器位置识别后从运行期装饰链摘除、按实参在编译期
+  定位 `__op_table` 槽位，生成端再经 `biu_op_impl_add` 登记三元组。
+- `demo_op.biu` 覆盖三种形态：**二元**（`Operator.Add`，arity 2）、**一元**（`Operator.Neg`，arity 1、
+  右槽为 `None`）、**比较**（`Operator.Compare`，六比较符共用）；四条使用语句分别验证
+  `a + a`（返回承载侧）、`-a`、`a < a`（符号 0 → `False`）与 `a <= a`（符号 0 → `True`）。
+  每个实现至少有一个参数约束是 `Self`——这是 `__op_table` 匹配承载侧的必备条件。
+- 示例只依赖 `builtin`，**自包含**：既可 `biu build`，也可经 MLIR JIT 真实执行。
+- 测试以示例本身为 oracle：`test/class_runtime_test.cpp` 的 `ClassRuntime.JitOpDemo` 读取该文件、
+  JIT 执行并断言 `__op_table` 的三个槽位、`Self` 约束与分派结果。非法形态（类体外使用、arity 不符、
+  无 `Self` 约束、`@op(Operator.LT)` 等）属编译期错误，用例在 `test/class_test.cpp` 的
+  `Class.OpDecoratorRejects`。
 
 ## `enum/` 的目录结构
 

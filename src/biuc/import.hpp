@@ -73,6 +73,8 @@ namespace biuc
             u8"Iterable", u8"Iterator",
             // 类方法标记函数（docs/grammar/class.md §6；尾部追加，与 builtin_var_enum.h 同序）
             u8"classmethod",
+            // 运算符实现装饰器（docs/grammar/class.md §6.3；尾部追加，与 builtin_var_enum.h 同序）
+            u8"op",
         };
         return names;
     }

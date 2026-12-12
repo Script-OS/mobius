@@ -27,6 +27,9 @@
 #include <catch2/catch_all.hpp>
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -384,6 +387,7 @@ namespace
                 {"biu_member_def", reinterpret_cast<void *>(&biu_member_def)},
                 {"biu_func_obj_bind_self", reinterpret_cast<void *>(&biu_func_obj_bind_self)},
                 {"biu_func_obj_bind_self_type", reinterpret_cast<void *>(&biu_func_obj_bind_self_type)},
+                {"biu_op_impl_add", reinterpret_cast<void *>(&biu_op_impl_add)},
                 {"biu_module$init$builtin", reinterpret_cast<void *>(&BIU_MODULE_INIT_FN(builtin))},
             };
 
@@ -1139,6 +1143,150 @@ namespace
         REQUIRE(echoObj->size >= BIU_FUNC_OBJ_SIZE);
         CHECK(biu_slot_ptr(echoObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
         CHECK(biu_slot_ptr(echoObj->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == cls);
+    }
+
+    // `@op(Operator.<名>)` 端到端（docs/grammar/class.md §6.3）：装饰器在编译期定位槽位，
+    // 生成代码把实现登记进 __op_table；`a + b` / `-a` / `a < b` 经既有分派链路调用它。
+    TEST_CASE("ClassRuntime.JitOpDecorator", "[class-runtime]")
+    {
+        ClassRuntimeFixture f;
+        biu_object *mod = f.jitRun(
+            "class C:\n"
+            "    let x: Int = 1\n"
+            "    @op(Operator.Add)\n"
+            "    def add(o: Self, other: Self) -> Self:\n"
+            "        return o\n"
+            "    @op(Operator.Neg)\n"
+            "    def neg(o: Self) -> Self:\n"
+            "        return o\n"
+            "    @op(Operator.Compare)\n"
+            "    def cmp(o: Self, other: Self) -> Int:\n"
+            "        return 0\n"
+            "let c: Any = C()\n"
+            "let d: Any = c + c\n"
+            "let e: Any = -c\n"
+            "let b: Any = c < c\n"
+            "let le: Any = c <= c\n",
+            "crt_op_decorator");
+        REQUIRE(f.ctx.error == nullptr);
+
+        biu_ptr cls = f.moduleVarValue(mod, "C");
+        biu_ptr c = f.moduleVarValue(mod, "c");
+        biu_ptr d = f.moduleVarValue(mod, "d");
+        biu_ptr e = f.moduleVarValue(mod, "e");
+        biu_ptr b = f.moduleVarValue(mod, "b");
+        REQUIRE(cls != nullptr);
+        REQUIRE(c != nullptr);
+
+        // __op_table：三个槽位各一条实现，结构通过 §5.2.1 校验
+        biu_ptr table = biu_slot_ptr(((biu_object *)cls)->body[BIU_CLASS_OP_TABLE_FIELD]);
+        REQUIRE(table != nullptr);
+        CHECK(biu_op_table_check(&f.ctx, table));
+        REQUIRE(f.ctx.error == nullptr);
+        for (int index : {BIU_OP_IDX_ADD, BIU_OP_IDX_NEG, BIU_OP_IDX_COMPARE})
+        {
+            biu_ptr listPtr = biu_op_impl_list(cls, index);
+            REQUIRE(listPtr != nullptr);
+            biu_tuple *list = (biu_tuple *)listPtr;
+            REQUIRE(list->size == BIU_OP_IMPL_STRIDE);
+            // 承载侧约束 = Self（未命名 type_var）
+            CHECK(biu_is_self_type(biu_slot_ptr(list->value[BIU_OP_IMPL_LEFT_OFF])));
+            // 一元运算符右槽 = None（NULL）
+            if (index == BIU_OP_IDX_NEG)
+                CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF]) == nullptr);
+            else
+                CHECK(biu_is_self_type(biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF])));
+        }
+
+        REQUIRE(d != nullptr);
+        REQUIRE(e != nullptr);
+        REQUIRE(b != nullptr);
+
+        // 二元 / 一元：实现原样返回承载侧操作数
+        CHECK(((biu_object *)d)->type == cls);
+        CHECK(d == c);
+        CHECK(((biu_object *)e)->type == cls);
+        CHECK(e == c);
+        // 比较：Compare 返回 builtin.Int 0 → `c < c`（LT，符号 0）→ False
+        CHECK(b == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+        // 换个方向：`c <= c`（LE，符号 0）→ True（六比较符共用一套 Compare 结果推导）
+        biu_ptr le = f.moduleVarValue(mod, "le");
+        REQUIRE(le != nullptr);
+        CHECK(le == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+
+        // 实现函数对象仍是**类方法**形态：self 槽 NULL、Self 上下文 = 所属 class
+        biu_ptr add = biu_get(&f.ctx, cls, mkBytes(f.state, "add"));
+        REQUIRE(add != nullptr);
+        REQUIRE(f.ctx.error == nullptr);
+        biu_object *addObj = (biu_object *)add;
+        REQUIRE(addObj->size >= BIU_FUNC_OBJ_SIZE);
+        CHECK(biu_slot_ptr(addObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+        CHECK(biu_slot_ptr(addObj->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == cls);
+    }
+
+    // 示例程序 oracle（grammar_test/README.md 约定）：以 grammar_test/op/demo_op.biu 为输入，
+    // 覆盖「解析 → $IR → MLIR → JIT 执行」全链路（docs/grammar/class.md §6.3）。
+    TEST_CASE("ClassRuntime.JitOpDemo", "[class-runtime]")
+    {
+        const std::filesystem::path demo =
+            std::filesystem::path(MOBIUS_SOURCE_DIR) / "grammar_test" / "op" / "demo_op.biu";
+        std::ifstream in(demo);
+        if (!in)
+            FAIL("无法打开示例程序：" << demo.string());
+        const std::string text((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+
+        ClassRuntimeFixture f;
+        biu_object *mod = f.jitRun(text, "op_demo.demo_op");
+        REQUIRE(f.ctx.error == nullptr);
+
+        biu_ptr cls = f.moduleVarValue(mod, "Number");
+        biu_ptr a = f.moduleVarValue(mod, "a");
+        biu_ptr sum = f.moduleVarValue(mod, "sum");
+        biu_ptr negated = f.moduleVarValue(mod, "negated");
+        biu_ptr less = f.moduleVarValue(mod, "less");
+        biu_ptr lessEq = f.moduleVarValue(mod, "lessEq");
+        REQUIRE(cls != nullptr);
+        REQUIRE(a != nullptr);
+        REQUIRE(sum != nullptr);
+        REQUIRE(negated != nullptr);
+        REQUIRE(less != nullptr);
+        REQUIRE(lessEq != nullptr);
+
+        // 二元 / 一元：实现原样返回承载侧操作数
+        CHECK(sum == a);
+        CHECK(negated == a);
+        // Compare 返回 builtin.Int 0：LT → False、LE → True（六比较符共用一套推导）
+        CHECK(less == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+        CHECK(lessEq == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+
+        // __op_table：三个运算符各一条实现，结构通过 §5.2.1 校验
+        biu_ptr table = biu_slot_ptr(((biu_object *)cls)->body[BIU_CLASS_OP_TABLE_FIELD]);
+        REQUIRE(table != nullptr);
+        CHECK(biu_op_table_check(&f.ctx, table));
+        REQUIRE(f.ctx.error == nullptr);
+        for (int index : {BIU_OP_IDX_ADD, BIU_OP_IDX_NEG, BIU_OP_IDX_COMPARE})
+        {
+            biu_ptr listPtr = biu_op_impl_list(cls, index);
+            REQUIRE(listPtr != nullptr);
+            biu_tuple *list = (biu_tuple *)listPtr;
+            REQUIRE(list->size == BIU_OP_IMPL_STRIDE);
+            // 承载侧约束 = Self；一元运算符右槽 = None（NULL）
+            CHECK(biu_is_self_type(biu_slot_ptr(list->value[BIU_OP_IMPL_LEFT_OFF])));
+            if (index == BIU_OP_IDX_NEG)
+                CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF]) == nullptr);
+            else
+                CHECK(biu_is_self_type(biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF])));
+        }
+
+        // 实现函数对象仍是类方法形态（抽查 Add）：self 槽 NULL、Self 上下文 = 所属 class
+        biu_ptr add = biu_get(&f.ctx, cls, mkBytes(f.state, "add"));
+        REQUIRE(add != nullptr);
+        REQUIRE(f.ctx.error == nullptr);
+        biu_object *addObj = (biu_object *)add;
+        REQUIRE(addObj->size >= BIU_FUNC_OBJ_SIZE);
+        CHECK(biu_slot_ptr(addObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+        CHECK(biu_slot_ptr(addObj->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == cls);
     }
 
     TEST_CASE("ClassRuntime.JitNestedTypes", "[class-runtime]")

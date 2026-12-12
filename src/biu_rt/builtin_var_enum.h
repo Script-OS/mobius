@@ -45,7 +45,13 @@ typedef enum biu_builtin_var_index
     // 类方法标记（docs/grammar/class.md §6）：builtin 导出的**真实函数对象**——
     // 给实参函数对象打 classmethod 标签并原样返回。**尾部追加**（既有 0..17 下标不变）。
     BIU_BUILTIN_CLASSMETHOD, // func：把函数对象标记为类方法
-    BIU_BUILTIN_COUNT      // 19：上界 / 越界哨兵
+    // 运算符实现装饰器（docs/grammar/class.md §6.3）：builtin 导出的**真实函数对象**
+    // （type → 函数描述对象、extendType = BIU_FUNC_EXTEND_TYPE），参数 = 运算符枚举成员。
+    // 编译器在装饰器位置识别 `@op(Operator.<名>)` 后把它从运行期装饰链里摘掉，据实参
+    // 在编译期定位 `__op_table` 槽位；直接调用 `op(x)` 则是恒等 + 校验（ops.h §6.2）。
+    // **尾部追加**（既有 0..18 下标不变）。
+    BIU_BUILTIN_OP,         // func：运算符实现装饰器
+    BIU_BUILTIN_COUNT      // 20：上界 / 越界哨兵
 } biu_builtin_var_index;
 
 // 导出下标 → 变量名（越界 → NULL）。builtin.c 建 closure 与前端建编译期名字表共用。
@@ -92,6 +98,8 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
         return "Iterator";
     case BIU_BUILTIN_CLASSMETHOD:
         return "classmethod";
+    case BIU_BUILTIN_OP:
+        return "op";
     default:
         return NULL;
     }
@@ -100,9 +108,9 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
 // 契约自检：导出变量个数被冻结。增删 builtin 导出变量必须同步本文件（以及
 // builtin.c 的 closure 填充与 docs/builtin.md §3 的表格）。
 #ifdef __cplusplus
-static_assert(BIU_BUILTIN_COUNT == 19, "builtin 必须有 19 个导出变量（docs/builtin.md §3）");
+static_assert(BIU_BUILTIN_COUNT == 20, "builtin 必须有 20 个导出变量（docs/builtin.md §3）");
 #else
-_Static_assert(BIU_BUILTIN_COUNT == 19, "builtin 必须有 19 个导出变量（docs/builtin.md §3）");
+_Static_assert(BIU_BUILTIN_COUNT == 20, "builtin 必须有 20 个导出变量（docs/builtin.md §3）");
 #endif
 
 #ifdef __cplusplus

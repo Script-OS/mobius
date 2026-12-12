@@ -467,6 +467,11 @@ namespace biuc
         //   所属 class（self 槽保持 NULL）。生成端在写类成员槽时调用。
         irEnsureDecl(moduleBody, "biu_func_obj_bind_self", voidTy, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_func_obj_bind_self_type", voidTy, {ptr, ptr, ptr});
+        // §5.2.1 运算符实现登记（docs/grammar/class.md §6.3）：
+        //   biu_op_impl_add(cls, index, fn)：按函数描述对象的**声明参数约束**组
+        //   `(左类型, 右类型, 实现)` 三元组，懒建 / 追加到 class __op_table[index]；
+        //   参数个数与 arity 不符、约束里没有 Self、索引越界 → 置错。
+        irEnsureDecl(moduleBody, "biu_op_impl_add", voidTy, {ptr, ptr, i64, ptr});
         irEnsureDecl(moduleBody, "biu_set", voidTy, {ptr, ptr, ptr, ptr});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});
