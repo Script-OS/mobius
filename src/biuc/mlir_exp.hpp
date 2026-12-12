@@ -603,9 +603,72 @@ namespace biuc
         return slot;
     }
 
+    // ---- super(...)：编译器特殊函数（docs/grammar/class.md §7.1）----
+    // 判据：callee 是**裸 Var 原子**且文本为 "super"，且该名在编译期作用域里**未定义**
+    // （未定义 = 本来会走 irUndefinedVar；用户用同名变量遮蔽时回到普通调用路径）。
+    inline bool irIsSuperCall(IrGenState &state, const AST &node)
+    {
+        const AST *callee = &irExpChild(node, 0);
+        if (callee->subId != static_cast<size_t>(CommonExpId::Var))
+            return false;
+        if (irExpText(*callee, 0) != u8"super")
+            return false;
+        if (state.scope == nullptr)
+            return false;
+        return !state.scope->resolve(u8"super").has_value();
+    }
+
+    // super(type, *initArgs) → biu_super(ctx, calleeArg, type, 位置实参元组)
+    //   calleeArg = **正在执行的函数对象**（BIU_FN 的 callee 参数）——self 由此取得，
+    //   不需要任何新的捕获状态；模块级 / 类方法 / 嵌套函数里 self 为空 → 运行期置错。
+    inline size_t irLowerSuperCall(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        const std::vector<const AST *> items = irSuffixListItems(node);
+        std::vector<const AST *> positional;
+        positional.reserve(items.size());
+        for (const AST *item : items)
+        {
+            if (irIsNamedItem(*item))
+                throw error(*item->filename, item->position,
+                            "super 不接受命名实参（docs/grammar/class.md §7.1）");
+            positional.push_back(item);
+        }
+        if (positional.empty())
+            throw error(*node.filename, node.position,
+                        "super 至少需要一个类型实参：super(type, ...)（docs/grammar/class.md §7.1）");
+
+        irLowerExp(state, stack, *positional[0]); // 目标类型 → 槽 d
+        std::vector<size_t> argSlots;
+        for (size_t i = 1; i < positional.size(); ++i)
+            argSlots.push_back(irLowerExp(state, stack, *positional[i]));
+
+        const size_t argsSlot = stack.depth;
+        mlir::Value args = irTupleNewAt(state, argsSlot, argSlots.size());
+        for (size_t i = 0; i < argSlots.size(); ++i)
+            irTupleSetFromSlot(state, args, i, argSlots[i]);
+        stack.depth = argsSlot + 1;
+
+        const size_t depth = stack.depth;
+        mlir::Value result = irCall(state, "biu_super", /*hasResult=*/true,
+                                    mlir::ValueRange{state.ctxArg, state.calleeArg,
+                                                     irFrameRead(state, slot),
+                                                     irFrameRead(state, argsSlot)});
+        if (!result)
+            throw error(*node.filename, node.position, "generateIR：super 降级缺少结果");
+        irFramePush(state, slot, result);
+        irPopRange(state, slot + 1, depth);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
     // keepRef = true → `biu_invoke_keep_ref`（不解 ref）；false → `biu_invoke`（默认解 ref）。
     inline size_t irLowerFuncCallImpl(IrGenState &state, IrExpStack &stack, const AST &node, bool keepRef)
     {
+        // super(...) 是编译器特殊函数：不查变量、不构造 callee 值，直降 biu_super。
+        // 其返回值不是 ref，keepRef 变体（refExp 内层）同款降级。
+        if (irIsSuperCall(state, node))
+            return irLowerSuperCall(state, stack, node);
         return irLowerCallLike(state, stack, node, keepRef ? "biu_invoke_keep_ref" : "biu_invoke",
                                "FuncCall", /*allowNamed=*/true, /*takesKwargs=*/true);
     }

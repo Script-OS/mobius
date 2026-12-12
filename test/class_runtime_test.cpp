@@ -81,6 +81,17 @@ namespace
         return nullptr;
     }
 
+    // BIU_FN 桩：原样返回第 0 个实参（super 用例观察实参转发与返回值）
+    biu_ptr crtEchoArg(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        (void)ctx;
+        (void)callee;
+        if (args == nullptr || ((biu_object *)args)->head.type != GC_TYPE_TUPLE)
+            return nullptr;
+        biu_tuple *t = (biu_tuple *)args;
+        return t->size > 0 ? t->value[0] : nullptr;
+    }
+
     // ------------------------------------------------------------------
     // 1. 编译 / MLIR 辅助
     // ------------------------------------------------------------------
@@ -1222,6 +1233,189 @@ namespace
         REQUIRE(addObj->size >= BIU_FUNC_OBJ_SIZE);
         CHECK(biu_slot_ptr(addObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
         CHECK(biu_slot_ptr(addObj->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == cls);
+    }
+
+    // 原型派生（docs/grammar/class.md §7）：共享描述对象、写 self 槽、不改原型
+    TEST_CASE("ClassRuntime.FuncObjDerive", "[class-runtime]")
+    {
+        ClassRuntimeFixture f;
+        f.ctx.error = nullptr;
+        biu_ptr native = biu_native_new(&f.ctx, (biu_ptr)&crtNoopFn);
+        REQUIRE(native != nullptr);
+        biu_ptr proto = biu_func_new(&f.ctx, (biu_ptr)mkBytes(f.state, "proto"), nullptr, nullptr,
+                                     native, nullptr, nullptr);
+        REQUIRE(proto != nullptr);
+        REQUIRE(f.ctx.error == nullptr);
+
+        biu_object *cls = f.mkClass("C", {{"x", nullptr}});
+        biu_object *inst = f.instantiate(cls);
+        REQUIRE(inst != nullptr);
+
+        f.ctx.error = nullptr;
+        biu_ptr derived = biu_func_obj_derive(&f.ctx, proto, (biu_ptr)inst, /*pin=*/false);
+        REQUIRE(derived != nullptr);
+        REQUIRE(f.ctx.error == nullptr);
+        // 描述对象**共享**（不复制），self = 实例、Self 上下文留空（由 self 推导）
+        CHECK(((biu_object *)derived)->type == ((biu_object *)proto)->type);
+        CHECK(biu_slot_ptr(((biu_object *)derived)->body[BIU_FUNC_OBJ_SELF_FIELD]) == (biu_ptr)inst);
+        CHECK(biu_field_get_tag(((biu_object *)derived)->body[BIU_FUNC_OBJ_SELF_FIELD]) ==
+              FIELD_TAG_COMMON);
+        CHECK(biu_slot_ptr(((biu_object *)derived)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
+        // 原型未被改写
+        CHECK(biu_slot_ptr(((biu_object *)proto)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+        CHECK(biu_slot_ptr(((biu_object *)proto)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
+
+        // 错误路径：proto 非函数对象（实例）/ NULL / 容量不足
+        f.ctx.error = nullptr;
+        CHECK(biu_func_obj_derive(&f.ctx, (biu_ptr)inst, nullptr, false) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        f.ctx.error = nullptr;
+        CHECK(biu_func_obj_derive(&f.ctx, nullptr, nullptr, false) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        f.ctx.error = nullptr;
+        biu_object *oneSlot = createGCObject(f.state, /*pin=*/true,
+                                             ((biu_object *)proto)->type, nullptr, 1);
+        REQUIRE(oneSlot != nullptr);
+        f.ctx.error = nullptr;
+        CHECK(biu_func_obj_derive(&f.ctx, (biu_ptr)oneSlot, nullptr, false) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        // self 允许为 NULL（派生「无 self」副本）
+        f.ctx.error = nullptr;
+        biu_ptr noSelf = biu_func_obj_derive(&f.ctx, proto, nullptr, /*pin=*/false);
+        REQUIRE(noSelf != nullptr);
+        CHECK(biu_slot_ptr(((biu_object *)noSelf)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+    }
+
+
+    // super：编译器特殊函数（docs/grammar/class.md §7.1）—— C 层原语语义
+    TEST_CASE("ClassRuntime.Super", "[class-runtime]")
+    {
+        ClassRuntimeFixture f;
+        // Base.__init__：1 个 **Self** 约束参数、返回 Any；原生体原样返回第 0 个实参
+        f.ctx.error = nullptr;
+        biu_ptr native = biu_native_new(&f.ctx, (biu_ptr)&crtEchoArg);
+        REQUIRE(native != nullptr);
+        biu_ptr selfVar = biu_self_type_var(&f.ctx);
+        REQUIRE(selfVar != nullptr);
+        biu_tuple *argDesc = createGCTuple(f.state, /*pin=*/true, BIU_PARAM_STRIDE);
+        argDesc->value[BIU_PARAM_NAME_OFF] = (biu_ptr)mkBytes(f.state, "p");
+        argDesc->value[BIU_PARAM_TYPE_OFF] = selfVar;
+        argDesc->value[BIU_PARAM_DEFAULT_OFF] = nullptr;
+        biu_ptr anyType = biu_builtin_var_at(&f.ctx, BIU_BUILTIN_ANY);
+        REQUIRE(anyType != nullptr);
+        f.ctx.error = nullptr;
+        biu_ptr proto = biu_func_new(&f.ctx, (biu_ptr)mkBytes(f.state, "Base.__init__"), nullptr,
+                                     (biu_ptr)argDesc, native, anyType, nullptr);
+        REQUIRE(proto != nullptr);
+        REQUIRE(f.ctx.error == nullptr);
+
+        // Base：实例成员表 + 类成员表都有 __init__；**原型**写进类成员槽（const）
+        biu_object *base = f.mkClass("Base", {{"__init__", nullptr}}, {{"__init__", nullptr}});
+        REQUIRE(biu_member_def(&f.ctx, (biu_ptr)base, (biu_ptr)mkBytes(f.state, "__init__"), proto,
+                               /*isConst=*/true));
+        REQUIRE(f.ctx.error == nullptr);
+
+        // 派生类实例：作为「当前方法」的 self
+        biu_object *derived = f.mkClass("Derived", {{"__init__", nullptr}});
+        biu_object *inst = f.instantiate(derived);
+        REQUIRE(inst != nullptr);
+
+        // 外层方法函数对象（callee）：self = 派生类实例
+        f.ctx.error = nullptr;
+        biu_ptr callee = biu_func_new(&f.ctx, (biu_ptr)mkBytes(f.state, "Derived.__init__"), nullptr,
+                                      nullptr, native, anyType, nullptr);
+        REQUIRE(callee != nullptr);
+        biu_func_obj_bind_self(&f.ctx, callee, (biu_ptr)inst);
+        REQUIRE(f.ctx.error == nullptr);
+
+        biu_tuple *args = createGCTuple(f.state, /*pin=*/true, 1);
+        args->value[0] = (biu_ptr)inst;
+
+        // 成功路径：临时派生对象 self = 当前实例 ⇒ Self 约束解析为 Derived（inst 通过）
+        biu_ptr result = biu_super(&f.ctx, callee, (biu_ptr)base, (biu_ptr)args);
+        CHECK(result == (biu_ptr)inst);
+        CHECK(f.ctx.error == nullptr);
+        // 原型不被改写（每次调用都派生新对象）
+        CHECK(biu_slot_ptr(((biu_object *)proto)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+        CHECK(biu_slot_ptr(((biu_object *)proto)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
+
+        // 错误路径 1：callee 为 NULL / 非函数对象 / 无 self
+        f.ctx.error = nullptr;
+        CHECK(biu_super(&f.ctx, nullptr, (biu_ptr)base, (biu_ptr)args) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        f.ctx.error = nullptr;
+        CHECK(biu_super(&f.ctx, (biu_ptr)inst, (biu_ptr)base, (biu_ptr)args) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        f.ctx.error = nullptr;
+        CHECK(biu_super(&f.ctx, proto, (biu_ptr)base, (biu_ptr)args) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+
+        // 错误路径 2：目标不是 class（实例）
+        f.ctx.error = nullptr;
+        CHECK(biu_super(&f.ctx, callee, (biu_ptr)inst, (biu_ptr)args) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        // 错误路径 3：目标类没有类成员 __init__（类成员索引不随 mixin 合并）
+        f.ctx.error = nullptr;
+        CHECK(biu_super(&f.ctx, callee, (biu_ptr)derived, (biu_ptr)args) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+        // 错误路径 4：args 不是元组
+        f.ctx.error = nullptr;
+        CHECK(biu_super(&f.ctx, callee, (biu_ptr)base, (biu_ptr)inst) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+
+        // 错误路径 5：Self 约束不满足（另一个类的实例）
+        f.ctx.error = nullptr; // 上一步故意置错：mkClass 要求无错误
+        biu_object *other = f.mkClass("Other", {{"z", nullptr}});
+        biu_object *otherInst = f.instantiate(other);
+        REQUIRE(otherInst != nullptr);
+        biu_tuple *badArgs = createGCTuple(f.state, /*pin=*/true, 1);
+        badArgs->value[0] = (biu_ptr)otherInst;
+        f.ctx.error = nullptr;
+        CHECK(biu_super(&f.ctx, callee, (biu_ptr)base, (biu_ptr)badArgs) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+    }
+
+    // 示例程序 oracle（grammar_test/README.md 约定）：以 grammar_test/class/demo_super.biu 为输入，
+    // 覆盖「解析 → $IR → MLIR → JIT 执行」全链路（docs/grammar/class.md §7.1）。
+    TEST_CASE("ClassRuntime.JitSuperDemo", "[class-runtime]")
+    {
+        const std::filesystem::path demo =
+            std::filesystem::path(MOBIUS_SOURCE_DIR) / "grammar_test" / "class" / "demo_super.biu";
+        std::ifstream in(demo);
+        if (!in)
+            FAIL("无法打开示例程序：" << demo.string());
+        const std::string text((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+
+        ClassRuntimeFixture f;
+        biu_object *mod = f.jitRun(text, "class_demo.demo_super");
+        REQUIRE(f.ctx.error == nullptr);
+
+        // 对照：**与 super 无关**的基线 —— 方法体内写模块级变量（闭包写）是否生效
+
+        biu_ptr base = f.moduleVarValue(mod, "Base");
+        biu_ptr derived = f.moduleVarValue(mod, "Derived");
+        biu_ptr payload = f.moduleVarValue(mod, "payload");
+        biu_ptr seen = f.moduleVarValue(mod, "seen");
+        biu_ptr d = f.moduleVarValue(mod, "d");
+        REQUIRE(base != nullptr);
+        REQUIRE(derived != nullptr);
+        REQUIRE(payload != nullptr);
+        REQUIRE(seen != nullptr);
+        REQUIRE(d != nullptr);
+
+        // super 分派到 Base.__init__ 且实参原样转发：seen 就是 payload（同一对象）
+        CHECK(seen == payload);
+        // 构造出的实例属于 Derived
+        CHECK(((biu_object *)d)->type == derived);
+        // Base 的类成员 __init__ 是**类方法形态**的原型（self NULL / Self 上下文 = Base）
+        biu_ptr proto = biu_get(&f.ctx, base, mkBytes(f.state, "__init__"));
+        REQUIRE(proto != nullptr);
+        REQUIRE(f.ctx.error == nullptr);
+        biu_object *protoObj = (biu_object *)proto;
+        REQUIRE(protoObj->size >= BIU_FUNC_OBJ_SIZE);
+        CHECK(biu_slot_ptr(protoObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+        CHECK(biu_slot_ptr(protoObj->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == base);
     }
 
     // 示例程序 oracle（grammar_test/README.md 约定）：以 grammar_test/op/demo_op.biu 为输入，

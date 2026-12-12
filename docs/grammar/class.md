@@ -321,6 +321,24 @@ mlir::Value memberOwner;   // 非空 → 类成员写  biu_member_def(ctx, membe
    派生类未定义 `__init__` 时**继承基类的 `__init__`**（合并表里保留基类那一项）；
    派生类自己定义了则同名项被覆盖（槽位仍是第 0 项），调用的是派生类的。
 
+**`__init__` 只生成一份函数体（类成员原型 + 派生）**：`__init__` 在类定义处按**类成员**
+生成（一份函数体 + 一个描述对象 + 一个函数对象，写入类成员槽 `8 + 序数`、const），
+即 **`__init__` 原型**（self = NULL、Self 上下文 = 所属 class）；成员预填充函数**不重复生成**
+它，而是：
+
+```
+cls        = biu_arg_at(args, 2)                  // 预填充入参第 3 项 = 所属 class
+proto      = biu_get(cls, "__init__")             // 类成员槽里的原型
+initFn     = biu_func_obj_derive(proto, inst)     // **派生**：共享描述对象，body[0] = 本实例
+biu_member_def(inst, "__init__", initFn)          // 写实例槽（非 const，见下）
+```
+
+* `biu_func_obj_derive` 只复制**描述对象指针**并写 `body[0]`，不产生函数体 / 新描述对象；
+* 实例槽的写入是**非 const**：后根序下基类先写、派生类后写（「最后写者胜」）——
+  `__init__` 是唯一会被同一实例写多次的成员（每个类都有自己的副本），写 const 会让派生类的
+  副本被 `biu_member_def` 的 CONST 保护拒掉；
+* 因此 `C.__init__` 也是可读的类成员（原型，类方法形态），`super(...)` 正是从它取描述对象。
+
 **预填充函数的 closure**：成员预填充函数对象在**类定义点**按与嵌套 `def` 完全同款的规则
 取得定义处 closure —— 本帧拥有自己的 closure → `biu_frame_closure(frame)`，否则 →
 `biu_callee_closure(callee)`；同一个值也写进类对象的 `body[1]`。预填充体自身不拥有 closure，
@@ -341,6 +359,46 @@ self；且 `p.m()` 目前**不会**把实例作为隐式实参传给方法体（
 **未定义 `__init__` 时**：成员索引表第 0 项仍是 `__init__`（满足 §5.3 的格式要求），
 但预填充函数不写该槽 ⇒ 实例槽为 NULL ⇒ `biu_new` 读到 NULL 即跳过，
 行为等价于一个空的 `__init__`。
+
+### 7.1 `super(type, *initArgs)`：编译器特殊函数
+
+在**实例方法**体里显式调用某个 mixin 类型的 `__init__`：
+
+```biu
+class Derived:
+    mixin(Base)
+    def __init__(p: Any) -> Any:
+        seen = super(Base, p)   # 以本实例为 self 调用 Base.__init__(p)
+        return seen
+```
+
+**定位**：`super` **不是** builtin 导出变量、**不是**关键字，也没有运行期函数对象 ——
+它是**编译器特殊函数**。判据（`irIsSuperCall`）：
+
+* 调用表达式的 callee 是**裸 `Var` 原子**且文本为 `super`；
+* 且该名在编译期作用域里**未定义**（因此本来会走「未定义标识符」）。
+
+满足时直接降级为一次 `biu_super(ctx, calleeArg, typeValue, 位置实参元组)`：
+
+* `calleeArg` 是 `BIU_FN` 的 **callee 参数** = *正在执行的函数对象* ⇒ `self` 从它身上取，
+  **不需要任何额外的捕获状态**（`ctx` 无新字段、帧无新槽、参数表无可变参数约定）；
+* 第 0 个实参是目标类型；其余实参按源码顺序装进一个 `biu_tuple`（零个 = 零长元组）；
+* 具名实参 / 零实参 → **编译期错误**。
+
+**运行期**（`biu_super`）：
+
+1. `self = biu_func_obj_self_source(callee)`，且必须是**普通实例**（其 `type` 是 class）——
+   模块级 / `@classmethod` / 嵌套函数里没有实例 self，直接置错；
+2. 目标类型须为 class 或 raw 为 class 的 type_spec；
+3. 在目标类的**类成员索引表**（`body[7]`）按名 `__init__` 取**原型**函数对象；
+4. **临时派生**：`biu_func_obj_derive(proto, self)` —— 共享描述对象、只写 `body[0]`，
+   因此 `biu_call` 的 `Self` 约束解析为**当前实例的 class**；原型与实例槽中的共享对象
+   **一律不改写**；
+5. `biu_call(temp, 实参元组)` 后 unpin，返回被调 `__init__` 的结果。
+
+**边界（本轮）**：只查**指定类型自身**的 `__init__`（类成员索引不随 `mixin` 合并，
+不遍历 MRO）；零参形式 `super()` 不支持；仅位置实参；`@classmethod` / 模块级 / 嵌套函数内
+调用因无实例 self 而报错；用户可用同名变量遮蔽（`let super = ...` 后回到普通调用）。
 
 ## 8. 语义检查一览
 
@@ -366,7 +424,8 @@ self；且 `p.m()` 目前**不会**把实例作为隐式实参传给方法体（
   合并（与类成员索引表同款）；`builtin.Int` 自身的 `Compare` / 算术实现仍留空。
 * **第三方装饰器复用 `classmethod`**：`classmethod` 是**标记对象**、由编译器静态识别，
   因此「某个装饰器内部返回 / 产生 classmethod 标记」无法被识别 —— 这是本轮刻意的取舍。
-* **`mixin` 与 `__init__` 的高级语义**（如 `super().__init__`）：本轮 `mixin` 只做成员预填充。
+* **`mixin` 与 `__init__`**：`super(type, ...)` 可按名调用**指定类型自身**的 `__init__`
+  （§7.1）；但类成员索引不随 `mixin` 合并，因此**不遍历 MRO**、零参 `super()` 不支持。
 * **抽象类 / 接口实现的静态校验**：未实现。
 * **类成员可读写性分级**：只有 `let` 可写，`const` / 方法 / 类成员一律只读；
   「只写」「读写」等分级未实现。
@@ -383,6 +442,7 @@ self；且 `p.m()` 目前**不会**把实例作为隐式实参传给方法体（
 |---|---|
 | `grammar_test/class/demo_class.biu` | 示例：实例成员 / 实例方法 / 类方法 / `mixin` / 嵌套 `enum`、`interface`、`class` / 无 `__init__`；末尾含一段 `@op` 片段（成员落点） |
 | `grammar_test/op/demo_op.biu` | 示例（`@op` 的可执行 oracle）：`Operator.Add`（二元）/ `Operator.Neg`（一元）/ `Operator.Compare`，以及 `a + a` / `-a` / `a < a`（→ `False`）/ `a <= a`（→ `True`）四条使用语句；由 `ClassRuntime.JitOpDemo` 读取并 JIT 执行 |
+| `grammar_test/class/demo_super.biu` | 示例（`super` 的可执行 oracle）：`Derived(mixin(Base))` 的 `__init__` 里 `super(Base, p)` 转交 `Base.__init__`，返回值写回模块级变量；由 `ClassRuntime.JitSuperDemo` 读取并 JIT 执行 |
 | `test/class_test.cpp` | `[class]` 标签（编译期 / MLIR 产物级）：文法、属性、`$IR`、语义检查、`biu_member_def` 调用与 `biu_invoke` 计数、实例方法 `biu_func_obj_bind_self` / 类方法 `biu_func_obj_bind_self_type` 的生成、`@op` 的摘链 / 落点 / `biu_op_impl_add` 生成与全部拒绝路径 |
 | `test/class_runtime_test.cpp` | `[class-runtime]` 标签（**执行级**）：`biu_class_new` / `biu_member_def` 的形状与错误路径、运行期 `const` 只读、`classmethod` 是对象不是函数；JIT 端到端（实例成员预填充、无 `__init__`、mixin、类方法落点、**类方法 self=NULL 且 Self 上下文=所属类**、**`@op` 经 `__op_table` 分派 `+` / `-` / `<`**、嵌套类型、const 写被拒） |
 | `test/compile_test.cpp` | `classStmt` / `mixinStmt` 的 `TransformRule` 形态与计数 |

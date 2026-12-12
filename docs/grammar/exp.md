@@ -244,6 +244,7 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 | `FuncType`（`{ 参数… -> 返回 }`） | `Σ peak(参数) + 1 + peak(返回)` | 参数逐个求值累积 → `biu_tuple_new(n)` 装参数类型元组（占一槽、**立即入帧**）→ `biu_tuple_set` 逐项装填 → 返回类型求值（再占栈顶）→ `biu_func_type_new(ctx, 元组槽, 返回槽)` → 覆写 `d`、其余出栈 |
 | `FuncCall`（`callee(实参…)`） | `peak(callee) + Σ peak(实参) + 1 (+1 具名)` | callee@`d` → 实参**按源码顺序**逐个求值累积（记录各自槽号）→ `biu_tuple_new(p)` 装位置实参元组（占一槽、立即入帧）→ 有具名实参时再 `biu_tuple_new(2k)` 装 (名字, 值) 对（再占一槽）→ `biu_invoke(ctx, callee, args, kwargs)` → 覆写 `d`、其余出栈 |
 | `TypeSpec`（`callee{类型实参…}`） | 同 `FuncCall`（无具名实参） | 同上，但入口是 `biu_type_spec(ctx, callee, args)`（无 kwargs 槽） |
+| `super(type, 实参…)`（**特殊形式**） | `peak(type) + Σ peak(实参) + 1` | callee 是**未定义**的裸标识符 `super` → **不求值 callee**、不构造函数对象：目标类型 → 槽 `d`、其余实参装位置元组 → `biu_super(ctx, calleeArg, type, args)`（`calleeArg` = 本函数对象）→ 覆写 `d`。具名实参 / 零实参 → 编译期错误（[class.md](class.md) §7.1） |
 | 语句收尾（`$IR/exp`） | — | `biu_frame_pop(ctx, %frame, 0)`：丢弃语句值、释放槽（槽可被后续语句复用） |
 
 例：`1 + 2 * 3`（峰值 3）→ push 0(1)、push 1(2)、push 2(3)、read 1/2 + `Mul` → push 1、pop 2、read 0/1 + `Add` → push 0、pop 1、pop 0。

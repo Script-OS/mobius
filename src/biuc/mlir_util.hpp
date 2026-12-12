@@ -467,6 +467,13 @@ namespace biuc
         //   所属 class（self 槽保持 NULL）。生成端在写类成员槽时调用。
         irEnsureDecl(moduleBody, "biu_func_obj_bind_self", voidTy, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_func_obj_bind_self_type", voidTy, {ptr, ptr, ptr});
+        // §13 原型派生（docs/grammar/class.md §7）：
+        //   biu_func_obj_derive(proto, self, pin) → 函数对象（共享描述对象、body[0] = self）。
+        //   预填充用它为每个实例派生 `__init__` 副本；biu_super 用它临时派生被调对象。
+        irEnsureDecl(moduleBody, "biu_func_obj_derive", ptr, {ptr, ptr, ptr, i1});
+        // 编译器特殊函数 super(type, *initArgs)（docs/grammar/class.md §7.1）：
+        //   biu_super(callee, type, args) → 被调 __init__ 的结果；callee = 本函数对象。
+        irEnsureDecl(moduleBody, "biu_super", ptr, {ptr, ptr, ptr, ptr});
         // §5.2.1 运算符实现登记（docs/grammar/class.md §6.3）：
         //   biu_op_impl_add(cls, index, fn)：按函数描述对象的**声明参数约束**组
         //   `(左类型, 右类型, 实现)` 三元组，懒建 / 追加到 class __op_table[index]；

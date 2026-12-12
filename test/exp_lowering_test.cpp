@@ -661,6 +661,62 @@ TEST_CASE("ExpLowering.UnsupportedForms", "[ExpLowering]")
                       Catch::Matchers::ContainsSubstring("具名类型实参尚未实现"));
 }
 
+TEST_CASE("ExpLowering.SuperCall", "[ExpLowering]")
+{
+    // super 是**编译器特殊函数**（docs/grammar/class.md §7.1）：未绑定时 `super(...)` 直接
+    // 降级为 biu_super(ctx, calleeArg, type, 位置实参元组)，不构造 callee 值、不经 biu_invoke。
+    auto countOf = [](const std::string &hay, const std::string &needle) {
+        size_t n = 0;
+        for (size_t at = hay.find(needle); at != std::string::npos;
+             at = hay.find(needle, at + needle.size()))
+            ++n;
+        return n;
+    };
+    const std::string base =
+        "class Base:\n"
+        "    let x: Int = 1\n"
+        "    def __init__(p: Any) -> Any:\n"
+        "        return p\n";
+
+    const std::string call = generateText(
+        compileSource(base +
+                      "class Derived:\n"
+                      "    mixin(Base)\n"
+                      "    def __init__(p: Any) -> Any:\n"
+                      "        return super(Base, p)\n"),
+        "exp_demo.super_call");
+    CHECK(countOf(call, "llvm.call @biu_super(") == 1);
+    CHECK(countOf(call, "llvm.call @biu_invoke") == 0);
+
+    // 零额外实参：仍是一次 biu_super（位置实参元组为零长）
+    const std::string none = generateText(
+        compileSource(base +
+                      "class D:\n"
+                      "    mixin(Base)\n"
+                      "    def __init__() -> Any:\n"
+                      "        return super(Base)\n"),
+        "exp_demo.super_none");
+    CHECK(countOf(none, "llvm.call @biu_super(") == 1);
+
+    // 编译期错误：缺类型实参 / 具名实参
+    CHECK_THROWS_WITH(generateText(compileSource("class C:\n"
+                                                 "    def __init__() -> Any:\n"
+                                                 "        return super()\n"),
+                                   "exp_demo.super_noarg"),
+                      Catch::Matchers::ContainsSubstring("super 至少需要一个类型实参"));
+    CHECK_THROWS_WITH(generateText(compileSource("class C:\n"
+                                                 "    def __init__() -> Any:\n"
+                                                 "        return super(t = 1)\n"),
+                                   "exp_demo.super_named"),
+                      Catch::Matchers::ContainsSubstring("super 不接受命名实参"));
+
+    // 可遮蔽：用户定义了同名变量 → 回到普通调用（不再特判）
+    const std::string shadow =
+        generateText(compileSource("let super: Any = Int()\nsuper(1)\n"), "exp_demo.super_shadow");
+    CHECK(countOf(shadow, "llvm.call @biu_super(") == 0);
+    CHECK(countOf(shadow, "llvm.call @biu_invoke") >= 1);
+}
+
 TEST_CASE("ExpLowering.MlirRefMemberRejected", "[ExpLowering][ref]")
 {
     // `ref(a.b)`：**编译期**报错（ref.md §4.2/§8）。理由——成员读只走 `biu_get`，其解 ref

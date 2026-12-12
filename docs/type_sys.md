@@ -616,6 +616,8 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | `biu_self_type_var(ctx)` | `ops.c` | `Self` 占位符的构造（§8.1：名字槽 NULL 的 `type_var`） |
 | `biu_func_obj_self_source(fn)` | `type_sys.h`（内联） | 函数对象的 Self 上下文来源：`body[1]` 非 NULL 优先，否则回退 `body[0]`；非函数对象 / 容量不足 → NULL（§8.2） |
 | `biu_func_obj_bind_self_type(ctx, fn, self_source)` | `ops.c` | 写类方法函数对象的 Self 上下文槽 `body[1]`（tag = COMMON）；self 槽 `body[0]` 不变；允许 NULL 解绑（`ops.h` §13） |
+| `biu_func_obj_derive(ctx, proto, self, pin)` | `ops.c` | 从**原型函数对象**派生函数对象：共享 `proto->type`（描述对象不复制）、`body[0] = self`、`body[1]` 留空；预填充派生 `__init__` 副本、`biu_super` 派生临时被调对象（[grammar/class.md](grammar/class.md) §7） |
+| `biu_super(ctx, callee, cls, args)` | `ops.c` | 编译器特殊函数 `super(type, *initArgs)` 的运行期躯干：self 取自 `callee`、目标类的类成员 `__init__` 原型 → 派生 → `biu_call`（[grammar/class.md](grammar/class.md) §7.1） |
 | `biu_op_impl_add(ctx, cls, index, fn)` | `type_sys.c` | 运算符实现登记（[grammar/class.md](grammar/class.md) §6.3）：按 `fn` 的声明参数约束组 `(左, 右, 实现)` 并懒建 / 追加 `class.__op_table[index]`；校验 class / 索引 / 函数对象 / arity / `Self`，失败置错且不写入 |
 | `biu_invoke(ctx, callee, args, kwargs)` | `ops.c` | 语言层调用入口：`biu_class_of` 非 NULL → `biu_new`，否则 → `biu_call`（[call.md](runtime/call.md) §2.1） |
 | `biu_bool_is_type(ctx, obj, type)` | `ops.c` | `is` 的求值：`biu_obj_is_type` 的判定结果映射为 `builtin.Bool.True` / `False` **符号量** |

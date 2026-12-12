@@ -596,6 +596,124 @@ void biu_func_obj_bind_self_type(runtime_ctx *ctx, biu_ptr fn, biu_ptr self_sour
                      FIELD_TAG_COMMON);
 }
 
+// 原型函数对象 → 派生函数对象（docs/grammar/class.md §7）：共享描述对象，写入 self 槽。
+biu_ptr biu_func_obj_derive(runtime_ctx *ctx, biu_ptr proto, biu_ptr self, bool pin)
+{
+    if (ctx == NULL)
+        return NULL;
+    ctx->error = NULL; // ops 入口清错（ops.h §4）
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    if (proto == NULL || ((biu_object *)proto)->head.type != GC_TYPE_OBJECT ||
+        ((biu_object *)proto)->size < BIU_FUNC_OBJ_SIZE ||
+        ((biu_object *)proto)->extendType != 0)
+    {
+        ops_error(ctx); // 原型必须是**普通**函数对象（非类型对象 / 非内部对象）
+        return NULL;
+    }
+    biu_object *desc = (biu_object *)((biu_object *)proto)->type;
+    if (desc == NULL || desc->head.type != GC_TYPE_OBJECT ||
+        (desc->extendType != BIU_FUNC_EXTEND_TYPE && desc->extendType != BIU_TYPE_SPEC_EXTEND_TYPE))
+    {
+        ops_error(ctx); // type 不是函数描述对象（普通 / 类型特化）
+        return NULL;
+    }
+    biu_object *obj = createGCObject(ctx->state, pin, (biu_ptr)desc, NULL, BIU_FUNC_OBJ_SIZE);
+    if (obj == NULL)
+    {
+        ops_error(ctx); // OOM
+        return NULL;
+    }
+    object_set_field(obj, BIU_FUNC_OBJ_SELF_FIELD, self, FIELD_TAG_COMMON);
+    return (biu_ptr)obj;
+}
+
+// 在 class 的**类成员索引表**（body[7]）中按 C 字符串名定位槽位（= 8 + 序数）。
+// 只查类成员表（**不查**实例成员表 body[3]：`__init__` 在两者中同名，语义完全不同）。
+static bool ops_locate_class_member_cstr(biu_object *cls, const char *name, size_t *slot)
+{
+    *slot = (size_t)-1;
+    if (cls->size <= BIU_CLASS_CLASS_MEMBER_INDEX_FIELD)
+        return false;
+    biu_ptr tablePtr = biu_slot_ptr(cls->body[BIU_CLASS_CLASS_MEMBER_INDEX_FIELD]);
+    if (tablePtr == NULL || ((biu_object *)tablePtr)->head.type != GC_TYPE_TUPLE)
+        return false;
+    biu_tuple *table = (biu_tuple *)tablePtr;
+    if (table->size % BIU_MEMBER_INDEX_STRIDE != 0)
+        return false; // 索引表畸形
+    const size_t len = strlen(name);
+    for (size_t k = 0; k + 1 < table->size; k += BIU_MEMBER_INDEX_STRIDE)
+    {
+        biu_ptr entry = table->value[k];
+        if (entry == NULL || ((biu_object *)entry)->head.type != GC_TYPE_BYTES)
+            continue;
+        biu_bytes *b = (biu_bytes *)entry;
+        if (b->size != len || memcmp(b->value, name, len) != 0)
+            continue;
+        const size_t ordinal = k / BIU_MEMBER_INDEX_STRIDE;
+        if (ordinal > SIZE_MAX - BIU_CLASS_MEMBERS_BASE)
+            return false;
+        *slot = BIU_CLASS_MEMBERS_BASE + ordinal;
+        return true;
+    }
+    return false;
+}
+
+// 编译器特殊函数 super 的运行期躯干（docs/grammar/class.md §7.1）。callee = 正在执行的
+// 方法函数对象（生成代码直接传 BIU_FN 的 callee 参数），self 因此无需任何捕获状态。
+biu_ptr biu_super(runtime_ctx *ctx, biu_ptr callee, biu_ptr cls, biu_ptr args)
+{
+    if (ctx == NULL)
+        return NULL;
+    ctx->error = NULL; // ops 入口清错（ops.h §4）
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return NULL;
+    }
+    if (args == NULL || ((biu_object *)args)->head.type != GC_TYPE_TUPLE)
+    {
+        ops_error(ctx); // 实参表须为 biu_tuple（零长 = 无额外实参）
+        return NULL;
+    }
+    // ---- 1. self：正在执行的方法函数对象上的实例 ----
+    //    实例 = 普通对象（extendType == 0）且其 type 是 class（biu_class_of 对 class /
+    //    type_spec 返回非 NULL，对实例返回 NULL）。
+    biu_ptr self = biu_func_obj_self_source(callee);
+    if (self == NULL || ((biu_object *)self)->head.type != GC_TYPE_OBJECT ||
+        ((biu_object *)self)->extendType != 0 || ((biu_object *)self)->type == NULL ||
+        biu_class_of(((biu_object *)self)->type) == NULL)
+    {
+        ops_error(ctx); // 无 self / self 不是普通实例（模块级、类方法、嵌套函数）
+        return NULL;
+    }
+    // ---- 2. 目标类型：class / raw 为 class 的 type_spec（biu_class_of 一并处理） ----
+    biu_object *target = biu_class_of(cls);
+    if (target == NULL)
+    {
+        ops_error(ctx); // 第一个实参不是 class（及其特化）
+        return NULL;
+    }
+    // ---- 3. 目标类的 __init__ 原型（类成员索引表 body[7]） ----
+    size_t slot = (size_t)-1;
+    if (!ops_locate_class_member_cstr(target, "__init__", &slot) || slot >= target->size)
+    {
+        ops_error(ctx); // 该类未定义 __init__（类成员索引不随 mixin 合并，见 class.md §7.1）
+        return NULL;
+    }
+    biu_ptr proto = biu_slot_ptr(target->body[slot]);
+    // ---- 4. 临时派生（self = 当前实例）+ 调用；原型本身不被改写 ----
+    biu_ptr temp = biu_func_obj_derive(ctx, proto, self, /*pin=*/true);
+    if (temp == NULL)
+        return NULL; // error 已置
+    biu_ptr result = biu_call(ctx, temp, args, NULL);
+    unpinGCItem(temp); // 调用已结束，交出保活（结果若引用它 / 其闭包，GC 自会按可达性处理）
+    return result;
+}
+
 // 运算符实现装饰器 `op(operator: Operator)` 的运行期躯干（docs/grammar/class.md §6.3）：
 //   装饰器位置上编译器把它从运行期链摘除，因此本函数只在 `op(x)` 被直接调用时执行 ——
 //   校验 x 是可重载运算符枚举成员（占 __op_table 槽位）并原样返回，供宿主 / 测试用。

@@ -50,6 +50,21 @@ obj->finalizer((runtime_ctx *)context, (biu_ptr)obj, (biu_ptr)state->emptyTuple)
 - `callee == obj`：被终结的对象本身；
 - `args == state->emptyTuple`：**非 NULL 的空 `biu_tuple`**——「args 应当保证非 NULL」的协议要求对终结器同样成立。`emptyTuple` 是每个 `GCState` 持有、创建时 pin 固定、全程复用的单例空元组（见 [gc.md](gc.md) §6.1）。
 
+### 2.3 被调侧 `callee` 的三个用途
+
+`BIU_FN` 的 `callee` 就是**本函数对象**，被调方因此不需要任何「当前函数」运行期状态：
+
+| 用途 | 原语 |
+|---|---|
+| 取定义处 closure（`def` 的闭包链） | `biu_callee_closure(ctx, callee)` |
+| 取 self 解析 `Self` 约束（调用期） | `biu_func_obj_self_source(callee)`（[layout.md](layout.md) §5.1） |
+| `super(type, …)` 取当前实例 | `biu_super(ctx, callee, cls, args)`（[grammar/class.md](../grammar/class.md) §7.1） |
+
+**成员预填充函数**另有一条内部 ABI 约定：`biu_run_prefill` 以
+`args = (实例, 填充后成员索引表, 所属 class)`（3 项）调用预填充体；第 3 项用于
+**派生** `__init__` 副本（`biu_get(cls, "__init__")` → `biu_func_obj_derive`），
+使 `__init__` 只需一份函数体（[grammar/class.md](../grammar/class.md) §7）。
+
 ## 3. 运行时基础上下文 `runtime_ctx`
 
 `runtime.h` 中前置声明 `typedef struct runtime_ctx runtime_ctx;`，完整定义在 `call.h`（标准 C 惯用法，避免头文件循环依赖）：

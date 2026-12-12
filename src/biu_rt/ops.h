@@ -584,6 +584,29 @@ extern "C"
     // self_source 允许为 NULL（显式解绑；此后 Self 从 self 槽推导）。无返回值。
     void biu_func_obj_bind_self_type(runtime_ctx *ctx, biu_ptr fn, biu_ptr self_source);
 
+    // 从**原型函数对象**派生一个函数对象（docs/grammar/class.md §7）：
+    //   type **共享** proto->type（描述对象不复制）、body[0] = self、body[1] = NULL
+    //   （Self 由 self 槽推导）。用于两处：
+    //     ① 成员预填充为每个实例派生 `__init__` 副本（pin = false，写进实例槽即保活）；
+    //     ② `super(type, …)` 以当前实例为 self 临时派生被调对象（pin = true，调用后 unpin）。
+    // 校验：ctx / state 缺失、proto 非普通函数对象（extendType != 0）、其 type 不是函数
+    //   描述对象（BIU_FUNC_EXTEND_TYPE / BIU_TYPE_SPEC_EXTEND_TYPE）、分配失败 → 置错 + NULL。
+    // self 允许为 NULL。pin 语义同 createGCObject。
+    biu_ptr biu_func_obj_derive(runtime_ctx *ctx, biu_ptr proto, biu_ptr self, bool pin);
+
+    // 编译器特殊函数 `super(type, *initArgs)` 的运行期躯干（docs/grammar/class.md §7.1）：
+    //   生成代码把**正在执行的函数对象**（BIU_FN 的 callee 参数）原样传入，因此本原语
+    //   不需要任何「当前方法」运行期状态：
+    //     1) self = biu_func_obj_self_source(callee)，须为**实例**（普通对象、其 type 是 class）；
+    //     2) type 须为 class 或 raw 为 class 的 type_spec；
+    //     3) 在 type 的**类成员索引表**（body[7]）按名 "__init__" 定位**原型**函数对象；
+    //     4) biu_func_obj_derive(proto, self, pin=true) 临时派生 → biu_call(args)
+    //        → unpin → 返回被调 `__init__` 的结果。
+    // 不改写原型 / 实例槽 / 任何共享函数对象（因此 `Self` 约束按**当前实例**解析）。
+    // 失败（ctx 缺失、callee 非函数对象、self 非实例、目标非 class、未定义 __init__、
+    //   原型非函数对象）→ 置错 + NULL。入口清 ctx->error（ops 惯例）。
+    biu_ptr biu_super(runtime_ctx *ctx, biu_ptr callee, biu_ptr cls, biu_ptr args);
+
     // 运算符实现装饰器 `op(operator: Operator)` 的**运行期躯干**
     //（docs/grammar/class.md §6.3）：`op` 是 builtin 导出的**真实函数对象**
     //（type → 函数描述对象、extendType = BIU_FUNC_EXTEND_TYPE），编译器在**装饰器位置**

@@ -487,6 +487,27 @@ namespace
     // 6. `@op(Operator.<名>)`（docs/grammar/class.md §6.3）
     // ------------------------------------------------------------------
 
+    // `__init__` 只生成**一份**函数体：类定义处＝类成员原型，预填充改为**派生**
+    // （docs/grammar/class.md §7）。
+    TEST_CASE("Class.InitPrototype", "[class]")
+    {
+        const std::string text = moduleTextOf(
+            "class C:\n"
+            "    let x: Int = 1\n"
+            "    def __init__(v: Any) -> Any:\n"
+            "        return v\n",
+            "ct_init_proto");
+        // 两份函数对象：成员预填充函数自身 + `__init__` 原型（**没有**第三份 = 预填充不再生成体）
+        CHECK(countOf(text, "llvm.call @biu_func_new(") == 2);
+        // 预填充：查原型 → 派生（pin = false）→ 写实例槽
+        CHECK(countOf(text, "llvm.call @biu_func_obj_derive(") == 1);
+        // 原型写类成员槽时绑定 Self 上下文；实例方法预填充不再绑 self
+        CHECK(countOf(text, "llvm.call @biu_func_obj_bind_self_type(") == 1);
+        CHECK(countOf(text, "llvm.call @biu_func_obj_bind_self(") == 0);
+        // 成员写入：实例 `x` + 实例 `__init__` + 类成员原型 `__init__`
+        CHECK(countOf(text, "llvm.call @biu_member_def(") == 3);
+    }
+
     TEST_CASE("Class.OpDecoratorGenerates", "[class]")
     {
         const std::string text = moduleTextOf(

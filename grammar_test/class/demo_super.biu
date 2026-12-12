@@ -1,0 +1,41 @@
+# super：编译器特殊函数（docs/grammar/class.md §7.1）
+#
+# 用法：super(type, *initArgs) —— 在**方法体内**以**当前实例**为 self，调用指定 mixin 类型的
+# `__init__`；返回值即被调 `__init__` 的返回值。
+#
+# 实现要点：
+#   * `super` 不是 builtin 导出变量、也不是关键字：它是**编译器特殊函数**。未定义同名变量时
+#     `super(...)` 由代码生成直接降级为一次 biu_super(ctx, calleeArg, type, 位置实参元组)；
+#     calleeArg 是 BIU_FN 的 callee 参数 = **正在执行的方法函数对象**，self 因此从它身上取，
+#     不需要任何额外的捕获状态。用户写 `let super = ...` 遮蔽时回到普通调用。
+#   * 目标类型的 `__init__` 取**类成员原型**（类定义处生成的唯一函数体），每次调用再
+#     **临时派生**一个绑定当前实例的函数对象 —— 原型 / 实例槽里的共享对象都不被改写，
+#     `Self` 约束因此按当前实例的 class 解析。
+#
+# 约束（编译期 / 运行期）：
+#   * 至少 1 个位置实参（目标类型）；不接受命名实参；
+#   * 只能在**实例方法**里调用（模块级 / 类方法 / 嵌套函数没有实例 self → 运行期报错）；
+#   * 目标类型必须自身定义了 `__init__`（类成员索引不随 mixin 合并，不遍历 MRO）。
+
+let seen: Any = None        # 记录 super 的返回值（模块级闭包变量，方法体内可写）
+
+class Payload:
+    let z: Int = 0
+
+class Base:
+    let x: Int = 1
+
+    # 基类构造：原样返回实参（演示 super 的实参转发与返回值）
+    def __init__(p: Any) -> Any:
+        return p
+
+class Derived:
+    mixin(Base)
+
+    # 派生类构造：把实参转交给 Base.__init__（self 仍是本 Derived 实例）
+    def __init__(p: Any) -> Any:
+        seen = super(Base, p)
+        return seen
+
+let payload: Any = Payload()
+let d: Any = Derived(payload)  # 构造期 __init__ 链：Derived.__init__ → super(Base) → Base.__init__

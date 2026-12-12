@@ -1607,8 +1607,11 @@ static BIU_FN biu_func_obj_native(biu_ptr fnObj)
     return fn;
 }
 
-// 执行一个成员预填充函数（§5.5）：args = (实例, 填充后索引表)，直调 BIU_FN；
-// 无预填充函数（body[5] 为 NULL）→ 跳过返回 true
+// 执行一个成员预填充函数（§5.5）：args = (实例, 填充后索引表, 所属 class)，直调 BIU_FN；
+// 无预填充函数（body[5] 为 NULL）→ 跳过返回 true。
+// 第 3 项（class）供预填充体派生 `__init__` 副本：类定义处生成的原型写在类成员槽里
+// （biu_get(cls, "__init__") → biu_func_obj_derive），因此 `__init__` 只生成**一份**函数体
+// （docs/grammar/class.md §7）。
 static bool biu_run_prefill(runtime_ctx *ctx, biu_ptr clsObj, biu_object *inst, biu_tuple *fillIndex)
 {
     if (clsObj == NULL || ((biu_object *)clsObj)->head.type != GC_TYPE_OBJECT)
@@ -1626,9 +1629,10 @@ static bool biu_run_prefill(runtime_ctx *ctx, biu_ptr clsObj, biu_object *inst, 
         biu_type_sys_error(ctx); // 预填充函数不可用
         return false;
     }
-    biu_tuple *pArgs = createGCTuple(ctx->state, false, 2);
+    biu_tuple *pArgs = createGCTuple(ctx->state, false, 3);
     pArgs->value[0] = (biu_ptr)inst;
     pArgs->value[1] = (biu_ptr)fillIndex;
+    pArgs->value[2] = clsObj;
     ctx->callerFrame->value[BIU_FRAME_ARGS] = (biu_ptr)pArgs; // 挂载（GC 保护）
     prefill(ctx, astPtr, (biu_ptr)pArgs);
     ctx->callerFrame->value[BIU_FRAME_ARGS] = NULL;

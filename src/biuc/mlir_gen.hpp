@@ -2086,6 +2086,12 @@ namespace biuc
                 instanceMembers.push_back(m);
         }
 
+        // `__init__` 同时也是**类成员**（docs/grammar/class.md §7）：类定义处生成**唯一**的
+        // 函数体与函数对象（原型，self = NULL / Self 上下文 = 本类），预填充再从原型派生
+        // per-instance 副本。追加在末尾 ⇒ 既有类成员的序数不变。
+        if (initMember != nullptr)
+            classMembers.push_back(initMember);
+
         // ---- 类名 ----
         irFramePush(state, kName, irBytesLiteral(state, name));
 
@@ -2199,10 +2205,31 @@ namespace biuc
                                 mlir::ValueRange{pCtx, pb->getArgument(2), irI64(pbld, 0)});
         ps.memberScratch = prefillPeak;
 
-        // 逐实例成员生成并写槽（__init__ 若存在则最先，保证索引表第 0 项被填充）
-        // 注意用 irDispatchNode：要生成的是成员节点**本身**，而非它的载荷（那是 no-op）。
+        // 逐实例成员生成并写槽。
+        // `__init__` 特殊：函数体只在类定义处生成一份（类成员原型），这里**只派生**
+        // 带 self 的副本 —— 原型不改写，函数体 / 描述对象都不重复（docs/grammar/class.md §7）。
         if (initMember != nullptr)
-            irDispatchNode(ps, *initMember);
+        {
+            // 成员名先落成员暂存槽（biu_bytes 是 GC 对象，跨后续分配需可达）
+            irFramePush(ps, ps.memberScratch, irBytesLiteral(ps, u8"__init__"));
+            mlir::Value initName = irFrameRead(ps, ps.memberScratch);
+            mlir::Value clsArg = irCall(ps, "biu_arg_at", /*hasResult=*/true,
+                                        mlir::ValueRange{pCtx, pb->getArgument(2),
+                                                         irI64(pbld, 2)});
+            mlir::Value proto = irCall(ps, "biu_get", /*hasResult=*/true,
+                                       mlir::ValueRange{pCtx, clsArg, initName});
+            mlir::Value initFn = irCall(ps, "biu_func_obj_derive", /*hasResult=*/true,
+                                        mlir::ValueRange{pCtx, proto, ps.prefillInst,
+                                                         irBool(pbld, false)});
+            // **非 const**：后根序下基类先写、派生类后写（class.md §7「最后写者胜」）——
+            // `__init__` 是唯一会被同一实例写两次的成员（每个类都有自己的副本），
+            // 写 const 会让派生类的副本被 `biu_member_def` 的 CONST 保护拒掉。
+            irCallTyped(pbld, "biu_member_def", mlir::IntegerType::get(&ps.ctx, 1),
+                        mlir::ValueRange{pCtx, ps.prefillInst, initName, initFn,
+                                         irBool(pbld, false)},
+                        ps.loc);
+        }
+        // 注意用 irDispatchNode：要生成的是成员节点**本身**，而非它的载荷（那是 no-op）。
         for (const AST *m : instanceMembers)
             irDispatchNode(ps, *m);
 
