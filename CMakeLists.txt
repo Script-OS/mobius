@@ -89,7 +89,7 @@ add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})
 # 示例程序目录（grammar_test/<类别>/*.biu）在测试运行时按源码树路径读取（docs/grammar/import.md §7）
 target_compile_definitions(unit_test PRIVATE MOBIUS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic)  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）
+target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic ${GMP_LIBRARY})  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）；GMP：测试用 mpz_t 作 builtin.Int 算术 oracle
 catch_discover_tests(unit_test)
 
 # --- MLIR 冒烟测试（docs/compile.md §1/§9）---

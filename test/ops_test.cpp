@@ -1604,7 +1604,7 @@ TEST_CASE("Compare.ResultMustBeInt", "[ops]")
     CHECK(f.ctx.error != nullptr);
 }
 
-TEST_CASE("Compare.NoImplAndIntLimitation", "[ops]")
+TEST_CASE("Compare.NoImplAndBuiltinInt", "[ops]")
 {
     OpsTestFixture f;
     CmpSetup s(f);
@@ -1619,8 +1619,8 @@ TEST_CASE("Compare.NoImplAndIntLimitation", "[ops]")
     CHECK(biu_compare(&f.ctx, op, (biu_ptr)x, (biu_ptr)y) == nullptr);
     CHECK(f.ctx.error != nullptr);
 
-    // 当前范围锁定：builtin.Int 尚无 __op_table（内建 Compare 实现属后续轮次）
-    // → 两个 Int 直接相比同样失败
+    // builtin.Int 已装配 Compare（14 个原生实现之一）→ 两个 Int 可直接比较，
+    // 1 < 2 返回 builtin.Bool.True
     biu_ptr i1 = biu_int_from_i64(&f.ctx, 1);
     REQUIRE(i1 != nullptr);
     pinGCItem(f.state, i1);
@@ -1628,8 +1628,10 @@ TEST_CASE("Compare.NoImplAndIntLimitation", "[ops]")
     REQUIRE(i2 != nullptr);
     pinGCItem(f.state, i2);
     f.ctx.error = nullptr;
-    CHECK(biu_compare(&f.ctx, op, i1, i2) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    biu_ptr lt = biu_compare(&f.ctx, op, i1, i2);
+    REQUIRE(lt != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(lt == biu_builtin_var(&f.ctx, "True"));
     unpinGCItem(i1);
     unpinGCItem(i2);
 }

@@ -56,15 +56,15 @@
 **builtin 内置模块（builtin）组件已实现**（`src/biu_rt/builtin.c`）：
 
 - builtin 是 mobius 语言的内置模块（所有其他模块都会引入；实际实现是 runtime 的一部分，非 `.biu` 源码编译）；
-- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号 + `builtin.Int` class，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 22 个成员符号仅存于枚举符号表（含仅重载用的 `Hash`），见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**16 个 var_desc 模块变量**，按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
+- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号 + `builtin.Int` class，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 22 个成员符号仅存于枚举符号表（含仅重载用的 `Hash`），见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**20 个 var_desc 模块变量**，按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
 - 一般对象布局（`biu_object`：`type` 指向具体类型、`extendType == 0`、`body` 按顺序存储成员）与 builtin 中的对象细节见 [builtin.md](../builtin.md)；入口标准见 [layout.md](layout.md) §6.2/§6.3。
 
-**大整数（bigint）组件已实现（表示与构造）**（`src/biu_rt/bigint.h` / `bigint.c`；规格见 [bigint.md](bigint.md)）：
+**大整数（bigint）组件已实现（表示 + 构造 + 全部数值运算符）**（`src/biu_rt/bigint.h` / `bigint.c`；规格见 [bigint.md](bigint.md)）：
 
 - `builtin.Int` 是**普通 class**（唯一成员 `$impl`），`$impl` 为 `biu_bytes`，载荷 = `int32_t size`（带符号 limb 数，同 `mpz_t._mp_size`）+ 内联 `mp_limb_t` 数组（小端，符号 + 幅值）；容量由 `biu_bytes.size` 推导；
-- 已实现：`biu_int_class` / `biu_int_is` / `biu_int_impl_of`（载荷校验视图）、`biu_int_new` / `biu_int_from_u64` / `biu_int_from_i64`（规范化构造）、`biu_int_install_prefill`（class `body[5]` 成员预填充 → `biu_new(builtin.Int)` 得到零值实例，`Int()` = 0）；
-- **已接入 libgmp**（`gmp.h` + 链接 `gmp`，`libbiu_rt.so` 的 `NEEDED` 含 `libgmp.so.10`），目前用 `mpn_copyi` / `mpn_zero` 做表示层操作、`mpn_mul_1` / `mpn_add_1` 做十进制解析的逐位累加（`biu_int_from_decimal`）；**算术 / 比较实现 / 十进制输出未实现**，下一轮基于 `mpn_cmp` / `mpn_add` / `mpn_sub` / `mpn_mul` / `mpn_get_str`；
-- 边界：载荷仅作本运行期内表示（无序列化契约）；`$impl` 以 `$` 开头，语言源码不可书写；`__op_table` 为空（无运算符重载）。
+- 已实现：`biu_int_class` / `biu_int_is` / `biu_int_impl_of`（载荷校验视图）、`biu_int_new` / `biu_int_from_u64` / `biu_int_from_i64` / `biu_int_from_decimal`（规范化构造）、`biu_int_install_prefill`（class `body[5]` 成员预填充 → `biu_new(builtin.Int)` 得到零值实例，`Int()` = 0）、全部数值原语（比较 / 取负 / 加减乘除余 / 位运算 / 移位 / `hash32`）与 `biu_int_install_ops`（`__op_table` 14 个原生实现：算术 6 + 位运算 6 + `Compare` + `Hash`）；
+- **已接入 libgmp**（`gmp.h` + 链接 `gmp`，`libbiu_rt.so` 的 `NEEDED` 含 `libgmp.so.10`），使用 `mpn_cmp` / `mpn_add` / `mpn_sub` / `mpn_mul` / `mpn_mul_1` / `mpn_tdiv_qr` / `mpn_lshift` / `mpn_rshift` / `mpn_add_1` / `mpn_sub_1` / `mpn_copyi` / `mpn_zero`；除法截断向零、位运算为无限补码、Hash 返回非负 32 位 Int（`MurmurHash3_x86_32`）；**十进制输出仍留空**；
+- 边界：载荷仅作本运行期内表示（无序列化契约、无跨架构哈希契约）；`$impl` 以 `$` 开头，语言源码不可书写；`__op_table` 填 14 项（`Index` / `LogicNot` 留空），六个比较符经 `Compare` 协议求值。
 
 **保序 hash 表（hash_map）工具组件已实现**（`src/biu_rt/hash_map.h` / `hash_map.c`）：
 

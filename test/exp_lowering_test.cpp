@@ -1020,13 +1020,13 @@ TEST_CASE("ExpLowering.JitOperatorDispatch", "[ExpLowering]")
 
 TEST_CASE("ExpLowering.JitOperatorWithoutImpl", "[ExpLowering]")
 {
-    // `1 + 2`：builtin.Int 尚无 __op_table（算术留待后续轮次）→ 运行期置错，
+    // `not 1`：LogicNot 是 builtin.Int **未重载**的运算符（规格明确的非目标）→ 运行期置错，
     // 但帧纪律仍完整（槽已 pop、帧已 leave 并复原 ctx->callerFrame）
     ExpFixture f;
     biu_ptr callerFrameBefore = biu_frame_current(&f.ctx);
 
     biu_object *mod = f.makeModuleShell("exp_demo.noimpl");
-    AST finalAst = compileSource("1 + 2\n");
+    AST finalAst = compileSource("not 1\n");
     auto module = generateModule(finalAst, "exp_demo.noimpl", moduleVarNames(mod));
     auto engine = makeEngine(module.release());
     REQUIRE(engine != nullptr);
@@ -1036,7 +1036,7 @@ TEST_CASE("ExpLowering.JitOperatorWithoutImpl", "[ExpLowering]")
     biu_ptr returned = fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
     CHECK(returned == (biu_ptr)mod); // init 仍返回 callee
-    CHECK(f.ctx.error != nullptr);   // 运算符分派失败（无 __op_table）
+    CHECK(f.ctx.error != nullptr);   // LogicNot 未重载 → 分派失败
     CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
 }
@@ -2078,6 +2078,61 @@ TEST_CASE("ExpLowering.VarUndefined", "[ExpLowering]")
     CHECK_NOTHROW(generateText(compileSource("cap\n"), "test.undef", {u8"cap"}));
     CHECK_THROWS_WITH(generateText(compileSource("cap\n"), "test.undef"),
                       Catch::Matchers::ContainsSubstring("未定义的标识符「cap」"));
+}
+
+TEST_CASE("ExpLowering.JitIntArithmetic", "[ExpLowering]")
+{
+    // 真实 builtin.Int 运算符的 JIT 端到端：模块级 let 绑定算术 / 位运算 / 移位 / 比较结果，
+    // 执行后从 module closure 读取并与手算 / mpz oracle 对照（docs/runtime/bigint.md §10）。
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_int_ops");
+    CHECK(f.ctx.error == nullptr);
+
+    auto checkDecimal = [&](const char *name, const char *expectedDecimal) {
+        biu_ptr value = moduleVarRaw(mod, name);
+        REQUIRE(value != nullptr);
+        const biu_int_impl *impl = biu_int_impl_of(&f.ctx, value);
+        REQUIRE(impl != nullptr);
+        mpz_t actual;
+        mpz_init(actual);
+        const size_t m = impl->size < 0 ? (size_t)(-(int64_t)impl->size) : (size_t)impl->size;
+        if (m != 0)
+        {
+            mpz_import(actual, m, -1, sizeof(mp_limb_t), 0, 0, impl->limbs);
+            if (impl->size < 0)
+                mpz_neg(actual, actual);
+        }
+        mpz_t expected;
+        mpz_init_set_str(expected, expectedDecimal, 10);
+        INFO(name);
+        CHECK(mpz_cmp(actual, expected) == 0);
+        mpz_clear(actual);
+        mpz_clear(expected);
+    };
+
+    checkDecimal("sum", "7");                                              // 1 + 2 * 3
+    checkDecimal("carry", "18446744073709551616");                         // 2^64
+    checkDecimal("neg", "-3");                                             // 截断向零
+    checkDecimal("rem", "-1");                                             // 余数符号随被除数
+    checkDecimal("bits", "1180591620717411303427");                        // 2^70 + 3
+    checkDecimal("shifted", "-4");                                         // 算术右移
+
+    // 比较结果存放在模块 closure 里，必须是 builtin.Bool.True 符号量
+    biu_ptr cmp = moduleVarRaw(mod, "cmp");
+    biu_ptr eq = moduleVarRaw(mod, "eq");
+    REQUIRE(cmp != nullptr);
+    REQUIRE(eq != nullptr);
+    CHECK(cmp == f.builtinVar("True"));
+    CHECK(eq == f.builtinVar("True"));
+
+    // 既有示例的真实 Int 分派路径同样不应再报错（`1 + 2 * 3` / `1 < 2`）
+    CHECK(f.ctx.error == nullptr);
+    ExpFixture f2;
+    (void)jitRunExample(f2, "demo_nested");
+    CHECK(f2.ctx.error == nullptr);
+    ExpFixture f3;
+    (void)jitRunExample(f3, "demo_compare");
+    CHECK(f3.ctx.error == nullptr);
 }
 
 TEST_CASE("ExpLowering.JitBuiltinDefault", "[ExpLowering]")

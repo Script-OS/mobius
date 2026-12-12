@@ -150,8 +150,8 @@
 // GC：本函数自身零分配（分派侧实参元组 / 包装函数对象由 biu_call_op 自理）；Compare
 // 结果在推导期间临时 pin（推导结束即 unpin）；返回符号归 builtin module 所有（经其
 // closure 可达），本函数不改其 pin 状态；入参须由调用方在调用期间保持可达。
-// 已知限制：builtin.Int 目前没有 __op_table（内建 Int 的 Compare 实现属后续轮次）→
-// 两个 Int 直接相比无匹配实现，按失败路径处理；Compare 返回非 builtin.Int → error。
+// builtin.Int 的 __op_table 由 builtin init 装配 14 个原生实现（含 Compare），两个
+// Int 可直接相比；Compare 返回非 builtin.Int → error（协议校验）。
 
 // ── 7. scope 定义与字符串字面量（biu_bytes_new / biu_scope_define）──────────
 // 供代码生成使用（消费方 = import 语句的 MLIR 降级，docs/grammar/import.md §6）：

@@ -418,6 +418,11 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
                            (biu_ptr)opDecorator);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
+    // builtin.Int 的 __op_table（docs/runtime/bigint.md §9）：closure 已挂接，intType
+    // 经 module closure 可达；装配 14 个原生运算符实现（Index / LogicNot 保持 NULL）。
+    // 失败时保持 __op_table 为 NULL（Int 运算符退化为分派报错），不阻塞 builtin 初始化。
+    biu_int_install_ops(state, intType, funcType, typeVarType);
+
     // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为
     // 普通 biu_ptr 字段，GC 统一遍历，见 gc.md §3.4）
     mod->type = (biu_ptr)moduleType;

@@ -4,7 +4,7 @@
 
 `commonExp` 是语言的一般表达式语法：**语句层面的表达式**（`builtin/expression-stmt` 语句的根节点，见 [parser.md](parser.md) §8），与宏文法内的 `<macro_exp>`（[macro.md](macro.md) §2.6，仅用于宏语句）相对——后者是宏专用表达式，前者覆盖语言常规运算（算术 / 位 / 移位 / 比较 / 逻辑 / 访问 / 调用 / 类型特化 / 函数类型描述 / 范围等）。
 
-本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**求值 lowering 已实现子集**（§9：表达式语句 → `$IR/exp` → 栈式 runtime 调用）；仍留空的是 await 异步协议、`is` / `:` 的求值、`builtin.Str` / `builtin.Range` 类型定义与 `FuncCall` / `TypeSpec` 的实参元组装配（`builtin.Int` 的表示与构造已定义，见 [runtime/bigint.md](../runtime/bigint.md)，算术仍留空）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2），剩余为 `__op_table` 生成（前端 / 代码生成阶段）；前端侧求值 lowering 的覆盖矩阵见 §9.3。
+本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**求值 lowering 已实现子集**（§9：表达式语句 → `$IR/exp` → 栈式 runtime 调用）；仍留空的是 await 异步协议、`is` / `:` 的求值、`builtin.Str` / `builtin.Range` 类型定义与 `FuncCall` / `TypeSpec` 的实参元组装配（`builtin.Int` 的表示、构造与全部数值运算符已实现，见 [runtime/bigint.md](../runtime/bigint.md)）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2）；用户类的 `__op_table` 由 `@op` 生成，`builtin.Int` 的 14 项由 builtin init 直接装配；前端侧求值 lowering 的覆盖矩阵见 §9.3。
 
 设计要点：
 
@@ -103,7 +103,7 @@
 | 名称 | 规则 | 含义 |
 |---|---|---|
 | 变量 | `Identifier()` | 从当前上下文获取对应名称的变量（subId = `Var`） |
-| 整数 | `Int()` | 构造一个 `builtin.Int` 类型对象；`builtin.Int` 的**表示与构造**已定义（普通 class，唯一成员 `$impl`；载荷 = 带符号 limb 数 + 内联 `mp_limb_t` 数组，见 [runtime/bigint.md](../runtime/bigint.md)），**算术 / 比较 / 十进制转换仍留空**（§6.3） |
+| 整数 | `Int()` | 构造一个 `builtin.Int` 类型对象；`builtin.Int` 的**表示、构造与全部数值运算符**已实现（普通 class，唯一成员 `$impl`；载荷 = 带符号 limb 数 + 内联 `mp_limb_t` 数组；算术 / 比较 / 位运算 / 移位 / Hash 经 `__op_table` 14 个原生实现，见 [runtime/bigint.md](../runtime/bigint.md)），十进制**输出**仍留空（§6.3） |
 | 字符串 | `Str()` | 构造一个 `builtin.Str` 类型对象；`builtin.Str` 具体类型定义暂时留空（§6.3） |
 | 当前类型 | `Keyword('Self')` | 构造一个**表示「当前类型」的无名 `TypeVar`**（即 [type_sys.md](../type_sys.md) §8.1 的 `Self`：`type` → `builtin.TypeVar`、名称槽为 NULL）。**求值已实现**：`biu_self_type_var(ctx)` 新建该占位符（`ops.h` §9），消解由调用协议承担（`biu_resolve_param_constraint_self` / `biu_fill_type_var`），见 §9.5 第 4 条 |
 
@@ -161,12 +161,12 @@
 
 ## 6. 留空项（待后续轮次）
 
-1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare + Hash）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，16 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。**重载声明**由内置装饰器 `@op(Operator.<名>)` 书写（[class.md](class.md) §6.3），生成端经 `biu_op_impl_add` 写入 `__op_table`——因此 `op_impl_list` 的生成已落地。剩余留空：`builtin.Int` 自身的 `Compare` 实现与其算术（表示与构造已定义，算术待下一轮）。
+1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare + Hash）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，16 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。**重载声明**由内置装饰器 `@op(Operator.<名>)` 书写（[class.md](class.md) §6.3），生成端经 `biu_op_impl_add` 写入 `__op_table`——因此 `op_impl_list` 的生成已落地。`builtin.Int` 自身已由 builtin init 装配 14 个其原生运算符实现（算术 6 + 位运算 6 + `Compare` + `Hash`，[runtime/bigint.md](../runtime/bigint.md) §2.1）。
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
-3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示与构造已定义**（普通 class + `$impl` 载荷 + 构造原语，见 [runtime/bigint.md](../runtime/bigint.md)），比较协议求值已实现（`biu_compare`，§5.2），但**算术 / 十进制转换**、`builtin.Int` 自身的 `Compare` 实现与 `builtin.Str` / `builtin.Range` 的类型定义仍留空。
+3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示、构造与全部数值运算符已实现**（普通 class + `$impl` 载荷 + 构造原语 + `__op_table` 14 个原生实现，见 [runtime/bigint.md](../runtime/bigint.md)），比较协议求值可直接用于 Int（`biu_compare`，§5.2）；仍留空的是十进制**输出**、`Index` / `LogicNot` 重载与 `builtin.Str` / `builtin.Range` 的类型定义。
 4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），**前端 / 代码生成侧的求值 lowering 已实现 33/36 个节点**（多出的一个是 `Ref`：ref 表达式组件节点，见 [ref.md](ref.md)）（§9：全部原子与后缀、三个一元、10 个二元、六个比较符、`Self` / `FuncType` / `FuncCall` / `TypeSpec` / `is` / `and` / `xor` / `or` → 栈式 runtime 调用）；仍未实现：`Str`（`builtin.Str` 未定义）、`await`（异步协议未定义）、`:`（Range，`builtin.Range` 未定义）；另有语法允许但语义留空的形态（多下标访问、`TypeSpec` 具名类型实参）；`and`/`or` **已短路**（§9.5）。赋值语句已落地（`=` 非 commonExp 运算符，属语句层，见 [assign.md](assign.md)）。覆盖矩阵与生成序列见 §9。
 5. **`Self` 原子的语义化**：**已实现**——文法层可书写 `Self`（§4，AST `subId = CommonExpId::Self`），求值经 `biu_self_type_var(ctx)` 构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL，`biu_is_self_type` 恒真，[type_sys.md](../type_sys.md) §8.1）；消解继续由 `biu_call` / `biu_resolve_param_constraint_self` / `biu_fill_type_var` 承担。`Self` 作为**类型实参**（如 `G{Self}`）仍取决于「泛型类型语法」这一留空项；作为**参数约束**已随重载声明（`@op`）闭环（[class.md](class.md) §6.3）。
-6. **`Hash` 运算符的重载闭环**：枚举值（位置 21）、`__op_table` 槽位（索引 15）、`arity = 1` 与 `biu_call_op` 分派链路均已就绪，重载声明可用 `@op(Operator.Hash)`（[class.md](class.md) §6.3）；留空的是**返回值协议**（是否必须 `builtin.Int` / 位宽语义）与**消费方接线**（`hash_map` 键哈希、对象哈希缓存等）。它**不属于 `commonExp`**，因此没有、也不会有词形 / 优先级 / AST 节点。
+6. **`Hash` 运算符的重载闭环**：枚举值（位置 21）、`__op_table` 槽位（索引 15）、`arity = 1` 与 `biu_call_op` 分派链路均已就绪，重载声明可用 `@op(Operator.Hash)`（[class.md](class.md) §6.3）。**返回值协议已定义**：Hash 返回 `[0, 2^32)` 的非负 `builtin.Int`（MurmurHash3 x86_32，输入为「符号码 + 小端 limb 字节」规范编码，固定 seed 0；数学值相等 ⇒ 哈希相等，与容量 / 实例身份 / GC 周期无关；无跨架构契约）。`builtin.Int` 的实现已由 builtin init 装配。留空：**消费方接线**（`hash_map` 键哈希取低 32 位、对象哈希缓存等）。它**不属于 `commonExp`**，因此没有、也不会有词形 / 优先级 / AST 节点。
 
 ## 7. 已知解析限制（引擎忠实后果）
 
