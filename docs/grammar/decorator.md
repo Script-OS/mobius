@@ -53,12 +53,19 @@ macro stmt decoratorStmt None Symbol("@") + commonExp
 ```
 $IR/decorated
 ├─ $IR/decorator { <commonExp AST> } × N     ← 源码顺序（外 → 内）
-└─ $IR/def | $IR/enum | $IR/interface        ← 唯一被装饰的定义
+└─ $IR/def | $IR/enum | $IR/interface | $IR/class   ← 唯一被装饰的定义
 ```
+
+`$IR/decorated` 的 `subId` 记录**内置标记装饰器**：
+
+| `subId` | 含义 |
+|---|---|
+| 0 | 普通装饰链（N 个 `$IR/decorator`，N ≥ 1） |
+| 1 | 链中曾出现内置标记 `@classmethod` —— 它已被摘除、**不在**子节点里（N 可为 0）。成员落点据此在编译期判定，见 [class.md](class.md) §6 |
 
 | 节点 | `subId` | 载荷 |
 |---|---|---|
-| `$IR/decorated` | 0 | N 个 `$IR/decorator` 子节点 + 1 个定义子节点 |
+| `$IR/decorated` | 0 / 1 | `subId = 0`：N 个 `$IR/decorator` 子节点 + 1 个定义子节点；`subId = 1`：链中含 `@classmethod` 标记（已摘除，见 [class.md](class.md) §6） |
 | `$IR/decorator` | 0 | 1 个表达式子节点（该装饰器的 `commonExp`，代码生成时求值） |
 
 不含装饰器时行为**完全不变**：仍直接展平成 `$IR/def` / `$IR/enum` / `$IR/interface`
@@ -130,7 +137,7 @@ const foo = outer(a)(inner(_foo))
 
 | 项 | 行为 |
 |---|---|
-| 可装饰对象 | `def` / `enum` / `interface`（都是 category 1） |
+| 可装饰对象 | `def` / `enum` / `interface` / `class`（都是 category 1），以及**类体内**的成员定义 |
 | 叠加层数 | 任意 N 层 |
 | 绑定 | 装饰结果以**定义名**绑为 **const**（与今天的 `def`/`enum`/`interface` 同款） |
 | 装饰器值 | 运行期须可调用；**可调用性不做编译期检查**（见非目标） |
@@ -144,7 +151,10 @@ const foo = outer(a)(inner(_foo))
 
 * **编译期 / 内置装饰器**（影响编译器工作流，如 `@inline`）：本轮未实现。`$IR/decorator`
   的载荷形态保留了扩口 —— 后续可在 `SyntaxConvert` 阶段识别装饰器名字做编译期改写。
-* **类**（`class`）尚没有定义语法 → 装饰 `class` 待后续轮次。
+* **内置标记装饰器**：`@classmethod` 是 builtin 导出的**符号量对象**（不是函数），由编译器
+  识别后从运行期装饰链里**摘除**，只留 `$IR/decorated.subId = 1` 作为编译期标记 —— 因此
+  它不产生 `biu_invoke`（见 [class.md](class.md) §6）。这属于「编译期装饰器」的首个实例；
+  其它编译期装饰器（如 `@inline`）仍未实现。
 * 装饰 `let` / `const` / 语句块。
 * **装饰器的静态类型检查**：装饰器是否为函数只在运行期由 `biu_invoke` / `biu_call`
   判定（`biu_call_error` 置 `ctx->error`）。故 `@1` 这类写法能通过编译。

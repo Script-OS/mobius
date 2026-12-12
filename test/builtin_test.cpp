@@ -68,7 +68,7 @@ namespace
     static const char *const kVarNames[] = {
         "None", "Any", "Class", "Func", "TypeSpec", "TypeVar", "Enum",
         "Symbol", "Interface", "TypeExp", "Module", "Bool", "False", "True",
-        "Operator", "Int", "Iterable", "Iterator",
+        "Operator", "Int", "Iterable", "Iterator", "classmethod",
     };
 
     // 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx

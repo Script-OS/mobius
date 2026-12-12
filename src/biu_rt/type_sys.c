@@ -606,18 +606,19 @@ biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu
         biu_type_sys_error(ctx); // 分派失败：两侧操作数均无匹配实现
         return NULL;
     }
-    // 规则 6：重载实现按「类方法」执行——self 就是承载实现的类本身，不指向操作数实例，
-    // 因此这里不改写任何 self 槽；操作数一律作位置实参（二元 2 个：左、右；一元 1 个：左）：
+    // 规则 6：重载实现按「类方法」执行——Self 上下文 = 承载实现的类（body[1]），
+    // self 槽（body[0]）不指向操作数实例；因此这里不改写任何 self / Self 上下文槽；
+    // 操作数一律作位置实参（二元 2 个：左、右；一元 1 个：左）：
     //   * 条目本身是函数对象 → 直接使用共享条目（零分配、零改写）；
     //   * 条目是函数描述对象 / 其类型特化（无 self 槽，且不能直接作 callee）→ 包一层新函数
-    //     对象（type = 该描述对象，self 槽留空）后调用。
-    // 实现参数描述里的 Self 由 biu_call 步骤 3.1 从 callee 的 self 槽消解（类方法 → 所属
-    // class）；条目 self 槽为空 → Self 不消解（沿用既有「约束原样」失败路径）。
+    //     对象（type = 该描述对象，两槽留空）后调用。
+    // 实现参数描述里的 Self 由 biu_call 步骤 3.1 从 callee 的 Self 上下文槽消解
+    //（类方法 → 所属 class）；条目该槽为空 → Self 不消解（沿用既有「约束原样」失败路径）。
     bool descLike = biu_is_func_desc(impl) || biu_is_type_spec(impl);
     biu_object *callee = (biu_object *)impl;
     if (descLike)
     {
-        callee = createGCObject(ctx->state, /*pin=*/true, impl, NULL, 1);
+        callee = createGCObject(ctx->state, /*pin=*/true, impl, NULL, BIU_FUNC_OBJ_SIZE);
         if (callee == NULL)
         {
             biu_type_sys_error(ctx);
@@ -1516,6 +1517,328 @@ static biu_tuple *biu_fill_member_index(runtime_ctx *ctx, biu_object *env, biu_o
     return result;
 }
 
+// ---- 成员索引表合并（docs/grammar/class.md §3）----
+// 成员索引表的项数（stride = 2）；NULL / 非 tuple / 非偶数长 → 0。
+static size_t biu_class_member_index_count(biu_ptr tablePtr)
+{
+    if (tablePtr == NULL || ((biu_object *)tablePtr)->head.type != GC_TYPE_TUPLE)
+        return 0;
+    biu_tuple *t = (biu_tuple *)tablePtr;
+    if (t->size % BIU_MEMBER_INDEX_STRIDE != 0)
+        return 0;
+    return t->size / BIU_MEMBER_INDEX_STRIDE;
+}
+
+// 一个基类项的成员索引表；非 class / 表不可用 → NULL（合并侧静默跳过，
+// 校验责任仍留在 biu_new，避免改变既有错误语义）。
+static biu_ptr biu_class_base_member_index(biu_ptr basePtr)
+{
+    if (basePtr == NULL || ((biu_object *)basePtr)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    biu_object *base = (biu_object *)basePtr;
+    if (base->extendType != BIU_CLASS_EXTEND_TYPE || base->size <= BIU_CLASS_MEMBER_INDEX_FIELD)
+        return NULL;
+    return biu_slot_ptr(base->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
+}
+
+// 把 table 的**首次出现**成员名追加进 names（同名的后续出现不再追加）。
+// names 是**一般 GC 对象**（pinned 元组）的元素容器，容量由调用方按上界给出。
+static void biu_member_names_add(biu_tuple *names, size_t *count, biu_tuple *table)
+{
+    if (table == NULL)
+        return;
+    const size_t n = biu_class_member_index_count((biu_ptr)table);
+    for (size_t k = 0; k < n; k++)
+    {
+        biu_ptr name = biu_slot_ptr(table->value[k * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_NAME_OFF]);
+        bool seen = false;
+        for (size_t j = 0; j < *count; j++)
+        {
+            if (biu_bytes_equal(names->value[j], name))
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+            names->value[(*count)++] = name;
+    }
+}
+
+// 把 src 的各项写入 dst（槽位 = 该名在 names 中的序数）：**后写者覆盖前者**，
+// 因此调用顺序「基类… → 自身」即为「后增加的字段信息覆盖原有」。
+static void biu_member_index_apply(biu_tuple *dst, const biu_tuple *names, size_t unique,
+                                   biu_tuple *src)
+{
+    if (src == NULL)
+        return;
+    const size_t n = biu_class_member_index_count((biu_ptr)src);
+    for (size_t k = 0; k < n; k++)
+    {
+        biu_ptr name = biu_slot_ptr(src->value[k * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_NAME_OFF]);
+        size_t slot = (size_t)-1;
+        for (size_t j = 0; j < unique; j++)
+        {
+            if (biu_bytes_equal(names->value[j], name))
+            {
+                slot = j;
+                break;
+            }
+        }
+        if (slot == (size_t)-1)
+            continue; // 理论不可达（names 已收集全部名字）
+        dst->value[slot * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_NAME_OFF] = name;
+        dst->value[slot * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_TYPE_OFF] =
+            src->value[k * BIU_MEMBER_INDEX_STRIDE + BIU_MEMBER_INDEX_TYPE_OFF];
+    }
+}
+
+// 合并成员索引表：后根序（基类按 mixin 列表顺序 → 自身）+ 同名字段覆盖。
+//   基类自身的表已在其定义点合并过 ⇒ 递归 / 传递性自动成立；
+//   同名项只保留一项（槽位取首次出现的位置），约束信息由**后出现者**覆盖。
+// 无基类 / 基类表全不可用 → 原样返回 ownPtr（调用方据此保持指针同一性）。
+// 返回 != ownPtr 时为**新分配的 pinned 元组**，调用方存好后须 unpin。
+static biu_tuple *biu_class_merge_member_index(runtime_ctx *ctx, biu_ptr ownPtr, biu_ptr mixinsPtr)
+{
+    if (mixinsPtr == NULL || ((biu_object *)mixinsPtr)->head.type != GC_TYPE_TUPLE)
+        return (biu_tuple *)ownPtr;
+    biu_tuple *mixins = (biu_tuple *)mixinsPtr;
+    if (mixins->size == 0)
+        return (biu_tuple *)ownPtr;
+    biu_tuple *own = (biu_tuple *)ownPtr;
+
+    // 一遍：统计「去重后」的项数上界（唯一名数量）
+    size_t total = biu_class_member_index_count(ownPtr);
+    for (size_t i = 0; i < mixins->size; i++)
+        total += biu_class_member_index_count(biu_class_base_member_index(mixins->value[i]));
+    if (total == 0)
+        return own;
+
+    // 临时名表同样用**一般 GC 对象**（pinned 元组）承载，不用裸堆内存
+    biu_tuple *names = createGCTuple(ctx->state, /*pin=*/true, total);
+    if (names == NULL)
+    {
+        biu_type_sys_error(ctx); // OOM（临时名表）
+        return NULL;
+    }
+    size_t unique = 0;
+    for (size_t i = 0; i < mixins->size; i++) // 基类（列表顺序 = 源码顺序）
+        biu_member_names_add(names, &unique, (biu_tuple *)biu_class_base_member_index(mixins->value[i]));
+    biu_member_names_add(names, &unique, own); // 自身最后 = 后增加
+    if (unique == 0)
+    {
+        unpinGCItem(names); // 临时表交 GC
+        return own;
+    }
+
+    biu_tuple *merged = createGCTuple(ctx->state, /*pin=*/true,
+                                      unique * BIU_MEMBER_INDEX_STRIDE);
+    if (merged == NULL)
+    {
+        unpinGCItem(names); // 临时表交 GC
+        biu_type_sys_error(ctx); // OOM
+        return NULL;
+    }
+    for (size_t i = 0; i < mixins->size; i++)
+        biu_member_index_apply(merged, names, unique,
+                               (biu_tuple *)biu_class_base_member_index(mixins->value[i]));
+    biu_member_index_apply(merged, names, unique, own);
+    unpinGCItem(names); // 临时表交 GC（不再可达即回收）
+    return merged;
+}
+
+// 类对象构造（docs/grammar/class.md §4）：定义点建一个 class 类型对象。
+//   type → builtin.Class、extendType = BIU_CLASS_EXTEND_TYPE；body[0..7] 按需写入；
+//   容量 = BIU_CLASS_MEMBERS_BASE + 类成员数（类成员槽位 = 8 + 序数，由 biu_member_def 填）。
+// 只校验结构与类型，不做语义检查（成员索引表第 0 项是否为 __init__ 由代码生成保证）。
+biu_ptr biu_class_new(runtime_ctx *ctx, biu_ptr name, biu_ptr closure, biu_ptr spec_desc,
+                      biu_ptr member_index, biu_ptr mixins, biu_ptr prefill,
+                      biu_ptr op_table, biu_ptr class_member_index)
+{
+    if (ctx == NULL || ctx->state == NULL)
+        return NULL; // 无法置错
+    if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES ||
+        ((biu_bytes *)name)->size == 0)
+    {
+        biu_type_sys_error(ctx); // 类名须为非空 biu_bytes
+        return NULL;
+    }
+    if (member_index == NULL || ((biu_object *)member_index)->head.type != GC_TYPE_TUPLE ||
+        ((biu_tuple *)member_index)->size % BIU_MEMBER_INDEX_STRIDE != 0)
+    {
+        biu_type_sys_error(ctx); // 成员索引表缺失 / 非偶数长元组
+        return NULL;
+    }
+    size_t class_member_count = 0;
+    if (class_member_index != NULL)
+    {
+        if (((biu_object *)class_member_index)->head.type != GC_TYPE_TUPLE ||
+            ((biu_tuple *)class_member_index)->size % BIU_MEMBER_INDEX_STRIDE != 0)
+        {
+            biu_type_sys_error(ctx); // 类成员索引表非偶数长元组
+            return NULL;
+        }
+        class_member_count = ((biu_tuple *)class_member_index)->size / BIU_MEMBER_INDEX_STRIDE;
+    }
+    if (mixins != NULL && ((biu_object *)mixins)->head.type != GC_TYPE_TUPLE)
+    {
+        biu_type_sys_error(ctx); // 基类列表须为元组或 NULL
+        return NULL;
+    }
+    if (prefill != NULL && ((biu_object *)prefill)->head.type != GC_TYPE_OBJECT)
+    {
+        biu_type_sys_error(ctx); // 预填充函数须为函数对象或 NULL
+        return NULL;
+    }
+    if (op_table != NULL && !biu_op_table_check(ctx, op_table))
+        return NULL; // error 已置
+    // ---- 成员索引合并（docs/grammar/class.md §3）：后根序 + 同名字段覆盖 ----
+    // 无基类时**不做合并**，body[3] 原样存传入指针（保持既有指针同一性）。
+    biu_ptr merged_index = member_index;
+    if (mixins != NULL && ((biu_tuple *)mixins)->size > 0)
+    {
+        biu_tuple *merged = biu_class_merge_member_index(ctx, member_index, mixins);
+        if (merged == NULL)
+            return NULL; // ctx->error 已置（OOM）
+        merged_index = (biu_ptr)merged;
+    }
+    biu_ptr class_type = biu_builtin_var_at(ctx, BIU_BUILTIN_CLASS);
+    if (class_type == NULL || ((biu_object *)class_type)->head.type != GC_TYPE_OBJECT)
+    {
+        biu_type_sys_error(ctx); // builtin.Class 锚点缺失
+        return NULL;
+    }
+    biu_object *cls = createGCObject(ctx->state, /*pin=*/true, class_type, NULL,
+                                     BIU_CLASS_MEMBERS_BASE + class_member_count);
+    if (cls == NULL)
+    {
+        biu_type_sys_error(ctx); // OOM
+        return NULL;
+    }
+    cls->extendType = BIU_CLASS_EXTEND_TYPE;
+    object_set_field(cls, BIU_CLASS_NAME_FIELD, name, FIELD_TAG_COMMON);
+    object_set_field(cls, BIU_CLASS_CLOSURE_FIELD, closure, FIELD_TAG_COMMON);
+    object_set_field(cls, BIU_CLASS_SPEC_DESC_FIELD, spec_desc, FIELD_TAG_COMMON);
+    object_set_field(cls, BIU_CLASS_MEMBER_INDEX_FIELD, merged_index, FIELD_TAG_COMMON);
+    object_set_field(cls, BIU_CLASS_MIXINS_FIELD, mixins, FIELD_TAG_COMMON);
+    object_set_field(cls, BIU_CLASS_AST_FIELD, prefill, FIELD_TAG_COMMON);
+    object_set_field(cls, BIU_CLASS_OP_TABLE_FIELD, op_table, FIELD_TAG_COMMON);
+    object_set_field(cls, BIU_CLASS_CLASS_MEMBER_INDEX_FIELD, class_member_index, FIELD_TAG_COMMON);
+    if (merged_index != member_index)
+        unpinGCItem(merged_index); // 已由 cls->body[3] 保活
+    unpinGCItem(cls);
+    return (biu_ptr)cls;
+}
+
+// ---- 后根序成员预填充（docs/grammar/class.md §7）----
+// visited 去重集合用**一般 GC 对象**（biu_tuple）承载，不用裸堆内存：这样其中的 class
+// 指针在整段预填充期间对 GC **可达**（预填充会执行用户代码、触发大量分配）。
+// 初值 8 项；不足时按 GC 元组翻倍扩容（新建 pinned → 复制 → unpin 旧 → 换指针）。
+#define BIU_VISITED_INIT_CAP 8
+
+typedef struct
+{
+    biu_tuple *items; // pinned GC 元组：value[0..count) 为已访问的 class 指针
+    size_t count;
+} biu_visited;
+
+static bool biu_visited_init(runtime_ctx *ctx, biu_visited *visited)
+{
+    visited->count = 0;
+    visited->items = createGCTuple(ctx->state, /*pin=*/true, BIU_VISITED_INIT_CAP);
+    if (visited->items == NULL)
+    {
+        biu_type_sys_error(ctx); // OOM
+        return false;
+    }
+    return true;
+}
+
+static bool biu_visited_contains(const biu_visited *visited, biu_ptr value)
+{
+    for (size_t i = 0; i < visited->count; i++)
+    {
+        if (visited->items->value[i] == value)
+            return true;
+    }
+    return false;
+}
+
+// 追加：**先扩容、再写入**（扩容是唯一可能分配的位置；失败置错返回 false）。
+static bool biu_visited_add(runtime_ctx *ctx, biu_visited *visited, biu_ptr value)
+{
+    if (visited->count >= visited->items->size)
+    {
+        const size_t cap = visited->items->size * 2;
+        biu_tuple *grown = createGCTuple(ctx->state, /*pin=*/true, cap);
+        if (grown == NULL)
+        {
+            biu_type_sys_error(ctx); // OOM（visited 扩容）
+            return false;
+        }
+        for (size_t i = 0; i < visited->count; i++)
+            grown->value[i] = visited->items->value[i];
+        unpinGCItem(visited->items); // 旧表已复制，交 GC
+        visited->items = grown;
+    }
+    visited->items->value[visited->count++] = value;
+    return true;
+}
+
+// 收尾：成功 / 失败都解除 pin（不再可达即由 GC 回收）
+static void biu_visited_dispose(biu_visited *visited)
+{
+    if (visited->items != NULL)
+    {
+        unpinGCItem(visited->items);
+        visited->items = NULL;
+    }
+    visited->count = 0;
+}
+
+// 后根序预填充：visit(Cls) = postorder(各基类，按 mixin 列表顺序) ++ prefill(Cls)。
+//   * 每个类**恰好执行一次**（visited 去重）—— 菱形继承的共同基类只跑一次，
+//     否则它会把自己的字段再写一遍，把更派生类已覆盖的值**盖回去**，并重复求值
+//     初始化表达式（副作用翻倍）；
+//   * 不是为防死循环：构造期基类必然先于派生类存在，环不可能出现。
+static bool biu_class_prefill_postorder(runtime_ctx *ctx, biu_ptr clsPtr, biu_object *inst,
+                                        biu_tuple *fillIndex, biu_tuple *nameTable, bool isSpec,
+                                        biu_ptr env, biu_ptr selfType, biu_visited *visited)
+{
+    if (clsPtr == NULL || ((biu_object *)clsPtr)->head.type != GC_TYPE_OBJECT)
+        return true; // 非 class 的基类项：跳过（callee 自身的校验在 biu_new 入口）
+    if (biu_visited_contains(visited, clsPtr))
+        return true; // 已访问（菱形 / 重复基类）→ 只跑一次
+    if (!biu_visited_add(ctx, visited, clsPtr))
+        return false; // ctx->error 已置（visited 扩容 OOM）
+    biu_object *cls = (biu_object *)clsPtr;
+    biu_ptr mixinsPtr = biu_slot_ptr(cls->body[BIU_CLASS_MIXINS_FIELD]);
+    if (mixinsPtr != NULL)
+    {
+        if (((biu_object *)mixinsPtr)->head.type != GC_TYPE_TUPLE)
+        {
+            biu_type_sys_error(ctx); // 基类列表非 tuple（保持既有错误语义）
+            return false;
+        }
+        biu_tuple *mixins = (biu_tuple *)mixinsPtr;
+        for (size_t i = 0; i < mixins->size; i++)
+        {
+            biu_ptr baseEntry = mixins->value[i];
+            biu_ptr resolved = baseEntry;
+            if (isSpec && baseEntry != NULL)
+            {
+                resolved = biu_fill_composite(ctx, env, baseEntry, nameTable, selfType);
+                if (resolved == NULL && ctx->error != NULL)
+                    return false;
+            }
+            if (!biu_class_prefill_postorder(ctx, resolved, inst, fillIndex, nameTable, isSpec,
+                                             env, selfType, visited))
+                return false;
+        }
+    }
+    return biu_run_prefill(ctx, clsPtr, inst, fillIndex); // 后根位置：本类最后
+}
+
 biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 {
     // ---- 1. 校验 ----
@@ -1582,52 +1905,24 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
         }
         fillIndex = filledIndex;
     }
-    // ---- 5. 基类预填充（基类为类型特化类时先解算消占位；填充函数用派生类索引表） ----
+    // ---- 5+6. 后根序预填充（docs/grammar/class.md §7）----
+    //   postorder(D) = postorder(各基类，按 mixin 列表顺序) ++ [D]，**每类恰好一次**。
+    //   同名成员的写入顺序因此是「基类 → … → 最派生类」，最后写者胜；与 biu_class_new
+    //   的成员索引合并（同名字段原位覆盖信息、槽位取首次出现）配合成立。
     biu_ptr nameTablePtr = biu_slot_ptr(cls->body[BIU_CLASS_SPEC_DESC_FIELD]);
     biu_tuple *nameTable = (nameTablePtr != NULL && ((biu_object *)nameTablePtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)nameTablePtr : NULL;
-    biu_ptr mixinsPtr = biu_slot_ptr(cls->body[BIU_CLASS_MIXINS_FIELD]);
-    if (mixinsPtr != NULL)
-    {
-        if (((biu_object *)mixinsPtr)->head.type != GC_TYPE_TUPLE)
-        {
-            if (fillIndex != memberIndex)
-                unpinGCItem(fillIndex);
-            unpinGCItem(inst);
-            biu_type_sys_error(ctx); // 基类列表非 tuple
-            return NULL;
-        }
-        biu_tuple *mixins = (biu_tuple *)mixinsPtr;
-        for (size_t i = 0; i < mixins->size; i++)
-        {
-            biu_ptr baseEntry = mixins->value[i];
-            biu_ptr resolved = baseEntry;
-            if (isSpec && baseEntry != NULL)
-            {
-                resolved = biu_fill_composite(ctx, calleeObj, baseEntry, nameTable, biu_self_type_of(callee));
-                if (resolved == NULL && ctx->error != NULL)
-                {
-                    if (fillIndex != memberIndex)
-                        unpinGCItem(fillIndex);
-                    unpinGCItem(inst);
-                    return NULL;
-                }
-            }
-            if (!biu_run_prefill(ctx, resolved, inst, fillIndex))
-            {
-                if (fillIndex != memberIndex)
-                    unpinGCItem(fillIndex);
-                unpinGCItem(inst);
-                return NULL;
-            }
-        }
-    }
-    // ---- 6. 当前类预填充 ----
-    if (!biu_run_prefill(ctx, (biu_ptr)cls, inst, fillIndex))
+    biu_visited visited;
+    bool prefillOk = biu_visited_init(ctx, &visited) &&
+                     biu_class_prefill_postorder(ctx, (biu_ptr)cls, inst, fillIndex, nameTable,
+                                                 isSpec, (biu_ptr)calleeObj,
+                                                 biu_self_type_of(callee), &visited);
+    biu_visited_dispose(&visited); // 成功 / 失败都解除 pin（不留悬挂）
+    if (!prefillOk)
     {
         if (fillIndex != memberIndex)
             unpinGCItem(fillIndex);
         unpinGCItem(inst);
-        return NULL;
+        return NULL; // ctx->error 已置
     }
     // ---- 7. __init__：按名在成员索引表定位并调用 ----
     size_t initSlot = (size_t)-1;

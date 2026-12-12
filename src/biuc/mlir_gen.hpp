@@ -63,11 +63,16 @@
 #include "mlir_util.hpp" // IrGenState + 生成辅助（含 parser.hpp / transform.hpp）
 #include "mlir_exp.hpp"  // 表达式求值 lowering（帧即求值栈）
 #include "decorator.hpp" // $IR/decorated 形状（docs/grammar/decorator.md §2/§4）
+#include "class.hpp"     // $IR/class 形状（docs/grammar/class.md §2/§4）
 
 namespace biuc
 {
     // 表驱动分派（定义见下：规则表就位后统一实现；$IR/func 的函数体降级需要它）
     inline void irDispatch(IrGenState &state, const AST &parent);
+    // 按**节点自身**分派（与 irDispatch 相对——后者分派的是 parent 的子节点）。
+    // 用于「显式生成某一条语句」的场合：类成员（$IR/var_def / $IR/def / …）要生成的是
+    // 那个节点本身，而不是它的载荷（docs/grammar/class.md §5）。
+    inline void irDispatchNode(IrGenState &state, const AST &node);
 
     // $IR/import_bind 的**绑定名**（写入模块变量环境的名字）：
     //   subId 2（末段模块成员变量）→ 第 2 个 token（绑定名）；subId 0/1 → 第 1 个 token。
@@ -221,18 +226,58 @@ namespace biuc
     // docs/compile.md §6.2）。
     inline void irGenerateNoop(IrGenState &, const AST &) {}
 
+    // ---- 类成员定向模式（docs/grammar/class.md §4）----
+    // state.prefillInst / state.memberOwner 非空时，定义生成器**不做名字绑定**，改为把
+    // 产出的对象写进成员槽：实例成员 → 成员预填充函数里的实例；类成员 → 类对象。
+    inline bool irIsMemberMode(const IrGenState &state)
+    {
+        return state.prefillInst || state.memberOwner;
+    }
+
+    // 返回 true 表示已由成员模式处理，调用方应结束本语句的生成。
+    //   bindSelf = true：该成员是**实例方法**（`def`）→ 写成员槽前先把 self 槽挂到当前
+    //   实例（biu_func_obj_bind_self）。类方法（memberOwner 模式）与 `let f = someFunc`
+    //   这类函数**值**成员不传 true，其 self 保持 NULL。
+    inline bool irBindMemberDefinition(IrGenState &state, const std::u8string &name,
+                                       mlir::Value value, bool isConst, bool bindSelf = false)
+    {
+        if (!irIsMemberMode(state))
+            return false;
+        const mlir::Value owner = state.prefillInst ? state.prefillInst : state.memberOwner;
+        // 类成员（类方法 / 嵌套类型）定义即只读；实例成员按声明（let 可写 / 其余只读）。
+        const bool constTag = state.memberOwner ? true : isConst;
+        // 实例方法：只有**实例**预填充模式才绑定 self；类方法（memberOwner 模式）
+        // 绑定的是 **Self 上下文槽**（body[1] = 所属 class），self 槽仍保持 NULL。
+        if (bindSelf)
+        {
+            if (state.prefillInst)
+                irCall(state, "biu_func_obj_bind_self", /*hasResult=*/false,
+                       mlir::ValueRange{state.ctxArg, value, state.prefillInst});
+            else
+                irCall(state, "biu_func_obj_bind_self_type", /*hasResult=*/false,
+                       mlir::ValueRange{state.ctxArg, value, owner});
+        }
+        irFramePush(state, state.memberScratch, irBytesLiteral(state, name));
+        irCallTyped(state.builder, "biu_member_def", mlir::IntegerType::get(&state.ctx, 1),
+                    mlir::ValueRange{state.ctxArg, owner, irFrameRead(state, state.memberScratch),
+                                     value, irBool(state.builder, constTag)},
+                    state.loc);
+        return true;
+    }
+
     // 记录「延迟绑定」（docs/grammar/decorator.md §4）：定义在 $IR/decorated 内生成时只产出
     // 对象，落点与值记在这里，等装饰链自下而上算完再由 irGenerateDecorated 写入运行期。
     //   place: 0 = 模块 closure（biu_scope_var_def）/ 1 = 函数 closure（biu_closure_var_def）
     //          / 2 = 栈帧（biu_var_def，index 为**绝对**帧槽 = frameVarBase + 序数）
     inline void irDeferBind(IrGenState &state, const std::u8string &name, int place,
-                            size_t index, mlir::Value value)
+                            size_t index, mlir::Value value, bool bindSelf = false)
     {
         state.deferred->active = true;
         state.deferred->name = name;
         state.deferred->place = place;
         state.deferred->index = index;
         state.deferred->value = value;
+        state.deferred->bindSelf = bindSelf;
     }
 
     // $IR/var_def（变量定义与初始化，docs/grammar/var.md §5/§6）：let / const 语句。
@@ -305,6 +350,23 @@ namespace biuc
         mlir::Value valueValue = hasInit ? irFrameRead(state, initSlot) : irNull(state.builder);
         mlir::Value nameValue = irBytesLiteral(state, name);
         const bool isConst = node.subId == 1;
+
+        // 类成员模式（docs/grammar/class.md §4）：let / const 成员在成员预填充函数里
+        // 求值后直接写进实例槽（类型约束由类的成员索引表在 biu_member_def 里校验）。
+        if (irIsMemberMode(state))
+        {
+            // 类成员模式：不带装饰链 → 立即写成员槽；带装饰链 → 记 place 3，由装饰链
+            // 末端（irBindDeferredValue）把最终值写进成员槽。两者都**不做名字绑定**。
+            if (state.deferred == nullptr)
+                irBindMemberDefinition(state, name, valueValue, isConst);
+            else
+                irDeferBind(state, name, /*place=*/3, /*index=*/0, valueValue);
+            if (hasInit)
+                irFramePop(state, initSlot);
+            if (hasType)
+                irFramePop(state, typeSlot);
+            return;
+        }
 
         // 弹出临时槽（先弹高槽），结果已由 var_desc 持有
         if (hasInit)
@@ -1393,6 +1455,20 @@ namespace biuc
 
         // 定义 **const** 变量（docs/grammar/def.md §3）：三种落点与 let/const 一致，
         // 只是 isConst 恒 true。
+        // 类成员模式（docs/grammar/class.md §4）：实例方法 / 类方法在此直接写进成员槽，
+        // 不做名字绑定（成员名不是外层作用域的变量）。
+        if (irIsMemberMode(state))
+        {
+            // 实例方法 → bindSelf = true（类方法走 memberOwner 模式，irBindMemberDefinition
+            // 内部只在 prefillInst 非空时发射绑定，故类方法自然不绑定）。
+            if (state.deferred == nullptr)
+                irBindMemberDefinition(state, name, fnObj, /*isConst=*/true, /*bindSelf=*/true);
+            else
+                irDeferBind(state, name, /*place=*/3, /*index=*/0, fnObj, /*bindSelf=*/true);
+            irPopRange(state, 0, kScratch); // 语句边界：求值栈清空
+            state.loc = savedLoc;
+            return;
+        }
         mlir::Value anyValue = anyType();
         const bool captured = irIsCapturedName(state.closurePlan, name);
         if (state.moduleScope)
@@ -1510,6 +1586,18 @@ namespace biuc
                                       mlir::ValueRange{state.ctxArg,
                                                        irI64(state.builder,
                                                              static_cast<int64_t>(BIU_BUILTIN_ANY))});
+        // 类成员模式（docs/grammar/class.md §4）：嵌套 enum 直接写进类成员槽
+        if (irIsMemberMode(state))
+        {
+            if (state.deferred == nullptr)
+                irBindMemberDefinition(state, name, enumObj, /*isConst=*/true);
+            else
+                irDeferBind(state, name, /*place=*/3, /*index=*/0, enumObj);
+            irPopRange(state, 0, kScratch);
+            state.loc = savedLoc;
+            return;
+        }
+
         const bool captured = irIsCapturedName(state.closurePlan, name);
         if (state.moduleScope)
         {
@@ -1653,6 +1741,18 @@ namespace biuc
             mlir::ValueRange{state.ctxArg, irFrameRead(state, kName), desc,
                              irI64(state.builder, static_cast<int64_t>(constMask))});
 
+        // 类成员模式（docs/grammar/class.md §4）：嵌套 interface 直接写进类成员槽
+        if (irIsMemberMode(state))
+        {
+            if (state.deferred == nullptr)
+                irBindMemberDefinition(state, name, interfaceObj, /*isConst=*/true);
+            else
+                irDeferBind(state, name, /*place=*/3, /*index=*/0, interfaceObj);
+            irPopRange(state, 0, kDesc + 1); // 名字 / 描述表出栈
+            state.loc = savedLoc;
+            return;
+        }
+
         // 定义 **const** 变量（interface.md §3）：三种落点与 let / const / def / enum 一致，
         // 只是 isConst 恒 true（state.loc 已收窄到本语句的源码位置）。
         mlir::Value anyValue = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
@@ -1722,6 +1822,13 @@ namespace biuc
                                     mlir::Value value, mlir::Location nodeLoc)
     {
         mlir::Type i1 = mlir::IntegerType::get(&state.ctx, 1);
+        // place 3 = 类成员槽（docs/grammar/class.md §5）：带装饰链的类成员，装饰链求值完
+        // 之后把最终值写进成员槽 —— 既不绑名字，也不触碰任何作用域。
+        if (binding.place == 3)
+        {
+            irBindMemberDefinition(state, binding.name, value, /*isConst=*/true, binding.bindSelf);
+            return;
+        }
         mlir::Value anyValue = irCall(state.builder, "biu_builtin_var_at", /*hasResult=*/true,
                                       mlir::ValueRange{state.ctxArg,
                                                        irI64(state.builder,
@@ -1772,7 +1879,10 @@ namespace biuc
         const AST *definition = irDecoratedDefinitionOf(node);
         if (definition == nullptr)
             throw error(*node.filename, node.position, "generateIR：$IR/decorated 缺少被装饰的定义");
-        if (decorators.empty())
+        // subId >= 1 表示分组里出现过内置标记 `@classmethod`（docs/grammar/class.md §6）：
+        // 标记不参与运行期装饰链，故「只有 @classmethod」时装饰器列表为空是合法的 ——
+        // 此时直接产出定义对象并按落点绑定（下面的应用循环 count == 0 自然跳过）。
+        if (decorators.empty() && node.subId == 0)
             throw error(*node.filename, node.position, "generateIR：$IR/decorated 缺少装饰器");
 
         mlir::Block *moduleBody = irModuleBodyOf(state.block);
@@ -1825,8 +1935,393 @@ namespace biuc
                              nodeLoc);
         }
 
-        // ④ 写入最终值（const），落点由定义记录
+        // ④ 写入最终值：类成员模式 → 直接写成员槽（docs/grammar/class.md §4）；
+        //    否则按 deferred 记录的落点写 **const** 变量。
+        //    （此时 state.deferred 已恢复为 saved —— 成员模式下恒为 nullptr。）
+        if (state.deferred == nullptr &&
+            irBindMemberDefinition(state, binding.name, current, /*isConst=*/true,
+                                   binding.bindSelf))
+            return;
         irBindDeferredValue(state, binding, current, nodeLoc);
+    }
+
+    // $IR/class（docs/grammar/class.md §4/§5）：在定义点构造 class 类型对象，并把类名
+    // 绑定为 **const** 变量（三种落点与 def / enum / interface 一致）。
+    //
+    // 帧槽（语句局部，绝对槽号）：
+    //   0  类名 biu_bytes
+    //   1  实例成员索引表
+    //   2  类成员索引表（无类成员 → NULL）
+    //   3  mixins 元组（无 mixin → NULL）
+    //   4  类对象
+    //   5  成员约束表达式的求值基址
+    // 成员名暂存槽另取 frameVarBase + nextVarSlot（state.memberScratch）。
+    //
+    // 成员落点是**纯编译期**判定（`classmethod` 是编译器识别的 builtin 标记对象）：
+    //   实例成员 = $IR/var_def / $IR/def / $IR/decorated(subId = 0) 包着的 def
+    //   类成员   = $IR/decorated(subId >= 1)（类方法）/ 嵌套 enum / interface / class
+    // 实例成员在**合成的成员预填充函数**里生成并写入实例槽（每实例一次）；
+    // 类成员在定义点写入类对象（只一次）。
+    inline void irGenerateClass(IrGenState &state, const AST &node)
+    {
+        mlir::MLIRContext &ctx = state.ctx;
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position,
+                        "generateIR：$IR/class 必须位于 $IR/func 的函数体内（定义变量需要栈帧）");
+
+        const std::u8string name = irClassNameOf(node);
+        if (name.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/class 缺少类名");
+        const std::vector<const AST *> members = irClassMembersOf(node);
+        const std::vector<const AST *> mixinArgs = irClassMixinArgsOf(node);
+
+        const mlir::Location savedLoc = state.loc;
+        const mlir::Location nodeLoc = state.nodeLoc(node);
+        if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
+            state.loc = nodeLoc;
+
+        mlir::Block *moduleBody = irModuleBodyOf(state.block);
+        if (moduleBody == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/class 未挂接在 module 下");
+        irDeclareRuntimeFns(moduleBody);
+
+        mlir::Type ptr = irPtrType(ctx);
+        mlir::Type i1 = mlir::IntegerType::get(&ctx, 1);
+        constexpr size_t kName = 0, kInstIdx = 1, kClassIdx = 2, kMixins = 3, kClassObj = 4,
+                         kBase = 5;
+
+        auto anyType = [&state]() {
+            return irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                          mlir::ValueRange{state.ctxArg,
+                                           irI64(state.builder,
+                                                 static_cast<int64_t>(BIU_BUILTIN_ANY))});
+        };
+        auto setSlotValue = [&state](mlir::Value tuple, size_t index, mlir::Value value) {
+            irCall(state, "biu_tuple_set", /*hasResult=*/false,
+                   mlir::ValueRange{state.ctxArg, tuple,
+                                    irI64(state.builder, static_cast<int64_t>(index)), value});
+        };
+        auto evalExpr = [&state](const AST &expr) -> mlir::Value {
+            IrExpStack stack;
+            stack.depth = kBase;
+            irLowerExp(state, stack, expr);
+            mlir::Value value = irFrameRead(state, kBase);
+            irPopRange(state, kBase, stack.depth);
+            return value;
+        };
+
+        // ---- 成员分类 + 名字（纯编译期）----
+        auto innerOf = [](const AST &m) -> const AST * {
+            if (defIsRule(m, IR_RULE_SET, u8"decorated"))
+                return irDecoratedDefinitionOf(m);
+            return &m;
+        };
+        auto memberNameOf = [&innerOf](const AST &m) -> std::u8string {
+            const AST *inner = innerOf(m);
+            if (inner == nullptr)
+                return {};
+            if (irIsDefNode(*inner))
+                return irDefNameOf(*inner);
+            if (irIsEnumNode(*inner))
+                return irEnumNameOf(*inner);
+            if (irIsInterfaceNode(*inner))
+                return irInterfaceNameOf(*inner);
+            if (irIsClassNode(*inner))
+                return irClassNameOf(*inner);
+            if (irIsVarDef(*inner))
+            {
+                const AST *payload = irVarDefPayload(*inner, u8"var_name");
+                if (payload != nullptr)
+                    return irTokenText(*payload, 0);
+            }
+            return {};
+        };
+        auto isClassMember = [&innerOf](const AST &m) -> bool {
+            if (irIsClassmethodMarked(m))
+                return true; // @classmethod
+            const AST *inner = innerOf(m);
+            if (inner == nullptr)
+                return false;
+            // 嵌套类型对象一律是类成员
+            return irIsEnumNode(*inner) || irIsInterfaceNode(*inner) || irIsClassNode(*inner);
+        };
+
+        std::vector<const AST *> instanceMembers; // 源码顺序（不含 __init__）
+        std::vector<const AST *> classMembers;    // 源码顺序
+        const AST *initMember = nullptr;
+        for (const AST *m : members)
+        {
+            if (isClassMember(*m))
+            {
+                classMembers.push_back(m);
+                continue;
+            }
+            if (memberNameOf(*m) == u8"__init__")
+                initMember = m;
+            else
+                instanceMembers.push_back(m);
+        }
+
+        // ---- 类名 ----
+        irFramePush(state, kName, irBytesLiteral(state, name));
+
+        // ---- mixins 元组（逐实参求值；无 mixin → NULL）----
+        mlir::Value mixinsValue = irNull(state.builder);
+        if (!mixinArgs.empty())
+        {
+            mlir::Value tuple = irTupleNewAt(state, kMixins, mixinArgs.size());
+            for (size_t i = 0; i < mixinArgs.size(); ++i)
+                setSlotValue(tuple, i, evalExpr(*mixinArgs[i]));
+            mixinsValue = irFrameRead(state, kMixins);
+        }
+
+        // ---- 实例成员索引表：第 0 项恒为 __init__（§5.3）----
+        // 约束槽：let/const 求值其类型表达式；方法写 NULL（无约束，与 builtin.c 的
+        // mkMemberIndex 一致 —— biu_member_def 对 NULL 约束跳过校验）。
+        // 用户未写 __init__ 时该槽留空（实例化时 biu_new 读到 NULL 即跳过，等价于空函数）。
+        const size_t instCount = instanceMembers.size() + 1;
+        mlir::Value instIndex = irTupleNewAt(state, kInstIdx, instCount * 2);
+        {
+            irFramePush(state, kBase, irBytesLiteral(state, u8"__init__"));
+            setSlotValue(instIndex, 0, irFrameRead(state, kBase));
+            setSlotValue(instIndex, 1, irNull(state.builder));
+            irPopRange(state, kBase, 1);
+        }
+        for (size_t i = 0; i < instanceMembers.size(); ++i)
+        {
+            const AST &m = *instanceMembers[i];
+            const std::u8string mName = memberNameOf(m);
+            if (mName.empty())
+                throw error(*m.filename, m.position, "generateIR：类成员缺少名字");
+            irFramePush(state, kBase, irBytesLiteral(state, mName));
+            setSlotValue(instIndex, (i + 1) * 2, irFrameRead(state, kBase));
+            mlir::Value constraint = irNull(state.builder);
+            const AST *inner = innerOf(m);
+            if (inner != nullptr && irIsVarDef(*inner))
+                if (const AST *typeExpr = irVarDefExpression(*inner, u8"var_type"))
+                    constraint = evalExpr(*typeExpr);
+            setSlotValue(instIndex, (i + 1) * 2 + 1, constraint);
+            irPopRange(state, kBase, 1);
+        }
+
+        // ---- 类成员索引表（无类成员 → NULL）----
+        mlir::Value classIndex = irNull(state.builder);
+        if (!classMembers.empty())
+        {
+            classIndex = irTupleNewAt(state, kClassIdx, classMembers.size() * 2);
+            for (size_t i = 0; i < classMembers.size(); ++i)
+            {
+                const std::u8string mName = memberNameOf(*classMembers[i]);
+                if (mName.empty())
+                    throw error(*classMembers[i]->filename, classMembers[i]->position,
+                                "generateIR：类成员缺少名字");
+                irFramePush(state, kBase, irBytesLiteral(state, mName));
+                setSlotValue(classIndex, i * 2, irFrameRead(state, kBase));
+                setSlotValue(classIndex, i * 2 + 1, irNull(state.builder));
+                irPopRange(state, kBase, 1);
+            }
+        }
+
+        // ---- 成员预填充函数：BIU_FN (ctx, callee, args) ----
+        // args[0] = 待填充实例；实例成员在这里求值并 biu_member_def 写进实例槽。
+        const size_t seq = state.defSeq++;
+        const std::string seqText = std::to_string(seq);
+        const std::u8string prefillSym = u8"biu_class_prefill$" +
+                                         irMangleModuleName(state.moduleName) + u8"$" +
+                                         irMangleModuleName(name) + u8"$" +
+                                         std::u8string(seqText.begin(), seqText.end());
+        auto symRef = [](const std::u8string &text) {
+            return llvm::StringRef(reinterpret_cast<const char *>(text.data()), text.size());
+        };
+        mlir::Type fnInputs[3] = {ptr, ptr, ptr};
+        mlir::LLVM::LLVMFunctionType rawFnType = mlir::LLVM::LLVMFunctionType::get(ptr, fnInputs);
+
+        // 预填充体的求值栈峰值：逐个成员取上界（保守：方法体固定 8 槽）
+        size_t prefillPeak = 8;
+        for (const AST *m : instanceMembers)
+        {
+            const AST *inner = innerOf(*m);
+            if (inner == nullptr)
+                continue;
+            if (irIsVarDef(*inner))
+            {
+                if (const AST *t = irVarDefExpression(*inner, u8"var_type"))
+                    prefillPeak = std::max(prefillPeak, irExpPeak(*t));
+                if (const AST *v = irVarDefExpression(*inner, u8"var_init"))
+                    prefillPeak = std::max(prefillPeak, irExpPeak(*v));
+            }
+        }
+
+        mlir::OpBuilder mb(moduleBody, moduleBody->end());
+        auto prefillFn = mb.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, symRef(prefillSym), rawFnType);
+        mlir::Block *pb = prefillFn.addEntryBlock(mb);
+
+        IrGenState ps(ctx, pb, state.moduleName, state.debug, state.scope);
+        ps.frameVarBase = prefillPeak;
+        ps.moduleScope = false;
+        ps.hasOwnClosure = false; // 预填充体不拥有自己的 closure
+        ps.loops.clear();
+        mlir::OpBuilder &pbld = ps.builder;
+        mlir::Value pCtx = pb->getArgument(0);
+        mlir::Value pCaller = irCall(pbld, "biu_frame_current", /*hasResult=*/true,
+                                     mlir::ValueRange{pCtx}, nodeLoc);
+        mlir::Value pFrame = irCall(pbld, "biu_frame_enter", /*hasResult=*/true,
+                                    mlir::ValueRange{pCtx,
+                                                     irI64(pbld, static_cast<int64_t>(prefillPeak + 1))},
+                                    nodeLoc);
+        ps.setFuncArgs(pCtx, pb->getArgument(1), pFrame);
+        // 实例句柄 + 成员名暂存槽（都在表达式槽位之上，互不干扰）
+        ps.prefillInst = irCall(ps, "biu_arg_at", /*hasResult=*/true,
+                                mlir::ValueRange{pCtx, pb->getArgument(2), irI64(pbld, 0)});
+        ps.memberScratch = prefillPeak;
+
+        // 逐实例成员生成并写槽（__init__ 若存在则最先，保证索引表第 0 项被填充）
+        // 注意用 irDispatchNode：要生成的是成员节点**本身**，而非它的载荷（那是 no-op）。
+        if (initMember != nullptr)
+            irDispatchNode(ps, *initMember);
+        for (const AST *m : instanceMembers)
+            irDispatchNode(ps, *m);
+
+        irCall(pbld, "biu_frame_leave", /*hasResult=*/false,
+               mlir::ValueRange{pCtx, pCaller}, nodeLoc);
+        pbld.create<mlir::LLVM::ReturnOp>(nodeLoc, mlir::ValueRange{irNull(pbld)});
+        irFinishFunctionBody(&prefillFn.getBody(), pb, pbld, nodeLoc);
+
+        mlir::Value prefillAddr = state.builder.create<mlir::LLVM::AddressOfOp>(
+            nodeLoc, ptr, mlir::FlatSymbolRefAttr::get(&ctx, symRef(prefillSym)));
+        mlir::Value prefillNative = irCall(state, "biu_native_new", /*hasResult=*/true,
+                                           mlir::ValueRange{state.ctxArg, prefillAddr});
+        irFramePush(state, kClassObj, irBytesLiteral(state, name + u8".__ast"));
+        // 定义处 closure（与嵌套 def 完全同款，见 irGenerateDef）：预填充体自身不拥有
+        // closure，它按「上一跳」的语义经 biu_callee_closure(自己) 取定义处 closure ——
+        // 因此这里**必须**给出真值，否则类体内的初始化 / 装饰表达式读外层名字会拿到 NULL
+        //（biu_callee_closure 不会回退到模块 closure，ops.c §6）。
+        mlir::Value classClosure =
+            state.hasOwnClosure
+                ? irCall(state, "biu_frame_closure", /*hasResult=*/true,
+                         mlir::ValueRange{state.ctxArg, state.frame})
+                : irCall(state, "biu_callee_closure", /*hasResult=*/true,
+                         mlir::ValueRange{state.ctxArg, state.calleeArg});
+        mlir::Value prefillObj = irCall(
+            state, "biu_func_new", /*hasResult=*/true,
+            mlir::ValueRange{state.ctxArg, irFrameRead(state, kClassObj), irNull(state.builder),
+                             irNull(state.builder), prefillNative, irNull(state.builder),
+                             classClosure});
+
+        // ---- 类对象 ----
+        // body[6] __op_table 与 body[2] __spec_desc 本轮留空（class.md §9 非目标）。
+        // body[1] __closure 与预填充函数用同一个定义处 closure（一致性；当前无读取方）。
+        mlir::Value classObj = irCall(
+            state, "biu_class_new", /*hasResult=*/true,
+            mlir::ValueRange{state.ctxArg, irFrameRead(state, kName), classClosure,
+                             irNull(state.builder), irFrameRead(state, kInstIdx), mixinsValue,
+                             prefillObj, irNull(state.builder), classIndex});
+        irFramePush(state, kClassObj, classObj);
+
+        // ---- 类成员：在定义点写入类对象（只一次，恒 const）----
+        // 成员名暂存槽：写类成员前先落一个成员名 biu_bytes（GC 保护）。
+        // **复用 kBase 槽**（约束 / mixin 实参的求值基址）—— 它在索引表组装完成后即空闲，
+        // 且 kBase < kClassObj + 1 必在本帧容量内。早期实现另取
+        // `frameVarBase + nextVarSlot`，在模块级会落到帧容量之外（实测容量 7、槽 7），
+        // 导致 biu_frame_push/read 失败、biu_member_def 收到 NULL 名字而静默丢写。
+        // 嵌套类复用外层已分配的那个（成员模式下不再改写）。
+        {
+            const size_t savedScratch = state.memberScratch;
+            if (!irIsMemberMode(state))
+                state.memberScratch = kBase;
+            if (!classMembers.empty())
+            {
+                mlir::Value savedOwner = state.memberOwner;
+                state.memberOwner = irFrameRead(state, kClassObj);
+                for (const AST *m : classMembers)
+                    irDispatchNode(state, *m);
+                state.memberOwner = savedOwner;
+            }
+            state.memberScratch = savedScratch;
+        }
+
+        // 类成员（类方法 / 嵌套 enum / interface / class）是在**同一个栈帧**里生成的，
+        // 它们各自从槽 0 起使用表达式临时槽 —— 因此会覆盖本类自己的 kName（槽 0）等槽位。
+        // 绑定前把类名重新落一次，确保用的是**本类**的名字（否则类名会被成员名顶替，
+        // 例如 `@classmethod def m` 会把类绑成 "m"）。
+        irFramePush(state, kName, irBytesLiteral(state, name));
+
+        // ---- 类成员模式：嵌套类写进外层类的类成员槽（docs/grammar/class.md §4）----
+        // 与 def / enum / interface / var_def 同款：嵌套类名不是外层作用域的变量。
+        if (irIsMemberMode(state))
+        {
+            if (state.deferred == nullptr)
+                irBindMemberDefinition(state, name, irFrameRead(state, kClassObj),
+                                       /*isConst=*/true);
+            else
+                irDeferBind(state, name, /*place=*/3, /*index=*/0,
+                            irFrameRead(state, kClassObj));
+            irPopRange(state, 0, kClassObj + 1);
+            state.loc = savedLoc;
+            return;
+        }
+
+        // ---- 类名绑定（const，三种落点与 def / enum / interface 一致）----
+        mlir::Value anyValue = anyType();
+        const bool captured = irIsCapturedName(state.closurePlan, name);
+        if (state.moduleScope)
+        {
+            if (state.scope != nullptr && !state.scope->closureVarIndexOf(name).has_value())
+                throw error(*node.filename, node.position,
+                            "generateIR：模块级 class 名「" + std::string(name.begin(), name.end()) +
+                                "」未在预扫描（irBindModuleScope）中登记");
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/0, /*index=*/0, classObj);
+            else
+                irCallTyped(state.builder, "biu_scope_var_def", i1,
+                            mlir::ValueRange{state.ctxArg, state.calleeArg,
+                                             irFrameRead(state, kName), anyValue, classObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
+        }
+        else if (captured)
+        {
+            const size_t closureSlot = state.nextClosureSlot;
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/1, closureSlot, classObj);
+            else
+                irCallTyped(state.builder, "biu_closure_var_def", i1,
+                            mlir::ValueRange{state.ctxArg,
+                                             irCall(state.builder, "biu_frame_closure",
+                                                    /*hasResult=*/true,
+                                                    mlir::ValueRange{state.ctxArg, state.frame},
+                                                    nodeLoc),
+                                             irI64(state.builder, static_cast<int64_t>(closureSlot)),
+                                             irFrameRead(state, kName), anyValue, classObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
+            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
+                throw error(*node.filename, node.position,
+                            "generateIR：class 名「" + std::string(name.begin(), name.end()) +
+                                "」在本函数 closure 中重复定义（闭包分析结果不一致）");
+            ++state.nextClosureSlot;
+        }
+        else
+        {
+            const size_t frameSlot = state.frameVarBase + state.nextVarSlot;
+            if (state.deferred != nullptr)
+                irDeferBind(state, name, /*place=*/2, frameSlot, classObj);
+            else
+                irCallTyped(state.builder, "biu_var_def", i1,
+                            mlir::ValueRange{state.ctxArg, state.frame,
+                                             irI64(state.builder, static_cast<int64_t>(frameSlot)),
+                                             irFrameRead(state, kName), anyValue, classObj,
+                                             irBool(state.builder, true)},
+                            state.loc);
+            if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
+                throw error(*node.filename, node.position,
+                            "generateIR：class 名「" + std::string(name.begin(), name.end()) +
+                                "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
+            ++state.nextVarSlot;
+        }
+
+        irPopRange(state, 0, kClassObj + 1); // 语句边界：帧临时值全部出栈
+        state.loc = savedLoc;
     }
 
     using IrGenHandler = void (*)(IrGenState &state, const AST &node);
@@ -1843,7 +2338,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 48> irGenTable = {{
+    inline const std::array<IrRuleEntry, 52> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -1898,6 +2393,11 @@ namespace biuc
         // `$IR/decorator` 只是它的载荷（表达式由 irGenerateDecorated 自行求值）
         {RuleKey{IR_RULE_SET, u8"decorated"}, &irGenerateDecorated},
         {RuleKey{IR_RULE_SET, u8"decorator"}, &irGenerateNoop},             // 仅作 $IR/decorated 的载荷
+        // 类定义（docs/grammar/class.md §2/§4）
+        {RuleKey{IR_RULE_SET, u8"class"}, &irGenerateClass},
+        {RuleKey{IR_RULE_SET, u8"class_name"}, &irGenerateNoop},            // 仅作 $IR/class 的载荷
+        {RuleKey{IR_RULE_SET, u8"class_spec"}, &irGenerateNoop},            // 同上（类型特化参数表）
+        {RuleKey{IR_RULE_SET, u8"class_mixin"}, &irGenerateNoop},           // 同上（基类列表表达式）
     }};
 
     // 通用分派：parent 的直接 AST 子节点按 irGenTable 查回调生成 MLIR 节点并追加到
@@ -1919,6 +2419,17 @@ namespace biuc
             irEnsureOpenBlock(state);
             it->handler(state, child);
         }
+    }
+
+    inline void irDispatchNode(IrGenState &state, const AST &node)
+    {
+        const auto it = std::find_if(irGenTable.begin(), irGenTable.end(),
+                                     [&](const IrRuleEntry &entry) { return entry.key == node.rule; });
+        if (it == irGenTable.end())
+            throw error(*node.filename, node.position,
+                        "generateIR：未实现的 $IR 节点（" + irRuleName(node.rule) + "）");
+        irEnsureOpenBlock(state);
+        it->handler(state, node);
     }
 
     // 预扫描 $IR 树，把**模块作用域**的名字按**生成顺序**绑定到最内层 closure。
@@ -1991,6 +2502,15 @@ namespace biuc
                                     "generateIR：$IR/interface 缺少接口名");
                     bound.emplace_back(name, /*isConst=*/true);
                 }
+                else if (irIsClassNode(*stmt))
+                {
+                    // `class` 的类名同样是模块级 const 变量（docs/grammar/class.md §3）
+                    const std::u8string name = irClassNameOf(*stmt);
+                    if (name.empty())
+                        throw error(*stmt->filename, stmt->position,
+                                    "generateIR：$IR/class 缺少类名");
+                    bound.emplace_back(name, /*isConst=*/true);
+                }
                 else if (irIsDecoratedNode(*stmt))
                 {
                     // 被装饰的定义仍以**定义名**绑定为模块级 const 变量
@@ -2006,6 +2526,8 @@ namespace biuc
                         name = irEnumNameOf(*definition);
                     else if (irIsInterfaceNode(*definition))
                         name = irInterfaceNameOf(*definition);
+                    else if (irIsClassNode(*definition))
+                        name = irClassNameOf(*definition);
                     if (name.empty())
                         throw error(*definition->filename, definition->position,
                                     "generateIR：$IR/decorated 的被装饰定义缺少名字");

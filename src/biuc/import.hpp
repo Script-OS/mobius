@@ -71,6 +71,8 @@ namespace biuc
             u8"Bool", u8"False", u8"True", u8"Operator", u8"Int",
             // 迭代协议的两个接口（docs/grammar/iter.md §1；尾部追加，与 builtin_var_enum.h 同序）
             u8"Iterable", u8"Iterator",
+            // 类方法标记函数（docs/grammar/class.md §6；尾部追加，与 builtin_var_enum.h 同序）
+            u8"classmethod",
         };
         return names;
     }

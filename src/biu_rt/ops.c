@@ -25,6 +25,7 @@
 //     不触碰 ctx->error。
 
 #include "ops.h"
+#include "layout.h" // BIU_FUNC_OBJ_SELF_FIELD / BIU_FUNC_OBJ_SELF_TYPE_FIELD（函数对象两槽，ops.h §13）
 #include "bigint.h"        // biu_int_impl_of（比较结果 builtin.Int 的载荷符号，ops.h §6）
 #include "module_cache.h" // moduleCache 读写（子模块探测 / import 缓存）
 #include <string.h>
@@ -184,24 +185,30 @@ static bool ops_locate_member(biu_object *obj, biu_ptr name, size_t *slot, biu_p
         *constraint = NULL;
     if (obj->type == NULL)
         return false; // 无类型对象（如 hash map）→ 无可解析的成员表
+    // 元表成员索引表（ops.h §3）。**不可用时不得在此提前失败**：class 对象的类成员
+    // 索引表在自身 body[7]，而其元类型 builtin.Class 自身没有成员索引表 —— 若提前
+    // return false，下面「class 对象另查 body[7]」的分支将永远不可达（docs/grammar/class.md §3）。
     biu_object *meta = biu_class_of(obj->type);
-    if (meta == NULL || meta->size <= BIU_CLASS_MEMBER_INDEX_FIELD)
-        return false;
-    biu_ptr miPtr = biu_slot_ptr(meta->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
-    if (miPtr == NULL || ((biu_object *)miPtr)->head.type != GC_TYPE_TUPLE)
-        return false;
-    biu_tuple *mi = (biu_tuple *)miPtr;
-    if (mi->size == 0 || mi->size % BIU_MEMBER_INDEX_STRIDE != 0)
-        return false; // 空表 / 非 2 倍数 → 无成员可定位
-    size_t k = ops_member_index_find(mi, name);
-    if (k != (size_t)-1)
+    if (meta != NULL && meta->size > BIU_CLASS_MEMBER_INDEX_FIELD)
     {
-        if (k >= obj->size)
-            return false; // 成员缺失：表中声明但对象槽越界（不落入 body[7]）
-        if (constraint != NULL && 2 * k + 1 < mi->size)
-            *constraint = biu_slot_ptr(mi->value[2 * k + 1]);
-        *slot = k;
-        return true;
+        biu_ptr miPtr = biu_slot_ptr(meta->body[BIU_CLASS_MEMBER_INDEX_FIELD]);
+        if (miPtr != NULL && ((biu_object *)miPtr)->head.type == GC_TYPE_TUPLE)
+        {
+            biu_tuple *mi = (biu_tuple *)miPtr;
+            if (mi->size != 0 && mi->size % BIU_MEMBER_INDEX_STRIDE == 0)
+            {
+                size_t k = ops_member_index_find(mi, name);
+                if (k != (size_t)-1)
+                {
+                    if (k >= obj->size)
+                        return false; // 成员缺失：表中声明但对象槽越界（不落入 body[7]）
+                    if (constraint != NULL && 2 * k + 1 < mi->size)
+                        *constraint = biu_slot_ptr(mi->value[2 * k + 1]);
+                    *slot = k;
+                    return true;
+                }
+            }
+        }
     }
     // class 对象：自身类成员索引表（body[7]）→ 类级成员存 body[8+]
     if (obj->extendType == BIU_CLASS_EXTEND_TYPE && obj->size > BIU_CLASS_CLASS_MEMBER_INDEX_FIELD)
@@ -493,6 +500,100 @@ void biu_set(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name, biu_ptr value)
         return;
     }
     object_set_field(o, slot, value, FIELD_TAG_COMMON);
+}
+
+// 成员定义写入（ops.h §11 / docs/grammar/class.md §4）：与 biu_set 同一套定位，但显式打 tag，
+// 并允许写 class 对象的类成员槽（biu_set 对 extendType != 0 的内部对象整体只读）。
+bool biu_member_def(runtime_ctx *ctx, biu_ptr obj, biu_ptr name, biu_ptr value, bool isConst)
+{
+    if (ctx == NULL)
+        return false;
+    ctx->error = NULL; // ops 入口清错（ops.h §4）
+    if (obj == NULL || ((biu_object *)obj)->head.type != GC_TYPE_OBJECT)
+    {
+        ops_error(ctx);
+        return false;
+    }
+    if (name == NULL || ((biu_object *)name)->head.type != GC_TYPE_BYTES ||
+        ((biu_bytes *)name)->size == 0)
+    {
+        ops_error(ctx); // 成员名须为非空 biu_bytes
+        return false;
+    }
+    biu_object *o = (biu_object *)obj;
+    // 只对普通实例（extendType == 0）或 class 对象开放；其余内部类型对象不开放。
+    if (o->extendType != 0 && o->extendType != BIU_CLASS_EXTEND_TYPE)
+    {
+        ops_error(ctx);
+        return false;
+    }
+    size_t slot = (size_t)-1;
+    biu_ptr constraint = NULL;
+    if (!ops_locate_member(o, name, &slot, &constraint) || slot >= o->size)
+    {
+        ops_error(ctx); // 成员缺失 / 元表非法 / 槽位越界
+        return false;
+    }
+    const biu_field raw = o->body[slot];
+    if (biu_field_get_tag(raw) == FIELD_TAG_CONST || biu_field_get_tag(raw) == FIELD_TAG_REF)
+    {
+        ops_error(ctx); // CONST/REF 槽位不可重定义
+        return false;
+    }
+    if (constraint != NULL && !biu_obj_is_type(ctx, value, constraint))
+    {
+        ops_error(ctx); // 类型约束校验失败
+        return false;
+    }
+    object_set_field(o, slot, value, isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
+    return true;
+}
+
+// 方法函数对象的 self 槽绑定（docs/grammar/class.md §6）：
+//   生成代码在成员预填充函数里把 `def` 成员写进实例槽时调用，使**所有**实例方法
+//   （不只 `__init__`）在填充阶段就带正确 self。类方法 / 函数值成员不调用。
+//   与 biu_new 调用 `__init__` 前的既有写入同值、幂等；self 允许为 NULL（显式解绑）。
+void biu_func_obj_bind_self(runtime_ctx *ctx, biu_ptr fn, biu_ptr self)
+{
+    if (ctx == NULL)
+        return;
+    ctx->error = NULL; // ops 入口清错（ops.h §4）
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return;
+    }
+    if (fn == NULL || ((biu_object *)fn)->head.type != GC_TYPE_OBJECT ||
+        ((biu_object *)fn)->size <= BIU_FUNC_OBJ_SELF_FIELD)
+    {
+        ops_error(ctx); // 实参必须是函数对象（容量足以容纳 self 槽）
+        return;
+    }
+    object_set_field((biu_object *)fn, BIU_FUNC_OBJ_SELF_FIELD, self, FIELD_TAG_COMMON);
+}
+
+// 类方法函数对象的 Self 上下文槽绑定（docs/grammar/class.md §6 / §7）：
+//   生成代码在写类成员槽时调用，把 body[1] 置为所属 class；self 槽（body[0]）保持 NULL。
+//   Self 约束的解析（biu_call / biu_func_param）据此得到“当前类型”。
+//   允许 NULL（显式解绑；此后从 self 槽推导），与 biu_func_obj_bind_self 互相独立。
+void biu_func_obj_bind_self_type(runtime_ctx *ctx, biu_ptr fn, biu_ptr self_source)
+{
+    if (ctx == NULL)
+        return;
+    ctx->error = NULL; // ops 入口清错（ops.h §4）
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return;
+    }
+    if (fn == NULL || ((biu_object *)fn)->head.type != GC_TYPE_OBJECT ||
+        ((biu_object *)fn)->size <= BIU_FUNC_OBJ_SELF_TYPE_FIELD)
+    {
+        ops_error(ctx); // 实参必须是函数对象（容量足以容纳 Self 上下文槽）
+        return;
+    }
+    object_set_field((biu_object *)fn, BIU_FUNC_OBJ_SELF_TYPE_FIELD, self_source,
+                     FIELD_TAG_COMMON);
 }
 
 void biu_set_fast(runtime_ctx *ctx, biu_ptr obj, size_t index, biu_ptr value)
@@ -2069,8 +2170,10 @@ biu_ptr biu_func_new(runtime_ctx *ctx, biu_ptr name, biu_ptr spec_desc, biu_ptr 
     object_set_field(desc, BIU_FUNC_PTR_FIELD, fn_native, FIELD_TAG_COMMON);
     object_set_field(desc, BIU_FUNC_RET_FIELD, ret_type, FIELD_TAG_COMMON);
     object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, arg_desc, FIELD_TAG_COMMON);
-    // 函数对象（docs/runtime/layout.md §5.1）：1 槽（self 零初始化 = NULL，非成员方法）。
-    biu_object *fnObj = createGCObject(ctx->state, /*pin=*/false, (biu_ptr)desc, NULL, 1);
+    // 函数对象（docs/runtime/layout.md §5.1）：BIU_FUNC_OBJ_SIZE 槽
+    //（self / Self 上下文均零初始化 = NULL，非成员方法）。
+    biu_object *fnObj = createGCObject(ctx->state, /*pin=*/false, (biu_ptr)desc, NULL,
+                                       BIU_FUNC_OBJ_SIZE);
     if (fnObj == NULL)
     {
         ops_error(ctx); // OOM
@@ -2127,9 +2230,14 @@ biu_ptr biu_func_param(runtime_ctx *ctx, biu_ptr callee, int64_t index)
         ops_error(ctx); // 参数下标越界
         return NULL;
     }
-    // 约束槽经 biu_slot_ptr 归一（防全 F / tag）；NULL = builtin.None 严格约束 → 原样返回，
-    // **不置错**（合法值，调用方以 ctx->error 区分）。
-    return biu_slot_ptr(argDesc->value[(size_t)index * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+    // 约束槽经 biu_slot_ptr 归一（防全 F / tag）；NULL = builtin.None 严格约束。
+    // **Self 上下文解析**：裸 `Self`（无名 type_var）按 callee 的 Self 上下文槽
+    // （类方法 = 所属 class）或 self 槽（实例方法 = 实例）解析为当前 class；`env` 传 NULL，
+    // 命名 type_var / 复合约束 / 其它类型原样返回（不改变泛型现状）。函数体入口的
+    // biu_var_def / biu_closure_var_def 因此拿到与 biu_call 装配期一致的约束。
+    biu_ptr constraint = biu_slot_ptr(argDesc->value[(size_t)index * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+    biu_ptr selfSource = biu_func_obj_self_source(callee);
+    return biu_resolve_param_constraint_self(ctx, NULL, desc, constraint, selfSource);
 }
 
 bool biu_closure_var_def(runtime_ctx *ctx, biu_ptr closure, size_t index, biu_ptr name,

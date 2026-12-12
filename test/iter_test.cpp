@@ -74,7 +74,7 @@ namespace
     // 零参数函数对象（type → 给定函数描述对象；body[0] = self 槽）
     biu_object *mkFuncObj(GCState *state, biu_object *desc)
     {
-        return createGCObject(state, true, (biu_ptr)desc, nullptr, 1);
+        return createGCObject(state, true, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
     }
 
     // 函数描述对象（§2）：native + 空参数表
@@ -262,7 +262,7 @@ TEST_CASE("Iter.InterfaceObjects", "[iter]")
     // 导出下标：Iterable / Iterator 是**尾部追加**的第 16 / 17 个（既有 0..15 不变）
     CHECK((size_t)BIU_BUILTIN_ITERABLE == 16);
     CHECK((size_t)BIU_BUILTIN_ITERATOR == 17);
-    CHECK((size_t)BIU_BUILTIN_COUNT == 18);
+    CHECK((size_t)BIU_BUILTIN_COUNT == 19);
 
     biu_ptr iterable = f.iterableType();
     biu_ptr iterator = f.iteratorType();

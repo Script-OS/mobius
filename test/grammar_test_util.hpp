@@ -106,9 +106,16 @@ namespace biuc
         // interface 定义语句与 interface 专用 block（docs/grammar/interface.md）：同款调用、
         // 同款顺序（最后 → 逆序匹配最先尝试）；文法测试不消费 blocks，忽略返回的 interfaceBlock。
         (void)initInterfaceStmt(commonBlock, commonExp, keywords, transforms);
+        // 类定义语句与 classBlock（docs/grammar/class.md）：与 compile.hpp 同款调用、
+        // 同款顺序（在 initDecoratorStmt 之前注册 → SyntaxConvert 应用晚于装饰器规则）。
+        // 文法测试不消费 blocks，忽略返回的 classBlock。
+        // 文法测试不消费 blocks，但仍需 classBlock 以挂接 decoratorStmt。
+        BlockRule::Ptr classBlock = initClassStmt(commonBlock, commonExp, keywords, transforms);
         // 装饰器语句（docs/grammar/decorator.md）：与 compile.hpp 同款调用、同款顺序
         //（最后注册 → 逆序匹配最先尝试）。
         initDecoratorStmt(commonBlock, commonExp, keywords, transforms);
+        // 类体里也能写装饰器（`@classmethod`）：decoratorStmt 此时才注册（docs/grammar/class.md §6）。
+        classAttachDecoratorStmt(commonBlock, classBlock);
         initExpStmtTransforms(transforms); // 表达式语句 → $IR/exp（与 compile.hpp 同步，见 exp.md §9）
         return commonBlock;
     }

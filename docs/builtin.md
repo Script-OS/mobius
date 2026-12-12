@@ -53,7 +53,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 
 **实体构造状态**：除 `builtin.None`（保持 C NULL，无独立实体）外，上表全部对象已由 `biu_module$init$builtin` 构造（§5.1）——Any / Class / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象（`extendType == BIU_CLASS_EXTEND_TYPE`、`type` → builtin.Class、body 容量 8，成员索引表按上表逐名填充或 NULL）；`builtin.Int` 同为 class 对象（成员索引表恰 1 项 `$impl`，见 [runtime/bigint.md](runtime/bigint.md)）；Bool 与 Operator 为枚举对象（`extendType == BIU_ENUM_EXTEND_TYPE`、`type` → builtin.Enum——Bool 符号表 `[False, True]`、Operator 符号表 22 个运算符成员符号，见 [grammar/exp.md](grammar/exp.md) §5）；False / True 为符号量对象（`extendType == BIU_SYMBOL_EXTEND_TYPE`、`type` → builtin.Symbol、`body[1]` = Bool）。
 
-这些对象作为**模块变量**填充进 builtin module 对象的 closure 变量环境（`body[1]`，见 [runtime/layout.md](runtime/layout.md) §3/§4；模块变量按名访问的 var_desc 约定见该文档 §4）。closure 布局为「`value[0]` = 父 closure（builtin 是模块作用域之外的**全局作用域** → 链根，父 = NULL）、`value[1 + i]` = 第 i 个导出变量」；**名字与顺序的唯一来源是 `src/biu_rt/builtin_var_enum.h`**（`biu_builtin_var_index` / `biu_builtin_var_name`，零依赖头、运行时与前端共用，`static_assert(BIU_BUILTIN_COUNT == 18)` 兜住数量）。closure 中的 18 个变量（按表序 = `BIU_BUILTIN_*` 顺序 = closure 槽 1..18）：
+这些对象作为**模块变量**填充进 builtin module 对象的 closure 变量环境（`body[1]`，见 [runtime/layout.md](runtime/layout.md) §3/§4；模块变量按名访问的 var_desc 约定见该文档 §4）。closure 布局为「`value[0]` = 父 closure（builtin 是模块作用域之外的**全局作用域** → 链根，父 = NULL）、`value[1 + i]` = 第 i 个导出变量」；**名字与顺序的唯一来源是 `src/biu_rt/builtin_var_enum.h`**（`biu_builtin_var_index` / `biu_builtin_var_name`，零依赖头、运行时与前端共用，`static_assert(BIU_BUILTIN_COUNT == 19)` 兜住数量）。closure 中的 19 个变量（按表序 = `BIU_BUILTIN_*` 顺序 = closure 槽 1..19）：
 
 | `biu_builtin_var_index` | 变量名 | 值 | 说明 |
 |---|---|---|---|
@@ -75,6 +75,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 | `BIU_BUILTIN_INT` (15) | `Int` | builtin.Int | 基础大整数 class 对象（唯一成员 `$impl`；见 [runtime/bigint.md](runtime/bigint.md)） |
 | `BIU_BUILTIN_ITERABLE` (16) | `Iterable` | builtin.Iterable | 可迭代对象接口：成员 `iter`（约束槽 = 返回值类型 `builtin.Iterator`；见 [grammar/iter.md](grammar/iter.md) §1） |
 | `BIU_BUILTIN_ITERATOR` (17) | `Iterator` | builtin.Iterator | 迭代器接口：成员 `next`（→ `Any`）、`done`（→ `Bool`）；同上 |
+| `BIU_BUILTIN_CLASSMETHOD` (18) | `classmethod` | builtin.Symbol | 类方法标记：**符号量对象、不是函数**。编译器识别裸标识符 `@classmethod` 后把它从运行期装饰链里摘掉，并据此在编译期判定成员落点（见 [grammar/class.md](grammar/class.md) §6） |
 
 每个导出变量都是一个 **var_desc**（恒 3 槽：变量名 / 类型约束 / 值，见
 [runtime/layout.md](runtime/layout.md) §4）。类型约束槽由 builtin init 入口**显式填
@@ -88,7 +89,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 ## 4. 识别与访问机制
 
 - **类型种类的识别全面改用 extendType 分派**：8 个 `BIU_*_EXTEND_TYPE` 常量互异（FUNC=1 / CLASS=2 / TYPE_SPEC=3 / TYPE_VAR=4 / ENUM=5 / SYMBOL=6 / INTERFACE=7 / TYPE_EXP=8，定义于 `src/biu_rt/type_sys.h`），不依赖注册表。
-- **builtin 锚点**：余下需要按对象识别的锚点——`Any` / `TypeSpec` / `TypeExp` / `Interface` 为种类锚点，`Union` / `Intersection` 为 type_exp 的 kind 标记符号量——经 **`runtime_ctx.builtins`**（biu_ptr = builtin module 对象，**由 init 入口填充**，§5.1）在消费点解析（§3 变量表；var_desc 约定见 [runtime/layout.md](runtime/layout.md) §4）。两条解析路径（`type_sys.h`）：`biu_builtin_var_at(ctx, index)` 按 §3 的下标**直取**（生成代码用，O(1)）；`biu_builtin_var(ctx, name)` 按名解析（C 侧用：先查 `builtin_var_enum.h` 名字表得下标并核对该槽确实是这个名字，未命中再按名扫描 closure——因此锚点集可以比 18 个导出变量更宽）。`ctx->builtins == NULL` = 未注册 → 两条路径都返回 NULL、对应分支保守降级（[type_sys.md](type_sys.md) §16.1/§16.2、[runtime/call.md](runtime/call.md) §3）。
+- **builtin 锚点**：余下需要按对象识别的锚点——`Any` / `TypeSpec` / `TypeExp` / `Interface` 为种类锚点，`Union` / `Intersection` 为 type_exp 的 kind 标记符号量——经 **`runtime_ctx.builtins`**（biu_ptr = builtin module 对象，**由 init 入口填充**，§5.1）在消费点解析（§3 变量表；var_desc 约定见 [runtime/layout.md](runtime/layout.md) §4）。两条解析路径（`type_sys.h`）：`biu_builtin_var_at(ctx, index)` 按 §3 的下标**直取**（生成代码用，O(1)）；`biu_builtin_var(ctx, name)` 按名解析（C 侧用：先查 `builtin_var_enum.h` 名字表得下标并核对该槽确实是这个名字，未命中再按名扫描 closure——因此锚点集可以比 19 个导出变量更宽）。`ctx->builtins == NULL` = 未注册 → 两条路径都返回 NULL、对应分支保守降级（[type_sys.md](type_sys.md) §16.1/§16.2、[runtime/call.md](runtime/call.md) §3）。
 - **Union / Intersection 为扩展点**：本模块当前**未定义** `Union` / `Intersection` 变量（§3 变量表无此对象）→ 解析为 NULL → type_exp 的 union / intersection 分支保守降级；未来定义后自动生效（测试经合成 module closure 同名变量覆盖该分支）。
 - **`biu_type_sys_builtins` 结构体已删除**：锚点迁移完成；解析辅助为 `biu_builtin_var`（§5.3；`type_sys.h` 公开声明，供类型系统内部与 `bigint.c` 的 `builtin.Int` 解析共用）。
 

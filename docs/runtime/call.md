@@ -142,7 +142,7 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 
 - 参数的类型信息来自参数描述 `value[n*BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]`，经 `biu_slot_ptr` 读取（防全 F 哨兵）——**槽位 NULL = `builtin.None`（严格：仅 NULL 值通过）**；**无约束显式写 Any**，不再「NULL 跳过」。
 - **特化调用的约束惰性消解**：`env`（类型特化的函数描述对象）非 NULL 时，先经 `biu_resolve_param_constraint(ctx, env, rawDesc, typeDesc)` 将约束中的类型占位符按 env 最内层实参消解（复合递归；见 [type_sys.md](../type_sys.md) §16.1）；消解出错返回 NULL 且 `ctx->error` 置位 → 装配失败；返回 NULL 无错 = None 约束（继续判定）。
-- **`Self` 约束（步骤 3.1）**：被调函数对象 `body[BIU_FUNC_OBJ_SELF_FIELD]`（`layout.h` §5.1，方法调用时 = self）经 `biu_slot_ptr` 读出 `selfObj`，再经 `biu_self_type_of(selfObj)` 得 `selfType`（实例 → 其 class、class → 自身、类型特化 → raw class；其余 → NULL）。位置填充与命名填充两处一律改用 `biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfObj)`：不带名字的 `type_var`（= `Self`，[type_sys.md](../type_sys.md) §8.1）解析为 `selfType`。**`selfType == NULL` 时行为与实现前完全一致**（约束原样 → 既有类型检查失败路径），不新增错误分支。
+- **`Self` 约束（步骤 3.1）**：被调函数对象的 **Self 上下文来源**经 `biu_func_obj_self_source` 读取——`body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]` 非 NULL 时优先（类方法 = 所属 class），否则回退 `body[BIU_FUNC_OBJ_SELF_FIELD]`（实例方法 = 实例），再经 `biu_self_type_of` 得 `selfType`（实例 → 其 class、class → 自身、类型特化 → raw class；其余 → NULL）。位置填充与命名填充两处一律改用 `biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfSource)`：不带名字的 `type_var`（= `Self`，[type_sys.md](../type_sys.md) §8.1）解析为 `selfType`。**`selfType == NULL` 时行为与实现前完全一致**（约束原样 → 既有类型检查失败路径），不新增错误分支。
 - 类型检查使用 `biu_obj_is_type(ctx, obj, type)` 实现（§5），判定规则见 [type_sys.md](../type_sys.md) §16.1——已按类型系统规则实现（实例 → 其类 / 基类链 / 接口 duck-type / type_exp / 符号量所属枚举等）。
 - 检查不通过 → 装配失败（`BIU_CALL_ASSEMBLY_FAIL`：复位挂载、置错误、返回 NULL）。
 
@@ -154,8 +154,8 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
   对象，该槽 `NULL` = 严格 `builtin.None` —— 因此内建 / 宿主函数必须由构造方**显式声明**
   返回约束（不关心返回类型时写 `Any`，**不能留空**；`biu_func_type_new` 的对象没有
   函数指针、根本不可调用，走不到本节）。
-- **先消解**：与参数约束**同一个**消解函数、同一份 `env` / `selfObj` ——
-  `ret = biu_resolve_param_constraint_self(ctx, env, rawDesc, ret, selfObj)`。特化调用
+- **先消解**：与参数约束**同一个**消解函数、同一份 `env` / `selfSource` ——
+  `ret = biu_resolve_param_constraint_self(ctx, env, rawDesc, ret, selfSource)`。特化调用
   （`callee` 的描述对象是 `typeSpec`）时按 env 把类型占位符换成实参类型；非特化时原样返回。
 - **再判定**：消解失败（`ret == NULL && ctx->error != NULL`）→ 结果置 None；否则
   `biu_obj_is_type(ctx, result, ret)` —— 不满足 → 置错、结果置 None。
@@ -182,7 +182,7 @@ bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是
 
 - 声明已自 call.h **迁入** `src/biu_rt/type_sys.h`（call.h 包含 type_sys.h 保持可见），实现位于 `src/biu_rt/type_sys.c`——完整判定规则（`ctx->builtins` 锚点 + extendType 分派、基类链、接口 duck-type、type_exp、函数描述对象逆变协变等）见 [type_sys.md](../type_sys.md) §16.1。`ctx->builtins` = builtin module 对象（NULL = 未注册 → 保守降级）；**NULL = `builtin.None`（严格），无约束用 Any**（不再用 NULL 描述无约束）。
 - `biu_call` 的参数类型检查即经 `biu_obj_is_type(ctx, ...)` 完成（§4.2）；类型槽 NULL = `builtin.None`（严格），无约束显式用 Any。
-- **`biu_call` 的运算符分派消费方**：`biu_call_op(ctx, op, left, right)`（[type_sys.md](../type_sys.md) §5.2.2）是运算符重载的分派入口——它查 `__op_table` 逆序匹配 `op_impl_list` 后，**按类方法调用的格式调用 `biu_call`**：**不改写任何 self 槽**（实现按类方法存放，self 就是承载实现的类本身），全部操作数作位置实参（二元 2 个：左、右；一元 1 个：左）；条目为函数描述对象时先包一层函数对象作 callee。因此 §4.1 步骤 3.1 的 `selfType` 求取与 `Self` 消解（取自条目自身的 self 槽）正是运算符重载约束校验所依赖的环节。
+- **`biu_call` 的运算符分派消费方**：`biu_call_op(ctx, op, left, right)`（[type_sys.md](../type_sys.md) §5.2.2）是运算符重载的分派入口——它查 `__op_table` 逆序匹配 `op_impl_list` 后，**按类方法调用的格式调用 `biu_call`**：**不改写任何 self / Self 上下文槽**（实现按类方法存放，Self 上下文 = 承载实现的类），全部操作数作位置实参（二元 2 个：左、右；一元 1 个：左）；条目为函数描述对象时先包一层函数对象作 callee。因此 §4.1 步骤 3.1 的 `selfType` 求取与 `Self` 消解（取自条目的 Self 上下文槽）正是运算符重载约束校验所依赖的环节。
 
 ## 6. 已知限制与待办
 
@@ -202,5 +202,5 @@ bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是
 - **特殊类型对象布局**：[layout.md](layout.md) §2-§4（虚拟栈帧 / closure / var_desc）与 §5.1（函数对象）；函数描述对象 / 参数描述对象及类型系统判定规则见 [type_sys.md](../type_sys.md)（§2 / §4 / §16.1）。
 - **module 对象与编译产物入口**：[layout.md](layout.md) §6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏 `BIU_MODULE_INIT_SYMBOL` / `BIU_MODULE_INIT_FN` / `BIU_MODULE_MACRO_SYMBOL` / `BIU_MODULE_MACRO_FN` 定义于 `layout.h`）。
 - **GC 底层结构与可达性**：[gc.md](gc.md) §3.4（tuple/object 子引用遍历）、§4.2（终结器调用形态）。
-- **测试基准**：`test/call_test.cpp`（Catch2，20 用例，oracle 本节 + [type_sys.md](../type_sys.md) §2/§4）覆盖：函数对象布局导航（`type` → 6 槽函数描述对象 → native / 参数描述，布局定义见 type_sys.md §2/§4）、位置填充（含免分配复用）、越界错误、命名填充、未知名错误、覆盖已填项错误、默认值（工厂收到 `args == emptyTuple` 非 NULL）、缺少必需参数错误、类型检查无约束（类型槽 = Any → 任意值通过）、类型检查接线（类型槽 = 类约束 → 经 `biu_obj_is_type` 真实判定：匹配通过 / 不匹配装配失败）、**类型特化调用支持**（泛型函数描述对象 `G{T}` → `biu_type_spec` 特化 → `biu_call` 经 extendType 分派识别特化描述对象、参数约束经 `biu_resolve_param_constraint` 惰性消解后判定：T=classX 实例通过 / classY 实例装配失败；泛型未特化直接调用报错；非 FUNC/TYPE_SPEC 描述对象 → 「callee 不是标准函数对象」）、调用期间 GC 可达性（临时 callee/self 挂载于帧 var 槽、args 经 `value[2]` 挂载 → 中途两轮 GCCollect 存活；卸载后两周期回收）、装配期帧挂载（默认值工厂内观测 `value[2]` 已持有 final；未 pin 工厂产物经受后续工厂 GC 存活）、被调用方帧挂链/复位（`value[0]`）、**`Self` 约束解析**（方法函数对象 self 槽 = X 实例、参数约束为不带名字的 `type_var`：同 class 实例经位置填充与命名填充均通过并进入实现 / 异 class 实例装配失败 / 函数对象 self 槽为 NULL 时无法求当前类型、维持原失败路径）、NULL 防御校验。
+- **测试基准**：`test/call_test.cpp`（Catch2，26 用例，oracle 本节 + [type_sys.md](../type_sys.md) §2/§4）覆盖：函数对象布局导航（`type` → 6 槽函数描述对象 → native / 参数描述，布局定义见 type_sys.md §2/§4）、位置填充（含免分配复用）、越界错误、命名填充、未知名错误、覆盖已填项错误、默认值（工厂收到 `args == emptyTuple` 非 NULL）、缺少必需参数错误、类型检查无约束（类型槽 = Any → 任意值通过）、类型检查接线（类型槽 = 类约束 → 经 `biu_obj_is_type` 真实判定：匹配通过 / 不匹配装配失败）、**类型特化调用支持**（泛型函数描述对象 `G{T}` → `biu_type_spec` 特化 → `biu_call` 经 extendType 分派识别特化描述对象、参数约束经 `biu_resolve_param_constraint` 惰性消解后判定：T=classX 实例通过 / classY 实例装配失败；泛型未特化直接调用报错；非 FUNC/TYPE_SPEC 描述对象 → 「callee 不是标准函数对象」）、调用期间 GC 可达性（临时 callee/self 挂载于帧 var 槽、args 经 `value[2]` 挂载 → 中途两轮 GCCollect 存活；卸载后两周期回收）、装配期帧挂载（默认值工厂内观测 `value[2]` 已持有 final；未 pin 工厂产物经受后续工厂 GC 存活）、被调用方帧挂链/复位（`value[0]`）、**`Self` 约束解析**（实例方法 self 槽 = 实例 / 类方法 Self 上下文槽 = 所属 class；同 class 实例经位置填充与命名填充均通过并进入实现 / 异 class 实例装配失败 / 两槽皆空时无法求当前类型、维持原失败路径 / 显式 Self 上下文优先于 self 槽）、NULL 防御校验。
 - **帧生命周期与调用的代码生成侧测试**：`test/exp_lowering_test.cpp` `ExpLowering.FrameLifecycle` / `.SlotStack` / `.SlotStackGCSurvival` / `.PrimitiveTuple` / `.PrimitiveInvoke`（`ops.h` §8/§9 原语）与 `[ExpLowering]` 的 JIT 用例——生成的 `biu_module$init$*` 执行后 `ctx->callerFrame` 复原、`value[BIU_FRAME_NEXT]` 断链、帧内临时槽两轮 GC 后仍存活；`JitFuncCallClass`（`I()` → `biu_invoke` 的实例化分支）、`JitFuncCallNative` / `JitFuncCallNamed`（`biu_invoke` 的函数调用分支：位置 / 具名实参经元组装配真的到达实现，返回值经帧槽回传）。`biu_invoke` 的 class 分支即 [type_sys.md](../type_sys.md) §5.6 的 `biu_new`。

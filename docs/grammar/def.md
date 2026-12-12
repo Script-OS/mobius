@@ -124,7 +124,7 @@ llvm.func @biu_def$<mangle(模块全名)>$<mangle(函数名)>$<序号>(ptr, ptr,
   biu_frame_open_closure(%ctx, %frame, biu_callee_closure(%ctx, %callee), N)
 ; 每个参数 i：
 ;   值   = biu_arg_at(%ctx, %args, i)
-;   约束 = biu_func_param(%ctx, %callee, i)      ← 定义点存下的**声明约束**
+;   约束 = biu_func_param(%ctx, %callee, i)      ← 声明约束 + Self 上下文解析
 ;   被捕获 → biu_closure_var_def(own closure, slot, 名, 约束, 值, false)
 ;   否则   → biu_var_def(%frame, base+slot, 名, 约束, 值, false)
 <体语句：irDispatch>
@@ -133,7 +133,8 @@ llvm.return <builtin.None>
 ```
 
 参数**约束**不能在体内重算（那是定义点的表达式），故新增 `biu_func_param` 从 `callee`
-自己的描述对象读第 `i` 个参数的声明约束。
+自己的描述对象读第 `i` 个参数的声明约束，并按 callee 的 Self 上下文（类方法 = 所属
+class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样返回）。
 
 ### 4.3 定义点装配（外层函数当前块）
 
@@ -205,6 +206,9 @@ llvm.return <builtin.None>
 
 * 按**块作用域栈**遍历 `$IR`：`commonBlock` / `if_body` / `loop_body` 是块；
   `$IR/def` 的**函数体与参数默认值**是嵌套函数边界，**参数约束**属外层（定义点求值）。
+* `$IR/class` 的**类体**同样是一次嵌套边界：成员初始化 / 装饰器表达式在**成员预填充函数**
+  里求值（不是定义点），因此外层函数的局部变量被类体引用时必须计入捕获；`mixin` 实参与
+  类型特化实参仍在**定义点（外层）**求值（[class.md](class.md) §7）。
 * 声明点：`$IR/var_def` 的名字、`$IR/def` 的函数名、`for` 的迭代变量、参数。
 * 在嵌套边界内引用的**本函数声明** → 标记捕获（递归下探，两级以上同样成立）。
 * closure 槽号按**声明出现顺序**分配（与生成器逐条发射声明的顺序一致）。
@@ -213,7 +217,7 @@ llvm.return <builtin.None>
 
 ## 6. 运行期语义
 
-* 函数对象：1 槽（`self` 恒 `NULL`，非成员方法）；`type` → 6 槽函数描述对象
+* 函数对象：2 槽（`body[0]` = self、`body[1]` = Self 上下文来源，普通函数均为 `NULL`）；`type` → 6 槽函数描述对象
   `[名, closure, spec_desc, fn_ptr, ret_type, arg_desc]`，`extendType = BIU_FUNC_EXTEND_TYPE`。
 * `biu_callee_closure` 认识函数对象：读描述对象的 `BIU_FUNC_CLOSURE_FIELD`；
   `NULL` = 定义处无 closure（合法，**不置错**）。

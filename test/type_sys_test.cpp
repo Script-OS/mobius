@@ -254,7 +254,7 @@ namespace
         // 函数对象（layout.md §5.1）：body[0] = self
         biu_object *makeFunction(GCState *s, biu_object *desc, biu_ptr self)
         {
-            biu_object *fn = createGCObject(s, true, (biu_ptr)desc, nullptr, 1);
+            biu_object *fn = createGCObject(s, true, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
             if (self != nullptr)
                 object_set_field(fn, BIU_FUNC_OBJ_SELF_FIELD, self, FIELD_TAG_COMMON);
             return fn;

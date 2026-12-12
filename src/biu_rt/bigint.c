@@ -424,7 +424,7 @@ void biu_int_install_prefill(GCState *state, biu_object *intClass, biu_object *f
         return;
     object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)native, FIELD_TAG_COMMON);
     // 函数对象（layout.md §5.1）：type → 上述描述对象，容量 1；self 槽留空
-    biu_object *fn = createGCObject(state, false, (biu_ptr)desc, NULL, 1);
+    biu_object *fn = createGCObject(state, false, (biu_ptr)desc, NULL, BIU_FUNC_OBJ_SIZE);
     if (fn == NULL)
         return;
     object_set_field(intClass, BIU_CLASS_AST_FIELD, (biu_ptr)fn, FIELD_TAG_COMMON);

@@ -259,7 +259,7 @@ namespace
             object_set_field(desc, BIU_FUNC_RET_FIELD, (biu_ptr)closureVar(builtinMod, "Any"),
                              FIELD_TAG_COMMON);
             object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
-            return createGCObject(state, true, (biu_ptr)desc, nullptr, 1);
+            return createGCObject(state, true, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
         }
 
         biu_object *mkCallable(BIU_FN fn, const std::string &name = "stub")
@@ -275,7 +275,7 @@ namespace
                              FIELD_TAG_COMMON);
             object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)createGCTuple(state, true, 0),
                              FIELD_TAG_COMMON);
-            return createGCObject(state, true, (biu_ptr)desc, nullptr, 1);
+            return createGCObject(state, true, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
         }
     };
 
@@ -935,7 +935,7 @@ TEST_CASE("Import.BuiltinRoot", "[ops]")
 
     // module 布局：body[0] = 名、16 个变量、type = builtin.Module
     CHECK(bytesEqCStr(biu_slot_ptr(m1->body[BIU_MODULE_NAME_FIELD]), "builtin"));
-    CHECK(f.moduleVarCount(m1) == 18); // 18 个 builtin 导出变量（builtin_var_enum.h）
+    CHECK(f.moduleVarCount(m1) == 19); // 19 个 builtin 导出变量（builtin_var_enum.h）
     biu_ptr moduleType = f.closureVar(m1, "Module");
     CHECK(m1->type == moduleType);
     CHECK(((biu_ptr)m1)->gcInfo.unpin == true); // 缓存可用 → 静止 unpin（经根表可达）
@@ -1366,7 +1366,7 @@ namespace
             object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
             // 函数对象（layout.md §5.1）：self 槽留空（类方法条目由代码生成写 self；
             // 本用例锁定「分派不改写 self 槽」）
-            implFn = createGCObject(f.state, true, (biu_ptr)desc, nullptr, 1);
+            implFn = createGCObject(f.state, true, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
         }
 
         // builtin.Operator 枚举成员符号（真实对象，名字为完整类型名）

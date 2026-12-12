@@ -154,12 +154,24 @@ closure 对象是一个 `biu_tuple`，是**作用域链的一节**（词法作�
 | 字段 | 内容 |
 |---|---|
 | `type` | 指向**函数描述对象**（[type_sys.md](../type_sys.md) §2） |
-| `body[0]`（`BIU_FUNC_OBJ_SELF_FIELD`） | 存储 `self`：如果函数对象是一个**成员方法**，此值有效；否则为 NULL |
+| `body[0]`（`BIU_FUNC_OBJ_SELF_FIELD`） | 存储 `self`：**实例方法** = 实例；类方法 / 普通函数 = NULL |
+| `body[1]`（`BIU_FUNC_OBJ_SELF_TYPE_FIELD`） | **Self 上下文来源**：类方法 = 所属 class；实例方法 / 普通函数 = NULL（实例方法从 `body[0]` 的实例推导），见下 |
 
-- 函数对象 body 容量为 1（仅 self 槽）；槽位常量 `BIU_FUNC_OBJ_SELF_FIELD` 定义于 `layout.h`（§7）。
+**Self 上下文与 self 分离**：`body[0]` 只表示实例 self；`body[1]` 专门承载 `Self`
+的解析来源。`biu_func_obj_self_source(fn)` 的选择顺序是 **`body[1]` 非 NULL 优先，
+否则回退 `body[0]`**；`biu_call` 与 `biu_func_param` 都用它求“当前类型”。
+
+**实例方法的 self 在成员预填充期写入**：生成代码把 `def` 成员写进实例槽的同时调用
+`biu_func_obj_bind_self`（[grammar/class.md](../grammar/class.md) §7），因此实例上取到的每个
+实例方法都带正确 self（不限于 `__init__`）；`body[1]` 保持 NULL。类方法不经过预填充，
+self 保持 NULL，但写类成员时调用 `biu_func_obj_bind_self_type` 把 `body[1]` 绑为所属
+class，因此 `Self` 仍可解析。`let f = someFunc` 这类函数**值**成员两槽均保持 NULL。
+`biu_call` / `biu_func_param` 只**读**这两个槽，从不写。
+
+- 函数对象 body 容量为 `BIU_FUNC_OBJ_SIZE`（2：self / Self 上下文）；槽位常量定义于 `layout.h`（§7）。
 - `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入（§1 设计约束），GC 自动标记。
 - 函数对象供调用协议装配使用：`biu_call` 经其 `type` 读取函数描述对象、完成参数装配（见 [call.md](call.md) §4）。
-- **`self` 在初始化时填充，调用过程不修改它**：函数对象因此**从不被复制**（[grammar/def.md](../grammar/def.md) §6）。
+- **`self` / Self 上下文在初始化时填充，调用过程不修改它们**：函数对象因此**从不被复制**（[grammar/def.md](../grammar/def.md) §6）。
 - **定义处 closure 存在描述对象上，不在函数对象上**：`biu_func_new` 在**定义点**把
   「外层拥有自己的 closure → `biu_frame_closure(frame)`；否则 → `biu_callee_closure(callee)`」
   写进函数描述对象的 `body[1]`（`BIU_FUNC_CLOSURE_FIELD`）。`biu_callee_closure` 对函数对象
@@ -250,7 +262,9 @@ biu_ptr BIU_MODULE_INIT_FN(foo_bar)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
 #define BIU_FRAME_CLOSURE  1   // value[1]: closure 对象（函数作用域，按需创建）
 #define BIU_FRAME_ARGS     2   // value[2]: 调用 args 临时对象（不用时保持 NULL）
 #define BIU_FRAME_VAR_BASE 3   // value[3] 起：求值栈暂存槽（裸值）+ 帧局部变量区（var_desc）
-#define BIU_FUNC_OBJ_SELF_FIELD 0 // 函数对象 body[0]: self（成员方法时有效，否则 NULL，见 §5.1）
+#define BIU_FUNC_OBJ_SELF_FIELD 0      // 函数对象 body[0]: self（实例方法 = 实例，否则 NULL，见 §5.1）
+#define BIU_FUNC_OBJ_SELF_TYPE_FIELD 1 // body[1]: Self 上下文来源（类方法 = 所属 class，否则 NULL）
+#define BIU_FUNC_OBJ_SIZE 2            // 函数对象 body 容量
 
 biu_tuple *biu_frame_create(GCState *state, bool pin, size_t size); // 创建虚拟栈帧（size >= BIU_FRAME_VAR_BASE，否则 NULL）
 void biu_frame_link(biu_tuple *caller, biu_tuple *callee);          // 挂链：caller->value[0] = callee（调用期间由被调用方执行）

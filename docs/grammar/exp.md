@@ -150,12 +150,12 @@
 
 **重载索引槽位**：runtime 的 `biu_op_index_table`（`src/biu_rt/type_sys.c`，[type_sys.md](../type_sys.md) §5.2.1）把上表 **16 项**（14 个直接可重载运算符 + `Compare` + `Hash`）映射到连续索引 `0..15`，该索引即 class `__op_table`（`body[6]`）的下标（因此 `BIU_OP_COUNT`（`biu_op_index` 的上界成员）= 16）；六个比较符号**不占槽位**（`biu_op_index_of_symbol` 返回 `-1`），因为它们的重载统一表达为 `Compare`。`arity` = 操作数个数：`1` 表示单操作数运算符（`Neg`/`LogicNot`/`BitNot`/`Hash`，其 `op_impl_list` 中右操作数类型必须为 `None`），`2` 为双操作数。**索引槽位与「是否参与优先级排序」无关**：`Hash` 有槽位但不属于 `commonExp`（§6.1），优先级表与 `CommonExpId` 均不含它。
 
-> **签名即操作数表**：重载实现的参数表就是操作数表——二元运算符 2 个参数（左、右操作数），一元 1 个参数（被操作对象），与 `arity` 相同，**不额外占一个 self 参数**。runtime 侧的 `biu_call_op` 即按此形态装配实参，并把实现当作**类方法**调用（self 就是承载实现的类本身，不指向操作数实例、分派也不改写 self 槽），见 [type_sys.md](../type_sys.md) §5.2.2。参数描述 / 类型特化实参中的「当前类型」约束以关键字原子 `Self` 书写（§4）：runtime 侧即不带名字的 `type_var`，由 `biu_call` 从被调条目的 self 槽消解。
+> **签名即操作数表**：重载实现的参数表就是操作数表——二元运算符 2 个参数（左、右操作数），一元 1 个参数（被操作对象），与 `arity` 相同，**不额外占一个 self 参数**。runtime 侧的 `biu_call_op` 即按此形态装配实参，并把实现当作**类方法**调用（Self 上下文 = 承载实现的类，不指向操作数实例、分派也不改写 self / Self 上下文槽），见 [type_sys.md](../type_sys.md) §5.2.2。参数描述 / 类型特化实参中的「当前类型」约束以关键字原子 `Self` 书写（§4）：runtime 侧即不带名字的 `type_var`，由 `biu_call` 从被调条目的 Self 上下文槽（无则 self 槽）消解。
 
 ### 5.2 比较协议 Compare
 
 - 定义运算符号 `Compare`，通过重载这个运算符**同时实现所有比较运算**（`<`/`<=`/`>`/`>=`/`==`/`!=` 六者均不单独重载）。
-- 重载函数参数数量（不含 self）：**2**（即签名形如 `Compare(left, right)`，其中 `left` 为承载侧、`right` 为另一操作数；按类方法调用，self 就是承载实现的类本身，见 §6.1）。
+- 重载函数参数数量（不含 self）：**2**（即签名形如 `Compare(left, right)`，其中 `left` 为承载侧、`right` 为另一操作数；按类方法调用，Self 上下文 = 承载实现的类，见 §6.1）。
 - **返回值要求必须是 `builtin.Int` 类型**：负值表示左操作数小于右操作数；正值表示左操作数大于右操作数；0 表示相等。
 - **求值语义已实现**：六个比较运算符的 runtime 入口是 ops 组件的 `biu_compare(ctx, op, left, right)`（详见 [type_sys.md](../type_sys.md) §5.2 与 [runtime.md](../runtime/runtime.md) §2）——识别 `op`（六个比较符号之一）→ 经 `ctx->builtins` 解析 `builtin.Operator.Compare` → `biu_call_op` 分派（§6.1 的类方法调用形态）→ 结果须为 `builtin.Int`，判定量取其载荷 `size` 的**符号**（**无需大整数算术**，见 [runtime/bigint.md](../runtime/bigint.md) §3）→ 映射为 `builtin.Bool.True` / `False` 并返回（`LT:<0`、`LE:≤0`、`GT:>0`、`GE:≥0`、`EQ:==0`、`NEQ:!=0`）。`Compare` 自身与其余运算符符号不受理（六个比较符号不占索引，`biu_call_op` 对它们直接报错）。
 

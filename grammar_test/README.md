@@ -21,6 +21,7 @@
 | `enum/` | enum 定义语句 `enum`：`enumBlock` 专用块（**只能**写枚举项）/ 多条 enum / 嵌套在 `def` 体内 | [docs/grammar/enum.md](../docs/grammar/enum.md) | `test/enum_test.cpp`（`[enum]`）+ `test/block_category_test.cpp`（`[BlockCategory]`） |
 | `interface/` | interface 定义语句 `interface`：`interfaceBlock` 专用块（**只能**写 `iVar` / `iFunc`）/ 属性成员 `let` / `const` / 方法成员 `def 名 (参数) -> 返回`（**无类型特化参数、无参数默认值、无尾逗号、无函数体**）/ 嵌套在 `def` 体内 | [docs/grammar/interface.md](../docs/grammar/interface.md) | `test/interface_test.cpp`（`[interface]`）+ `test/block_category_test.cpp`（`[BlockCategory]`） |
 | `decorator/` | 装饰器 `@` + 表达式：单层 / 多层叠加（求值外→内、应用内→外）/ 带实参的装饰器 / 装饰 `def`、`enum`、`interface`；装饰器后必须有定义（`tailable = false`） | [docs/grammar/decorator.md](../docs/grammar/decorator.md) | `test/decorator_test.cpp`（`[decorator]`） |
+| `class/` | 类定义 `class` + `classBlock` 专用块：实例成员（`let` / `const` / 实例方法）/ 类方法 `@classmethod` / `mixin(...)` 基类列表 / 嵌套 `enum`、`interface`、`class` / 未定义 `__init__` | [docs/grammar/class.md](../docs/grammar/class.md) | `test/class_test.cpp`（`[class]`） |
 
 ## `enum/` 的目录结构
 

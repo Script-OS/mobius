@@ -357,6 +357,15 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_ITERATOR] =
         (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_ITERATOR), (biu_ptr)anyObj,
                            (biu_ptr)iteratorObj);
+    // 类方法标记（docs/grammar/class.md §6）：builtin 导出的**符号量对象**，不可调用。
+    // 它只是一个标记值 —— 编译器识别 `@classmethod` 这个裸标识符后把它从运行期装饰链里
+    // 摘掉，并据此在编译期判定成员落点（类成员 / 实例成员）。
+    // 形状与 builtin.False / True 同款：独立符号量（无所属枚举）、type → builtin.Symbol。
+    biu_object *classmethodMarker = mkSymbol(state, "builtin.classmethod", NULL);
+    classmethodMarker->type = (biu_ptr)symbolType;
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_CLASSMETHOD] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_CLASSMETHOD), (biu_ptr)anyObj,
+                           (biu_ptr)classmethodMarker);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
     // type = builtin.Module（module 对象的类型，layout.md §6.1；直接赋值——type 为

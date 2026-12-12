@@ -139,10 +139,12 @@ TEST_CASE("Func.FuncNewLayout", "[func]")
     REQUIRE(fnObj != nullptr);
     REQUIRE(f.ctx.error == nullptr);
 
-    // 函数对象：1 槽（self 恒 NULL）、type → 函数描述对象
+    // 函数对象：BIU_FUNC_OBJ_SIZE 槽（self / Self 上下文均零初始化 = NULL）、
+    // type → 函数描述对象
     biu_object *obj = (biu_object *)fnObj;
-    CHECK(obj->size == 1);
+    CHECK(obj->size == BIU_FUNC_OBJ_SIZE);
     CHECK(biu_slot_ptr(obj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+    CHECK(biu_slot_ptr(obj->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
 
     biu_object *desc = (biu_object *)obj->type;
     REQUIRE(desc != nullptr);
@@ -295,6 +297,58 @@ TEST_CASE("Func.FuncParam", "[func]")
     f.ctx.error = nullptr;
     CHECK(biu_func_param(&f.ctx, bare, 0) == nullptr);
     CHECK(f.ctx.error != nullptr);
+}
+
+// Self 上下文解析（docs/runtime/call.md §4.1 / ops.h §13）：
+// 参数表里的裸 Self（无名 type_var）按 callee 的 body[1]（类方法 = 所属 class）解析；
+// env 传 NULL → 其它类型原样返回。
+TEST_CASE("Func.FuncParamSelfContext", "[func]")
+{
+    FuncFixture f;
+    biu_ptr anyT = f.builtinVar("Any");
+    biu_ptr name = (biu_ptr)mkBytes(f.state, "demo.p_self");
+    biu_ptr native = biu_native_new(&f.ctx, (biu_ptr)&retNone);
+    REQUIRE(native != nullptr);
+
+    // 裸 Self：不带名字的 type_var
+    biu_object *selfVar = createGCObject(f.state, /*pin=*/true, f.builtinVar("TypeVar"), nullptr, 1);
+    REQUIRE(selfVar != nullptr);
+    selfVar->extendType = BIU_TYPE_VAR_EXTEND_TYPE;
+
+    // 所属 class（仅需 extendType 结构；Self 解析结果为该对象）
+    biu_object *cls = createGCObject(f.state, /*pin=*/true, nullptr, nullptr, 0);
+    REQUIRE(cls != nullptr);
+    cls->extendType = BIU_CLASS_EXTEND_TYPE;
+
+    biu_tuple *args = createGCTuple(f.state, /*pin=*/true, 2 * BIU_PARAM_STRIDE);
+    args->value[0 * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = (biu_ptr)mkBytes(f.state, "v");
+    args->value[0 * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = (biu_ptr)selfVar;
+    args->value[1 * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = (biu_ptr)mkBytes(f.state, "w");
+    args->value[1 * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = anyT;
+
+    biu_ptr fnObj = biu_func_new(&f.ctx, name, nullptr, (biu_ptr)args, native, anyT, nullptr);
+    REQUIRE(fnObj != nullptr);
+    REQUIRE(f.ctx.error == nullptr);
+
+    // 无 Self 上下文 → 裸 Self 原样返回（既有失败路径）
+    CHECK(biu_func_param(&f.ctx, fnObj, 0) == (biu_ptr)selfVar);
+    CHECK(biu_func_param(&f.ctx, fnObj, 1) == anyT);
+
+    // body[1] = class → 裸 Self 解析为该 class；其它约束仍原样
+    biu_func_obj_bind_self_type(&f.ctx, fnObj, (biu_ptr)cls);
+    REQUIRE(f.ctx.error == nullptr);
+    CHECK(biu_func_param(&f.ctx, fnObj, 0) == (biu_ptr)cls);
+    CHECK(biu_func_param(&f.ctx, fnObj, 1) == anyT);
+
+    // body[0] = 实例 → 从实例推导其 class
+    biu_object *inst = createGCObject(f.state, /*pin=*/true, (biu_ptr)cls, nullptr, 0);
+    REQUIRE(inst != nullptr);
+    f.ctx.error = nullptr;
+    biu_func_obj_bind_self_type(&f.ctx, fnObj, nullptr); // 清 Self 上下文
+    REQUIRE(f.ctx.error == nullptr);
+    biu_func_obj_bind_self(&f.ctx, fnObj, (biu_ptr)inst);
+    REQUIRE(f.ctx.error == nullptr);
+    CHECK(biu_func_param(&f.ctx, fnObj, 0) == (biu_ptr)cls);
 }
 
 // ---------------------------------------------------------------------------

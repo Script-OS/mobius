@@ -77,7 +77,8 @@
 // 平铺 n*2：[名@2k, 约束@2k+1]；按名匹配得 k → 槽位 = k、约束 = 2k+1 槽（经
 // biu_slot_ptr 归一；NULL/全 F = 无约束——与参数描述表「NULL = strict None」两套
 // 语义，勿混淆）。class 对象（obj 自身 extendType == BIU_CLASS_EXTEND_TYPE）在
-// 元表未命中时另查自身 body[7] 类成员索引表 → 命中槽位 = 8 + 序数
+// 元表未命中、**或元表自身没有可用的成员索引表**（如 builtin.Class 的 body[3] 为 NULL）
+// 时，另查自身 body[7] 类成员索引表 → 命中槽位 = 8 + 序数
 // （BIU_CLASS_MEMBERS_BASE）。定位成功但槽位 ≥ obj->size → 成员缺失 error。
 // 类型约束校验用 biu_obj_is_type（docs/type_sys.md §16.1）。
 // type_spec 对象目标（obj 自身 extendType == BIU_TYPE_SPEC_EXTEND_TYPE）不落入上述
@@ -552,6 +553,37 @@ extern "C"
     // 实参元组 pin=true 创建、调用结束即 unpin（与 biu_call_op 的实参装配同款）。
     bool biu_ref_assign(runtime_ctx *ctx, biu_ptr target, biu_ptr value);
 
+    // 成员定义写入（docs/grammar/class.md §4）：与 biu_set 同一套成员定位，但**显式打 tag**
+    // 并允许写 class 对象的类成员槽。生成代码在类定义点 / 成员预填充函数里调用它。
+    //   定位：普通实例（extendType == 0）→ 实例成员索引（槽位 = 序数）；
+    //         class 对象（BIU_CLASS_EXTEND_TYPE）→ 类成员索引 body[7]（槽位 = 8 + 序数）；
+    //         其它内部类型对象 → 置错（不开放）。
+    //   槽已有 FIELD_TAG_CONST / FIELD_TAG_REF → 置错（不可重定义）；
+    //   约束槽非 NULL → biu_obj_is_type 校验（与 biu_set 同规则）；
+    //   写入 tag = isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON。
+    // 返回 bool：true = 已写入，false = 未写入（错误已置）。**运行期 const 只读**由此成立：
+    // const 成员定义期打 CONST tag，此后用户的 biu_set 一律被拒（ops.c 的只读分支）。
+    bool biu_member_def(runtime_ctx *ctx, biu_ptr obj, biu_ptr name, biu_ptr value, bool isConst);
+
+    // 方法函数对象的 self 槽绑定（docs/grammar/class.md §6）：
+    //   把 fn 的 body[BIU_FUNC_OBJ_SELF_FIELD] 置为 self（tag = FIELD_TAG_COMMON）。
+    //   **只用于实例方法** —— 生成代码在成员预填充函数里、把 `def` 成员写进实例槽时调用；
+    //   类方法（@classmethod）与 `let f = someFunc` 这类函数**值**成员不调用（保持 NULL）。
+    // 与 biu_new 的关系：`biu_new` 在调用 `__init__` 前也会写同一个槽（同值、幂等），
+    //   本原语让**所有**实例方法在填充阶段就带正确 self，而不只是 `__init__`。
+    // 校验：ctx / state 缺失、fn 非 biu_object、容量 <= BIU_FUNC_OBJ_SELF_FIELD → 置错。
+    // self 允许为 NULL（显式解绑）。无返回值（错误经 ctx->error 反映）。
+    void biu_func_obj_bind_self(runtime_ctx *ctx, biu_ptr fn, biu_ptr self);
+
+    // 方法函数对象的 **Self 上下文槽**绑定（docs/grammar/class.md §6 / §7）：
+    //   把 fn 的 body[BIU_FUNC_OBJ_SELF_TYPE_FIELD] 置为 self_source（tag = FIELD_TAG_COMMON）。
+    //   用于**类方法**：生成代码在写类成员槽时传入所属 class；`Self` 约束据此解析
+    //   （call.c 步骤 3.1 / biu_func_param）。self 槽（body[0]）不受影响，类方法仍为 NULL。
+    // 与 biu_func_obj_bind_self 互相独立：本原语不读写 body[0]。
+    // 校验：ctx / state 缺失、fn 非 biu_object、容量 <= BIU_FUNC_OBJ_SELF_TYPE_FIELD → 置错。
+    // self_source 允许为 NULL（显式解绑；此后 Self 从 self 槽推导）。无返回值。
+    void biu_func_obj_bind_self_type(runtime_ctx *ctx, biu_ptr fn, biu_ptr self_source);
+
     // ---- §12：迭代协议原语（docs/grammar/iter.md）----
     //
     // 迭代协议由两个 builtin 接口描述（builtin.Iterable / builtin.Iterator，
@@ -603,7 +635,9 @@ extern "C"
     //     body[BIU_FUNC_PTR_FIELD]         biu_native → BIU_FN
     //     body[BIU_FUNC_RET_FIELD]         返回值约束
     //     body[BIU_FUNC_ARG_DESC_FIELD]    参数描述表（stride = BIU_PARAM_STRIDE）
-    //   函数对象 ＝ biu_object，1 槽（body[0] = self，恒 NULL）、type → 上述描述对象。
+    //   函数对象 ＝ biu_object，BIU_FUNC_OBJ_SIZE 槽、type → 上述描述对象；
+    //     body[BIU_FUNC_OBJ_SELF_FIELD]      self（实例方法 = 实例；其余 NULL）
+    //     body[BIU_FUNC_OBJ_SELF_TYPE_FIELD] Self 上下文来源（类方法 = 所属 class；其余 NULL）
     //
     // 错误纪律同 §8/§9/§10/§11/§12：**只置不清** ctx->error。
 

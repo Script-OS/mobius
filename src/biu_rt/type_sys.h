@@ -18,6 +18,29 @@
          ? NULL                                                                  \
          : (biu_ptr)biu_field_get_ptr((biu_field)(raw)))
 
+    // 函数对象的 Self 上下文来源（docs/runtime/layout.md §5.1）：
+    //   body[BIU_FUNC_OBJ_SELF_TYPE_FIELD] 非 NULL → 它（类方法 = 所属 class）；
+    //   否则 → body[BIU_FUNC_OBJ_SELF_FIELD]（实例方法 = 实例，由 biu_self_type_of 推导）；
+    //   非函数对象（非对象 / extendType != 0）或容量不足 → NULL。
+    // 纯结构查询：不改 ctx、不分配、不置错。兼容仅含 self 槽的旧/测试函数对象。
+static inline biu_ptr biu_func_obj_self_source(biu_ptr fn)
+{
+    if (fn == NULL || ((biu_object *)fn)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    biu_object *o = (biu_object *)fn;
+    if (o->extendType != 0)
+        return NULL; // 类型对象 / 函数描述对象不是函数对象
+    if (o->size > BIU_FUNC_OBJ_SELF_TYPE_FIELD)
+    {
+        biu_ptr selfType = biu_slot_ptr(o->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]);
+        if (selfType != NULL)
+            return selfType;
+    }
+    if (o->size > BIU_FUNC_OBJ_SELF_FIELD)
+        return biu_slot_ptr(o->body[BIU_FUNC_OBJ_SELF_FIELD]);
+    return NULL;
+}
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -197,6 +220,17 @@ extern "C"
     // 类实例化（docs/type_sys.md §5.6）：签名同 biu_call（call.md §4）；
     // callee = 类或类型特化的类；args / kwargs 透传给 __init__。
     biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
+
+    // 类对象构造（docs/grammar/class.md §4）：在定义点建一个 class 类型对象。
+    //   type → builtin.Class；extendType = BIU_CLASS_EXTEND_TYPE；
+    //   body[0] 名（非空 biu_bytes）/ [1] closure / [2] spec_desc（可 NULL）/
+    //   [3] 成员索引表（必填，偶数长 tuple）/ [4] 基类列表（tuple 或 NULL）/
+    //   [5] 成员预填充函数（函数对象或 NULL）/ [6] op_table（NULL 或经 biu_op_table_check）/
+    //   [7] 类成员索引表（偶数长 tuple 或 NULL）。
+    // 对象容量 = BIU_CLASS_MEMBERS_BASE + 类成员数；body[8+] 由调用方经 biu_member_def 填。
+    biu_ptr biu_class_new(runtime_ctx *ctx, biu_ptr name, biu_ptr closure, biu_ptr spec_desc,
+                          biu_ptr member_index, biu_ptr mixins, biu_ptr prefill,
+                          biu_ptr op_table, biu_ptr class_member_index);
 
     // 类型特化（docs/type_sys.md §7.3）：标准 BIU_FN；callee = 类 / 函数描述对象 /
     // 类型特化的类（缺最后一层）/ 类型特化的函数描述对象（缺最后一层）；

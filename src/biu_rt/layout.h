@@ -20,9 +20,14 @@ extern "C"
 #define BIU_FRAME_VAR_BASE 3
 
     // 函数对象布局（docs/runtime/layout.md §5.1）：函数对象 = biu_object，
-    //   type 指向函数描述对象；body[0] = self（成员方法时有效，否则 NULL）；
-    //   对象容量 1。self 槽由调用方 / 代码生成按本节约定写入（GC 自动标记）。
+    //   type 指向函数描述对象；
+    //   body[0] = self（实例方法 = 实例；类方法 / 普通函数 = NULL）；
+    //   body[1] = Self 上下文来源（类方法 = 所属 class；其余 NULL，从 self 推导）；
+    //   对象容量 BIU_FUNC_OBJ_SIZE。两槽由调用方 / 代码生成按本节约定写入
+    //   （GC 自动标记），互相独立。
 #define BIU_FUNC_OBJ_SELF_FIELD 0
+#define BIU_FUNC_OBJ_SELF_TYPE_FIELD 1
+#define BIU_FUNC_OBJ_SIZE 2
 
     // closure 对象布局（docs/runtime/layout.md §4）：作用域链的一节——biu_tuple，
     //   value[0]            上层（父）closure；NULL = 链根（模块作用域 / builtin 全局作用域）

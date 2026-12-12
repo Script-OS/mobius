@@ -111,9 +111,14 @@ namespace biuc
     {
         bool active = false;
         std::u8string name;    // 定义名（装饰后仍以这个名字绑定）
-        int place = 0;         // 0 = 模块 closure / 1 = 函数 closure / 2 = 栈帧
+        // 0 = 模块 closure / 1 = 函数 closure / 2 = 栈帧 / **3 = 类成员槽**
+        //（3 用于类体内带装饰链的成员：成员名不是外层作用域的变量，见 grammar/class.md §5）
+        int place = 0;
         size_t index = 0;      // closure 槽号或帧变量序数（place == 0 时无意义）
         mlir::Value value;     // 定义产出的对象（装饰链的起点）
+        // place == 3 且成员是**实例方法**（`def`）时为 true：装饰链末端写成员槽前先把
+        // self 槽挂到当前实例（docs/grammar/class.md §6）。类方法 / 嵌套类型 / 函数值成员恒 false。
+        bool bindSelf = false;
     };
 
     // 生成上下文：一条「生成目标」的全部可变状态。语句 handler 与表达式 lowering 都
@@ -161,6 +166,18 @@ namespace biuc
         // 非空时，定义生成器**只产出对象、不写值**：把名字与落点记录到 *deferred，
         // 由 irGenerateDecorated 在装饰链算完后写入。默认 nullptr → 既有行为逐字不变。
         DeferredBind *deferred = nullptr;
+
+        // ---- 类成员（docs/grammar/class.md §4/§5）----
+        // 两个**定向模式**：非空时定义生成器改为「产出对象 + biu_member_def」，不做名字绑定。
+        // 默认皆为 null → 既有行为逐字不变。
+        //   prefillInst：成员预填充函数里的**实例**（args[0]）→ 写实例成员槽；
+        //   memberOwner：类对象本身 → 写类成员槽（isConst 恒 true）。
+        // 二者互斥，且都不会同时与 deferred 生效（成员定义没有独立名字）。
+        mlir::Value prefillInst;  // 实例成员落点
+        mlir::Value memberOwner;  // 类成员落点
+        // 成员模式下用于暂存成员名 biu_bytes 的帧槽（写 biu_member_def 前先落槽，
+        // 避免新建的 bytes 在调用前的 GC 空窗里不可达）。由 irGenerateClass 分配。
+        size_t memberScratch = 0;
 
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
                    IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr)
@@ -434,6 +451,22 @@ namespace biuc
         //   desc = 2n 元组（成员名 bytes + 类型约束，约束可为 NULL）；
         //   constMask 第 i 位 = 成员 i 是否只读（只读 → FIELD_TAG_CONST）。
         irEnsureDecl(moduleBody, "biu_interface_new", ptr, {ptr, ptr, ptr, i64});
+        // §16 类类型对象构造与成员定义（docs/grammar/class.md §4）：
+        //   biu_class_new(name, closure, spec_desc, member_index, mixins, prefill,
+        //                 op_table, class_member_index) → class 对象
+        //     （type → builtin.Class、extendType = BIU_CLASS_EXTEND_TYPE；容量 = 8 + 类成员数）
+        //   biu_member_def(obj, name, value, isConst) → bool（丢弃结果，错误经 ctx->error 反映）
+        //     普通实例 → 成员索引表（槽 = 序数）；class 对象 → 类成员索引表（槽 = 8 + 序数）
+        irEnsureDecl(moduleBody, "biu_class_new", ptr,
+                     {ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_member_def", i1, {ptr, ptr, ptr, ptr, i1});
+        // §13 方法函数对象的 self / Self 上下文槽绑定（docs/grammar/class.md §6）：
+        //   biu_func_obj_bind_self(fn, self)：把**实例方法**函数对象的 body[0] 置为实例。
+        //   生成端只在成员预填充模式、且成员是 `def` 时调用（函数值成员不调用）。
+        //   biu_func_obj_bind_self_type(fn, owner)：把**类方法**函数对象的 body[1] 置为
+        //   所属 class（self 槽保持 NULL）。生成端在写类成员槽时调用。
+        irEnsureDecl(moduleBody, "biu_func_obj_bind_self", voidTy, {ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_func_obj_bind_self_type", voidTy, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_set", voidTy, {ptr, ptr, ptr, ptr});
         // §9 求值支撑：元组装配 / Self / 函数类型 / 调用分派 / 真值与逻辑
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});

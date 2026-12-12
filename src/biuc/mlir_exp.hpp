@@ -56,6 +56,7 @@
 #include "enum.hpp"      // $IR/enum 形状（irIsEnumNode / irEnumNameOf / irEnumItemsOf）
 #include "interface.hpp" // $IR/interface 形状（irIsInterfaceNode / irInterfaceNameOf / 成员访问器）
 #include "decorator.hpp" // $IR/decorated 形状（irIsDecoratedNode / irDecoratorsOf / …）
+#include "class.hpp"     // $IR/class 形状（irIsClassNode / irClassMembersOf / irClassPeak 用）
 #include "loop.hpp"      // $IR/loop 形状（irLoopBodyOf / irLoopCondOf / irLoopIterableOf）
 #include "exp.hpp"          // CommonExpId
 #include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
@@ -1247,6 +1248,16 @@ namespace biuc
                     }
                 }
             }
+            else if (irIsClassNode(*child))
+            {
+                // `class`（docs/grammar/class.md §4）：类名占 1 个变量槽；**另恒占 1 个**
+                // 成员名暂存槽（state.memberScratch，见 irGenerateClass —— 无条件分配）。
+                // 实例成员在**合成的成员预填充函数**里生成，其帧槽不计入本函数；
+                // 类成员（类方法 / 嵌套类型）在本函数生成，但走成员模式、不产生变量名。
+                if (!irIsCapturedName(plan, irClassNameOf(*child)))
+                    ++count;
+                ++count;
+            }
         }
         return count;
     }
@@ -1438,6 +1449,47 @@ namespace biuc
         return peak;
     }
 
+    // `$IR/class` 的求值栈峰值（docs/grammar/class.md §4）：类名 / 实例索引表 / 类成员
+    // 索引表 / mixins / 类对象占槽 0..4，成员约束表达式与 mixin 实参**从槽 5 起**求值
+    // （见 irGenerateClass 的 kBase）；类成员在定义点生成、各自在空栈上求值 → 取 max。
+    // 实例成员的表达式在**合成的预填充函数**里求值，其峰值由 irGenerateClass 单独估算。
+    inline size_t irClassPeak(const AST &classNode)
+    {
+        constexpr size_t kBase = 5;
+        size_t peak = kBase;
+        for (const AST *arg : irClassMixinArgsOf(classNode))
+            peak = std::max(peak, kBase + irExpPeak(*arg));
+        auto innerOf = [](const AST &m) -> const AST * {
+            return defIsRule(m, IR_RULE_SET, u8"decorated") ? irDecoratedDefinitionOf(m) : &m;
+        };
+        const std::vector<const AST *> members = irClassMembersOf(classNode);
+        for (const AST *m : members)
+        {
+            const AST *inner = innerOf(*m);
+            if (inner == nullptr)
+                continue;
+            if (irIsVarDef(*inner))
+                peak = std::max(peak, kBase + irVarDefPeak(*inner));
+        }
+        for (const AST *m : members)
+        {
+            const AST *inner = innerOf(*m);
+            if (inner == nullptr)
+                continue;
+            if (defIsRule(*m, IR_RULE_SET, u8"decorated"))
+                peak = std::max(peak, irDecoratedPeak(*m));
+            if (irIsDefNode(*inner))
+                peak = std::max(peak, irDefPeak(*inner));
+            else if (irIsEnumNode(*inner))
+                peak = std::max(peak, irEnumPeak(*inner));
+            else if (irIsInterfaceNode(*inner))
+                peak = std::max(peak, irInterfacePeak(*inner));
+            else if (irIsClassNode(*inner))
+                peak = std::max(peak, irClassPeak(*inner));
+        }
+        return peak;
+    }
+
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
@@ -1464,6 +1516,11 @@ namespace biuc
                 // `$IR/decorated`（docs/grammar/decorator.md §4）：装饰器表达式与内层定义
                 // 各自在空栈上求值 → 取 max（见 irDecoratedPeak）
                 peak = std::max(peak, irDecoratedPeak(*child));
+            }
+            else if (irIsClassNode(*child))
+            {
+                // `$IR/class`（docs/grammar/class.md §4）：见 irClassPeak
+                peak = std::max(peak, irClassPeak(*child));
             }
             else if (child->rule == RuleKey{IR_RULE_SET, u8"return"})
             {

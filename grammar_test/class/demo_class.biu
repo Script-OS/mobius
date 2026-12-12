@@ -1,0 +1,65 @@
+# 类定义语法（docs/grammar/class.md §1）：`class` + 名字 + 可选类型特化参数 + 缩进体。
+#
+# 文法：
+#   macro block classBlock                      ← 专用块：只接受类成员
+#   macro block classBlock + letStmt / constStmt / defStmt / enumStmt / interfaceStmt
+#   macro block classBlock + mixinStmt          ← 基类列表（至多一次、必须是第一条）
+#   macro block classBlock + classStmt          ← 嵌套类（自递归）
+#   macro classStmt classBlock Keyword("class") + Identifier() + typeArgList(0, 1)
+#
+# 类体里**不能**写普通语句：classBlock 不装配 expression-stmt，非成员语句在解析期
+# 就是 `block parse failed.`。
+#
+# 成员模型（§5）：
+#   实例成员 = let / const / 普通 def  → 进「成员索引表」，由成员预填充函数在每个
+#              实例上初始化（biu_new 实例化时逐层预填充，再调 __init__）
+#   类成员   = @classmethod 的 def / 嵌套 enum / interface / class
+#              → 进「类成员索引表」，写在类对象自身（槽位 = 8 + 序数）
+
+# 一个最简单的类：只有实例成员
+class Point:
+    let x: Int = 1
+    let y: Int = 2
+    const origin: Int = 0
+
+    # 实例方法：进成员索引表，由预填充函数写入每个实例
+    def sum() -> Int:
+        return 0
+
+# 类方法：@classmethod 是 builtin 导出的**标记对象**（不是函数），
+# 编译器识别后把它从运行期装饰链里摘掉，并据此在编译期判定成员落点。
+# 类方法**不**进成员索引表、**不**被成员预填充函数处理。
+class Factory:
+    let seed: Int = 7
+
+    @classmethod
+    def make() -> Int:
+        return 1
+
+# 基类列表：mixin(...) 必须是类体的第一条语句，至多出现一次。
+# 实例化时先跑各基类的成员预填充函数，再跑当前类的（docs/type_sys.md §5.4）。
+class Base:
+    let a: Int = 1
+
+class Derived:
+    mixin(Base)
+    let b: Int = 2
+
+# 嵌套类型也是类成员：进类成员索引表，写在类对象上
+class Container:
+    let size: Int = 0
+
+    enum Kind:
+        Small
+        Large
+
+    interface Named:
+        def name() -> Any
+
+    class Inner:
+        let z: Int = 3
+
+# 未定义 __init__ 的类同样可实例化：成员索引表第 0 项仍是 __init__，
+# 但实例槽留空 —— biu_new 读到 NULL 即跳过（等价于一个空 __init__）。
+class Empty:
+    let only: Int = 0

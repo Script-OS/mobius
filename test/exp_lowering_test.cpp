@@ -884,7 +884,7 @@ namespace
         // 而 mockAdd 返回其它对象 → 显式声明 Any（夹具不关心返回类型）。
         object_set_field(desc, BIU_FUNC_RET_FIELD, anyT, FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
-        biu_object *implFn = createGCObject(f.state, /*pin=*/true, (biu_ptr)desc, nullptr, 1);
+        biu_object *implFn = createGCObject(f.state, /*pin=*/true, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
 
         // 运算符重载表（16 槽；索引 7 = Add，见 docs/grammar/exp.md §5.1）
         biu_tuple *table = createGCTuple(f.state, /*pin=*/true, BIU_OP_COUNT);
@@ -1080,7 +1080,7 @@ namespace
         // 夹具的可调用对象返回任意值 → 显式声明 Any。
         object_set_field(desc, BIU_FUNC_RET_FIELD, anyT, FIELD_TAG_COMMON);
         object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
-        return createGCObject(f.state, /*pin=*/true, (biu_ptr)desc, nullptr, 1);
+        return createGCObject(f.state, /*pin=*/true, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
     }
 
     // 泛型 class G{T}：body[2] = 特化参数描述（1 项：名字 "T"、约束 Any）。

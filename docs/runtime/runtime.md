@@ -39,7 +39,7 @@
 
 - 类型对象布局常量：函数描述对象 / 参数描述对象 / 成员索引表 / class / type_spec / type_var / enum / symbol / interface / type_exp 的槽位与 extendType（见 [type_sys.md](../type_sys.md) §2-§13）；
 - 辅助函数实现：`biu_type_is_type` / `biu_obj_is_type`（类型检查，自 call.h 迁入）、`biu_type_spec`（类型特化）、`biu_fill_type_var`（占位符消去）、`biu_new`（类实例化）、`biu_vtable_create`（vTable 生成）；
-- 运算符重载：索引表与 `__op_table` / `op_impl_list` 数据模型及校验（`biu_op_index_table` / `biu_op_table_check` / `biu_op_impl_list`，[type_sys.md](../type_sys.md) §5.2.1）+ **分派与求值 `biu_call_op`**（§5.2.2：左表优先 → 逆序匹配 → 反射右表 → 以类方法调用执行实现，操作数作位置实参、不改写 self 槽）；
+- 运算符重载：索引表与 `__op_table` / `op_impl_list` 数据模型及校验（`biu_op_index_table` / `biu_op_table_check` / `biu_op_impl_list`，[type_sys.md](../type_sys.md) §5.2.1）+ **分派与求值 `biu_call_op`**（§5.2.2：左表优先 → 逆序匹配 → 反射右表 → 以类方法调用执行实现，操作数作位置实参、不改写 self / Self 上下文槽）；
 - builtin 锚点经 `ctx->builtins`（biu_ptr = builtin module 对象，**init 入口填充**；NULL = 未注册 → 类型检查保守降级；按名解析见 [builtin.md](../builtin.md) §4；种类识别经 extendType 分派）。
 
 > **类型系统规格详见 [type_sys.md](../type_sys.md)**。

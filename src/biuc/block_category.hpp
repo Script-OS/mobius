@@ -209,6 +209,39 @@ namespace biuc
         linkParentsRec(block);
     }
 
+    // 类体（builtin/classBlock）的分组（docs/grammar/class.md §1）：
+    // classBlock 是**专用块**（只接受类成员），但分组规则与 commonBlock 一致 —— 这里
+    // 复用同一个 applyBlockCategory，且**分组节点仍产出 builtin/commonBlock**，于是
+    // 既有的 category 1 出口（装饰器组装 / def / enum / interface / class）原样生效。
+    //
+    // 属性查表仍用 commonBlock 的语句规则：classStmt 在两处都已注册；mixinStmt 只注册在
+    // classBlock 上 → stmtAttrOf 取默认（category 0，不分组），正合「mixin 不参与分组」。
+    //
+    // 幂等：已含分组节点的类体直接跳过（本回调会对每个 commonBlock 各跑一次）。
+    inline void applyClassBlockCategory(BlockRule &commonBlock, AST &node)
+    {
+        for (auto &sub : node.subNodes)
+        {
+            if (!std::holds_alternative<AST>(sub))
+                continue;
+            AST &child = std::get<AST>(sub);
+            if (child.rule == RuleKey{std::u8string(BUILTIN_RULE_SET), u8"classBlock"})
+            {
+                bool grouped = false;
+                for (const auto &c : child.subNodes)
+                    if (std::holds_alternative<AST>(c) &&
+                        std::get<AST>(c).rule == commonBlock.rule)
+                    {
+                        grouped = true;
+                        break;
+                    }
+                if (!grouped)
+                    applyBlockCategory(commonBlock, child);
+            }
+            applyClassBlockCategory(commonBlock, child);
+        }
+    }
+
     // `builtin/commonBlock` 的 BlockCategory 阶段回调（compile.hpp 的规则表装配用）。
     // 捕获 commonBlock 的 shared_ptr：后续 initVarsStmt / initAssignStmt 追加的语句
     // 规则仍在同一对象上，因此始终可见。
@@ -218,6 +251,9 @@ namespace biuc
             if (commonBlock == nullptr)
                 return;
             applyBlockCategory(*commonBlock, node);
+            // 类体也要分组（docs/grammar/class.md §1）：分组节点仍是 builtin/commonBlock，
+            // 于是装饰器 / 定义的 category 1 出口对它一视同仁。
+            applyClassBlockCategory(*commonBlock, node);
         };
     }
 } // namespace biuc

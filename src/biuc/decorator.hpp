@@ -138,6 +138,46 @@ namespace biuc
         return nullptr;
     }
 
+    // 装饰器表达式是否就是**裸标识符** `classmethod`（docs/grammar/class.md §6）。
+    // 判据：整棵表达式子树只有 1 个 token 且文本为 `classmethod` —— `@a.b` / `@f(x)` /
+    // `@classmethod(x)` 都有更多 token，因此不会被误判。
+    inline void decoratorCollectTokens(const AST &node, std::vector<const TokenStream::Token *> &out)
+    {
+        for (const auto &sub : node.subNodes)
+        {
+            if (std::holds_alternative<TokenStream::Token>(sub))
+                out.push_back(&std::get<TokenStream::Token>(sub));
+            else if (std::holds_alternative<AST>(sub))
+                decoratorCollectTokens(std::get<AST>(sub), out);
+        }
+    }
+
+    inline bool decoratorIsBareClassmethod(const AST &expression)
+    {
+        std::vector<const TokenStream::Token *> tokens;
+        decoratorCollectTokens(expression, tokens);
+        return tokens.size() == 1 && tokens[0]->type == Tokenizer::TokenType::Word &&
+               tokens[0]->data == u8"classmethod";
+    }
+
+    // 定义的**运行期名字**：`$IR/def_name` 载荷的首个裸 token。
+    // 只在本文件用（避免引入 def.hpp 的完整依赖），故不放到 def.hpp。
+    inline std::u8string decoratorDefinitionNameOf(const AST &definition)
+    {
+        for (const auto &sub : definition.subNodes)
+        {
+            if (!std::holds_alternative<AST>(sub))
+                continue;
+            const AST &name = std::get<AST>(sub);
+            if (std::get<0>(name.rule) != IR_RULE_SET || std::get<1>(name.rule) != u8"def_name")
+                continue;
+            for (const auto &s : name.subNodes)
+                if (std::holds_alternative<TokenStream::Token>(s))
+                    return std::get<TokenStream::Token>(s).data;
+        }
+        return {};
+    }
+
     // ---- 分组出口：N 个装饰器 + 恰一条定义 → $IR/decorated（decorator.md §2）----
     //
     // 调用点在 compile.hpp 的 commonBlock SyntaxConvert（category 1 分支）。到这一步，
@@ -174,16 +214,46 @@ namespace biuc
             throw error(*group.filename, group.position,
                         "分组 block（category = 1）缺少 def / enum / interface 语句"
                         "（docs/grammar/decorator.md §1）");
-        if (decorators.empty())
+        // ---- 摘出内置标记装饰器 `@classmethod`（docs/grammar/class.md §6）----
+        // `classmethod` 是 builtin 导出的**符号量对象**，不是可调用值 —— 因此它绝不能
+        // 进入运行期装饰链（那里会用 biu_invoke 逐个调用装饰器）。编译器在此把它认出来、
+        // 从链里摘掉，并用 `$IR/decorated.subId = 1` 记录「本定义是类方法」，
+        // 供生成阶段做**纯编译期**的成员落点判定。
+        std::vector<const AST *> runtimeDecorators;
+        bool classmethodMarked = false;
+        for (const AST *dec : decorators)
+        {
+            const AST *expr = irDecoratorExpressionOf(*dec);
+            if (expr != nullptr && decoratorIsBareClassmethod(*expr))
+            {
+                // 只能修饰函数定义（enum / interface / class 没有「类方法」概念）
+                if (!(std::get<0>(definition->rule) == IR_RULE_SET &&
+                      std::get<1>(definition->rule) == u8"def"))
+                    throw error(*dec->filename, dec->position,
+                                "@classmethod 只能修饰 def 语句（docs/grammar/class.md §6）");
+                // `__init__` 必须留在实例成员索引表第 0 项、从实例槽取函数对象
+                //（`biu_new` 按名定位），与「类方法不进实例成员表」互斥。
+                if (decoratorDefinitionNameOf(*definition) == u8"__init__")
+                    throw error(*dec->filename, dec->position,
+                                "__init__ 不允许被装饰为类方法（@classmethod）"
+                                "（docs/grammar/class.md §6）");
+                classmethodMarked = true;
+                continue; // 不进运行期装饰链
+            }
+            runtimeDecorators.push_back(dec);
+        }
+
+        // 装饰器全被摘掉且没有 classmethod 标记 → 空装饰链（防御）
+        if (runtimeDecorators.empty() && !classmethodMarked)
             throw error(*group.filename, group.position,
                         "generateIR：$IR/decorated 至少需要一个装饰器");
 
         AST out;
         out.rule = RuleKey{std::u8string(IR_RULE_SET), u8"decorated"};
-        out.subId = 0;
+        out.subId = classmethodMarked ? 1 : 0;
         out.filename = group.filename;
         out.position = group.position;
-        for (const AST *dec : decorators)
+        for (const AST *dec : runtimeDecorators)
         {
             AST copy = *dec;
             copy.parent = nullptr; // 父链由后续 linkParents 重建

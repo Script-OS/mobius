@@ -57,6 +57,7 @@
 #include "return.hpp"
 #include "enum.hpp"
 #include "interface.hpp" // interface 定义语句与 interfaceBlock（docs/grammar/interface.md）
+#include "class.hpp"      // 类定义语句与 classBlock（docs/grammar/class.md）
 #include "decorator.hpp" // 装饰器语句与 $IR/decorated（docs/grammar/decorator.md）
 #include "loop.hpp"
 #include "block_category.hpp"
@@ -215,6 +216,8 @@ namespace biuc
                             return {irMakeEnumFromGroup(node)}; // enum 定义（展平，docs/grammar/enum.md §2）
                         if (irIsInterfaceNode(*definition))
                             return {irMakeInterfaceFromGroup(node)}; // interface 定义（展平，interface.md §2）
+                        if (irIsClassNode(*definition))
+                            return {irMakeClassFromGroup(node)}; // class 定义（展平，docs/grammar/class.md §1）
                         return {irMakeDefFromGroup(node)};      // 函数定义（展平，docs/grammar/def.md §2）
                     }
                     if (node.subId == 2)
@@ -315,17 +318,30 @@ namespace biuc
             BlockRule::Ptr interfaceBlock =
                 initInterfaceStmt(commonBlock, commonExp, keywords, transforms);
 
+            // 类定义语句与 classBlock（docs/grammar/class.md）：`classBlock` 复用
+            // commonBlock 已注册的 let/const/def/enum/interface 规则对象（同一 shared_ptr），
+            // 追加 mixinStmt 与 classStmt（自递归 → 类可嵌套）；**没有** expression 规则。
+            // `classStmt` 属性 {1, true, true, true, true} + 缩进子块 = classBlock；
+            // 三阶段回调（语义检查 / 类名注册（const）/ → $IR/class）。注册在
+            // initDecoratorStmt 之前 → SyntaxConvert 应用晚于装饰器规则，于是
+            // category 1 分组出口看到的子节点已是 `$IR/decorator`。
+            BlockRule::Ptr classBlock = initClassStmt(commonBlock, commonExp, keywords, transforms);
+
             // 装饰器语句（docs/grammar/decorator.md）：`macro stmt decoratorStmt None
             // Symbol("@") + commonExp`，属性 {category=1, head, next, tail=false,
-            // tailable=false} → 与它装饰的定义（def / enum / interface）同属一个 category 1
-            // 分组，可叠加多层。**最后注册** → parse 最先尝试（`@` 不是任何其它规则的首
-            // token）；SyntaxConvert 也最先应用，于是分组出口看到的子节点已经是
+            // tailable=false} → 与它装饰的定义（def / enum / interface / class）同属一个
+            // category 1 分组，可叠加多层。**最后注册** → parse 最先尝试（`@` 不是任何其它
+            // 规则的首 token）；SyntaxConvert 也最先应用，于是分组出口看到的子节点已经是
             // `$IR/decorator`（compile.hpp 的 category 1 分支据此组装 `$IR/decorated`）。
             initDecoratorStmt(commonBlock, commonExp, keywords, transforms);
+            // 类体里也要能写装饰器（`@classmethod`）：decoratorStmt 直到上一步才注册，
+            // 故在此把它追加进 classBlock（docs/grammar/class.md §6）。
+            classAttachDecoratorStmt(commonBlock, classBlock);
 
             blocks.push_back(commonBlock); // blocks[0] 恒为解析入口 commonBlock
             blocks.push_back(enumBlock);
             blocks.push_back(interfaceBlock);
+            blocks.push_back(classBlock);
             expressions.push_back(commonExp);
         }
 

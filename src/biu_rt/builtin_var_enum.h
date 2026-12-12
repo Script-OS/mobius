@@ -42,7 +42,10 @@ typedef enum biu_builtin_var_index
     // 下标因此保持不变（生成代码里的下标记号、测试对表、ctx->builtins 锚点解析都不受影响）。
     BIU_BUILTIN_ITERABLE,  // interface：可迭代对象（成员 iter → builtin.Iterator）
     BIU_BUILTIN_ITERATOR,  // interface：迭代器（成员 next → Any、done → Bool）
-    BIU_BUILTIN_COUNT      // 18：上界 / 越界哨兵
+    // 类方法标记（docs/grammar/class.md §6）：builtin 导出的**真实函数对象**——
+    // 给实参函数对象打 classmethod 标签并原样返回。**尾部追加**（既有 0..17 下标不变）。
+    BIU_BUILTIN_CLASSMETHOD, // func：把函数对象标记为类方法
+    BIU_BUILTIN_COUNT      // 19：上界 / 越界哨兵
 } biu_builtin_var_index;
 
 // 导出下标 → 变量名（越界 → NULL）。builtin.c 建 closure 与前端建编译期名字表共用。
@@ -87,6 +90,8 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
         return "Iterable";
     case BIU_BUILTIN_ITERATOR:
         return "Iterator";
+    case BIU_BUILTIN_CLASSMETHOD:
+        return "classmethod";
     default:
         return NULL;
     }
@@ -95,9 +100,9 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
 // 契约自检：导出变量个数被冻结。增删 builtin 导出变量必须同步本文件（以及
 // builtin.c 的 closure 填充与 docs/builtin.md §3 的表格）。
 #ifdef __cplusplus
-static_assert(BIU_BUILTIN_COUNT == 18, "builtin 必须有 18 个导出变量（docs/builtin.md §3）");
+static_assert(BIU_BUILTIN_COUNT == 19, "builtin 必须有 19 个导出变量（docs/builtin.md §3）");
 #else
-_Static_assert(BIU_BUILTIN_COUNT == 18, "builtin 必须有 18 个导出变量（docs/builtin.md §3）");
+_Static_assert(BIU_BUILTIN_COUNT == 19, "builtin 必须有 19 个导出变量（docs/builtin.md §3）");
 #endif
 
 #ifdef __cplusplus

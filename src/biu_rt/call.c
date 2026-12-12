@@ -186,13 +186,12 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
         return NULL;
     }
 
-    // ---- 3.1 当前类型（Self）：函数对象 self 槽（成员方法时有效，layout.h §5.1） ----
+    // ---- 3.1 当前类型（Self）：函数对象 Self 上下文槽优先，否则 self 槽 ----
     // 参数约束中的 Self（不带名字的 type_var，type_sys.md §8.2）按当前类型解析；
-    // self 缺失 / 无法求当前类型 → selfType = NULL（约束原样，行为与本轮前一致）。
-    biu_ptr selfObj = NULL;
-    if (fnObj->size > BIU_FUNC_OBJ_SELF_FIELD)
-        selfObj = biu_slot_ptr(fnObj->body[BIU_FUNC_OBJ_SELF_FIELD]);
-    biu_ptr selfType = biu_self_type_of(selfObj);
+    // 类方法 body[1] = 所属 class（self 仍 NULL）、实例方法从 body[0] 的实例推导。
+    // 两槽均空 / 无法求当前类型 → selfType = NULL（约束原样，既有失败路径）。
+    biu_ptr selfSource = biu_func_obj_self_source((biu_ptr)fnObj);
+    biu_ptr selfType = biu_self_type_of(selfSource);
 
     // ---- 4. 构造最终参数对象 final（N 槽） ----
     // 无命名参数且位置参数恰为 N 个 → 直接复用 args（免分配，全部槽位将在步骤 5
@@ -230,7 +229,7 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
             // 有当前类型（selfType 非空）时 Self 一并解析为当前类型（§3.1）。
             biu_ptr typeDesc = biu_slot_ptr(paramDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
             if (env != NULL || selfType != NULL)
-                typeDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfObj);
+                typeDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfSource);
             if (typeDesc == NULL && ctx->error != NULL)
                 BIU_CALL_ASSEMBLY_FAIL(ctx); // 约束消解失败
             if (!biu_obj_is_type(ctx, final->value[i], typeDesc))
@@ -268,7 +267,7 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
             {
                 biu_ptr typeDesc = biu_slot_ptr(paramDesc->value[j * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
                 if (env != NULL || selfType != NULL)
-                    typeDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfObj);
+                    typeDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfSource);
                 if (typeDesc == NULL && ctx->error != NULL)
                     BIU_CALL_ASSEMBLY_FAIL(ctx); // 约束消解失败
                 if (!biu_obj_is_type(ctx, final->value[j], typeDesc))
@@ -300,7 +299,7 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
     biu_ptr result = fn(ctx, callee, (biu_ptr)final);
 
     // ---- 9. 返回值约束校验（docs/runtime/call.md §4 第 9 步） ----
-    // 与步骤 5/6 的**参数**约束完全同源：先按特化实参（env）与当前类型（selfObj）消解
+    // 与步骤 5/6 的**参数**约束完全同源：先按特化实参（env）与当前类型（selfSource）消解
     // 约束中的占位符，再用同一个谓词 biu_obj_is_type 判定。返回约束因此对普通调用
     // （env == NULL，约束原样）与泛型特化调用（env 非空，`-> T` 解析为实参类型）
     // 走同一条路径 —— 没有任何特例：显式值、裸 return 的 None、函数体自然结束的 None
@@ -314,7 +313,7 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
         biu_ptr retDesc = (rawDesc->size > BIU_FUNC_RET_FIELD)
                               ? biu_slot_ptr(rawDesc->body[BIU_FUNC_RET_FIELD])
                               : NULL;
-        retDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, retDesc, selfObj);
+        retDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, retDesc, selfSource);
         if (retDesc == NULL && ctx->error != NULL)
             result = NULL; // 约束消解失败（与参数路径同款判定）
         else if (!biu_obj_is_type(ctx, result, retDesc))

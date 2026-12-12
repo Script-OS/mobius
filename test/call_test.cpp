@@ -169,13 +169,19 @@ namespace
         return desc;
     }
 
-    // 工具：构造函数对象（biu_object；type→函数描述对象；body[0]=self，可为 NULL）
-    biu_object *makeFunction(GCState *state, biu_object *desc, biu_ptr self, bool pin = true)
+    // 工具：构造函数对象（biu_object；type→函数描述对象；body[0]=self，body[1]=Self
+    // 上下文来源；二者可为 NULL）
+    biu_object *makeFunction(GCState *state, biu_object *desc, biu_ptr self,
+                             biu_ptr selfType = nullptr, bool pin = true)
     {
-        biu_object *fn = createGCObject(state, pin, (biu_ptr)desc, nullptr, 1);
+        biu_object *fn = createGCObject(state, pin, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
         if (self != nullptr)
         {
             object_set_field(fn, BIU_FUNC_OBJ_SELF_FIELD, self, FIELD_TAG_COMMON);
+        }
+        if (selfType != nullptr)
+        {
+            object_set_field(fn, BIU_FUNC_OBJ_SELF_TYPE_FIELD, selfType, FIELD_TAG_COMMON);
         }
         return fn;
     }
@@ -736,7 +742,7 @@ TEST_CASE("Call.ArgsRootedDuringCall", "[call]")
 
     // 临时对象：callee / self / args 均不 pin，仅靠帧挂载存活
     biu_object *self = createGCObject(f.state, false, nullptr, nullptr, 0);
-    biu_object *callee = makeFunction(f.state, desc, (biu_ptr)self, false);
+    biu_object *callee = makeFunction(f.state, desc, (biu_ptr)self, nullptr, false);
     biu_native *argVal = createGCNative(f.state, false, 99);
     biu_tuple *args = createGCTuple(f.state, false, 1);
     args->value[0] = (biu_ptr)argVal;
@@ -913,6 +919,63 @@ TEST_CASE("Call.SelfConstraint", "[call]")
     f.ctx.error = nullptr;
     biu_object *plainFn = makeFunction(f.state, desc, nullptr);
     CHECK(biu_call(&f.ctx, (biu_ptr)plainFn, (biu_ptr)argsX, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(f.record.calls == 2);
+}
+
+// Self 上下文槽（body[1]）优先于 self 槽（body[0]）：类方法 self = NULL，
+// 但 Self 仍解析为所属 class（docs/runtime/layout.md §5.1）。
+TEST_CASE("Call.SelfContextSlot", "[call]")
+{
+    CallTestFixture f;
+    biu_object *builtinFunc = createGCObject(f.state, true, nullptr, nullptr, 0);
+
+    biu_object *classX = createGCObject(f.state, true, nullptr, nullptr, 0);
+    classX->extendType = BIU_CLASS_EXTEND_TYPE;
+    classX->type = (biu_ptr)classX;
+    biu_object *classY = createGCObject(f.state, true, nullptr, nullptr, 0);
+    classY->extendType = BIU_CLASS_EXTEND_TYPE;
+    classY->type = (biu_ptr)classY;
+
+    biu_object *selfVar = createGCObject(f.state, true, nullptr, nullptr, 1);
+    selfVar->extendType = BIU_TYPE_VAR_EXTEND_TYPE;
+
+    biu_object *instX = createGCObject(f.state, true, (biu_ptr)classX, nullptr, 0);
+    biu_object *instY = createGCObject(f.state, true, (biu_ptr)classY, nullptr, 0);
+    biu_tuple *paramDesc = makeParamDesc(f.state, {"a"}, {(biu_ptr)selfVar}, {nullptr});
+    biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, paramDesc, nullptr,
+                                      (biu_ptr)f.any);
+    biu_tuple *argsX = createGCTuple(f.state, true, 1);
+    argsX->value[0] = (biu_ptr)instX;
+    biu_tuple *argsY = createGCTuple(f.state, true, 1);
+    argsY->value[0] = (biu_ptr)instY;
+
+    // 1. 类方法形态：self = NULL、Self 上下文 = classX → Self 解析为 classX
+    f.ctx.error = nullptr;
+    biu_object *method = makeFunction(f.state, desc, nullptr, (biu_ptr)classX);
+    CHECK(biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)argsX, nullptr) != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(f.record.calls == 1);
+    f.ctx.error = nullptr;
+    CHECK(biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)argsY, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(f.record.calls == 1); // 未进入实现
+
+    // 2. 显式 Self 上下文优先：self = instY、Self 上下文 = classX → Self 解析为 classX
+    f.ctx.error = nullptr;
+    biu_object *explicitCtx = makeFunction(f.state, desc, (biu_ptr)instY, (biu_ptr)classX);
+    CHECK(biu_call(&f.ctx, (biu_ptr)explicitCtx, (biu_ptr)argsX, nullptr) != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(f.record.calls == 2);
+    f.ctx.error = nullptr;
+    CHECK(biu_call(&f.ctx, (biu_ptr)explicitCtx, (biu_ptr)argsY, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(f.record.calls == 2);
+
+    // 3. 两槽均空 → 无当前类型，Self 约束原样 → 失败（维持既有路径）
+    f.ctx.error = nullptr;
+    biu_object *emptyCtx = makeFunction(f.state, desc, nullptr);
+    CHECK(biu_call(&f.ctx, (biu_ptr)emptyCtx, (biu_ptr)argsX, nullptr) == nullptr);
     CHECK(f.ctx.error != nullptr);
     CHECK(f.record.calls == 2);
 }

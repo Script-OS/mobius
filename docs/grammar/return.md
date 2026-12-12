@@ -134,7 +134,7 @@ llvm.return %v                        // 裸 return → %v = null（builtin.None
 ```
 ① 把 result 挂到 ctx->callerFrame->value[BIU_FRAME_ARGS]   // 消解/判定可能分配 → 保活
 ② ret = 描述对象->body[BIU_FUNC_RET_FIELD]
-③ ret = biu_resolve_param_constraint_self(ctx, env, rawDesc, ret, selfObj)   // ← 先消解
+③ ret = biu_resolve_param_constraint_self(ctx, env, rawDesc, ret, selfSource)   // ← 先消解
 ④ 消解失败（ret == NULL && ctx->error != NULL）→ 结果置 None
    否则 !biu_obj_is_type(ctx, result, ret) → 置错，结果置 None
 ⑤ 复位挂载
@@ -142,7 +142,7 @@ llvm.return %v                        // 裸 return → %v = null（builtin.None
 
 **三个要点**：
 
-1. **先消解、后判定**：返回约束与**参数**约束走同一个消解函数、同一份 `env` / `selfObj`
+1. **先消解、后判定**：返回约束与**参数**约束走同一个消解函数、同一份 `env` / `selfSource`
    —— 特化调用（`callee` 的描述对象是 `typeSpec`）时 `env` 非 NULL，约束里的类型参数
    被换成实参类型；非特化时 `env == NULL`，约束原样返回。参数路径也是这两步
    （call.c 步骤 5/6），因此两者语义天然一致。

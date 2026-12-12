@@ -124,7 +124,7 @@ typedef struct biu_int_impl
 
 ## 6. `biu_new` 零值预填充（`Int()` = 0）
 
-class `body[5]`（`BIU_CLASS_AST_FIELD`，成员预填充函数）装一个内建函数对象（描述对象 6 槽：名称 `builtin.Int.__prefill`、`body[3]` = `biu_native` 指向预填充函数、无 spec_desc / arg_desc；函数对象容量 1、self 槽空）。
+class `body[5]`（`BIU_CLASS_AST_FIELD`，成员预填充函数）装一个内建函数对象（描述对象 6 槽：名称 `builtin.Int.__prefill`、`body[3]` = `biu_native` 指向预填充函数、无 spec_desc / arg_desc；函数对象容量 `BIU_FUNC_OBJ_SIZE`、self / Self 上下文两槽均空）。
 
 > **返回约束（`body[4]`）留 NULL 是正确的**：预填充函数的成功路径**恒返回 NULL**
 > （零值预填充，见下），而 `body[4] == NULL` 对可调用描述对象的语义正是「严格

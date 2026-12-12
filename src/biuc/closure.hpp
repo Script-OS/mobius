@@ -29,9 +29,10 @@
 //
 // 捕获表按**声明出现顺序**分配 closure 槽号（确定性，与生成顺序一致）。
 
-#include "def.hpp"  // $IR/def 家族访问器
-#include "exp.hpp"  // CommonExpId::Var（Var 引用节点的 subId）
-#include "loop.hpp" // $IR/loop 家族访问器
+#include "class.hpp" // $IR/class 家族访问器（类体是捕获边界，见 walkNestedClass）
+#include "def.hpp"    // $IR/def 家族访问器
+#include "exp.hpp"    // CommonExpId::Var（Var 引用节点的 subId）
+#include "loop.hpp"   // $IR/loop 家族访问器
 #include "parser.hpp"
 
 #include <algorithm>
@@ -210,6 +211,68 @@ namespace biuc
         // 语句 / 块容器的遍历
         inline void walkBlock(const AST &container, Analyzer &an);
 
+        inline void walkNestedDef(const AST &def, Analyzer &an);
+        inline void walkNestedClass(const AST &classNode, Analyzer &an);
+
+        // 类体里的一个成员 —— 在**类体边界**（fnDepth 已 +1）内遍历。
+        //   var_def     → 约束 / 初始化式（内层求值，可捕获外层变量）
+        //   def         → 复用 walkNestedDef（方法体是独立函数，自带一层）
+        //   class       → 递归（嵌套类同样是一次边界）
+        //   其余（decorated / enum / interface …）→ 先按表达式收集 Var 引用，
+        //                再递归进入其中可能存在的定义节点。
+        inline void walkClassMember(const AST &node, Analyzer &an)
+        {
+            if (isIr(node, u8"def"))
+            {
+                walkNestedDef(node, an);
+                return;
+            }
+            if (isIr(node, u8"class"))
+            {
+                walkNestedClass(node, an);
+                return;
+            }
+            if (isIr(node, u8"var_def"))
+            {
+                walkPayloadExpr(node, u8"var_type", an);
+                walkPayloadExpr(node, u8"var_init", an);
+                return;
+            }
+            walkExpr(node, an);
+            for (const auto &sub : node.subNodes)
+            {
+                if (!std::holds_alternative<AST>(sub))
+                    continue;
+                const AST &child = std::get<AST>(sub);
+                if (isIr(child, u8"def") || isIr(child, u8"class") || isIr(child, u8"var_def"))
+                    walkClassMember(child, an);
+            }
+        }
+
+        // 类定义（`$IR/class`）：
+        //   定义点（**外层**求值）：mixin 实参、类型特化实参；
+        //   类体（**内层**求值）：成员预填充函数里求值成员的初始化 / 装饰器表达式，
+        //     因此类体是一次**嵌套边界**（fnDepth + 1）。外层函数的局部变量被类体引用时
+        //     必须计入捕获，否则预填充函数的定义处 closure 里没有它（class.md §7）。
+        //   成员名**不声明**：类成员不绑定为作用域名字（与 irBindMemberDefinition 一致）。
+        inline void walkNestedClass(const AST &classNode, Analyzer &an)
+        {
+            for (const AST *arg : irClassMixinArgsOf(classNode))
+                walkExpr(*arg, an);
+            for (const AST *param : irClassSpecParamsOf(classNode))
+                walkExpr(*param, an);
+
+            ++an.fnDepth;
+            an.pushScope();
+            for (const AST *member : irClassMembersOf(classNode))
+                walkClassMember(*member, an);
+            an.popScope();
+            --an.fnDepth;
+
+            // 类名是外层的一个 const 变量声明（定义之后可见）
+            an.declare(irClassNameOf(classNode));
+        }
+
         // 一个嵌套函数边界（$IR/def）：参数约束在**外层**求值（定义点），参数默认值与
         // 函数体在**内层**（默认值 thunk 是独立生成的函数，见 docs/grammar/def.md §4）。
         // 处理完再在外层声明函数名。
@@ -285,6 +348,12 @@ namespace biuc
             if (isIr(stmt, u8"def"))
             {
                 walkNestedDef(stmt, an);
+                return;
+            }
+            if (isIr(stmt, u8"class"))
+            {
+                // 类体成员的初始化 / 装饰器表达式在成员预填充函数里求值 → 一次嵌套边界
+                walkNestedClass(stmt, an);
                 return;
             }
             if (isIr(stmt, u8"assign"))
