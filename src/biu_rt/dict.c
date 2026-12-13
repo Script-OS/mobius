@@ -366,6 +366,19 @@ biu_ptr biu_dict_insert(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr val
     return NULL;
 }
 
+biu_ptr biu_dict_put(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr value)
+{
+    biu_object *impl = biu_dict_impl_of(ctx, dict);
+    if (impl == NULL || !dict_key_hashable(ctx, key) || !dict_value_type_ok(ctx, dict, value))
+        return NULL;
+    if (!biu_hash_map_set(ctx, impl, key, value))
+    {
+        dict_error(ctx);
+        return NULL;
+    }
+    return NULL;
+}
+
 biu_ptr biu_dict_remove(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
 {
     biu_object *impl = biu_dict_impl_of(ctx, dict);
@@ -608,15 +621,7 @@ static biu_ptr dict_index_set_native(runtime_ctx *ctx, biu_ptr callee, biu_ptr a
     }
     biu_ptr dict = biu_slot_ptr(((biu_tuple *)closure)->value[BIU_CLOSURE_VAR_BASE + 0]);
     biu_ptr key = biu_slot_ptr(((biu_tuple *)closure)->value[BIU_CLOSURE_VAR_BASE + 1]);
-    biu_object *impl = biu_dict_impl_of(ctx, dict);
-    if (impl == NULL || !dict_key_hashable(ctx, key) || !dict_value_type_ok(ctx, dict, value))
-        return NULL;
-    if (!biu_hash_map_set(ctx, impl, key, value))
-    {
-        dict_error(ctx);
-        return NULL;
-    }
-    return NULL;
+    return biu_dict_put(ctx, dict, key, value);
 }
 
 biu_ptr biu_dict_index(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)

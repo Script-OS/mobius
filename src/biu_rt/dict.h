@@ -53,6 +53,8 @@ extern "C"
     biu_object *biu_dict_impl_of(runtime_ctx *ctx, biu_ptr dict);
 
     biu_ptr biu_dict_insert(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr value);
+    // Index setter / 字面量使用的 upsert（重复 key 覆盖，保持首次位置）。
+    biu_ptr biu_dict_put(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr value);
     biu_ptr biu_dict_remove(runtime_ctx *ctx, biu_ptr dict, biu_ptr key);
     biu_ptr biu_dict_size(runtime_ctx *ctx, biu_ptr dict);
     biu_ptr biu_dict_has(runtime_ctx *ctx, biu_ptr dict, biu_ptr key);

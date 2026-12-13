@@ -46,6 +46,8 @@
 
 #include "../src/biu_rt/bigint.h"
 #include "../src/biu_rt/str.h"
+#include "../src/biu_rt/list.h"
+#include "../src/biu_rt/dict.h"
 #include "../src/biu_rt/flt.h"
 #include "../src/biu_rt/call.h"
 #include "../src/biu_rt/ops.h"
@@ -374,6 +376,10 @@ namespace
                 {"biu_int_from_i64", reinterpret_cast<void *>(&biu_int_from_i64)},
                 {"biu_int_from_decimal", reinterpret_cast<void *>(&biu_int_from_decimal)},
                 {"biu_str_from_utf8", reinterpret_cast<void *>(&biu_str_from_utf8)},
+                {"biu_dict_put", reinterpret_cast<void *>(&biu_dict_put)},
+                {"biu_dict_new", reinterpret_cast<void *>(&biu_dict_new)},
+                {"biu_list_push", reinterpret_cast<void *>(&biu_list_push)},
+                {"biu_list_new", reinterpret_cast<void *>(&biu_list_new)},
                 {"biu_float_from_double", reinterpret_cast<void *>(&biu_float_from_double)},
                 {"biu_compare", reinterpret_cast<void *>(&biu_compare)},
                 {"biu_tuple_new", reinterpret_cast<void *>(&biu_tuple_new)},

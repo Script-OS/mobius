@@ -859,6 +859,10 @@ namespace
             {"biu_int_from_i64", reinterpret_cast<void *>(&biu_int_from_i64)},
             {"biu_int_from_decimal", reinterpret_cast<void *>(&biu_int_from_decimal)},
             {"biu_str_from_utf8", reinterpret_cast<void *>(&biu_str_from_utf8)},
+                {"biu_dict_put", reinterpret_cast<void *>(&biu_dict_put)},
+                {"biu_dict_new", reinterpret_cast<void *>(&biu_dict_new)},
+                {"biu_list_push", reinterpret_cast<void *>(&biu_list_push)},
+                {"biu_list_new", reinterpret_cast<void *>(&biu_list_new)},
             {"biu_float_from_double", reinterpret_cast<void *>(&biu_float_from_double)},
             {"biu_compare", reinterpret_cast<void *>(&biu_compare)},
             // §9 求值支撑：元组 / Self / 函数类型 / 调用分派 / 真值
@@ -3940,4 +3944,68 @@ TEST_CASE("ExpLowering.JitDict", "[ExpLowering]")
     REQUIRE(si != nullptr);
     REQUIRE(si->size == 1);
     CHECK(si->limbs[0] == 2);
+}
+
+
+TEST_CASE("ExpLowering.JitListDictLiterals", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_list_dict_literals");
+    CHECK(f.ctx.error == nullptr);
+    biu_ptr a = moduleVarRaw(mod, "a");
+    REQUIRE(a != nullptr);
+    size_t an = 99;
+    CHECK(biu_list_size_of(&f.ctx, a, &an));
+    CHECK(an == 0);
+    biu_ptr b = moduleVarRaw(mod, "b");
+    REQUIRE(b != nullptr);
+    size_t n = 0;
+    CHECK(biu_list_size_of(&f.ctx, b, &n));
+    CHECK(n == 3);
+    biu_ptr d = moduleVarRaw(mod, "d");
+    REQUIRE(d != nullptr);
+    CHECK(biu_dict_size(&f.ctx, d) != nullptr);
+    f.ctx.error = nullptr;
+    biu_ptr ds = biu_dict_size(&f.ctx, d);
+    REQUIRE(ds != nullptr);
+    pinGCItem(f.state, ds);
+    const biu_int_impl *di = biu_int_impl_of(&f.ctx, ds);
+    REQUIRE(di != nullptr);
+    REQUIRE(di->size == 0);
+    biu_ptr e = moduleVarRaw(mod, "e");
+    REQUIRE(e != nullptr);
+    biu_ptr es = biu_dict_size(&f.ctx, e);
+    REQUIRE(es != nullptr);
+    pinGCItem(f.state, es);
+    const biu_int_impl *ei = biu_int_impl_of(&f.ctx, es);
+    REQUIRE(ei != nullptr);
+    REQUIRE(ei->size == 1);
+    CHECK(ei->limbs[0] == 2);
+    biu_ptr nest = moduleVarRaw(mod, "nest");
+    REQUIRE(nest != nullptr);
+    size_t nn = 0;
+    CHECK(biu_list_size_of(&f.ctx, nest, &nn));
+    CHECK(nn == 2);
+    biu_ptr dup = moduleVarRaw(mod, "dup");
+    REQUIRE(dup != nullptr);
+    biu_ptr key1 = biu_int_from_i64(&f.ctx, 1);
+    REQUIRE(key1 != nullptr);
+    pinGCItem(f.state, key1);
+    biu_ptr dupv = biu_dict_index(&f.ctx, dup, key1);
+    REQUIRE(dupv != nullptr);
+    pinGCItem(f.state, dupv);
+    biu_ptr dupval = biu_ref_resolve(&f.ctx, dupv);
+    REQUIRE(dupval != nullptr);
+    const biu_bytes *db = biu_str_impl_of(&f.ctx, dupval);
+    REQUIRE(db != nullptr);
+    CHECK(db->size == 1);
+    CHECK(db->value[0] == 'b');
+}
+
+
+TEST_CASE("ExpLowering.JitListDictLiteralsError", "[ExpLowering]")
+{
+    ExpFixture f;
+    (void)jitRunExample(f, "demo_list_dict_literals_error");
+    CHECK(f.ctx.error != nullptr);
 }

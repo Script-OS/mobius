@@ -442,6 +442,56 @@ namespace biuc
         return slot;
     }
 
+    // ListLiteral：先建 List{Any}，再从左到右求值并 push；列表对象常驻结果槽。
+    inline size_t irLowerListLiteral(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        mlir::Value any = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                                 mlir::ValueRange{state.ctxArg,
+                                                  irI64(state.builder, BIU_BUILTIN_ANY)});
+        mlir::Value list = irCall(state, "biu_list_new", /*hasResult=*/true,
+                                  mlir::ValueRange{state.ctxArg, any});
+        irFramePush(state, slot, list);
+        stack.depth = slot + 1;
+        for (const AST *item : irListItems(irExpChild(node, 0)))
+        {
+            const size_t elemSlot = irLowerExp(state, stack, *item);
+            irCall(state, "biu_list_push", /*hasResult=*/true,
+                   mlir::ValueRange{state.ctxArg, irFrameRead(state, slot),
+                                    irFrameRead(state, elemSlot)});
+            irFramePop(state, elemSlot);
+            stack.depth = slot + 1;
+        }
+        return slot;
+    }
+
+    // DictLiteral：先建 Dict{Any,Any}，每项求值 key → value → upsert（后值覆盖）。
+    inline size_t irLowerDictLiteral(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        mlir::Value any = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                                 mlir::ValueRange{state.ctxArg,
+                                                  irI64(state.builder, BIU_BUILTIN_ANY)});
+        mlir::Value dict = irCall(state, "biu_dict_new", /*hasResult=*/true,
+                                  mlir::ValueRange{state.ctxArg, any, any});
+        irFramePush(state, slot, dict);
+        stack.depth = slot + 1;
+        for (const AST *item : irListItems(irExpChild(node, 0)))
+        {
+            const AST &key = irExpChild(*item, 0);
+            const AST &value = irExpChild(*item, 1);
+            const size_t keySlot = irLowerExp(state, stack, key);
+            const size_t valueSlot = irLowerExp(state, stack, value);
+            irCall(state, "biu_dict_put", /*hasResult=*/true,
+                   mlir::ValueRange{state.ctxArg, irFrameRead(state, slot),
+                                    irFrameRead(state, keySlot), irFrameRead(state, valueSlot)});
+            irFramePop(state, valueSlot);
+            irFramePop(state, keySlot);
+            stack.depth = slot + 1;
+        }
+        return slot;
+    }
+
     inline size_t irLowerInt(IrGenState &state, IrExpStack &stack, const AST &node)
     {
         const size_t slot = stack.depth;
@@ -959,10 +1009,12 @@ namespace biuc
     // 直接分派，不做任何名字查找。非运算符节点用哨兵：enumPos = BIU_OP_POS_COUNT、
     // opIndex = BIU_OP_COUNT（越界值，语义即「本节点没有运算符」）；六个比较符不占
     // __op_table 索引（opIndex = BIU_OP_COUNT），走 biu_compare。
-    inline const std::array<IrExpEntry, 37> irExpTable = {{
+    inline const std::array<IrExpEntry, 39> irExpTable = {{
         {CommonExpId::Var, "Var", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerVar},
         {CommonExpId::Int, "Int", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerInt},
         {CommonExpId::Float, "Float", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerFloat},
+        {CommonExpId::ListLiteral, "ListLiteral", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerListLiteral},
+        {CommonExpId::DictLiteral, "DictLiteral", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerDictLiteral},
         {CommonExpId::Str, "Str", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerStr},
         {CommonExpId::Self, "Self", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerSelf},
         {CommonExpId::SubExp, "SubExp", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerSubExp},
@@ -1215,6 +1267,23 @@ namespace biuc
         case CommonExpId::Int:
         case CommonExpId::Float:
             return 1;
+        case CommonExpId::ListLiteral:
+        {
+            size_t peak = 1;
+            for (const AST *item : irListItems(irExpChild(node, 0)))
+                peak = std::max(peak, 1 + irExpPeak(*item));
+            return peak;
+        }
+        case CommonExpId::DictLiteral:
+        {
+            size_t peak = 1;
+            for (const AST *item : irListItems(irExpChild(node, 0)))
+            {
+                peak = std::max(peak, 1 + irExpPeak(irExpChild(*item, 0)));
+                peak = std::max(peak, 2 + irExpPeak(irExpChild(*item, 1)));
+            }
+            return peak;
+        }
         case CommonExpId::SubExp:
             return irExpPeak(irExpChild(node, 0));
         case CommonExpId::Member:

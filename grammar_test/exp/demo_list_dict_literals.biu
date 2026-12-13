@@ -1,0 +1,6 @@
+let a: Any = []
+let b: Any = [1, 2, 3,]
+let d: Any = {}
+let e: Any = {1: "a", 2: "b",}
+let dup: Any = {1: "a", 1: "b"}
+let nest: Any = [[1], {2: 3}]

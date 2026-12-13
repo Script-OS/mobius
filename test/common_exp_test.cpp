@@ -590,3 +590,48 @@ TEST_CASE("CommonExp_InvalidForms", "[CommonExp]")
     CHECK(parseError("a[]\n") == "test.biu:1:1: block parse failed.");
 }
 
+
+TEST_CASE("CommonExp_ListDictLiterals", "[CommonExp]")
+{
+    auto list0 = expAstOf("[]");
+    CHECK(list0.subId == 0); // VarLike 原始形态，normalize 后才是 ListLiteral
+    REQUIRE(subToken(list0, 0) != nullptr);
+    CHECK(subToken(list0, 0)->data == u8"[");
+    auto list2 = expAstOf("[1, 2,]");
+    CHECK(list2.subId == 0);
+    REQUIRE(subToken(list2, 0) != nullptr);
+    CHECK(subToken(list2, 0)->data == u8"[");
+
+    auto dict0 = expAstOf("{}");
+    CHECK(dict0.subId == 0);
+    REQUIRE(subToken(dict0, 0) != nullptr);
+    CHECK(subToken(dict0, 0)->data == u8"{");
+    auto dict2 = expAstOf("{1: 'a', 2: 'b',}");
+    CHECK(dict2.subId == 0);
+    REQUIRE(subToken(dict2, 0) != nullptr);
+    CHECK(subToken(dict2, 0)->data == u8"{");
+
+    auto dict1 = expAstOf("{1: 2}");
+    CHECK(dict1.subId == 0);
+    auto func = expAstOf("{1 -> 2}");
+    CHECK(func.subId == 0);
+    bool funcArrow = false;
+    for (const auto &sub : func.subNodes)
+        if (std::holds_alternative<TokenStream::Token>(sub) &&
+            std::get<TokenStream::Token>(sub).data == u8"->")
+            funcArrow = true;
+    CHECK(funcArrow);
+    CHECK(isExp(expAstOf("C{Int}"), CommonExpId::TypeSpec));
+    CHECK(isExp(expAstOf("a[1]"), CommonExpId::Index));
+    auto nested = expAstOf("[[1], {2: 3}]");
+    CHECK(nested.subId == 0);
+    REQUIRE(subToken(nested, 0) != nullptr);
+    CHECK(subToken(nested, 0)->data == u8"[");
+
+    CHECK(parseError("[,]\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("[1,,2]\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("[1 2]\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("{1}\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("{1:}\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("{1:2,,3:4}\n") == "test.biu:1:1: block parse failed.");
+}

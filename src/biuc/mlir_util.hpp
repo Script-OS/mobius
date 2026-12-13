@@ -416,6 +416,10 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_int_from_i64", ptr, {ptr, i64});
         irEnsureDecl(moduleBody, "biu_int_from_decimal", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_float_from_double", ptr, {ptr, f64});
+        irEnsureDecl(moduleBody, "biu_list_new", ptr, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_list_push", ptr, {ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_dict_new", ptr, {ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_dict_put", ptr, {ptr, ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_str_from_utf8", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_call_op_at", ptr, {ptr, i64, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_call_op_at_keep_ref", ptr, {ptr, i64, ptr, ptr});

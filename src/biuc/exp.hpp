@@ -39,6 +39,7 @@
 #ifndef BIUC_EXP_HPP
 #define BIUC_EXP_HPP
 
+#include <algorithm>
 #include <set>
 #include <string>
 #include <vector>
@@ -113,6 +114,10 @@ namespace biuc
 
         // 浮点字面量原子（词法 TokenType::Float；尾追加保持既有 id 稳定）。
         Float,
+
+        // 层 0 字面量原子（尾追加保持既有 id 稳定）。
+        ListLiteral,
+        DictLiteral,
     };
 
     // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字与 Self 关键字，
@@ -198,6 +203,31 @@ namespace biuc
             SeqNode{{}},
         }};
 
+        // Dict 项的 key / value 使用去掉 Range 的 condExp，使 `:` 只作分隔符。
+        // condExp 的 opTable 在完整 opTable 装配后回填（因此能递归包含 DictLiteral）。
+        auto dictCondExp = std::make_shared<Expression>();
+        dictCondExp->rule = commonExp->rule;
+        dictCondExp->wordMap = commonExp->wordMap;
+        dictCondExp->wordTypes = commonExp->wordTypes;
+        auto dictItem = SeqNode{{
+            dictCondExp,
+            TokenNode{Tokenizer::TokenType::Symbol, 0, u8":"},
+            dictCondExp,
+        }};
+        auto dictItems = SeqNode{{
+            dictItem,
+            RepeatNode{SeqNode{{
+                            TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
+                            dictItem,
+                        }},
+                        0, std::string::npos},
+            RepeatNode{TokenNode{Tokenizer::TokenType::Symbol, 0, u8","}, 0, 1},
+        }};
+        auto dictList = SelectNode{{
+            dictItems,
+            SeqNode{{}},
+        }};
+
         // 14 层优先级表（docs/grammar/exp.md；层内顺序无关——同一 token 至多命中一层，
         // 运算符以 token.data 区分）
         commonExp->opTable = {
@@ -210,6 +240,24 @@ namespace biuc
                         TokenNode{Tokenizer::TokenType::Symbol, 0, u8"("},
                         commonExp,
                         TokenNode{Tokenizer::TokenType::Symbol, 0, u8")"},
+                    }},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::VarLike,
+                    .subId = static_cast<size_t>(CommonExpId::ListLiteral),
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"["},
+                        plainList,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"]"},
+                    }},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::VarLike,
+                    .subId = static_cast<size_t>(CommonExpId::DictLiteral),
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"{"},
+                        dictList,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"}"},
                     }},
                 },
                 Expression::OpDesc{
@@ -426,6 +474,16 @@ namespace biuc
                 },
             },
         };
+
+        // Dict 项的 condExp：复用完整 opTable，但移除 Range（`:` 归 Dict 分隔符）。
+        dictCondExp->opTable = commonExp->opTable;
+        for (auto &level : dictCondExp->opTable)
+            level.erase(std::remove_if(level.begin(), level.end(),
+                                       [](const Expression::OpDesc &op) {
+                                           return op.type == Expression::OpType::Binary &&
+                                                  op.subId == static_cast<size_t>(CommonExpId::Range);
+                                       }),
+                        level.end());
     }
 
     // VarLike 节点规整（求值 lowering 的前置）：`(expr)` 括号与 `{参数 -> 返回}` 函数类型
@@ -450,8 +508,19 @@ namespace biuc
         CommonExpId id;
         if (head == u8"(")
             id = CommonExpId::SubExp;
+        else if (head == u8"[")
+            id = CommonExpId::ListLiteral;
         else if (head == u8"{")
-            id = CommonExpId::FuncType;
+        {
+            // FuncType 的 `->` 是 VarLike 结果的直接 token；嵌套 Dict 值里的函数类型
+            // 位于子 AST 中，不能递归扫描，否则外层 Dict 会被误判为 FuncType。
+            bool arrow = false;
+            for (const auto &sub : node.subNodes)
+                if (std::holds_alternative<TokenStream::Token>(sub) &&
+                    std::get<TokenStream::Token>(sub).data == u8"->")
+                    arrow = true;
+            id = arrow ? CommonExpId::FuncType : CommonExpId::DictLiteral;
+        }
         else
             return;
         node.rule = RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"};

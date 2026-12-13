@@ -51,6 +51,10 @@
 `find` 的 value 相等性优先 Compare EQ，不可用/失败时回退 identity；扫描顺序为 hash map
 的插入顺序。
 
+## 2.1 字面量
+
+`{k: v, k2: v2}` 是 `Dict{Any, Any}` 字面量（空 `{}` 合法，尾逗号合法）；每项先求值 key 再求值 value，最后 upsert。重复 key 的后值覆盖前值并保持首次插入位置。key 仍须通过 Hashable 校验。
+
 ## 3. Index ref
 
 `Dict.__op_table[Index]` 条目为 `(Self, Key) -> builtin.Dict.index`，返回 ref：

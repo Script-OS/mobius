@@ -223,6 +223,33 @@ TEST_CASE("Dict.Find", "[Dict]")
     CHECK(f.intValue(foundObj) == 7);
 }
 
+TEST_CASE("Dict.Put", "[Dict]")
+{
+    DictFixture f;
+    biu_ptr dict = f.makeDict();
+    REQUIRE(dict != nullptr);
+    CHECK(biu_dict_put(&f.ctx, dict, f.makeInt(1), f.makeStr("a")) == nullptr);
+    CHECK(biu_dict_put(&f.ctx, dict, f.makeInt(1), f.makeStr("b")) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+    biu_ptr sz = f.keep(biu_dict_size(&f.ctx, dict));
+    REQUIRE(sz != nullptr);
+    CHECK(f.intValue(sz) == 1);
+    biu_ptr ref = f.keep(biu_dict_index(&f.ctx, dict, f.makeInt(1)));
+    REQUIRE(ref != nullptr);
+    biu_ptr got = f.keep(biu_ref_resolve(&f.ctx, ref));
+    REQUIRE(got != nullptr);
+    CHECK(f.strEq(got, "b"));
+
+    // 非 Hashable key：upsert 也必须失败且不改表
+    biu_ptr anyDict = f.keep(biu_dict_new(&f.ctx, (biu_ptr)f.intClass(),
+                                          (biu_ptr)biu_builtin_var(&f.ctx, "Any")));
+    REQUIRE(anyDict != nullptr);
+    biu_ptr op = biu_builtin_var_at(&f.ctx, BIU_BUILTIN_OPERATOR);
+    f.ctx.error = nullptr;
+    CHECK(biu_dict_put(&f.ctx, anyDict, op, f.makeInt(1)) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
 TEST_CASE("Dict.Index", "[Dict]")
 {
     DictFixture f;
