@@ -1,0 +1,4 @@
+let l: Any = List{Int}()
+let a: Any = l.push(1)
+let r: Any = ref(l[0])
+let v: Any = r

@@ -409,6 +409,7 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_int_from_decimal", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_str_from_utf8", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_call_op_at", ptr, {ptr, i64, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_call_op_at_keep_ref", ptr, {ptr, i64, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_compare", ptr, {ptr, ptr, ptr, ptr});
         // §7 变量按编译期位置直取（docs/grammar/exp.md §9.8 词法作用域）：
         // callee.__closure（上层作用域 closure）/ closure 槽直取 / 父 closure / builtin 下标

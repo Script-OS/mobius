@@ -124,7 +124,7 @@ $IR/assign
 
 | 步骤 | 行为 |
 |---|---|
-| 1 | 目标求值到槽 0：`Ref` / `FuncCall` 按**保持 ref**（`irLowerExpKeepRef` → `biu_call_keep_ref` / `biu_invoke_keep_ref` 变体，不解 ref）；其余形态按该节点自身的既有求值规则 |
+| 1 | 目标求值到槽 0：`Ref` / `FuncCall` / `Index` 按**保持 ref**（`irLowerExpKeepRef` → `biu_call_keep_ref` / `biu_invoke_keep_ref` / `biu_call_op_at_keep_ref`；不解 ref）；其余形态按该节点自身的既有求值规则 |
 | 2 | 右侧表达式求值到槽 1 |
 | 3 | `biu_ref_assign(ctx, 目标, 值)` |
 | 4 | 弹槽 1、弹槽 0 |

@@ -93,6 +93,16 @@ for c in 'aé😀':
 
 `for` 仍走 `biu_iter_new` → `biu_iter_done` → `biu_iter_next` 三原语，不新增生成期特例。
 
+### 1.4 builtin.List 的迭代器
+
+`builtin.List` 的 `iter()` 返回内部 `builtin.List.Iterator`（`list` / `pos`）；`next()` 返回当前位置元素并前移，`done()` 按当前 `$size` 判断。List 的 `iter` 是实例方法，接口判定在 class 成员索引层完成；`for x in list` 走同一三原语。
+
+```biu
+for x in List{Int}():
+    # 空 List 立即结束
+    pass
+```
+
 ## 2. 运行期三原语（`ops.h` §12）
 
 `for` 的代码生成只发射三次固定调用，全部按「对象 + 方法」在 C 侧闭合——生成代码里

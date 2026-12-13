@@ -15,6 +15,7 @@
 // ((biu_object *)p)，本文件统一采用该内联转型写法。
 
 #include "call.h" // 包含 type_sys.h；提供完整 runtime_ctx 定义与 biu_call 声明
+#include "ops.h"  // biu_call_keep_ref（Index keep-ref 分派）
 #include "hash_map.h" // biu_hash_map_*（biu_vtable_get 的全局缓存，§9.4）
 #include <string.h>
 
@@ -752,7 +753,8 @@ static biu_ptr biu_op_match_side(runtime_ctx *ctx, biu_ptr owner, biu_ptr other,
     return NULL;
 }
 
-biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right)
+static biu_ptr biu_call_op_at_impl(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left,
+                                   biu_ptr right, bool keepRef)
 {
     if (ctx == NULL || ctx->state == NULL || ctx->callerFrame == NULL)
         return NULL; // 无法装配调用（ctx == NULL 亦无法置错，与既有函数一致）
@@ -825,7 +827,8 @@ biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu
     args->value[0] = left; // 一元 = 被操作对象；二元 = 左操作数
     if (arity == 2)
         args->value[1] = right;
-    biu_ptr result = biu_call(ctx, (biu_ptr)callee, (biu_ptr)args, NULL);
+    biu_ptr result = keepRef ? biu_call_keep_ref(ctx, (biu_ptr)callee, (biu_ptr)args, NULL)
+                            : biu_call(ctx, (biu_ptr)callee, (biu_ptr)args, NULL);
     // 实参元组与（描述对象形态的）包装函数对象均为本函数私有：调用结束即解除 pin
     //（不可达 → 交 GC 回收）
     unpinGCItem(args);
@@ -834,6 +837,18 @@ biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu
     if (ctx->error != NULL)
         return NULL; // 装配/执行失败（错误标志由 biu_call 置，本函数不清除）
     return result;
+}
+
+biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right)
+{
+    return biu_call_op_at_impl(ctx, opIndex, left, right, /*keepRef=*/false);
+}
+
+// 保持 ref 的运算符分派：与 biu_call_op_at 同语义，但实现返回 ref 时不调用
+// biu_ref_resolve（Index 赋值目标 / ref(...) 内层使用，docs/runtime/list.md §5）。
+biu_ptr biu_call_op_at_keep_ref(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right)
+{
+    return biu_call_op_at_impl(ctx, opIndex, left, right, /*keepRef=*/true);
 }
 
 // 符号量入口（§5.2.2）：先解析出索引再委托。运算符符号量的生产方（生成代码）走
@@ -1793,9 +1808,12 @@ static bool biu_run_prefill(runtime_ctx *ctx, biu_ptr clsObj, biu_object *inst, 
     pArgs->value[1] = (biu_ptr)fillIndex;
     pArgs->value[2] = clsObj;
     ctx->callerFrame->value[BIU_FRAME_ARGS] = (biu_ptr)pArgs; // 挂载（GC 保护）
+    const biu_ptr priorError = ctx->error;
     prefill(ctx, astPtr, (biu_ptr)pArgs);
     ctx->callerFrame->value[BIU_FRAME_ARGS] = NULL;
-    return true;
+    // 预填充函数**新置**错误（如 List() 缺少 Elem、用户 __init__ 预填充失败）→ 构造失败；
+    // 调用前已有的错误不归本次预填充负责（下游只置不清的纪律）。
+    return ctx->error == priorError || ctx->error == NULL;
 }
 
 // 成员索引表消占位（§8.2 规则经 biu_new 复用）：名字槽原样复制；

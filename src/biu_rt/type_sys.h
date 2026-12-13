@@ -306,6 +306,8 @@ extern "C"
     // **Convert 例外**：它按目标类型分派、没有第二个操作数，`biu_call_op_at` /
     // `biu_call_op` 对 BIU_OP_IDX_CONVERT 一律置错；请用 biu_call_convert。
     biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right);
+    // 同上但保留实现返回的 ref（List Index 的赋值目标 / ref(...) 内层用）。
+    biu_ptr biu_call_op_at_keep_ref(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right);
 
     // 类型转换（docs/type_sys.md §5.2.3）：在 obj 所属类的 __op_table[Convert] 中
     // 按**目标类型精确相等**匹配实现，以类方法调用执行（obj 作唯一位置实参），并校验

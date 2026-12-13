@@ -81,6 +81,8 @@ namespace biuc
             u8"Str",
             // 64 位浮点类型（docs/runtime/float.md；尾部追加，与 builtin_var_enum.h 同序）
             u8"Float",
+            // 泛型可变顺序容器（docs/runtime/list.md；尾部追加，与 builtin_var_enum.h 同序）
+            u8"List",
         };
         return names;
     }

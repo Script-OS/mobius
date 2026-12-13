@@ -1,0 +1,10 @@
+let l: Any = List{Int}()
+let a: Any = l.push(2)
+let b: Any = l.push(3)
+let first: Any = l[0]
+l[1] = 7
+let n: Any = l.size()
+let sum: Any = first + l[0]
+for x in l:
+    sum = sum + x
+let found: Any = l.find(7)

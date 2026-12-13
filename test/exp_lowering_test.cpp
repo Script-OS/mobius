@@ -33,7 +33,8 @@
 #include "../src/biu_rt/layout.h"  // 帧槽位常量 / biu_frame_create
 #include "../src/biu_rt/bigint.h"
 #include "../src/biu_rt/str.h"
-#include "../src/biu_rt/flt.h"  // biu_int_from_i64（mock Add 实现返回 builtin.Int）
+#include "../src/biu_rt/flt.h"
+#include "../src/biu_rt/list.h"  // biu_int_from_i64（mock Add 实现返回 builtin.Int）
 
 // MLIR：$IR → MLIR 生成、convert-to-llvm、JIT
 #include "../src/biuc/mlir_gen.hpp"
@@ -850,6 +851,10 @@ namespace
             // 求值入口
             {"biu_op_symbol_at", reinterpret_cast<void *>(&biu_op_symbol_at)},
             {"biu_call_op_at", reinterpret_cast<void *>(&biu_call_op_at)},
+            {"biu_call_op_at_keep_ref", reinterpret_cast<void *>(&biu_call_op_at_keep_ref)},
+            {"biu_ref_resolve", reinterpret_cast<void *>(&biu_ref_resolve)},
+            {"biu_ref_new", reinterpret_cast<void *>(&biu_ref_new)},
+            {"biu_ref_assign", reinterpret_cast<void *>(&biu_ref_assign)},
             {"biu_int_from_i64", reinterpret_cast<void *>(&biu_int_from_i64)},
             {"biu_int_from_decimal", reinterpret_cast<void *>(&biu_int_from_decimal)},
             {"biu_str_from_utf8", reinterpret_cast<void *>(&biu_str_from_utf8)},
@@ -3714,4 +3719,63 @@ TEST_CASE("ExpLowering.JitFloat", "[ExpLowering]")
     REQUIRE(impl != nullptr);
     REQUIRE(impl->size == 1);
     CHECK(impl->limbs[0] == 5);
+}
+
+
+TEST_CASE("ExpLowering.JitList", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_list");
+    CHECK(f.ctx.error == nullptr);
+    biu_ptr list = moduleVarRaw(mod, "l");
+    REQUIRE(list != nullptr);
+    CHECK(biu_list_is(&f.ctx, list));
+    size_t n = 0;
+    REQUIRE(biu_list_size_of(&f.ctx, list, &n));
+    CHECK(n == 2);
+    const biu_tuple *impl = biu_list_impl_of(&f.ctx, list);
+    REQUIRE(impl != nullptr);
+    const biu_int_impl *v0 = biu_int_impl_of(&f.ctx, impl->value[0]);
+    const biu_int_impl *v1 = biu_int_impl_of(&f.ctx, impl->value[1]);
+    REQUIRE(v0 != nullptr);
+    REQUIRE(v1 != nullptr);
+    CHECK(v0->size == 1);
+    CHECK(v0->limbs[0] == 2);
+    CHECK(v1->size == 1);
+    CHECK(v1->limbs[0] == 7);
+    biu_ptr sum = moduleVarRaw(mod, "sum");
+    REQUIRE(sum != nullptr);
+    const biu_int_impl *si = biu_int_impl_of(&f.ctx, sum);
+    REQUIRE(si != nullptr);
+    CHECK(si->size == 1);
+    CHECK(si->limbs[0] == 13);
+    biu_ptr found = moduleVarRaw(mod, "found");
+    REQUIRE(found != nullptr);
+    const biu_int_impl *fi = biu_int_impl_of(&f.ctx, found);
+    REQUIRE(fi != nullptr);
+    CHECK(fi->size == 1);
+    CHECK(fi->limbs[0] == 1);
+}
+
+
+
+TEST_CASE("ExpLowering.JitListRef", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_list_ref");
+    CHECK(f.ctx.error == nullptr);
+    biu_ptr list = moduleVarRaw(mod, "l");
+    biu_ptr v = moduleVarRaw(mod, "v");
+    REQUIRE(list != nullptr);
+    REQUIRE(v != nullptr);
+    const biu_tuple *impl = biu_list_impl_of(&f.ctx, list);
+    REQUIRE(impl != nullptr);
+    const biu_int_impl *li = biu_int_impl_of(&f.ctx, impl->value[0]);
+    const biu_int_impl *vi = biu_int_impl_of(&f.ctx, v);
+    REQUIRE(li != nullptr);
+    REQUIRE(vi != nullptr);
+    CHECK(li->size == 1);
+    CHECK(li->limbs[0] == 1);
+    CHECK(vi->size == 1);
+    CHECK(vi->limbs[0] == 1);
 }

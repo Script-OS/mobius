@@ -539,7 +539,10 @@ namespace biuc
         return *items[0];
     }
 
-    inline size_t irLowerIndex(IrGenState &state, IrExpStack &stack, const AST &node)
+    // keepRef = true 用于赋值目标 / ref(...) 内层：保留 Index 返回的 ref；
+    // 普通读取则按「默认解 ref」纪律调用 biu_ref_resolve（非 ref 原样返回，兼容旧 Index）。
+    inline size_t irLowerIndexImpl(IrGenState &state, IrExpStack &stack, const AST &node,
+                                   bool keepRef)
     {
         // 形态检查**先于**子节点降级：多下标是「留空项」而不是「未定义标识符」，
         // 先把下标表取出来校验，错误优先级与检查前移前一致（docs/grammar/exp.md §9.7）。
@@ -548,13 +551,22 @@ namespace biuc
         irLowerExp(state, stack, subscript);                              // 下标 → 槽 d+1
         mlir::Value obj = irFrameRead(state, slot);
         mlir::Value index = irFrameRead(state, slot + 1);
-        mlir::Value result = irCall(state, "biu_call_op_at", /*hasResult=*/true,
+        mlir::Value result = irCall(state, keepRef ? "biu_call_op_at_keep_ref" : "biu_call_op_at",
+                                    /*hasResult=*/true,
                                     mlir::ValueRange{state.ctxArg,
                                      irI64(state.builder, static_cast<int64_t>(BIU_OP_IDX_INDEX)), obj, index});
+        if (!keepRef)
+            result = irCall(state, "biu_ref_resolve", /*hasResult=*/true,
+                            mlir::ValueRange{state.ctxArg, result});
         irFramePush(state, slot, result);
         irFramePop(state, slot + 1);
         stack.depth = slot + 1;
         return slot;
+    }
+
+    inline size_t irLowerIndex(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        return irLowerIndexImpl(state, stack, node, /*keepRef=*/false);
     }
 
     // ---- 求值栈辅助：元组装配与批量出栈（ops.h §9）----
@@ -1062,6 +1074,9 @@ namespace biuc
             case CommonExpId::FuncCall:
                 slot = irLowerFuncCallImpl(state, stack, node, /*keepRef=*/true);
                 break;
+            case CommonExpId::Index:
+                slot = irLowerIndexImpl(state, stack, node, /*keepRef=*/true);
+                break;
             default:
                 throw error(*node.filename, node.position,
                             "refExp 的内层表达式必须可能产出 ref（只接受 Var / FuncCall / "
@@ -1136,7 +1151,8 @@ namespace biuc
     {
         const AST &target = irStripParens(node);
         const auto id = static_cast<CommonExpId>(target.subId);
-        if (id == CommonExpId::Ref || id == CommonExpId::FuncCall)
+        if (id == CommonExpId::Ref || id == CommonExpId::FuncCall ||
+            id == CommonExpId::Index)
             return irLowerExpKeepRef(state, stack, target);
         return irLowerExp(state, stack, target);
     }
