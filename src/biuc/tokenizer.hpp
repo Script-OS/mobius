@@ -12,6 +12,7 @@ namespace biuc::constants
     extern biuc::regexp::RegExp StrRE;
     extern biuc::regexp::RegExp SymbolRE;
     extern biuc::regexp::RegExp WordRE;
+    extern biuc::regexp::RegExp FloatRE;
     extern biuc::regexp::RegExp ConstantDecIntRE;
 
     extern biuc::regexp::RegExp IdentifierRE;
@@ -65,6 +66,7 @@ namespace biuc
             Word,
             Str,
             Int,
+            Float,
         };
 
         struct Token
@@ -81,6 +83,10 @@ namespace biuc
                 Rule{
                     .reg = StrRE,
                     .type = TokenType::Str,
+                },
+                Rule{
+                    .reg = FloatRE,
+                    .type = TokenType::Float,
                 },
                 Rule{
                     .reg = SymbolRE,
@@ -333,6 +339,7 @@ namespace biuc
                     {Tokenizer::TokenType::Word, "Word"},
                     {Tokenizer::TokenType::Str, "Str"},
                     {Tokenizer::TokenType::Int, "Int"},
+                    {Tokenizer::TokenType::Float, "Float"},
                 };
                 return std::format("<{},{}@{}:{}> `{}`", tokenName.at(type), subtype, position.row, position.col, std::string(data.begin(), data.end()));
             }

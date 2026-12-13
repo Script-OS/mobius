@@ -60,6 +60,7 @@
 
 #include "../src/biu_rt/bigint.h"
 #include "../src/biu_rt/str.h"
+#include "../src/biu_rt/flt.h"
 #include "../src/biu_rt/call.h"
 #include "../src/biu_rt/layout.h" // BIU_FUNC_OBJ_SELF_FIELD（方法函数对象 self 槽）
 #include "../src/biu_rt/op_enum.h"
@@ -374,6 +375,7 @@ namespace
                 {"biu_int_from_i64", reinterpret_cast<void *>(&biu_int_from_i64)},
                 {"biu_int_from_decimal", reinterpret_cast<void *>(&biu_int_from_decimal)},
                 {"biu_str_from_utf8", reinterpret_cast<void *>(&biu_str_from_utf8)},
+                {"biu_float_from_double", reinterpret_cast<void *>(&biu_float_from_double)},
                 {"biu_compare", reinterpret_cast<void *>(&biu_compare)},
                 {"biu_tuple_new", reinterpret_cast<void *>(&biu_tuple_new)},
                 {"biu_tuple_set", reinterpret_cast<void *>(&biu_tuple_set)},

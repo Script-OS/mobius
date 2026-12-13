@@ -110,6 +110,9 @@ namespace biuc
         // 里——它由 ref.hpp 的 makeRefExp 独立装配，经 normalizeRefExp 规整后带此
         // subId 进入求值。追加在末尾以保证既有 id 数值稳定。
         Ref,
+
+        // 浮点字面量原子（词法 TokenType::Float；尾追加保持既有 id 稳定）。
+        Float,
     };
 
     // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字与 Self 关键字，
@@ -134,9 +137,11 @@ namespace biuc
         commonExp->wordTypes.insert(Tokenizer::TokenType::Word);
         commonExp->wordTypes.insert(Tokenizer::TokenType::Str);
         commonExp->wordTypes.insert(Tokenizer::TokenType::Int);
+        commonExp->wordTypes.insert(Tokenizer::TokenType::Float);
         commonExp->wordMap[wordKey(Tokenizer::TokenType::Word, IdentifierTokenId)] = static_cast<size_t>(CommonExpId::Var);
         commonExp->wordMap[wordKey(Tokenizer::TokenType::Str, 0)] = static_cast<size_t>(CommonExpId::Str);
         commonExp->wordMap[wordKey(Tokenizer::TokenType::Int, 0)] = static_cast<size_t>(CommonExpId::Int);
+        commonExp->wordMap[wordKey(Tokenizer::TokenType::Float, 0)] = static_cast<size_t>(CommonExpId::Float);
         commonExp->wordMap[wordKey(Tokenizer::TokenType::Word, KeywordTokenId, u8"Self")] = static_cast<size_t>(CommonExpId::Self);
 
         // namedValue（FuncCall / TypeSpec 列表项）：Identifier '=' commonExp / commonExp。

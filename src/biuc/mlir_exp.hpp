@@ -46,7 +46,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -398,6 +401,47 @@ namespace biuc
     //   剥 `_` 分隔符（词法层允许 1_000）→ 校验全为十进制数字（否则编译期报错）→
     //   能装进 i64 时走 biu_int_from_i64（常见字面量不付 GMP 代价），否则走
     //   biu_int_from_decimal（mpn_set_str，任意精度）。两条路径结果语义相同。
+    // Float：十进制字面量 → builtin.Float（docs/grammar/exp.md §6.2）。
+    // 去掉 '_' 后规范化 `1.` / `.5`；溢出 / 非法格式在编译期报错，下溢正常舍入。
+    inline size_t irLowerFloat(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        const std::u8string text = irExpText(node, 0);
+        std::string digits;
+        digits.reserve(text.size());
+        for (const char8_t ch : text)
+            if (ch != u8'_')
+                digits.push_back(static_cast<char>(ch));
+        if (digits.empty())
+            throw error(*node.filename, node.position, "浮点字面量缺少数字");
+        if (digits.front() == '.')
+            digits.insert(digits.begin(), '0');
+        if (digits.back() == '.')
+            digits.push_back('0');
+        double value = 0.0;
+        const char *begin = digits.data();
+        const char *end = begin + digits.size();
+        auto parsed = std::from_chars(begin, end, value, std::chars_format::general);
+        bool ok = parsed.ec == std::errc{} && parsed.ptr == end;
+        if (!ok && parsed.ec == std::errc::result_out_of_range)
+        {
+            // from_chars 对 overflow / underflow 都报 out_of_range；用 strtod 分类。
+            errno = 0;
+            char *tail = nullptr;
+            value = std::strtod(digits.c_str(), &tail);
+            ok = tail != nullptr && *tail == '\0';
+        }
+        if (!ok)
+            throw error(*node.filename, node.position, "浮点字面量格式非法");
+        if (!std::isfinite(value))
+            throw error(*node.filename, node.position, "浮点字面量超出 binary64 范围");
+        mlir::Value obj = irCall(state, "biu_float_from_double", /*hasResult=*/true,
+                                 mlir::ValueRange{state.ctxArg, irF64(state.builder, value)});
+        irFramePush(state, slot, obj);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
     inline size_t irLowerInt(IrGenState &state, IrExpStack &stack, const AST &node)
     {
         const size_t slot = stack.depth;
@@ -915,9 +959,10 @@ namespace biuc
     // 直接分派，不做任何名字查找。非运算符节点用哨兵：enumPos = BIU_OP_POS_COUNT、
     // opIndex = BIU_OP_COUNT（越界值，语义即「本节点没有运算符」）；六个比较符不占
     // __op_table 索引（opIndex = BIU_OP_COUNT），走 biu_compare。
-    inline const std::array<IrExpEntry, 36> irExpTable = {{
+    inline const std::array<IrExpEntry, 37> irExpTable = {{
         {CommonExpId::Var, "Var", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerVar},
         {CommonExpId::Int, "Int", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerInt},
+        {CommonExpId::Float, "Float", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerFloat},
         {CommonExpId::Str, "Str", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerStr},
         {CommonExpId::Self, "Self", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerSelf},
         {CommonExpId::SubExp, "SubExp", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerSubExp},
@@ -1168,6 +1213,7 @@ namespace biuc
         {
         case CommonExpId::Var:
         case CommonExpId::Int:
+        case CommonExpId::Float:
             return 1;
         case CommonExpId::SubExp:
             return irExpPeak(irExpChild(node, 0));

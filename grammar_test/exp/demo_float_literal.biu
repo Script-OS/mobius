@@ -1,0 +1,8 @@
+let a: Any = 1.5
+let b: Any = .5
+let c: Any = 1e3
+let d: Any = 1e-400
+let n: Any = -1.5
+let sum: Any = a + b
+let plus: Any = 1.5 + 2.0
+let lt: Any = a < b

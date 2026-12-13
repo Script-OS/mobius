@@ -339,6 +339,13 @@ namespace biuc
                                                       builder.getI64IntegerAttr(value));
     }
 
+    inline mlir::Value irF64(mlir::OpBuilder &builder, double value)
+    {
+        mlir::MLIRContext *ctx = builder.getContext();
+        return builder.create<mlir::LLVM::ConstantOp>(mlir::UnknownLoc::get(ctx), mlir::Float64Type::get(ctx),
+                                                      builder.getF64FloatAttr(value));
+    }
+
     inline mlir::Value irBool(mlir::OpBuilder &builder, bool value)
     {
         mlir::MLIRContext *ctx = builder.getContext();
@@ -376,6 +383,7 @@ namespace biuc
         mlir::Type ptr = irPtrType(*ctx);
         mlir::Type i64 = mlir::IntegerType::get(ctx, 64);
         mlir::Type i1 = mlir::IntegerType::get(ctx, 1);
+        mlir::Type f64 = mlir::Float64Type::get(ctx);
         mlir::Type voidTy = mlir::LLVM::LLVMVoidType::get(ctx);
         // §7 / §5 / §2：import 与 scope 绑定
         irEnsureDecl(moduleBody, "biu_bytes_new", ptr, {ptr, ptr, i64, i1});
@@ -407,6 +415,7 @@ namespace biuc
         // 求值入口：builtin.Int 构造 / 运算符分派 / 比较协议（type_sys.h、ops.h §6）
         irEnsureDecl(moduleBody, "biu_int_from_i64", ptr, {ptr, i64});
         irEnsureDecl(moduleBody, "biu_int_from_decimal", ptr, {ptr, ptr, i64});
+        irEnsureDecl(moduleBody, "biu_float_from_double", ptr, {ptr, f64});
         irEnsureDecl(moduleBody, "biu_str_from_utf8", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_call_op_at", ptr, {ptr, i64, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_call_op_at_keep_ref", ptr, {ptr, i64, ptr, ptr});

@@ -51,6 +51,7 @@ namespace
             {Tokenizer::TokenType::Word, "Word"},
             {Tokenizer::TokenType::Str, "Str"},
             {Tokenizer::TokenType::Int, "Int"},
+            {Tokenizer::TokenType::Float, "Float"},
         };
         return names.at(t);
     }
@@ -115,9 +116,7 @@ TEST_CASE("Tokenizer_DocExampleTokenStream.FourLineNumberSample", "[Tokenizer_Do
                               "<EOL,0@1:4> ``",
                               "<Int,0@2:1> `1_000`",
                               "<EOL,0@2:6> ``",
-                              "<Int,0@3:1> `3`",
-                              "<Symbol,0@3:2> `.`",
-                              "<Int,0@3:3> `14`",
+                              "<Float,0@3:1> `3.14`",
                               "<EOL,0@3:5> ``",
                               "<Word,0@4:1> `__foo`",
                               "<EOL,0@4:6> ``",
@@ -174,6 +173,50 @@ TEST_CASE("Tokenizer_StringLiterals.BasicAndEscapes", "[Tokenizer_StringLiterals
     // 未闭合字符串：无法匹配任何规则 → can't parse
     auto bad = makeTok("'abc\n");
     CHECK(captureError(bad) == "test.biu:1:1: can't parse token here.");
+}
+
+TEST_CASE("Tokenizer_FloatRules.ValidAndInvalid", "[Tokenizer_FloatRules]")
+{
+    // 合法：整数/小数/省略一侧/指数/分隔符
+    for (const char *text : {"1.5", "1.", ".5", "1e3", "1E-3", "1.5e10", "1_000.5", "1e1_0"})
+    {
+        INFO("text: " << text);
+        auto toks = collect(*std::make_unique<Tokenizer>(makeTok(std::string(text) + "\n")));
+        REQUIRE(toks.size() >= 2);
+        CHECK(toks.front().find("<Float,0@1:1> `" + std::string(text) + "`") == 0);
+    }
+
+    // 非 Float：Int 仍为 Int；其它不产生覆盖全串的 Float
+    auto intTok = makeTok("1 1_000\n");
+    auto ints = collect(intTok);
+    CHECK(ints[0] == "<Int,0@1:1> `1`");
+    CHECK(ints[1] == "<Int,0@1:3> `1_000`");
+    auto hasFullFloat = [](const std::string &text) {
+        auto tok = makeTok(text + "\n");
+        try
+        {
+            const auto toks = collect(tok);
+            for (const auto &line : toks)
+                if (line.find("<Float,0@1:1> `" + text + "`") != std::string::npos)
+                    return true;
+        }
+        catch (const std::exception &)
+        {
+            return false; // 词法错误本身也满足「不产生覆盖全串的 Float」
+        }
+        return false;
+    };
+    for (const char *text : {"1.5x", "1e+3", "01.5"})
+    {
+        INFO("text: " << text);
+        CHECK_FALSE(hasFullFloat(text));
+    }
+
+    // 成员访问边界：1.5 + .foo
+    auto member = collect(*std::make_unique<Tokenizer>(makeTok("1.5.foo\n")));
+    CHECK(member[0] == "<Float,0@1:1> `1.5`");
+    CHECK(member[1] == "<Symbol,0@1:4> `.`");
+    CHECK(member[2] == "<Word,0@1:5> `foo`");
 }
 
 TEST_CASE("Tokenizer_IntRules.Lookahead", "[Tokenizer_IntRules]")

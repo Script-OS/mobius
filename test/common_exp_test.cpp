@@ -104,6 +104,20 @@ TEST_CASE("CommonExp_Atoms", "[CommonExp]")
     CHECK(isExp(str2, CommonExpId::Str));
     CHECK(subToken(str2, 0)->data == u8"'s'");
 
+    // Float：独立 TokenType::Float 原子（与 Int 同层）
+    auto flt = expAstOf("1.5");
+    CHECK(isExp(flt, CommonExpId::Float));
+    REQUIRE(flt.subNodes.size() == 1);
+    CHECK(subToken(flt, 0)->data == u8"1.5");
+    CHECK(subToken(flt, 0)->subtype == 0);
+    auto mixed = expAstOf("1 + 1.5");
+    CHECK(isExp(mixed, CommonExpId::Add));
+    CHECK(isExp(*subAst(mixed, 0), CommonExpId::Int));
+    CHECK(isExp(*subAst(mixed, 1), CommonExpId::Float));
+    auto negFloat = expAstOf("-1.5");
+    CHECK(isExp(negFloat, CommonExpId::Neg));
+    CHECK(isExp(*subAst(negFloat, 0), CommonExpId::Float));
+
     // Self：关键字原子（wordMap 用精确词形键登记，token 子类型为 KeywordTokenId）→
     // CommonExpId::Self；含义 = 构造表示「当前类型」的无名 TypeVar（exp.md §4，
     // 语义化属后续轮次）

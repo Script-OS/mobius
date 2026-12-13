@@ -4,7 +4,7 @@
 
 `commonExp` 是语言的一般表达式语法：**语句层面的表达式**（`builtin/expression-stmt` 语句的根节点，见 [parser.md](parser.md) §8），与宏文法内的 `<macro_exp>`（[macro.md](macro.md) §2.6，仅用于宏语句）相对——后者是宏专用表达式，前者覆盖语言常规运算（算术 / 位 / 移位 / 比较 / 逻辑 / 访问 / 调用 / 类型特化 / 函数类型描述 / 范围等）。
 
-本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**求值 lowering 已实现子集**（§9：表达式语句 → `$IR/exp` → 栈式 runtime 调用）；仍留空的是 await 异步协议、`Range` 类型定义与 `FuncCall` / `TypeSpec` 的实参元组装配；`builtin.Str` 已实现（见 [runtime/string.md](../runtime/string.md)）；`builtin.Int` 的表示、构造与全部数值运算符已实现（见 [runtime/bigint.md](../runtime/bigint.md)）；`builtin.Float` 的 binary64 算术 / 比较 / 双向 Convert 已实现（见 [runtime/float.md](../runtime/float.md)）；`builtin.List` 的泛型容器、Index ref 与迭代器已实现（见 [runtime/list.md](../runtime/list.md)）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2）；用户类的 `__op_table` 由 `@op` 生成，`builtin.Int` 的 14 个原生项 + Convert→Float 由 builtin init 直接装配；前端侧求值 lowering 的覆盖矩阵见 §9.3。
+本轮（轮次 I）只定义**文法层**：`commonExp` 装配为完整 14 层优先级表（优先级 0–13）+ 操作数原子，`builtin/expression-stmt` 由「不可用」转为可用。**求值 lowering 已实现子集**（§9：表达式语句 → `$IR/exp` → 栈式 runtime 调用）；仍留空的是 await 异步协议、`Range` 类型定义与 `FuncCall` / `TypeSpec` 的实参元组装配；`builtin.Str` 已实现（见 [runtime/string.md](../runtime/string.md)）；`builtin.Int` 的表示、构造与全部数值运算符已实现（见 [runtime/bigint.md](../runtime/bigint.md)）；`builtin.Float` 的 binary64 算术 / 比较 / 双向 Convert 已实现（见 [runtime/float.md](../runtime/float.md)）；`builtin.List` 的泛型容器、Index ref 与迭代器已实现（见 [runtime/list.md](../runtime/list.md)）；**运算符重载的 runtime 侧数据模型与分派链路已实现**（`__op_table` + `biu_call_op`，见 §5.2.2 与 §6.1），**比较协议求值已实现**（六个比较符 → `Compare` → True/False，见 §5.2）；用户类的 `__op_table` 由 `@op` 生成，`builtin.Int` 的 14 个原生项 + Convert→Float 由 builtin init 直接装配；Float 字面量由 `irLowerFloat` 构造；前端侧求值 lowering 的覆盖矩阵见 §9.3。
 
 设计要点：
 
@@ -19,7 +19,7 @@
 - `Symbol('…')`：一个符号 token，data 恰为括号内的词形（`(`、`)`、`{`、`}`、`[`、`]`、`.`、`,`、`=`、`->`、`-`、`~`、`*`、`/`、`%`、`+`、`<<`、`>>`、`&`、`^`、`|`、`<`、`<=`、`>`、`>=`、`==`、`!=`、`:`…）。
 - `Keyword('…')`：一个关键字 token（词法 Word subtype = 关键字），词形为 `not` / `is` / `and` / `xor` / `or` / `await` / `Self`。
 - `Identifier()`：标识符 token（词法 Word subtype = 标识符）。关键字入保留词表后**不可再作标识符**。
-- `Int()` / `Str()`：整数 / 字符串字面量 token。
+- `Int()` / `Float()` / `Str()`：整数 / 浮点 / 字符串字面量 token。
 - `(x)*`：x 重复 0 次或多次；`x?`：x 出现 0 或 1 次；`x / y`：x 与 y 二选一（交替）；`+`（中缀）：顺序连接。
 - 文法记号中的 `commonExp` 递归引用自身。
 
@@ -104,10 +104,15 @@
 |---|---|---|
 | 变量 | `Identifier()` | 从当前上下文获取对应名称的变量（subId = `Var`） |
 | 整数 | `Int()` | 构造一个 `builtin.Int` 类型对象；`builtin.Int` 的**表示、构造与全部数值运算符**已实现（普通 class，唯一成员 `$impl`；载荷 = 带符号 limb 数 + 内联 `mp_limb_t` 数组；算术 / 比较 / 位运算 / 移位 / Hash 经 `__op_table` 14 个原生实现，见 [runtime/bigint.md](../runtime/bigint.md)），十进制**输出**仍留空（§6.3） |
+| 浮点 | `Float()` | 构造一个 `builtin.Float` 实例：编译期按最近 binary64 舍入；溢出报错、下溢正常舍入；`_` 分隔符忽略（见 [tokenizer.md](tokenizer.md) §4） |
 | 字符串 | `Str()` | 构造一个 `builtin.Str` 实例：编译期解码字面量、严格校验 UTF-8（见 [runtime/string.md](../runtime/string.md) §6） |
 | 当前类型 | `Keyword('Self')` | 构造一个**表示「当前类型」的无名 `TypeVar`**（即 [type_sys.md](../type_sys.md) §8.1 的 `Self`：`type` → `builtin.TypeVar`、名称槽为 NULL）。**求值已实现**：`biu_self_type_var(ctx)` 新建该占位符（`ops.h` §9），消解由调用协议承担（`biu_resolve_param_constraint_self` / `biu_fill_type_var`），见 §9.5 第 4 条 |
 
-原子词表 `Expression::wordMap` 的键为 `{token 类型, 子类型, 词形}`：词形留空 = 通配（变量 / 整数 / 字符串），给出词形 = 精确匹配（关键字原子 `Self`）。之所以需要词形这一维：全部关键字共享同一 subtype（`KeywordTokenId`），只按 `{类型, 子类型}` 登记会把 `not` / `is` / `and` / `xor` / `or` / `await` / `macro` / `pass` / `import` 一并当作 `Self` 原子，并吞掉它们本应进入的运算符扫描。查表时**精确词形优先、其次通配**（见 [parser.md](parser.md) §7）。
+### 4.1 浮点字面量
+
+`Float()` 使用固定十进制正则（见 [tokenizer.md](tokenizer.md) §4 `FloatRE`）：`1.5`、`1.`、`.5`、`1e3`、`1E-3`、`1_000.5`、`1e1_0` 合法；前导 `+`、`e+3`、十六进制、类型后缀不合法。Float token 本身没有符号，`-1.5` 解析为 `Neg(Float 1.5)`。字面量到 `builtin.Float` 的转换在编译期完成：去掉 `_`、按最近 binary64 舍入；溢出（如 `1e999`）编译错误，下溢（如 `1e-400`）正常舍入到 0/subnormal。
+
+原子词表 `Expression::wordMap` 的键为 `{token 类型, 子类型, 词形}`：词形留空 = 通配（变量 / 整数 / 浮点 / 字符串），给出词形 = 精确匹配（关键字原子 `Self`）。之所以需要词形这一维：全部关键字共享同一 subtype（`KeywordTokenId`），只按 `{类型, 子类型}` 登记会把 `not` / `is` / `and` / `xor` / `or` / `await` / `macro` / `pass` / `import` 一并当作 `Self` 原子，并吞掉它们本应进入的运算符扫描。查表时**精确词形优先、其次通配**（见 [parser.md](parser.md) §7）。
 
 > 关键词（`not` / `is` / `and` / `xor` / `or` / `await` / `Self`）词法分类为关键字，不匹配标识符原子，也不可作成员名（`.` 后要求标识符）或具名实参名（`namedValue` 的 named 分支要求标识符）。
 
@@ -183,7 +188,7 @@
 1. **运算符重载原理**：可重载运算符（§5.1 前 14 个 + Compare + Hash + Convert）由用户定义实现。runtime 侧的**数据模型**（class `__op_table`（`body[6]`，17 槽）+ 每槽的 `op_impl_list`，规则见 [type_sys.md](../type_sys.md) §5.2.1）与**分派/求值链路**（`biu_call_op`：查表 → 逆序匹配 → 一次类方法调用，操作数作位置实参，见 [type_sys.md](../type_sys.md) §5.2.2）均已实现；六个比较符的求值入口 `biu_compare` 亦已实现（§5.2）。**重载声明**由内置装饰器 `@op(Operator.<名>)` 书写（[class.md](class.md) §6.3），生成端经 `biu_op_impl_add` 写入 `__op_table`——因此 `op_impl_list` 的生成已落地。`builtin.Int` 自身已由 builtin init 装配 14 个原生运算符实现（算术 6 + 位运算 6 + `Compare` + `Hash`）+ Convert→Float（[runtime/bigint.md](../runtime/bigint.md) §2.1）。
 2. **await 异步协议**：`await` 是异步协议的一部分；协议本身暂未定义，本轮仅文法占位。
 3. **builtin.Int / builtin.Str / builtin.Range**：操作数原子与 `Range` 运算符指向的类型对象。`builtin.Int` 的**表示、构造与全部数值运算符已实现**（普通 class + `$impl` 载荷 + 构造原语 + `__op_table` 14 个原生实现，见 [runtime/bigint.md](../runtime/bigint.md)）；`builtin.Str` 的 UTF-8 载荷、方法、Add/Compare/Hash 与只读迭代器已实现（见 [runtime/string.md](../runtime/string.md)）；`builtin.Float` 的 binary64 算术 / 比较 / Int↔Float 转换已实现（见 [runtime/float.md](../runtime/float.md)）；`builtin.List` 的泛型容器 / Index ref / 迭代器已实现（见 [runtime/list.md](../runtime/list.md)）；仍留空的是 Int 十进制**输出**、Int 的 `Index` / `LogicNot` 重载与 `builtin.Range` 的类型定义。
-4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），**前端 / 代码生成侧的求值 lowering 已实现 34/36 个节点**（多出的一个是 `Ref`：ref 表达式组件节点，见 [ref.md](ref.md)）（§9：全部原子与后缀、三个一元、10 个二元、六个比较符、`Self` / `FuncType` / `FuncCall` / `TypeSpec` / `is` / `and` / `xor` / `or` → 栈式 runtime 调用）；仍未实现：`await`（异步协议未定义）、`:`（Range，`builtin.Range` 未定义）；另有语法允许但语义留空的形态（多下标访问、`TypeSpec` 具名类型实参）；`and`/`or` **已短路**（§9.5）。赋值语句已落地（`=` 非 commonExp 运算符，属语句层，见 [assign.md](assign.md)）。覆盖矩阵与生成序列见 §9。
+4. **语义求值**：运算符求值与比较协议推导已由 runtime 侧承接（`biu_call_op` / `biu_compare`），**前端 / 代码生成侧的求值 lowering 已实现 35/37 个节点**（多出的一个是 `Ref`：ref 表达式组件节点，见 [ref.md](ref.md)）（§9：全部原子与后缀、三个一元、10 个二元、六个比较符、`Self` / `FuncType` / `FuncCall` / `TypeSpec` / `is` / `and` / `xor` / `or` → 栈式 runtime 调用）；仍未实现：`await`（异步协议未定义）、`:`（Range，`builtin.Range` 未定义）；另有语法允许但语义留空的形态（多下标访问、`TypeSpec` 具名类型实参）；`and`/`or` **已短路**（§9.5）。赋值语句已落地（`=` 非 commonExp 运算符，属语句层，见 [assign.md](assign.md)）。覆盖矩阵与生成序列见 §9。
 5. **`Self` 原子的语义化**：**已实现**——文法层可书写 `Self`（§4，AST `subId = CommonExpId::Self`），求值经 `biu_self_type_var(ctx)` 构造表示「当前类型」的 `builtin.TypeVar` 对象（name 槽 NULL，`biu_is_self_type` 恒真，[type_sys.md](../type_sys.md) §8.1）；消解继续由 `biu_call` / `biu_resolve_param_constraint_self` / `biu_fill_type_var` 承担。`Self` 作为**类型实参**（如 `G{Self}`）仍取决于「泛型类型语法」这一留空项；作为**参数约束**已随重载声明（`@op`）闭环（[class.md](class.md) §6.3）。
 6. **`Hash` 运算符的重载闭环**：枚举值（位置 21）、`__op_table` 槽位（索引 15）、`arity = 1` 与 `biu_call_op` 分派链路均已就绪，重载声明可用 `@op(Operator.Hash)`（[class.md](class.md) §6.3）。**返回值协议已定义**：Hash 返回 `[0, 2^32)` 的非负 `builtin.Int`（MurmurHash3 x86_32，输入为「符号码 + 小端 limb 字节」规范编码，固定 seed 0；数学值相等 ⇒ 哈希相等，与容量 / 实例身份 / GC 周期无关；无跨架构契约）。`builtin.Int` 的实现已由 builtin init 装配。留空：**消费方接线**（`hash_map` 键哈希取低 32 位、对象哈希缓存等）。它**不属于 `commonExp`**，因此没有、也不会有词形 / 优先级 / AST 节点。
 
@@ -272,7 +277,7 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 
 **本轮覆盖矩阵**（未覆盖者在**编译期**抛 `表达式求值尚未实现：commonExp 节点 <名>（docs/grammar/exp.md §9 覆盖矩阵）`）：
 
-- ✔ 已实现（**34 / 36**）：`Var`、`Int`、`Str`、`SubExp`、`Member`、`Index`（单下标）、`Self`、`FuncType`、`FuncCall`、`TypeSpec`、`Neg`/`LogicNot`/`BitNot`、`Mul`/`Div`/`Mod`/`Add`/`Sub`/`ShiftLeft`/`ShiftRight`/`BitAnd`/`BitXor`/`BitOr`、`LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ`、`Is`、`And`/`Xor`/`Or`，以及 **`Ref`**（ref 表达式组件节点，[ref.md](ref.md)——它**不在** `commonExp` 的文法里，由 `ref.hpp` 的 `makeRefExp` 装配、`normalizeRefExp` 打上 `subId`）。
+- ✔ 已实现（**35 / 37**）：`Var`、`Int`、`Float`、`Str`、`SubExp`、`Member`、`Index`（单下标）、`Self`、`FuncType`、`FuncCall`、`TypeSpec`、`Neg`/`LogicNot`/`BitNot`、`Mul`/`Div`/`Mod`/`Add`/`Sub`/`ShiftLeft`/`ShiftRight`/`BitAnd`/`BitXor`/`BitOr`、`LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ`、`Is`、`And`/`Xor`/`Or`，以及 **`Ref`**（ref 表达式组件节点，[ref.md](ref.md)——它**不在** `commonExp` 的文法里，由 `ref.hpp` 的 `makeRefExp` 装配、`normalizeRefExp` 打上 `subId`）。
 - 留空（附理由）：`Await`（异步协议未定义）、`Range`（`builtin.Range` 未定义）。
 - 语法允许但语义留空（报错而非静默）：多下标访问、`TypeSpec` 的**具名类型实参**（`biu_type_spec` 无 kwargs 入口）——见 §9.7。
 

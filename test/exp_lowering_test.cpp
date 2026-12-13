@@ -858,6 +858,7 @@ namespace
             {"biu_int_from_i64", reinterpret_cast<void *>(&biu_int_from_i64)},
             {"biu_int_from_decimal", reinterpret_cast<void *>(&biu_int_from_decimal)},
             {"biu_str_from_utf8", reinterpret_cast<void *>(&biu_str_from_utf8)},
+            {"biu_float_from_double", reinterpret_cast<void *>(&biu_float_from_double)},
             {"biu_compare", reinterpret_cast<void *>(&biu_compare)},
             // §9 求值支撑：元组 / Self / 函数类型 / 调用分派 / 真值
             {"biu_tuple_new", reinterpret_cast<void *>(&biu_tuple_new)},
@@ -3778,4 +3779,33 @@ TEST_CASE("ExpLowering.JitListRef", "[ExpLowering]")
     CHECK(li->limbs[0] == 1);
     CHECK(vi->size == 1);
     CHECK(vi->limbs[0] == 1);
+}
+
+
+TEST_CASE("ExpLowering.JitFloatLiteral", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_float_literal");
+    CHECK(f.ctx.error == nullptr);
+    auto asDouble = [&](const char *name) {
+        biu_ptr p = moduleVarRaw(mod, name);
+        REQUIRE(p != nullptr);
+        double d = 0.0;
+        REQUIRE(biu_float_to_double(&f.ctx, p, &d));
+        return d;
+    };
+    CHECK(asDouble("a") == 1.5);
+    CHECK(asDouble("b") == 0.5);
+    CHECK(asDouble("c") == 1000.0);
+    CHECK(asDouble("d") == 0.0);
+    CHECK(asDouble("n") == -1.5);
+    CHECK(asDouble("sum") == 2.0);
+    CHECK(asDouble("plus") == 3.5);
+    CHECK(moduleVarRaw(mod, "lt") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+}
+
+TEST_CASE("ExpLowering.FloatLiteralErrors", "[ExpLowering]")
+{
+    CHECK_THROWS_WITH(generateText(compileSource("let x: Any = 1e999\n"), "test.mod"),
+                      Catch::Matchers::ContainsSubstring("超出 binary64"));
 }
