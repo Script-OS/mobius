@@ -1,0 +1,15 @@
+let s: Any = 'a\n\t\x41\u0041'
+let e: Any = 'é'
+let n: Any = s.length()
+let b: Any = s.size()
+let d: Any = e.dup(2)
+let add: Any = 'ab' + 'cd'
+let lt: Any = 'ab' < 'abc'
+let c: Any = Str.char(128512)
+let o: Any = Str.order(c)
+let z: Any = '\0'
+let zlen: Any = z.length()
+let zsize: Any = z.size()
+let total: Any = 0
+for ch in 'aé😀':
+    total = total + 1

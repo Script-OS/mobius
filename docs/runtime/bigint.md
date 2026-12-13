@@ -56,14 +56,14 @@
 `biu_module$init$builtin` 在 closure 挂接之后调用 `biu_int_install_ops(state, intType, funcType, typeVarType)`（此时 `intType` 经 module closure 可达）：
 
 - **共享 Self**：一个无名 `type_var`（`extendType = BIU_TYPE_VAR_EXTEND_TYPE`、`type → builtin.TypeVar`、name 槽 NULL），作为全部条目的操作数 / 返回约束。
-- **14 个函数对象**：描述对象 6 槽（`body[0]` 名称 `builtin.Int.<名>`、`body[3]` = `biu_native`、`body[4]` 返回约束 = Self、`body[5]` 参数描述表 = arity 个 `(left/right/value, Self, NULL)`）；函数对象 2 槽（`body[0]` self = NULL、**`body[1]` Self 上下文 = `intClass`**）。实现是 `bigint.c` 的 `static BIU_FN` 薄包装：校验实参元组槽数后调用对应数值原语。
+- **14 个函数对象**：描述对象 6 槽（`body[0]` 名称 `builtin.Int.<lowerCamelCase>`——短名首字母小写，如 `builtin.Int.neg` / `builtin.Int.bitNot` / `builtin.Int.shiftLeft` / `builtin.Int.compare`，这些是函数描述名而非 class 成员名；`body[3]` = `biu_native`、`body[4]` 返回约束 = Self、`body[5]` 参数描述表 = arity 个 `(left/right/value, Self, NULL)`）；函数对象 2 槽（`body[0]` self = NULL、**`body[1]` Self 上下文 = `intClass`**）。实现是 `bigint.c` 的 `static BIU_FN` 薄包装：校验实参元组槽数后调用对应数值原语。
 - **表**：长度 `BIU_OP_COUNT` 的 `biu_tuple`；每个已重载槽为 `(Self, Self, fn)`（二元）或 `(Self, None, fn)`（一元）；`Index` / `LogicNot` / `Convert` 保持 NULL（Int 不提供类型转换实现，[type_sys.md](../type_sys.md) §5.2.3）。
 
 构造期对象一律 `pin=true`，逐层挂接后 unpin；全部成功后**一次性**写 class `body[6]`，任一分配失败则保持 NULL（运算符退化为分派报错，不阻塞 builtin 初始化）。结构不变量由 `biu_op_table_check` 在测试中校验。
 
 `Self` 上下文槽使 `biu_call` 步骤 3.1 把参数 / 返回约束的 `Self` 解析为 `builtin.Int`，从而在调用协议层校验操作数与结果（[type_sys.md](../type_sys.md) §5.2.2）。分派走既有 `biu_call_op_at` / `biu_call_op`；六个比较符经 `biu_compare`（[grammar/exp.md](../grammar/exp.md) §5.2）。
 
-测试：`Int.ClassObject`（17 槽 / 14 项 / Self / 函数对象 Self 上下文 / Convert 槽 NULL）、`Int.OpDispatch`、`Int.CompareProtocol`、`Int.OpErrors`、`Int.OpsSurviveGC`。
+测试：`Int.ClassObject`（17 槽 / 14 项 / Self / 函数对象 Self 上下文 / Convert 槽 NULL）、`Int.OpFunctionNames`（14 个完整函数描述名）、`Int.OpDispatch`、`Int.CompareProtocol`、`Int.OpErrors`、`Int.OpsSurviveGC`。
 
 ---
 
@@ -252,7 +252,7 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 - 十进制**输出** / 字符串转换（`to_decimal` / `to_i64`）——输入方向（`from_decimal`）已实现；
 - `Index` / `LogicNot` 的运算符重载（`__op_table` 对应槽保持 NULL）；
 - `hash_map` 以 Int 为键的接线（Hash 协议已定义，消费方留后续）；
-- `builtin.Str` / `builtin.Range` 与语言级显式构造的其它转换（`Int()` 已可用）；
+- `builtin.Range` 与语言级显式构造的其它转换（`Int()` 已可用；`builtin.Str` 已实现，见 [string.md](string.md)）；
 - 载荷序列化 / 跨架构契约、跨 limb 宽度兼容、跨架构哈希稳定性；
 - 实例可变性 / 别名优化 / 小整数缓存；`$impl` 的写保护元数据（`ops` 仍可写）；
 - `builtin.Int` 子类的运算符语义（分派的 `Self` 会接受子类实例，但数值原语按精确类校验 → 置错）。
@@ -266,6 +266,7 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 | 用例 | 覆盖 |
 |---|---|
 | `Int.ClassObject` | class 形态、成员索引 `$impl`、`__op_table` 结构（17 槽 / 14 项 / `(Self, …)` / 函数对象 Self 上下文 / Convert 槽 NULL / `biu_op_table_check`）、闭包变量 `Int`、预填充函数已装 |
+| `Int.OpFunctionNames` | 14 个完整函数描述名（`builtin.Int.neg` … `builtin.Int.hash`）、未实现槽位为 NULL |
 | `Int.PayloadLayout` | 零值仅头部、单 limb、`UINT64_MAX` 切分、多 limb 布局与载荷长度 |
 | `Int.FromI64` | `-1`（size = −1）、`INT64_MIN`、零归一 |
 | `Int.FromDecimal` | 零 / 前导零 / `2^64` / 30 位大数 / 非法入参 |

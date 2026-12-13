@@ -59,6 +59,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "../src/biu_rt/bigint.h"
+#include "../src/biu_rt/str.h"
 #include "../src/biu_rt/call.h"
 #include "../src/biu_rt/layout.h" // BIU_FUNC_OBJ_SELF_FIELD（方法函数对象 self 槽）
 #include "../src/biu_rt/op_enum.h"
@@ -372,6 +373,7 @@ namespace
                 {"biu_call_op_at", reinterpret_cast<void *>(&biu_call_op_at)},
                 {"biu_int_from_i64", reinterpret_cast<void *>(&biu_int_from_i64)},
                 {"biu_int_from_decimal", reinterpret_cast<void *>(&biu_int_from_decimal)},
+                {"biu_str_from_utf8", reinterpret_cast<void *>(&biu_str_from_utf8)},
                 {"biu_compare", reinterpret_cast<void *>(&biu_compare)},
                 {"biu_tuple_new", reinterpret_cast<void *>(&biu_tuple_new)},
                 {"biu_tuple_set", reinterpret_cast<void *>(&biu_tuple_set)},
@@ -1599,4 +1601,33 @@ TEST_CASE("ClassRuntime.OpConvertRegistration", "[class-runtime]")
     f.ctx.error = nullptr;
     CHECK(biu_call_convert(&f.ctx, a, clsA) == nullptr);
     CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("ClassRuntime.JitStrIteration", "[class-runtime]")
+{
+    // Str 的只读 Unicode 迭代器端到端：Str.char 构造三个码点，for 逐字符迭代。
+    ClassRuntimeFixture f;
+    biu_object *mod = f.jitRun(
+        "let s: Any = Str.char(97) + Str.char(233) + Str.char(128512)\n"
+        "let count: Any = 0\n"
+        "let last: Any = None\n"
+        "for c in s:\n"
+        "    count = count + 1\n"
+        "    last = c\n",
+        "crt_str_iterator");
+    REQUIRE(f.ctx.error == nullptr);
+
+    biu_ptr s = f.moduleVarValue(mod, "s");
+    biu_ptr count = f.moduleVarValue(mod, "count");
+    biu_ptr last = f.moduleVarValue(mod, "last");
+    REQUIRE(s != nullptr);
+    REQUIRE(count != nullptr);
+    REQUIRE(last != nullptr);
+    CHECK(biu_str_is(&f.ctx, s));
+    CHECK(f.intEquals(count, 3));
+    CHECK(biu_str_is(&f.ctx, last));
+    biu_ptr order = biu_str_order(&f.ctx, last);
+    REQUIRE(order != nullptr);
+    CHECK(f.intEquals(order, 0x1F600));
+    CHECK(f.ctx.error == nullptr);
 }

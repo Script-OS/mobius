@@ -407,6 +407,7 @@ namespace biuc
         // 求值入口：builtin.Int 构造 / 运算符分派 / 比较协议（type_sys.h、ops.h §6）
         irEnsureDecl(moduleBody, "biu_int_from_i64", ptr, {ptr, i64});
         irEnsureDecl(moduleBody, "biu_int_from_decimal", ptr, {ptr, ptr, i64});
+        irEnsureDecl(moduleBody, "biu_str_from_utf8", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_call_op_at", ptr, {ptr, i64, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_compare", ptr, {ptr, ptr, ptr, ptr});
         // §7 变量按编译期位置直取（docs/grammar/exp.md §9.8 词法作用域）：

@@ -20,12 +20,12 @@
 //   FuncCall·TypeSpec peak(callee) + Σpeak(实参) + 1（位置实参元组）(+1 命名元组)。
 //
 // ---- 逐节点状态（本轮覆盖矩阵；未覆盖者在编译期抛「表达式求值尚未实现」）----
-//   已实现：Var / Int / SubExp / Member / Index / Self / FuncType / FuncCall /
+//   已实现：Var / Int / Str / SubExp / Member / Index / Self / FuncType / FuncCall /
 //           TypeSpec / Neg / LogicNot / BitNot / Mul…BitOr（10 个二元）/
 //           LT LE GT GE EQ NEQ（经比较协议）/ Is / And / Xor / Or
-//   留空（含理由）：Str（builtin.Str 未定义）、Await（异步协议未定义）、
-//           Range（builtin.Range 未定义）；另见辅助限制——多下标访问、
-//           TypeSpec 具名实参、And/Or 不做短路（docs/grammar/exp.md §9.7）。
+//   留空（含理由）：Await（异步协议未定义）、Range（builtin.Range 未定义）；
+//           另见辅助限制——多下标访问、TypeSpec 具名实参、And/Or 不做短路
+//           （docs/grammar/exp.md §9.7）。
 //
 // 生成序列（`1 + 2 * 3`，peak = 3；运算符位置是常量，无符号名查找）：
 //   %frame = biu_frame_enter(%ctx, 3)
@@ -58,6 +58,7 @@
 #include "decorator.hpp" // $IR/decorated 形状（irIsDecoratedNode / irDecoratorsOf / …）
 #include "class.hpp"     // $IR/class 形状（irIsClassNode / irClassMembersOf / irClassPeak 用）
 #include "loop.hpp"      // $IR/loop 形状（irLoopBodyOf / irLoopCondOf / irLoopIterableOf）
+#include "biu_rt/utf8.h" // 字符串字面量的严格 UTF-8 校验 / 编码
 #include "exp.hpp"          // CommonExpId
 #include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
 #include "biu_rt/op_enum.h" // 运算符编号契约（biu_op_pos / biu_op_index，与运行时共用）
@@ -293,6 +294,101 @@ namespace biuc
             break;
         }
         }
+        irFramePush(state, slot, value);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // 字符串字面量：带引号原文 → 严格解码后的 UTF-8 字节串。
+    // 词法层保证引号与转义字符集；这里负责转义语义、scalar 校验与最终 UTF-8 校验。
+    inline std::string irDecodeStringLiteral(const AST &node, const std::u8string &text)
+    {
+        if (text.size() < 2 || (text.front() != u8'\'' && text.front() != u8'"') ||
+            text.back() != text.front())
+            throw error(*node.filename, node.position, "字符串字面量格式非法");
+        auto hexValue = [](char8_t c) -> int {
+            if (c >= u8'0' && c <= u8'9')
+                return c - u8'0';
+            if (c >= u8'a' && c <= u8'f')
+                return c - u8'a' + 10;
+            if (c >= u8'A' && c <= u8'F')
+                return c - u8'A' + 10;
+            return -1;
+        };
+        std::string out;
+        const size_t last = text.size() - 1;
+        for (size_t i = 1; i < last; ++i)
+        {
+            const char8_t c = text[i];
+            if (c != u8'\\')
+            {
+                out.push_back(static_cast<char>(c));
+                continue;
+            }
+            if (++i >= last)
+                throw error(*node.filename, node.position, "字符串字面量转义缺少字符");
+            const char8_t esc = text[i];
+            switch (esc)
+            {
+            case u8'\\': out.push_back('\\'); continue;
+            case u8'\'': out.push_back('\''); continue;
+            case u8'"': out.push_back('"'); continue;
+            case u8'a': out.push_back('\a'); continue;
+            case u8'b': out.push_back('\b'); continue;
+            case u8't': out.push_back('\t'); continue;
+            case u8'n': out.push_back('\n'); continue;
+            case u8'v': out.push_back('\v'); continue;
+            case u8'f': out.push_back('\f'); continue;
+            case u8'e': out.push_back('\x1b'); continue;
+            case u8'r': out.push_back('\r'); continue;
+            case u8'0': out.push_back('\0'); continue;
+            case u8'x':
+            case u8'u':
+            case u8'U':
+                break;
+            default:
+                throw error(*node.filename, node.position, "字符串字面量包含未知转义");
+            }
+            const size_t digits = (esc == u8'x') ? 2 : (esc == u8'u') ? 4 : 8;
+            if (i + digits >= last)
+                throw error(*node.filename, node.position, "字符串字面量转义位数不足");
+            uint32_t value = 0;
+            for (size_t k = 0; k < digits; ++k)
+            {
+                const int h = hexValue(text[i + 1 + k]);
+                if (h < 0)
+                    throw error(*node.filename, node.position, "字符串字面量转义含非十六进制字符");
+                value = (value << 4) | (uint32_t)h;
+            }
+            i += digits;
+            if (esc == u8'x')
+            {
+                out.push_back(static_cast<char>(value & 0xFFu));
+                continue;
+            }
+            if (!biu_utf8_is_scalar(value))
+                throw error(*node.filename, node.position, "字符串字面量包含非法 Unicode scalar");
+            uint8_t buf[4];
+            const size_t n = biu_utf8_encode(value, buf);
+            if (n == 0)
+                throw error(*node.filename, node.position, "字符串字面量包含非法 Unicode scalar");
+            out.append(reinterpret_cast<const char *>(buf), n);
+        }
+        if (!biu_utf8_validate(reinterpret_cast<const uint8_t *>(out.data()), out.size()))
+            throw error(*node.filename, node.position, "字符串字面量不是合法 UTF-8");
+        return out;
+    }
+
+    // Str：字符串字面量 → builtin.Str（runtime/string.md）
+    inline size_t irLowerStr(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        const size_t slot = stack.depth;
+        const std::string bytes = irDecodeStringLiteral(node, irExpText(node, 0));
+        const std::u8string literal(reinterpret_cast<const char8_t *>(bytes.data()), bytes.size());
+        mlir::Value data = irStringPtr(state.builder, state.block, literal);
+        mlir::Value value = irCall(state, "biu_str_from_utf8", /*hasResult=*/true,
+                                   mlir::ValueRange{state.ctxArg, data,
+                                                    irI64(state.builder, static_cast<int64_t>(bytes.size()))});
         irFramePush(state, slot, value);
         stack.depth = slot + 1;
         return slot;
@@ -810,7 +906,7 @@ namespace biuc
     inline const std::array<IrExpEntry, 36> irExpTable = {{
         {CommonExpId::Var, "Var", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerVar},
         {CommonExpId::Int, "Int", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerInt},
-        {CommonExpId::Str, "Str", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerUnsupported},
+        {CommonExpId::Str, "Str", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerStr},
         {CommonExpId::Self, "Self", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerSelf},
         {CommonExpId::SubExp, "SubExp", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerSubExp},
         {CommonExpId::FuncType, "FuncType", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerFuncType},

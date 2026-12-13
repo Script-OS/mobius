@@ -77,6 +77,8 @@ namespace biuc
             u8"op",
             // 类型转换入口（docs/grammar/exp.md §5.3；尾部追加，与 builtin_var_enum.h 同序）
             u8"convert",
+            // UTF-8 字符串类型（docs/runtime/string.md；尾部追加，与 builtin_var_enum.h 同序）
+            u8"Str",
         };
         return names;
     }

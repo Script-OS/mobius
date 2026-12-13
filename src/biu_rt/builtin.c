@@ -8,7 +8,7 @@
 // 入口（符号经 layout.h 宏 + asm 标签绑定，见 layout.h §6）：
 //   biu_module$init$builtin  —— 初始化入口：构造 builtin module 对象
 //                                （body[0] = biu_bytes 完整 module 名「builtin」、
-//                                 body[1] = closure 变量环境（21 个模块变量，
+//                                 body[1] = closure 变量环境（22 个模块变量，
 //                                 builtin 内容对象见 docs/builtin.md §3）、
 //                                 type = builtin.Module 类型对象）
 //   biu_module$macro$builtin —— 宏入口：无操作（builtin 由 runtime 实现，
@@ -24,6 +24,7 @@
 
 #include "call.h" // runtime_ctx / BIU_FN（含 type_sys.h / layout.h / gc.h 依赖）
 #include "bigint.h" // builtin.Int（载荷定义 / 构造 / biu_new 零值预填充，docs/runtime/bigint.md）
+#include "str.h" // builtin.Str（class / 方法 / 只读迭代器，docs/runtime/string.md）
 #include "ops.h"    // biu_op_marker（运算符实现装饰器 op 的运行期躯干，ops.h §6）
 #include "layout.h"
 #include "runtime.h"
@@ -276,10 +277,10 @@ static biu_object *mkConvertFunction(GCState *state, biu_ptr funcMetatype, biu_p
 //     是运算符名）；Int 为普通 class（唯一成员 $impl，承载大整数，
 //     docs/runtime/bigint.md；class body[5] 装成员预填充函数，使 biu_new 的实例
 //     $impl 恒为零值）；None 无实体对象（C NULL，closure 中变量值为 NULL）。
-//   - body[0] = biu_bytes「builtin」；body[1] = closure（21 个 var_desc 模块变量，
+//   - body[0] = biu_bytes「builtin」；body[1] = closure（22 个 var_desc 模块变量，
 //     按 builtin.md §3 表序：None, Any, Class, Func, TypeSpec, TypeVar, Enum,
 //     Symbol, Interface, TypeExp, Module, Bool, False, True, Operator, Int,
-//     Iterable, Iterator, classmethod, op, convert）；
+//     Iterable, Iterator, classmethod, op, convert, Str）；
 //     type = builtin.Module（layout.md §6.1 旧约定「构造 builtin module 时 type
 //     可能尚未填充」随 builtin.Module 实体构造完成而解除）。
 //   - ctx->builtins = (biu_ptr)mod（builtin 锚点迁移，docs/builtin.md §4：runtime_ctx 中
@@ -430,7 +431,13 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     biu_object *iterableObj = mkInterface(state, (biu_ptr)interfaceType, "builtin.Iterable",
                                           mkIfaceDesc(state, 1, iterableMembers, iterableConstraints));
 
-    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 21 个 var_desc ---
+    // builtin.Str：UTF-8 字符串 class（doc/runtime/string.md）。在 Iterable / Iterator
+    // 接口对象构造之后创建：Str 的 class 成员索引需要 builtin.Iterator 作为 iter 的
+    // 返回约束；Int class 已在前面构造，供 char/order 的参数 / 返回约束使用。
+    biu_object *strType = biu_str_create_class(state, classObj, funcType, intType, anyObj,
+                                               boolObj, iteratorObj, typeVarType);
+
+    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 22 个 var_desc ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
     // closure 布局（layout.h）：[0] = 父 closure（builtin 是模块作用域之外的全局
     // 作用域 → 链根，父 = NULL）、[BIU_CLOSURE_VAR_BASE + i] = 第 i 个导出变量。
@@ -500,6 +507,9 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_CONVERT] =
         (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_CONVERT), (biu_ptr)anyObj,
                            (biu_ptr)convertFn);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_STR] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_STR), (biu_ptr)anyObj,
+                           (biu_ptr)strType);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
     // builtin.Int 的 __op_table（docs/runtime/bigint.md §9）：closure 已挂接，intType

@@ -291,6 +291,60 @@ TEST_CASE("Int.ClassObject", "[int]")
     CHECK(biu_slot_ptr(cls->body[BIU_CLASS_AST_FIELD]) != nullptr);
 }
 
+TEST_CASE("Int.OpFunctionNames", "[int]")
+{
+    IntFixture f;
+    biu_object *cls = f.intClass();
+    REQUIRE(cls != nullptr);
+    biu_ptr tablePtr = biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD]);
+    REQUIRE(tablePtr != nullptr);
+    REQUIRE(tablePtr->type == GC_TYPE_TUPLE);
+    biu_tuple *table = (biu_tuple *)tablePtr;
+    REQUIRE(table->size == BIU_OP_COUNT);
+
+    // 14 个已实现运算符的完整函数描述名（小驼峰短名，docs/runtime/bigint.md §2.1）
+    struct ExpectedName
+    {
+        int index;
+        const char *name;
+    };
+    const ExpectedName expected[] = {
+        {BIU_OP_IDX_NEG, "builtin.Int.neg"},
+        {BIU_OP_IDX_BIT_NOT, "builtin.Int.bitNot"},
+        {BIU_OP_IDX_MUL, "builtin.Int.mul"},
+        {BIU_OP_IDX_DIV, "builtin.Int.div"},
+        {BIU_OP_IDX_MOD, "builtin.Int.mod"},
+        {BIU_OP_IDX_ADD, "builtin.Int.add"},
+        {BIU_OP_IDX_SUB, "builtin.Int.sub"},
+        {BIU_OP_IDX_SHIFT_LEFT, "builtin.Int.shiftLeft"},
+        {BIU_OP_IDX_SHIFT_RIGHT, "builtin.Int.shiftRight"},
+        {BIU_OP_IDX_BIT_AND, "builtin.Int.bitAnd"},
+        {BIU_OP_IDX_BIT_XOR, "builtin.Int.bitXor"},
+        {BIU_OP_IDX_BIT_OR, "builtin.Int.bitOr"},
+        {BIU_OP_IDX_COMPARE, "builtin.Int.compare"},
+        {BIU_OP_IDX_HASH, "builtin.Int.hash"},
+    };
+    for (const ExpectedName &e : expected)
+    {
+        INFO("index " << e.index << " expected " << e.name);
+        biu_ptr listPtr = biu_slot_ptr(table->value[e.index]);
+        REQUIRE(listPtr != nullptr);
+        REQUIRE(((biu_object *)listPtr)->head.type == GC_TYPE_TUPLE);
+        biu_tuple *list = (biu_tuple *)listPtr;
+        REQUIRE(list->size == BIU_OP_IMPL_STRIDE);
+        biu_ptr fnPtr = biu_slot_ptr(list->value[BIU_OP_IMPL_FUNC_OFF]);
+        REQUIRE(fnPtr != nullptr);
+        biu_object *fn = (biu_object *)fnPtr;
+        REQUIRE(fn->type != nullptr);
+        biu_object *desc = (biu_object *)fn->type;
+        CHECK(bytesEqCStr(biu_slot_ptr(desc->body[BIU_FUNC_NAME_FIELD]), e.name));
+    }
+
+    // 未实现的三个槽位保持 NULL
+    for (int index : {BIU_OP_IDX_INDEX, BIU_OP_IDX_LOGIC_NOT, BIU_OP_IDX_CONVERT})
+        CHECK(biu_slot_ptr(table->value[index]) == nullptr);
+}
+
 TEST_CASE("Int.PayloadLayout", "[int]")
 {
     IntFixture f;

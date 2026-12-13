@@ -31,7 +31,8 @@
 
 #include "../src/biu_rt/ops.h"     // §8 原语 + biu_get / biu_scope_define
 #include "../src/biu_rt/layout.h"  // 帧槽位常量 / biu_frame_create
-#include "../src/biu_rt/bigint.h"  // biu_int_from_i64（mock Add 实现返回 builtin.Int）
+#include "../src/biu_rt/bigint.h"
+#include "../src/biu_rt/str.h"  // biu_int_from_i64（mock Add 实现返回 builtin.Int）
 
 // MLIR：$IR → MLIR 生成、convert-to-llvm、JIT
 #include "../src/biuc/mlir_gen.hpp"
@@ -638,9 +639,8 @@ TEST_CASE("ExpLowering.MlirStatementSequence", "[ExpLowering]")
 TEST_CASE("ExpLowering.UnsupportedNodes", "[ExpLowering]")
 {
     // 覆盖矩阵的留空项（docs/grammar/exp.md §9.4）：表达式可解析，但求值尚未实现。
-    // 本轮补齐 Self/FuncType/FuncCall/TypeSpec/Is/And/Xor/Or 后，只剩三者。
+    // Str 已落地；只剩 await / Range 两者。
     const std::vector<std::string> sources{
-        "'text'\n", // Str：builtin.Str 未定义
         "await 1\n", // Await：异步协议未定义
         "1 : 2\n",   // Range：builtin.Range 未定义
     };
@@ -649,6 +649,17 @@ TEST_CASE("ExpLowering.UnsupportedNodes", "[ExpLowering]")
         INFO("source: " << text);
         CHECK_THROWS_WITH(generateText(compileSource(text), "test.mod"),
                           Catch::Matchers::ContainsSubstring("表达式求值尚未实现"));
+    }
+}
+
+TEST_CASE("ExpLowering.StrLiteralErrors", "[ExpLowering]")
+{
+    // 字面量在编译期严格解码 / 校验 UTF-8
+    for (const char *text : {"'\\uD800'\n", "'\\U00110000'\n", "'\\xFF'\n"})
+    {
+        INFO("source: " << text);
+        CHECK_THROWS_WITH(generateText(compileSource(text), "test.mod"),
+                          Catch::Matchers::ContainsSubstring("字符串字面量"));
     }
 }
 
@@ -840,6 +851,7 @@ namespace
             {"biu_call_op_at", reinterpret_cast<void *>(&biu_call_op_at)},
             {"biu_int_from_i64", reinterpret_cast<void *>(&biu_int_from_i64)},
             {"biu_int_from_decimal", reinterpret_cast<void *>(&biu_int_from_decimal)},
+            {"biu_str_from_utf8", reinterpret_cast<void *>(&biu_str_from_utf8)},
             {"biu_compare", reinterpret_cast<void *>(&biu_compare)},
             // §9 求值支撑：元组 / Self / 函数类型 / 调用分派 / 真值
             {"biu_tuple_new", reinterpret_cast<void *>(&biu_tuple_new)},
@@ -3609,4 +3621,71 @@ TEST_CASE("ExpLowering.JitConvert", "[ExpLowering]")
                                     "exp_demo.convert_missing", mod2);
     CHECK(returned == (biu_ptr)mod2);
     CHECK(f2.ctx.error != nullptr);
+}
+
+TEST_CASE("ExpLowering.JitStrLiteral", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_str");
+    CHECK(f.ctx.error == nullptr);
+
+    auto intValue = [&](biu_ptr v) {
+        const biu_int_impl *impl = biu_int_impl_of(&f.ctx, v);
+        REQUIRE(impl != nullptr);
+        REQUIRE(impl->size >= 0);
+        REQUIRE((size_t)impl->size <= sizeof(uint64_t) / sizeof(mp_limb_t));
+        uint64_t out = 0;
+        for (size_t i = 0; i < (size_t)impl->size; ++i)
+            out |= (uint64_t)impl->limbs[i] << (i * GMP_LIMB_BITS);
+        return out;
+    };
+
+    biu_ptr s = moduleVarRaw(mod, "s");
+    biu_ptr e = moduleVarRaw(mod, "e");
+    biu_ptr n = moduleVarRaw(mod, "n");
+    biu_ptr b = moduleVarRaw(mod, "b");
+    biu_ptr d = moduleVarRaw(mod, "d");
+    biu_ptr add = moduleVarRaw(mod, "add");
+    biu_ptr lt = moduleVarRaw(mod, "lt");
+    biu_ptr c = moduleVarRaw(mod, "c");
+    biu_ptr o = moduleVarRaw(mod, "o");
+    biu_ptr z = moduleVarRaw(mod, "z");
+    biu_ptr zlen = moduleVarRaw(mod, "zlen");
+    biu_ptr zsize = moduleVarRaw(mod, "zsize");
+    biu_ptr total = moduleVarRaw(mod, "total");
+    REQUIRE(s != nullptr);
+    REQUIRE(e != nullptr);
+    REQUIRE(n != nullptr);
+    REQUIRE(b != nullptr);
+    REQUIRE(d != nullptr);
+    REQUIRE(add != nullptr);
+    REQUIRE(lt != nullptr);
+    REQUIRE(c != nullptr);
+    REQUIRE(o != nullptr);
+    REQUIRE(z != nullptr);
+    REQUIRE(zlen != nullptr);
+    REQUIRE(zsize != nullptr);
+    REQUIRE(total != nullptr);
+    CHECK(biu_str_is(&f.ctx, s));
+    CHECK(biu_str_is(&f.ctx, e));
+    CHECK(biu_str_is(&f.ctx, d));
+    CHECK(biu_str_is(&f.ctx, add));
+    CHECK(biu_str_is(&f.ctx, c));
+    CHECK(biu_str_is(&f.ctx, z));
+    CHECK(intValue(n) == 5);
+    CHECK(intValue(b) == 5);
+    CHECK(intValue(total) == 3);
+    CHECK(intValue(zlen) == 1);
+    CHECK(intValue(zsize) == 1);
+    CHECK(intValue(o) == 0x1F600);
+    CHECK(lt == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+
+    auto bytesOf = [&](biu_ptr str) {
+        const biu_bytes *impl = biu_str_impl_of(&f.ctx, str);
+        REQUIRE(impl != nullptr);
+        return std::string(reinterpret_cast<const char *>(impl->value), impl->size);
+    };
+    CHECK(bytesOf(d) == "\xC3\xA9\xC3\xA9");
+    CHECK(bytesOf(add) == "abcd");
+    CHECK(bytesOf(z) == std::string("\0", 1));
 }

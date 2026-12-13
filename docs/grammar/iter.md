@@ -77,6 +77,22 @@ interface Iterable:
 
 ---
 
+### 1.3 builtin.Str 的只读迭代器
+
+`builtin.Str` 是首个**真实**实现 `Iterable` 的 builtin 类型（见 [runtime/string.md](../runtime/string.md) §5）：
+
+- `Str.iter()` 每次返回一个新的内部 `builtin.Str.Iterator`；原 Str 只读，迭代状态只在迭代器的 `pos` 中。
+- 迭代器 class 的成员索引声明 `next → Any`、`done → Bool`；`next()` 返回下一个 Unicode 码点的**单字符 Str**，`done()` 在 `pos >= $impl.size` 时为 `True`。
+- 空串立即结束；耗尽后调用 `next()` 报错；多个迭代器互不影响。
+
+```biu
+for c in 'aé😀':
+    # c 依次是 'a'、'é'、'😀'，每次为单码点 Str
+    pass
+```
+
+`for` 仍走 `biu_iter_new` → `biu_iter_done` → `biu_iter_next` 三原语，不新增生成期特例。
+
 ## 2. 运行期三原语（`ops.h` §12）
 
 `for` 的代码生成只发射三次固定调用，全部按「对象 + 方法」在 C 侧闭合——生成代码里
