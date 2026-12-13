@@ -259,11 +259,32 @@ namespace biuc
         {
             for (const AST *arg : irClassMixinArgsOf(classNode))
                 walkExpr(*arg, an);
+            // 类型参数约束在**外层**求值；默认表达式在特化 thunk 内求值（内层边界），
+            // 因此默认表达式中的外层局部必须计入捕获（与 def 的 walkNestedDef 同规则）。
+            auto walkParamExpr = [&an](const AST &owner, const std::u8string_view ruleName) {
+                for (const auto &sub : owner.subNodes)
+                {
+                    if (!std::holds_alternative<AST>(sub))
+                        continue;
+                    const AST &part = std::get<AST>(sub);
+                    if (!isIr(part, ruleName))
+                        continue;
+                    for (const auto &inner : part.subNodes)
+                        if (std::holds_alternative<AST>(inner))
+                        {
+                            walkExpr(std::get<AST>(inner), an);
+                            break;
+                        }
+                }
+            };
             for (const AST *param : irClassSpecParamsOf(classNode))
-                walkExpr(*param, an);
+                walkParamExpr(*param, u8"def_param_type");
 
             ++an.fnDepth;
             an.pushScope();
+            // 类型参数默认值 thunk 是不带参数的独立函数边界。
+            for (const AST *param : irClassSpecParamsOf(classNode))
+                walkParamExpr(*param, u8"def_param_default");
             for (const AST *member : irClassMembersOf(classNode))
                 walkClassMember(*member, an);
             an.popScope();

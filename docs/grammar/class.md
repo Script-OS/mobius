@@ -187,7 +187,7 @@ void biu_op_impl_add(runtime_ctx *ctx, biu_ptr cls, size_t index, biu_ptr fn);
 
 `irGenerateClass`（`src/biuc/mlir_gen.hpp`）在**定义点**构造类对象，分七步：
 
-1. 求值类名、`spec_desc`（`$IR/class_spec` 的 `$IR/def_param` 表，无则 NULL）、
+1. 求值类名、`spec_desc`（`$IR/class_spec` 的 `$IR/def_param` 表：名 / 约束 / 默认 thunk，无则 NULL；写入 class `body[2]`）、
    `mixins`（逐实参求值 → 元组，无则 NULL）。
 2. 组装**成员索引表**：第 0 项 `__init__`，其后按源码顺序为 `let` / `const` / 实例方法。
 3. 组装**类成员索引表**：类方法 + 嵌套 `enum` / `interface` / `class`。
@@ -434,8 +434,8 @@ class Derived:
 
 ## 9. 非目标与已知限制
 
-* **泛型类的实例化**：`class C{T}` 只解析并记录 `spec_desc`（写入 `body[2]`），
-  占位符在预填充按名查找下的消解**未实现**。
+* **泛型类的类型参数在成员体中的使用**：class `spec_desc`（名 / 约束 / 默认值工厂）与 `C{Int}` / `C{}` 已接通；类体成员中的 `T` 仍受“类型参数不在定义点作用域”限制，未实现按成员约束的完整消解。
+* **类型参数默认值**：`class C{T: Any = Int}` 的默认值 thunk 在特化时求值；裸 `C()` 被 `biu_new` 拒绝，必须写 `C{}` / `C{...}`；无类型参数列表的普通 class `C()` 保持合法。
 * **`__op_table` 的继承**：`@op` 把实现登记到**声明它的类**（`body[6]`），不随 `mixin`
   合并（与类成员索引表同款）；`builtin.Int` 自身的 `Compare` / 算术实现仍留空。
 * **第三方装饰器复用 `classmethod`**：`classmethod` 是**标记对象**、由编译器静态识别，

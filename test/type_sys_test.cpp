@@ -27,6 +27,7 @@
 
 #include "../src/biu_rt/call.h"    // 完整 runtime_ctx 定义（type_sys.h 经 call.h 引入）
 #include "../src/biu_rt/hash_map.h" // biu_hash_map_*（vTable 缓存用例断言用）
+#include "../src/biu_rt/ops.h"      // biu_callee_closure / biu_native_new
 #include "../src/biuc/op.hpp"       // 前端运算符名表（与运行时 biu_op_index_table 交叉校验）
 
 namespace
@@ -52,6 +53,23 @@ namespace
     biu_native *makeNative(GCState *state, BIU_FN fn)
     {
         return createGCNative(state, true, reinterpret_cast<uintptr_t>(fn));
+    }
+
+    biu_ptr g_defaultType = nullptr; // TypeSpecDefaults 的默认工厂返回对象
+    int g_defaultCalls = 0;
+    biu_ptr defaultTypeFactory(runtime_ctx *, biu_ptr, biu_ptr)
+    {
+        ++g_defaultCalls;
+        return g_defaultType;
+    }
+    biu_ptr nullTypeFactory(runtime_ctx *, biu_ptr, biu_ptr)
+    {
+        return nullptr;
+    }
+    biu_ptr errorTypeFactory(runtime_ctx *ctx, biu_ptr, biu_ptr)
+    {
+        ctx->error = reinterpret_cast<biu_ptr>(uintptr_t{1});
+        return nullptr;
     }
 
     // 参数描述对象（§4）：value 长度 3 的倍数；(名, 类型约束, 默认值工厂)
@@ -2952,4 +2970,160 @@ TEST_CASE("TypeSys.CallConvertGC", "[type_sys]")
     REQUIRE(after != nullptr);
     CHECK(f.ctx.error == nullptr);
     CHECK(((biu_object *)after)->type == (biu_ptr)classB);
+}
+
+
+TEST_CASE("TypeSys.TypeSpecDefaults", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classC = f.makeClass(f.state, "C", nullptr, nullptr);
+    biu_object *classD = f.makeClass(f.state, "D", nullptr, nullptr);
+    biu_tuple *empty = createGCTuple(f.state, true, 0);
+
+    auto typeSpecWith = [&](std::vector<biu_ptr> factories, std::vector<biu_ptr> constraints) {
+        std::vector<const char *> names;
+        for (size_t i = 0; i < constraints.size(); ++i)
+            names.push_back(i == 0 ? "T" : "U");
+        return f.makeClass(f.state, "Gen", nullptr, nullptr, nullptr,
+                           (biu_ptr)makeParamDesc(f.state, names, constraints, factories));
+    };
+    biu_native *dfltD = makeNative(f.state, defaultTypeFactory);
+    biu_native *dfltC = makeNative(f.state, defaultTypeFactory);
+
+    // 全省略：D / C
+    f.ctx.error = nullptr;
+    biu_object *gen = typeSpecWith({(biu_ptr)dfltD, (biu_ptr)dfltC}, {(biu_ptr)f.any, (biu_ptr)f.any});
+    g_defaultType = (biu_ptr)classD;
+    // 两个默认工厂共用 global；先只验证最后一个默认值，再分两步更精确：
+    // 用工厂返回 classD 的 spec 验证尾部填充。
+    biu_ptr spec0 = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)empty);
+    REQUIRE(spec0 != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    biu_tuple *layers0 = TypeSysTestFixture::specLayers((biu_object *)spec0);
+    REQUIRE(layers0 != nullptr);
+    REQUIRE(layers0->size == 1);
+    biu_tuple *layer0 = (biu_tuple *)layers0->value[0];
+    REQUIRE(layer0 != nullptr);
+    CHECK(layer0->size == 2);
+    CHECK(layer0->value[0] == (biu_ptr)classD);
+    CHECK(layer0->value[1] == (biu_ptr)classD);
+
+    // 部分省略：显式 C + 默认 D
+    f.ctx.error = nullptr;
+    biu_tuple *one = createGCTuple(f.state, true, 1);
+    one->value[0] = (biu_ptr)classC;
+    biu_ptr spec1 = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)one);
+    REQUIRE(spec1 != nullptr);
+    biu_tuple *layers1 = TypeSysTestFixture::specLayers((biu_object *)spec1);
+    biu_tuple *layer1 = (biu_tuple *)layers1->value[0];
+    CHECK(layer1->value[0] == (biu_ptr)classC);
+    CHECK(layer1->value[1] == (biu_ptr)classD);
+
+    // 显式提供全部实参 → 不调用任何默认工厂
+    f.ctx.error = nullptr;
+    biu_tuple *two = createGCTuple(f.state, true, 2);
+    two->value[0] = (biu_ptr)classC;
+    two->value[1] = (biu_ptr)classC;
+    g_defaultCalls = 0;
+    biu_ptr spec2 = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)two);
+    REQUIRE(spec2 != nullptr);
+    CHECK(g_defaultCalls == 0);
+
+    // 缺失参数无默认工厂
+    f.ctx.error = nullptr;
+    biu_object *missing = typeSpecWith({nullptr, nullptr}, {(biu_ptr)f.any, (biu_ptr)f.any});
+    CHECK(biu_type_spec(&f.ctx, (biu_ptr)missing, (biu_ptr)empty) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 默认值不满足约束：约束 C，默认 D
+    f.ctx.error = nullptr;
+    biu_object *bad = typeSpecWith({(biu_ptr)dfltC}, {(biu_ptr)classC});
+    g_defaultType = (biu_ptr)classD;
+    CHECK(biu_type_spec(&f.ctx, (biu_ptr)bad, (biu_ptr)empty) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 默认工厂置错
+    f.ctx.error = nullptr;
+    biu_native *errNative = makeNative(f.state, errorTypeFactory);
+    biu_object *errGen = typeSpecWith({(biu_ptr)errNative}, {(biu_ptr)f.any});
+    CHECK(biu_type_spec(&f.ctx, (biu_ptr)errGen, (biu_ptr)empty) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // None 默认值：工厂返回 NULL（无错误）→ 实参 NULL
+    f.ctx.error = nullptr;
+    biu_native *noneNative = makeNative(f.state, nullTypeFactory);
+    biu_object *noneGen = typeSpecWith({(biu_ptr)noneNative}, {nullptr});
+    biu_ptr noneSpec = biu_type_spec(&f.ctx, (biu_ptr)noneGen, (biu_ptr)empty);
+    REQUIRE(noneSpec != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    biu_tuple *noneLayer = (biu_tuple *)TypeSysTestFixture::specLayers((biu_object *)noneSpec)->value[0];
+    CHECK(noneLayer->value[0] == nullptr);
+
+    // 显式实参数多于参数数
+    f.ctx.error = nullptr;
+    biu_tuple *three = createGCTuple(f.state, true, 3);
+    CHECK(biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)three) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("TypeSys.FunctionSpecDefaults", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classC = f.makeClass(f.state, "C", nullptr, nullptr);
+    biu_object *classD = f.makeClass(f.state, "D", nullptr, nullptr);
+    biu_native *dfltD = makeNative(f.state, defaultTypeFactory);
+    g_defaultType = (biu_ptr)classD;
+    biu_object *desc = f.makeFuncDesc(f.state, nullptr, (biu_ptr)f.any, nullptr,
+                                      (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any},
+                                                             {(biu_ptr)dfltD}));
+    biu_object *fn = f.makeFunction(f.state, desc, (biu_ptr)classC);
+    biu_tuple *empty = createGCTuple(f.state, true, 0);
+    f.ctx.error = nullptr;
+    biu_ptr spec = biu_type_spec(&f.ctx, (biu_ptr)fn, (biu_ptr)empty);
+    REQUIRE(spec != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(spec != (biu_ptr)fn);
+    biu_object *specObj = (biu_object *)spec;
+    CHECK(specObj->extendType == 0);
+    CHECK(((biu_object *)specObj->type)->extendType == BIU_TYPE_SPEC_EXTEND_TYPE);
+    CHECK(biu_slot_ptr(specObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == (biu_ptr)classC);
+    biu_tuple *layers = TypeSysTestFixture::specLayers((biu_object *)specObj->type);
+    biu_tuple *layer = (biu_tuple *)layers->value[0];
+    CHECK(layer->value[0] == (biu_ptr)classD);
+
+    // 显式实参时不调用默认工厂
+    biu_tuple *one = createGCTuple(f.state, true, 1);
+    one->value[0] = (biu_ptr)classC;
+    f.ctx.error = nullptr;
+    biu_ptr explicitSpec = biu_type_spec(&f.ctx, (biu_ptr)fn, (biu_ptr)one);
+    REQUIRE(explicitSpec != nullptr);
+    biu_tuple *explicitLayer = (biu_tuple *)TypeSysTestFixture::specLayers(
+        (biu_object *)((biu_object *)explicitSpec)->type)->value[0];
+    CHECK(explicitLayer->value[0] == (biu_ptr)classC);
+
+    // class 定义处 closure 可由 biu_callee_closure 读取
+    biu_tuple *closure = createGCTuple(f.state, true, 1);
+    object_set_field(classC, BIU_CLASS_CLOSURE_FIELD, (biu_ptr)closure, FIELD_TAG_COMMON);
+    f.ctx.error = nullptr;
+    CHECK(biu_callee_closure(&f.ctx, (biu_ptr)classC) == (biu_ptr)closure);
+    CHECK(f.ctx.error == nullptr);
+}
+
+TEST_CASE("TypeSys.NewRejectsBareGenericClass", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    // 无 spec_desc 的普通类：C() 合法
+    biu_object *plain = f.makeClass(f.state, "Plain", makeMemberIndex(f.state, {{"__init__", nullptr}}), nullptr);
+    f.ctx.error = nullptr;
+    biu_ptr plainInst = biu_new(&f.ctx, (biu_ptr)plain, nullptr, nullptr);
+    REQUIRE(plainInst != nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // 带非空 spec_desc 的裸泛型类：C() 拒绝
+    biu_tuple *specDesc = makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr});
+    biu_object *generic = f.makeClass(f.state, "Generic", makeMemberIndex(f.state, {{"__init__", nullptr}}),
+                                      nullptr, nullptr, (biu_ptr)specDesc);
+    f.ctx.error = nullptr;
+    CHECK(biu_new(&f.ctx, (biu_ptr)generic, nullptr, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
 }

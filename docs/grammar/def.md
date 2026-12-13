@@ -22,7 +22,7 @@ macro stmt defStmt commonBlock Keyword("def") + Identifier() + typeArgList(0, 1)
   * 类型特化参数：`def f{T}(a: T) -> T` → **解析期失败**，须写成
     `def f{T: Any}(a: T) -> T`（或 `{T: Int}` 等具体约束）。
   报错形态与既有文法违规同一通路：`block parse failed.`（带 `文件:行:列`）。不想要约束时
-  显式写 `Any`；默认值仍可选，但类型特化参数的默认值一律由语义检查拒绝（§3）。
+  显式写 `Any`；默认值仍可选——类型特化参数的默认值由生成期写入 `spec_desc` 的默认槽，并由 `biu_type_spec` 在省略尾部参数时惰性求值（§4）。
 * `typeArgList` —— 类型特化参数列表，**可为空组 `{}`**（等价于不写）——
   「约束必写」约束的是**每个参数项**，不是要求至少一项。
 * `argList` —— 一般参数列表，`()` 表示无参数。
@@ -80,7 +80,7 @@ $IR/def {
 
 1. 结构校验（缺名字 / 缺参数表 / 缺返回值约束 / 缺体 → 报错）。
 2. 参数名在同一表内唯一。
-3. 类型特化参数名唯一；**类型特化参数的默认值报「尚未实现」**（§7）。
+3. 类型特化参数名唯一；默认值不在此阶段拒绝。
 4. **名字唯一性**（与本块先前的 `let` / `const` / `def` 比较）。
 
 > 第 4 条为什么放在 SemanticCheck 而不是 VarRegister：`BlockCategory` 阶段会把连续同
@@ -151,7 +151,7 @@ class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样�
 
 **默认值**：`biu_call` 的默认值机制是「调用 native 工厂」（`call.c` 步骤 7）。故每个带
 默认值的参数生成一个**无参 thunk** `llvm.func`，包成 `biu_native` 填进参数表的
-`BIU_PARAM_DEFAULT_OFF`。thunk 与函数体一样是**嵌套函数边界**，因此也可捕获外层变量；
+`BIU_PARAM_DEFAULT_OFF`；类型特化参数的默认值同样生成 thunk 写入 `%spec`（供 `biu_type_spec` 尾部填充）。thunk 与函数体一样是**嵌套函数边界**，因此也可捕获外层变量；
 `call.c` 以 `factory(ctx, **callee**, emptyTuple)` 调用它，thunk 遂能经
 `biu_callee_closure` 拿到定义处 closure。
 
@@ -205,7 +205,7 @@ class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样�
 `irClosurePlanOf(函数体, 参数名, 外层已声明名)` → `IrClosurePlan{captured, ownsClosure}`：
 
 * 按**块作用域栈**遍历 `$IR`：`commonBlock` / `if_body` / `loop_body` 是块；
-  `$IR/def` 的**函数体与参数默认值**是嵌套函数边界，**参数约束**属外层（定义点求值）。
+  `$IR/def` 的**函数体、值参数默认值与类型参数默认值**是嵌套函数边界，**参数约束**属外层（定义点求值）。
 * `$IR/class` 的**类体**同样是一次嵌套边界：成员初始化 / 装饰器表达式在**成员预填充函数**
   里求值（不是定义点），因此外层函数的局部变量被类体引用时必须计入捕获；`mixin` 实参与
   类型特化实参仍在**定义点（外层）**求值（[class.md](class.md) §7）。
@@ -233,9 +233,9 @@ class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样�
 > 注：`def` **可以被装饰器装饰**（`@dec` + `def …`）。装饰器的文法、求值/应用顺序与
 > 三落点 const 绑定见 [decorator.md](decorator.md)。
 
-* 类型特化参数在**函数体内**的引用（`{T}` 只用于调用点特化）、类型参数**默认值**
-  （编译期明确拒绝）。**返回约束里也写不出 `T`**：约束在定义点求值，类型参数不在
-  定义点作用域内（[return.md](return.md) §6）。
+* 类型特化参数在**函数体内**的引用（`{T}` 只用于调用点特化）。**返回约束里也写不出 `T`**：
+  约束在定义点求值，类型参数不在定义点作用域内（[return.md](return.md) §6）。类型参数默认值
+  已支持（生成期写入 `spec_desc` 默认槽，特化时惰性求值）。
 * 同一函数内不同作用域被捕获的**同名**变量（closure 层按名唯一 → 明确拒绝）。
 * 重载 / 同名签名分派、`async` / `await` 与函数体的关系、函数对象的方法化（`self` 绑定）。
 * 函数体常量折叠 / 内联 / 尾调用优化；`def` 名的导出（`publics` 不涉及）。
@@ -244,7 +244,7 @@ class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样�
 
 | 位置 | 内容 |
 |---|---|
-| `test/def_test.cpp`（`[def]`） | 文法形状 / 5 属性 / **参数约束必写（值参数与类型特化参数都是）**（`def f(a)` / `def f(a = 1)` / `def f(a: Int, b = 1)` / `def f{T}(a: T) -> T` / `def f{T, U}(…)` → 解析失败；`def f()` / `def f{T: Any}(a: T) -> T` / `def f{T: Int}(…)` / `def f{}` / `def f(a: Int = 1)` 仍合法）/ `$IR` 形状（两类参数恒有 `$IR/def_param_type`）/ 分组展平 / 语义错误（类型参数重名、类型参数默认值拒绝）/ MLIR 结构 / JIT（位置实参、默认值、约束失败、缺参、返回 None、嵌套读、两级嵌套）；`[return]` 段：返回语句的 17 条 JIT 行为（见 [return.md](return.md) §7） |
+| `test/def_test.cpp`（`[def]`） | 文法形状 / 5 属性 / **参数约束必写（值参数与类型特化参数都是）**（`def f(a)` / `def f(a = 1)` / `def f(a: Int, b = 1)` / `def f{T}(a: T) -> T` / `def f{T, U}(…)` → 解析失败；`def f()` / `def f{T: Any}(a: T) -> T` / `def f{T: Int}(…)` / `def f{}` / `def f(a: Int = 1)` 仍合法）/ `$IR` 形状（两类参数恒有 `$IR/def_param_type`）/ 分组展平 / 语义错误（类型参数重名；类型参数默认值接受）/ MLIR 结构（含类型参数默认 thunk） / JIT（位置实参、默认值、约束失败、缺参、返回 None、嵌套读、两级嵌套）；`[return]` 段：返回语句的 17 条 JIT 行为（见 [return.md](return.md) §7） |
 | `test/closure_test.cpp`（`[closure]`） | `irClosurePlanOf` 纯 AST 单测：不捕获 / 捕获局部·参数·嵌套函数名 / 两级嵌套 / 内层自有声明不捕获 / `for` 变量 / 默认值 thunk / 块作用域 / 外层名不重复捕获 / 遮蔽 |
 | `test/func_test.cpp`（`[func]`） | §13 五原语：`biu_native_new` / `biu_func_new`（6 槽布局、closure 槽、self 为空、非法入参）/ `biu_arg_at` / `biu_func_param` / `biu_closure_var_def`（const tag、槽占用、越界、约束校验）/ `biu_callee_closure` 对函数对象 |
 

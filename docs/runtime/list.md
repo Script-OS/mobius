@@ -14,7 +14,8 @@
 
 - 导出下标 **23**，`BIU_BUILTIN_COUNT` **24**。
 - 类型参数 `Elem`（class `body[2]` 的 `spec_desc`，参数名 `Elem`、约束 `Any`）。
-- 只能用 `List{Elem}()` 构造；裸 `List()` 在 prefill 阶段失败。
+- 只能用 `List{Elem}()` / `List{}()` 构造；裸 `List()` 在 `biu_new` 入口失败（泛型类必须显式 `{}`）。`List{}()` 的 Elem 默认值为 `Any`，等价于 `List{Any}()`。
+- Elem 的 `spec_desc` 默认槽注册返回 `Any` 的 native 工厂。
 - class 容量 17：`body[8..15]` 为 8 个方法原型，`body[16]` 为隐藏迭代器 class。
 - 实例容量 10：
 

@@ -8,6 +8,7 @@
 #include "../src/biu_rt/bigint.h"
 #include "../src/biu_rt/list.h"
 #include "../src/biu_rt/ops.h"
+#include "../src/biu_rt/str.h"
 #include "../src/biu_rt/type_sys.h"
 
 extern "C" biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
@@ -476,4 +477,56 @@ TEST_CASE("List.GC", "[List]")
     REQUIRE(nxt != nullptr);
     CHECK(f.ctx.error == nullptr);
     CHECK(biu_int_impl_of(&f.ctx, nxt)->limbs[0] == 1);
+}
+
+TEST_CASE("List.EmptySpec", "[List]")
+{
+    ListFixture f;
+    biu_ptr listClass = biu_builtin_var_at(&f.ctx, BIU_BUILTIN_LIST);
+    REQUIRE(listClass != nullptr);
+    biu_ptr empty = (biu_ptr)f.state->emptyTuple;
+
+    // 裸 List 必须先显式 {}
+    f.ctx.error = nullptr;
+    CHECK(biu_new(&f.ctx, listClass, empty, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // List{} → List{Any}
+    f.ctx.error = nullptr;
+    biu_ptr anySpec = f.keep(biu_type_spec(&f.ctx, listClass, empty));
+    REQUIRE(anySpec != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    biu_object *specObj = (biu_object *)anySpec;
+    biu_ptr layersPtr = biu_slot_ptr(specObj->body[BIU_TYPE_SPEC_ARGS_FIELD]);
+    REQUIRE(layersPtr != nullptr);
+    biu_tuple *layers = (biu_tuple *)layersPtr;
+    REQUIRE(layers->size == 1);
+    biu_tuple *layer = (biu_tuple *)layers->value[0];
+    REQUIRE(layer != nullptr);
+    CHECK(layer->value[0] == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_ANY));
+    biu_ptr anyList = f.keep(biu_new(&f.ctx, anySpec, empty, nullptr));
+    REQUIRE(anyList != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    REQUIRE(biu_list_is(&f.ctx, anyList));
+    CHECK(biu_list_push(&f.ctx, anyList, f.makeInt(1)) == nullptr);
+    biu_ptr str = f.keep(biu_str_from_utf8(&f.ctx, (const char *)u8"x", 1));
+    REQUIRE(str != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_list_push(&f.ctx, anyList, str) == nullptr);
+    CHECK(f.ctx.error == nullptr);
+    size_t n = 0;
+    REQUIRE(biu_list_size_of(&f.ctx, anyList, &n));
+    CHECK(n == 2);
+
+    // List{Int} 仍约束
+    f.ctx.error = nullptr;
+    biu_tuple *one = createGCTuple(f.state, true, 1);
+    one->value[0] = (biu_ptr)f.intClass();
+    biu_ptr intSpec = f.keep(biu_type_spec(&f.ctx, listClass, (biu_ptr)one));
+    REQUIRE(intSpec != nullptr);
+    biu_ptr intList = f.keep(biu_new(&f.ctx, intSpec, empty, nullptr));
+    REQUIRE(intList != nullptr);
+    f.ctx.error = nullptr;
+    CHECK(biu_list_push(&f.ctx, intList, str) == nullptr);
+    CHECK(f.ctx.error != nullptr);
 }

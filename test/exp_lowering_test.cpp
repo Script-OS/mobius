@@ -3809,3 +3809,92 @@ TEST_CASE("ExpLowering.FloatLiteralErrors", "[ExpLowering]")
     CHECK_THROWS_WITH(generateText(compileSource("let x: Any = 1e999\n"), "test.mod"),
                       Catch::Matchers::ContainsSubstring("超出 binary64"));
 }
+
+
+TEST_CASE("ExpLowering.JitTypeSpecializationDefaults", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_type_specialization_defaults");
+    CHECK(f.ctx.error == nullptr);
+    auto asInt = [&](const char *name) {
+        biu_ptr p = moduleVarRaw(mod, name);
+        REQUIRE(p != nullptr);
+        const biu_int_impl *i = biu_int_impl_of(&f.ctx, p);
+        REQUIRE(i != nullptr);
+        REQUIRE(i->size == 1);
+        return static_cast<int64_t>(i->limbs[0]);
+    };
+    CHECK(moduleVarRaw(mod, "p") != nullptr);
+    CHECK(moduleVarRaw(mod, "e") != nullptr);
+    CHECK(moduleVarRaw(mod, "b") != nullptr);
+    CHECK(moduleVarRaw(mod, "d") != nullptr);
+    CHECK(asInt("v") == 1);
+    CHECK(asInt("gv") == 1);
+    biu_ptr w = moduleVarRaw(mod, "w");
+    REQUIRE(w != nullptr);
+    CHECK(((biu_object *)w)->head.type == GC_TYPE_OBJECT);
+    biu_ptr l = moduleVarRaw(mod, "l");
+    REQUIRE(l != nullptr);
+    size_t n = 0;
+    CHECK(biu_list_size_of(&f.ctx, l, &n));
+    CHECK(n == 2);
+}
+
+
+TEST_CASE("ExpLowering.JitTypeSpecializationRequiresBraces", "[ExpLowering]")
+{
+    {
+        ExpFixture f;
+        biu_object *mod = f.makeModuleShell("exp_demo.bad_list");
+        jitRunSource(f, "let l: Any = List()\n", "exp_demo.bad_list", mod);
+        CHECK(moduleVarRaw(mod, "l") == nullptr);
+    }
+    {
+        ExpFixture f;
+        biu_object *mod = f.makeModuleShell("exp_demo.bad_class");
+        jitRunSource(f,
+                     "class C{T: Any = Int}:\n"
+                     "    let dummy: Any = 1\n"
+                     "let c: Any = C()\n",
+                     "exp_demo.bad_class", mod);
+        CHECK(moduleVarRaw(mod, "c") == nullptr);
+    }
+    {
+        ExpFixture f;
+        biu_object *mod = f.makeModuleShell("exp_demo.bad_func");
+        jitRunSource(f,
+                     "def f{T: Any = Int}(x: Any) -> Any:\n"
+                     "    return x\n"
+                     "let v: Any = f(1)\n",
+                     "exp_demo.bad_func", mod);
+        CHECK(moduleVarRaw(mod, "v") == nullptr);
+    }
+}
+
+
+TEST_CASE("ExpLowering.JitTypeDefaultClosureCapture", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = f.makeModuleShell("exp_demo.type_default_closure");
+    jitRunSource(f,
+                 "def makeC() -> Any:\n"
+                 "    let D: Any = Int\n"
+                 "    class C{T: Any = D}:\n"
+                 "        let dummy: Any = 1\n"
+                 "    return C{}()\n"
+                 "def makeF() -> Any:\n"
+                 "    let D: Any = Int\n"
+                 "    def f{T: Any = D}(x: Any) -> Any:\n"
+                 "        return x\n"
+                 "    return f{}(1)\n"
+                 "let c: Any = makeC()\n"
+                 "let v: Any = makeF()\n",
+                 "exp_demo.type_default_closure", mod);
+    CHECK(moduleVarRaw(mod, "c") != nullptr);
+    biu_ptr v = moduleVarRaw(mod, "v");
+    REQUIRE(v != nullptr);
+    const biu_int_impl *vi = biu_int_impl_of(&f.ctx, v);
+    REQUIRE(vi != nullptr);
+    CHECK(vi->size == 1);
+    CHECK(vi->limbs[0] == 1);
+}

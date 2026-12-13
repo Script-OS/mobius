@@ -14,6 +14,15 @@
 
 static gc_head list_error_sentinel = {0};
 
+// builtin.List 的 Elem 默认值：Any（`List{}` 等价 `List{Any}`）。
+// 与参数默认值工厂同一契约：特化时以 (ctx, class, emptyTuple) 调用。
+static biu_ptr list_default_elem(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    (void)callee;
+    (void)args;
+    return biu_builtin_var_at(ctx, BIU_BUILTIN_ANY);
+}
+
 static void list_error(runtime_ctx *ctx)
 {
     if (ctx != NULL)
@@ -1121,7 +1130,8 @@ biu_object *biu_list_create_class(GCState *state, biu_object *classType, biu_obj
         return listClass;
     specDesc->value[BIU_PARAM_NAME_OFF] = (biu_ptr)mk_bytes(state, "Elem");
     specDesc->value[BIU_PARAM_TYPE_OFF] = (biu_ptr)anyType;
-    specDesc->value[BIU_PARAM_DEFAULT_OFF] = NULL;
+    specDesc->value[BIU_PARAM_DEFAULT_OFF] =
+        (biu_ptr)createGCNative(state, /*pin=*/false, (uintptr_t)list_default_elem);
     object_set_field(listClass, BIU_CLASS_SPEC_DESC_FIELD, (biu_ptr)specDesc, FIELD_TAG_COMMON);
     unpinGCItem(specDesc);
 

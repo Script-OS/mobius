@@ -1,0 +1,23 @@
+class C{T: Any = Int}:
+    let dummy: Any = 1
+class D{T: Any, U: Any = Int}:
+    let dummy: Any = 1
+class Plain:
+    let dummy: Any = 1
+class Empty{}:
+    let dummy: Any = 1
+def f{T: Any = Int}(x: Any) -> Any:
+    return x
+def g{T: Any, U: Any = Int}(x: Any) -> Any:
+    return x
+let a: Any = C{}()
+let b: Any = C{Str}()
+let d: Any = D{Str}()
+let p: Any = Plain()
+let e: Any = Empty()
+let v: Any = f{}(1)
+let w: Any = f{Str}("x")
+let gv: Any = g{Str}(1)
+let l: Any = List{}()
+let e1: Any = l.push(1)
+let e2: Any = l.push("x")

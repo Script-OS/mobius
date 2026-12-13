@@ -70,7 +70,7 @@ add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})   # 测试包含 biu_rt 头（queue.h / gc.h / layout.h / call.h / type_sys.h / bigint.h）
 target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic ${GMP_LIBRARY}) # 运行时动态库 + libatomic（16 字节 CAS）+ GMP（测试用 mpz_t 作 builtin.Int oracle）
 set(CMAKE_CTEST_ARGUMENTS --parallel --output-on-failure)   # 测试默认并行：附加到 test / RUN_TESTS 目标；--parallel 省略数量 = 处理器数（不写死核数）
-catch_discover_tests(unit_test)                             # ctest 逐个注册 821 个用例
+catch_discover_tests(unit_test)                             # ctest 逐个注册 829 个用例
 # MLIR 冒烟测试（独立于 unit_test，docs/compile.md §1/§9）：libMLIR.so 运行期依赖若无法解析仅本用例失败
 add_executable(mlir_smoke_test test/mlir_smoke_test.cpp)
 target_include_directories(mlir_smoke_test PRIVATE ${MLIR_INCLUDE_DIR})
@@ -179,7 +179,7 @@ add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 │   ├── layout_test.cpp          # 单元测试源（布局层 6 用例，oracle: docs/runtime/layout.md：帧创建清零/链接复位/closure（父链）/var_desc/帧链 GC/module 宏）
 │   ├── scope_test.cpp           # 单元测试源（编译期词法作用域 7 用例，oracle: docs/grammar/exp.md §9.8：帧优先/closure 链层次/builtin 兜底与下标/遮蔽/未定义/needsClosure/同层不重名）
 │   ├── call_test.cpp            # 单元测试源（调用协议 26 用例，oracle: docs/runtime/call.md + docs/type_sys.md：填充/默认值/类型检查接线/类型特化拒绝/Self 约束解析（self / Self 上下文两槽）/GC 固定/帧链接）
-│   ├── type_sys_test.cpp        # 单元测试源（类型系统 34 用例，oracle: docs/type_sys.md：布局常量/类型特化/占位符消去/vTable/类实例化/类型判定/参数约束惰性消解/运算符索引表/`Self` 解析/`__op_table` 校验/运算符重载分派 `biu_call_op`/ctx->builtins 为 NULL 保守降级）
+│   ├── type_sys_test.cpp        # 单元测试源（类型系统 43 用例，oracle: docs/type_sys.md：布局常量/类型特化/占位符消去/vTable/类实例化/类型判定/参数约束惰性消解/运算符索引表/`Self` 解析/`__op_table` 校验/运算符重载分派 `biu_call_op`/ctx->builtins 为 NULL 保守降级）
 │   ├── builtin_test.cpp         # 单元测试源（builtin 内置模块 9 用例，oracle: docs/builtin.md：两个标准入口符号链接 / init 构造 module 对象与全部 builtin 内容对象（含 GC 两周期存活）/ closure 20 变量（None…op）/ 元类型对象细节（含 Operator 枚举 22 符号表、含仅重载用的 Hash，与 builtin.Int 成员索引）/ 类型系统集成（init 自动填充 ctx->builtins 锚点）/ 宏入口无操作）
 │   ├── int_test.cpp             # 单元测试源（builtin.Int 大整数（表示 / 构造 / 全部数值运算符 / 运算符函数描述名）26 用例，oracle: docs/runtime/bigint.md：class 形态 / $impl 载荷布局 / from_u64·from_i64 / 规范化 / 载荷校验 / biu_new 零值预填充 / 成员访问 / GC 存活）
 │   ├── hash_map_test.cpp        # 单元测试源（保序 hash 表 27 用例，oracle: docs/runtime/hash_map.md：哈希分桶/扩容/顺序保持/链表重链接/删除/查找/遍历/固定键对象）
@@ -189,7 +189,7 @@ add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 │   ├── module_cache_test.cpp    # 单元测试源（模块实例缓存 13 用例，oracle: docs/runtime/call.md §3.1：分层寻径 put/get/同名重 put 更新/容器与未命中/降级/GC 根表 pin 保活/pin 纪律）
 │   ├── string_test.cpp          # 单元测试源（builtin.Str：UTF-8 / 方法 / Add/Compare/Hash / 迭代器 / 错误 / GC，9 用例）
 │   ├── float_test.cpp           # 单元测试源（builtin.Float：class / 算术 / Compare / 双向 Convert / 错误 / GC，8 用例）
-│   ├── list_test.cpp            # 单元测试源（builtin.List：泛型 / 存储 / 方法 / 容量 / Index ref / 迭代器 / find / 错误 / GC，12 用例）
+│   ├── list_test.cpp            # 单元测试源（builtin.List：泛型 / 存储 / 方法 / 容量 / Index ref / 迭代器 / find / 错误 / GC / Elem 默认，13 用例）
 │   ├── ops_test.cpp             # 单元测试源（runtime 通用操作 33 用例，oracle: src/biu_rt/ops.h 头注释 + docs/type_sys.md §5.2.1/§5.2.2/§5.3/§9/§16.1 + docs/runtime/call.md §3.1：get/get_fast/set/set_fast/import/hash map 不开放/type_spec 目标两条读路径/class `__op_table` 核心槽/**比较协议求值 `biu_compare`**（六符真值表 / 分派形态 / 反射 / op 与操作数校验 / 非 Int 结果 / 无实现 / builtin 未注册 / error 清零点与 GC 存活）/**§7 scope 定义与字符串字面量**（`biu_bytes_new` 内容复制与入参校验、`biu_scope_define` 追加/const tag/重复定义拒绝/非法入参/读归一化/写拒绝 const/GC 存活））
 │   ├── import_test.cpp          # 单元测试源（import 语句 36 用例，oracle: docs/grammar/import.md + grammar_test/import/ 示例：解析四形式/多变量/多段名/解析负例/语义正例（builtin 特例·ROOT·LIBS·publics）/语义负例（裸头·模块不存在·缺 resolver·变量不存在·非公开名·名字冲突）/transform（$IR/import 结构 + $IR/pass）/MLIR 结构（biu_import·biu_get·biu_scope_define·biu_bytes_new 计数 + verify()）/CompileManager 全流程/MLIR ExecutionEngine JIT 真实执行）
 │   ├── mlir_smoke_test.cpp      # 独立 MLIR 冒烟测试（非 Catch2，单独注册 ctest；mlirContextCreate/Destroy，oracle: docs/compile.md §1/§9）
@@ -198,7 +198,7 @@ add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 │   └── catch2_u8string_maker.hpp  # Catch2 StringMaker 特化：std::u8string / char8_t 字面量打印（header-only）
 │                                # 另有 temp_dir_util.hpp（并行安全的临时目录命名：<前缀>-<pid>-<序号>）——ctest 并行=
 │                                # 每个用例独立进程，进程内计数器会撞名，故夹具统一经 biuc::uniqueTempDir 取名
-│                                # （以上四十源文件统一编译为 build/unit_test，共 821 用例；mlir_smoke_test.cpp 与 mlir_gen_test.cpp 独立注册，ctest 合计 823 用例）
+│                                # （以上四十源文件统一编译为 build/unit_test，共 829 用例；mlir_smoke_test.cpp 与 mlir_gen_test.cpp 独立注册，ctest 合计 831 用例）
 └── build/                    # Debug+Ninja 构建产物（biu 二进制、config.h、CTest 日志）
 ```
 
@@ -361,7 +361,7 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 - ✅ **运算符编号契约（`src/biu_rt/op_enum.h`）**：`builtin.Operator` 的符号表位置（`biu_op_pos`：`BIU_OP_POS_INDEX`…`BIU_OP_POS_HASH`，上界 `BIU_OP_POS_COUNT` = 23）与 `class __op_table` 的索引槽位（`biu_op_index`：`BIU_OP_IDX_INDEX`…`BIU_OP_IDX_CONVERT`，上界 `BIU_OP_COUNT` = 17）只在**一个零依赖头**里定义（不 include 任何东西、无函数 / 宏 / extern 数据），运行时（C）与前端代码生成（C++，`mlir_exp.hpp` 经 `biuc_core` 的 `${src}` include 目录包含 `biu_rt/op_enum.h`）共用同一份；`static_assert` 把 23 / 17 冻结成契约，顺序表改错会先编译失败。`biu_op_symbol_at(ctx, biu_op_pos)` / `biu_call_op_at(ctx, biu_op_index, …)` / `biu_op_index_of_enum_pos(biu_op_pos)` 的形参即枚举，`builtin.c` 名表用 `BIU_OP_POS_COUNT` 定长 + `BIU_OP_POS_*` 设计指示器，`type_sys.h` 的 `#define BIU_OP_COUNT` 改为 `biu_op_index` 的枚举成员；`irExpTable` 36 行的 `enumPos` / `opIndex` 与全部测试断言都不再有裸数字（非运算符节点用哨兵 `BIU_OP_POS_COUNT` / `BIU_OP_COUNT`）。
 - ✅ **调试信息（源码位置 / DWARF 行表）**：位置是一级产物——`CodePosition` 确定性初值（`row=0,col=0`）+ `parseTopLevel` 让包装节点继承文件根位置 + `runTransforms` 末尾 `fillMissingPositions` 三层补齐，最终 `$IR` 树无 `{0,0}` 节点；`IrGenState::loc` 随表达式节点收窄，所有语义调用经 `irCall(IrGenState&, …)` 带 `FileLineColLoc`，`and`/`or` 的 `scf.if` 同位置；每个 `func.func` 的 Location 为 `FusedLoc([FileLineColLoc], LLVM::DISubprogramAttr)`（MLIR 行表的前提），`DICompileUnitAttr` / `DIFileAttr` 每 module 一份、`DIEmissionKind::LineTablesOnly`；`translateModuleToLLVMIR` 因此产出 `!llvm.dbg.cu` / `!DIFile` / `!DISubprogram` / 真实行列的 `!DILocation`（`docs/compile.md` §11）。`generateIR(..., emitDebugInfo=false)` 可关。留空：变量 DIE / `DILexicalBlock` 作用域树 / `.debug_line` 落盘。
 - ✅ 一般表达式文法 `commonExp`：`expression-stmt` 语句已装配可用（compile.hpp ctor 经 `initCommonExp` 配置，`src/biuc/exp.hpp`）——14 层运算符优先级表（SubExp/FuncType、Member/FuncCall/Index/TypeSpec、Neg/LogicNot/BitNot、Mul…Range）+ Var/Int/Float/Str 操作数原子与关键字原子 `Self`（表示「当前类型」的无名 `TypeVar`；原子词表键含词形，故关键字可与 `not` 等同 subtype 关键字区分），并注册 `not`/`is`/`and`/`xor`/`or`/`await` 六个词形运算符与 `Self` 共七个保留关键字（关键字词表全前端共享，见 [macro.md](grammar/macro.md)）；`foo` / `123` / 字符串字面量现可解析为表达式语句（原 `BlockParseFailed` 断言相应翻转）；运算符重载**数据模型与分派链路**已在 runtime 实现（运算符索引表 + class `__op_table` + `biu_call_op`，见 [type_sys.md](type_sys.md) §5.2.1 / §5.2.2），**重载声明语法与 `__op_table` 生成已实现**（内置装饰器 `@op(Operator.<名>)` → `biu_op_impl_add`，见 [class.md](grammar/class.md) §6.3）；`builtin.Operator` 枚举 23 值（其中 17 项映射到连续索引 0..16；末尾 `Hash` / `Convert` 仅重载用、无语法形式、不入优先级表；Convert 按目标类型分派）、比较协议 Compare（六比较符统一重载）与已知解析限制见 [exp.md](grammar/exp.md)。**表达式求值 lowering 已实现 35/37 个节点**（第 36 个是 refExp 组件节点 `Ref`，第 37 个是 Float 字面量，[ref.md](grammar/ref.md)）（[exp.md](grammar/exp.md) §9）：表达式语句 → `$IR/exp` → **栈式** runtime 调用——中间结果 push 进当前函数栈帧的临时槽、消费后 pop（栈帧即求值栈，[layout.md](runtime/layout.md) §2.5；SSA 值不是 GC 根，落进帧才受保护），帧容量按语句槽位峰值编译期规划；覆盖 Var / Int / Float / Str / SubExp / Member / Index（单下标）/ Self / FuncType / FuncCall / TypeSpec / 三个一元 / 10 个二元 / 六个比较符 / Is / And / Xor / Or——运算符按**编译期常量索引**分派（`biu_call_op_at`），只有六个比较符需要符号量（`biu_op_symbol_at`，无名字遍历）后交 `biu_compare`，调用与类型构造经 `biu_invoke` / `biu_type_spec` / `biu_func_type_new` / `biu_self_type_var`，实参元组用 `biu_tuple_new`/`set` 在帧槽里装配，`is`/`xor` 经 `biu_bool_*` 产出 `builtin.Bool` 符号量、`and`/`or` 生成 **`scf.if` 短路**（`biu_bool_test` / `biu_bool_normalize`），超出 i64 的字面量走 `biu_int_from_decimal`（`ops.h` §9）；留空节点（`Await` / `Range`）在编译期报「表达式求值尚未实现」。`$IR/func` 的函数体同时获得**帧生命周期**（`biu_frame_current` / `biu_frame_enter` / `biu_frame_leave`，首次由代码生成执行 layout.md §2.1 的协议）。
-- ✅ 单元测试框架：四十个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 821 个，全部通过；另有独立 MLIR 冒烟测试与 `$IR`→MLIR 生成测试，ctest 合计 823）。
+- ✅ 单元测试框架：四十个测试源文件统一编译为单一目标 `unit_test`（build/unit_test），由 `catch_discover_tests(unit_test)` 逐个注册为 ctest 用例（合计 829 个，全部通过；另有独立 MLIR 冒烟测试与 `$IR`→MLIR 生成测试，ctest 合计 831）。
 - ✅ 单元测试（tokenizer）：`test/tokenizer_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 21 个用例，ctest 全绿。覆盖：文档 4 行示例完整 token 流、多字符符号、字符串与转义、整数负向前瞻、浮点字面量正反例 / 边界 / token 名称、注释（行尾/整行）、缩进矩阵（同级/Indent/Dedent 缓存/wrong indent/多级跳变/文件结束补发 Dedent）、REPL（EOF/缩进回退）、空文件、末行无换行、I/O 错误、TokenStream（子类型/illegal token/缓存回溯/debug 格式）。
 - ✅ 单元测试（parser 引擎）：`test/parser_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 27 个用例，ctest 全绿。覆盖：组合子各 Node 的 parse 直接用例（TokenNode 类型/子类型/specValue/通配值、SeqNode 顺序与中途失败复位、SelectNode 分支优先与全失败复位、RepeatNode min/max/npos/min=0 零次匹配）、表达式引擎（优先级/左结合/前后缀/子表达式/失败复位）、块（多行/单行/逆序匹配/`block parse failed.`/`unexplained dedent.`/空子块）、语句（行尾 EOL、`:`+EOL 消费不入 AST）。全部用自包含迷你文法驱动，不依赖宏文法（oracle: parser.md §4-§7/§9/§10.1）。
 - ✅ 单元测试（宏文法与顶层装配）：`test/macro_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 19 个用例，ctest 全绿。覆盖：demo.biu 全 token 流与全 AST 精确匹配（oracle: macro.md §3.1）、宏语句三规则形态与匹配序（macro_block / macro_block_add / macro_stmt，均无 `:`、无子块；`import` 为保留关键字——ImportIsKeyword 用例，macro-import 语句语法已移除，见 macro.md §2.8）、宏表达式全部 MacroExpId 形态/优先级链/非法形式、关键字/标识符子类型区分（oracle: macro.md + parser.md + tokenizer.md §3.1）、表达式语句可用性（`foo`/`123`/字符串 → `builtin/expression-stmt`，commonExp 节点 subId = CommonExpId；失败句收窄，见 Macro_Block.ExpressionStmt / BlockParseFailed）。
@@ -372,7 +372,7 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 - ✅ 单元测试（布局层）：`test/layout_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 6 个用例，ctest 全绿。覆盖：帧创建与槽位清零（size<3 → NULL）、帧链接与复位（value[0] 挂/断）、closure 创建（全元素 NULL）、var_desc 创建、帧链 GC 存活（底部帧 pin 固定，链上帧两周期存活；unlink 后回收，heap->used 记账断言）、module 布局宏与入口符号宏（oracle: docs/runtime/layout.md）。
 - ✅ 单元测试（调用协议）：`test/call_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 26 个用例，ctest 全绿。覆盖：**`Self` 约束解析**（实例方法 self 槽 = 实例 / 类方法 Self 上下文槽 = 所属 class；未命名 `type_var` 约束按当前类型解析：同 class 通过 / 异 class 失败 / 两槽皆空维持原失败路径 / 显式 Self 上下文优先）、函数对象布局导航（type→6 槽函数描述对象→native/参数描述，oracle: docs/type_sys.md §2/§4）、位置/命名参数填充、越界与未知名/覆盖报错、默认值工厂（args 为非 NULL 空元组）、装配期帧挂载（工厂内观测 value[2] 持有 final、未 pin 工厂产物经受后续工厂 GC 存活）、缺少必需参数、类型检查无约束（类型槽 = Any → 任意值通过）与接线（类型槽 = 类约束 → 经 biu_obj_is_type 真实判定：匹配通过 / 不匹配装配失败）、**类型特化调用支持**（泛型函数描述对象 `G{T}` → `biu_type_spec` 特化 → `biu_call` 经 extendType 分派识别特化描述对象、参数约束经惰性消解后判定：匹配通过 / 不匹配装配失败；泛型未特化直接调用报错；非 FUNC/TYPE_SPEC 描述对象 → 「callee 不是标准函数对象」）、args 经帧 value[2] 全程可达（BIU_FN 内 GCCollect）、帧链接（入口挂链/出口复位）、NULL callee/args 防御（oracle: docs/runtime/call.md）。
 - ✅ 单元测试（类定义 / `@op` / `super`）：`test/class_test.cpp`（`[class]`，17 用例：文法与 `$IR`、生成端 `biu_op_impl_add` 恰一次 / 类成员落点 / `@op` 全部拒绝路径；**`Class.InitPrototype`**：`__init__` 只生成一份函数体（类成员原型），预填充改为 `biu_func_obj_derive` 派生）+ `test/class_runtime_test.cpp`（`[class-runtime]`，32 用例：`biu_class_new` / `biu_member_def` 形状与错误、`const` 只读、类方法 Self 上下文、mixin 与嵌套类型；`ClassRuntime.FuncObjDerive`（共享描述对象 / 不改原型）、`ClassRuntime.Super`（C 层全部错误路径 + `Self` 约束按当前实例解析）、`ClassRuntime.JitStrIteration`（`Str.char` + `for` 逐字符迭代）；**以 `grammar_test/op/demo_op.biu` 为 oracle 的 `ClassRuntime.JitOpDemo`**：`+` / 一元 `-` / `<` / `<=` 经 `__op_table` 分派；**以 `grammar_test/class/demo_super.biu` 为 oracle 的 `ClassRuntime.JitSuperDemo`**：`super(Base, p)` 分派到 `Base.__init__` 且 `seen == payload`）。
-- ✅ 单元测试（类型系统）：`test/type_sys_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 43 个用例，ctest 全绿。覆盖：**运算符实现登记 `biu_op_impl_add`**（`OpImplAdd.Register`：二元三元组 / 懒建表长度 17 / `biu_op_table_check` 通过 / 追加保序 / 一元右槽 None；`OpImplAdd.Rejects`：非 class / 索引越界 / 非函数 / arity 不符 / 无 `Self` 约束且**失败不写入**）、**前端运算符名表 ↔ 运行时 `biu_op_index_table` 交叉校验**（`OpDecorator.NameTable`：名字 / arity / 六比较符不占槽位）**运算符索引表**（17 项顺序 / `enumPos` / `arity` / 短名·全名·符号查询 / 六个比较符号 → `-1` / `Hash` 索引 15·arity 1·`CallOpHash` 一元分派 / `Convert` 索引 16·arity 1）、**`Self` 语义**（`biu_is_self_type` / `biu_self_type_of` / 三条填充路径解析）、**`__op_table` 校验**（NULL 表合法；长度、三元组步长、`Self` 必居其一、一元右操作数为 None、实现槽须为函数对象等规则）与 `biu_op_impl_list` 访问器、**运算符重载分派 `biu_call_op`**（`CallOpMatch`：左表命中 / `op_impl_list` 逆序优先 / 承载侧约束须为 `Self` / 左表无匹配反射右表 / 一元 1 实参 / `Index` arity 2 / 实现参数表字面 `Self` 经 `biu_call` 步骤 3.1 从条目自身 Self 上下文槽端到端消解 / 别名 `Any` 约束与左表优先；`CallOpErrors`：六个比较符号与非法符号 / 一元-二元实参个数与 `left == NULL` 防御 / 两侧均无匹配 / 约束不满足 / `op_impl_list` 结构非法与实现槽非法 / 不分派副本、不改写共享条目的 self 槽 / 错误标志重置后再分派成功 / GC 两周期后仍可分派 / 函数描述对象形态条目经包装函数对象调用）、布局常量与对象槽位（函数描述/参数描述/class/type_spec/type_var/enum/symbol/interface/type_exp 的 **8 个互异 extendType**）、`biu_type_spec`（分层、实参约束校验与错误）、`biu_fill_type_var`（占位符消去与错误路径）、`biu_resolve_param_constraint`（**参数约束惰性消解**：type_var → env 最内层实参 / 复合递归 / 无占位原样 / NULL 约束与 env==NULL 原样）、`biu_vtable_create`（字段映射与缺失报错）、`biu_new`（mock 基类/当前类预填充顺序 + `__init__` 透传、特化实例化）、`biu_type_is_type(ctx, ..)`（恒等/NULL=None 严格/Any/5b 元类型/基类链/枚举符号量/函数描述逆变协变/接口 duck-type/type_exp 两侧规则）、`biu_obj_is_type(ctx, ..)`（实例/符号量/duck-type/union·intersection）、**Convert 注册 / 表校验 / `biu_call_convert` 目标类型分派与 GC**（`OpImplAddConvert` / `OpTableCheckConvert` / `CallConvert*`）、**ctx->builtins 为 NULL（未注册）时的保守降级**（oracle: docs/type_sys.md）。
+- ✅ 单元测试（类型系统）：`test/type_sys_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 43 个用例，ctest 全绿。覆盖：**运算符实现登记 `biu_op_impl_add`**（`OpImplAdd.Register`：二元三元组 / 懒建表长度 17 / `biu_op_table_check` 通过 / 追加保序 / 一元右槽 None；`OpImplAdd.Rejects`：非 class / 索引越界 / 非函数 / arity 不符 / 无 `Self` 约束且**失败不写入**）、**前端运算符名表 ↔ 运行时 `biu_op_index_table` 交叉校验**（`OpDecorator.NameTable`：名字 / arity / 六比较符不占槽位）**运算符索引表**（17 项顺序 / `enumPos` / `arity` / 短名·全名·符号查询 / 六个比较符号 → `-1` / `Hash` 索引 15·arity 1·`CallOpHash` 一元分派 / `Convert` 索引 16·arity 1）、**`Self` 语义**（`biu_is_self_type` / `biu_self_type_of` / 三条填充路径解析）、**`__op_table` 校验**（NULL 表合法；长度、三元组步长、`Self` 必居其一、一元右操作数为 None、实现槽须为函数对象等规则）与 `biu_op_impl_list` 访问器、**运算符重载分派 `biu_call_op`**（`CallOpMatch`：左表命中 / `op_impl_list` 逆序优先 / 承载侧约束须为 `Self` / 左表无匹配反射右表 / 一元 1 实参 / `Index` arity 2 / 实现参数表字面 `Self` 经 `biu_call` 步骤 3.1 从条目自身 Self 上下文槽端到端消解 / 别名 `Any` 约束与左表优先；`CallOpErrors`：六个比较符号与非法符号 / 一元-二元实参个数与 `left == NULL` 防御 / 两侧均无匹配 / 约束不满足 / `op_impl_list` 结构非法与实现槽非法 / 不分派副本、不改写共享条目的 self 槽 / 错误标志重置后再分派成功 / GC 两周期后仍可分派 / 函数描述对象形态条目经包装函数对象调用）、布局常量与对象槽位（函数描述/参数描述/class/type_spec/type_var/enum/symbol/interface/type_exp 的 **8 个互异 extendType**）、`biu_type_spec`（分层、实参约束校验与错误、尾部缺省填充、函数对象特化）、`biu_fill_type_var`（占位符消去与错误路径）、`biu_resolve_param_constraint`（**参数约束惰性消解**：type_var → env 最内层实参 / 复合递归 / 无占位原样 / NULL 约束与 env==NULL 原样）、`biu_vtable_create`（字段映射与缺失报错）、`biu_new`（mock 基类/当前类预填充顺序 + `__init__` 透传、特化实例化、裸泛型类拒绝）、`biu_type_is_type(ctx, ..)`（恒等/NULL=None 严格/Any/5b 元类型/基类链/枚举符号量/函数描述逆变协变/接口 duck-type/type_exp 两侧规则）、`biu_obj_is_type(ctx, ..)`（实例/符号量/duck-type/union·intersection）、**Convert 注册 / 表校验 / `biu_call_convert` 目标类型分派与 GC**（`OpImplAddConvert` / `OpTableCheckConvert` / `CallConvert*`）、**ctx->builtins 为 NULL（未注册）时的保守降级**（oracle: docs/type_sys.md）。
 - ✅ 单元测试（builtin 内置模块）：`test/builtin_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 10 个用例，ctest 全绿。覆盖：两个标准入口（`biu_module$init$builtin` / `biu_module$macro$builtin`）符号编译链接、init 入口构造 module 对象与全部 builtin 内容对象（返回 callee、`body[0]` = 「builtin」bytes、`body[1]` = 24 个 var_desc 模块变量 closure（None…List）、`type` = builtin.Module、GC 两周期后整图存活）、closure 24 变量逐一存在（None 值 = NULL、class/enum/symbol 种类与完整类型名）、元类型对象细节（Class 自指、成员索引表逐名（含 builtin.Int 的 `$impl`）、Bool 符号表 [False, True]、enum backref、**Operator 符号表 23 项按序**（Index…Compare、Hash、Convert，全名 `builtin.Operator.<名>`、symbol backref、成员不进 closure））、类型系统集成（init 自动填充 `ctx->builtins` 锚点后 Any/5b 元类型/枚举符号判定正确、零锚点保守降级）、宏入口无操作（返回同一指针、字段不变）（oracle: docs/builtin.md §3/§5）。
 - ✅ 单元测试（builtin.Int 大整数）：`test/int_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 26 个用例，ctest 全绿（以 `mpz_t` 作算术 oracle）。覆盖：class 形态与 `__op_table` 结构、`$impl` 载荷布局（零值 / 单 limb / `UINT64_MAX` / 多 limb）、构造（`from_u64` / `from_i64` / `from_decimal`）、比较 / 取负 / 加减乘除余 / 位运算 / 移位 / Hash、运算符分派（`biu_call_op_at` / `biu_call_op`）、比较协议（`biu_compare`）、14 个函数描述名、错误路径、两轮 GC 后运算符与哈希稳定（oracle: docs/runtime/bigint.md）。
 - ✅ 单元测试（保序 hash 表）：`test/hash_map_test.cpp`（Catch2 v3）经 `catch_discover_tests` 注册 27 个用例，ctest 全绿。覆盖：vTable 缓存表的哈希分桶 / 扩容迁移 / 键值对保序（插入序迭代） / 删除后链表重链接 / 查找 / 遍历 / 固定键对象（GC 固定语义）等（oracle: docs/runtime/hash_map.md）。
@@ -411,7 +411,7 @@ module/package 系统的完整定义与解析语义见 [module.md](module.md)（
 - ✅ **block-category 转换（`commonBlock` 的 `BlockCategory` 阶段）**（[compile.md](compile.md) §5.3）：每条注册在 `commonBlock` 的语句带四个分组属性 `StmtAttr`（`category` / `head` / `next` / `tail`，见 [grammar/parser.md](grammar/parser.md) §5；构造签名不变，默认 `0 / true / true / false`）。阶段回调把**连续的同号分组语句**打包成子 block（合并优先、分组 block 以 `subId = 分组编号` 标记→重复驱动幂等、无分组时恒等不动树），并校验组内 `head` / `next` / `tail` 三条约束（违例 → 带源码位置的编译错误）。复用既有 `builtin/commonBlock` 的 `TransformRule`（一个 `RuleKey` 只能有一条规则，同键第二条在节点驱动阶段永不触发），改写后 `linkParentsRec` 重链子树。当前全部内置语句 `category = 0` → 真实源码上恒等；首个非 0 分组语句出现时需同步扩展「只认直接父/直接子语句」的消费方（`macro` 语义检查、`varRegister`、`irBindModuleScope`、`irDispatch`）。测试 `[BlockCategory]`（11 用例）。
 - ✅ **条件控制语句 `if` / `elif` / `else`**（[grammar/if.md](grammar/if.md)）：三条 category 2 的语句规则（`builtin/ifStmt` / `elifStmt` / `elseStmt`，`subBlock` = `commonBlock` 自递归 → 可任意嵌套），属性 `head` / `next` / `tail` 让 BlockCategory 阶段把 `if-elif-else` 打包成一条链（连续两个 `if` 各自成组），再由 `builtin/commonBlock` 的 SyntaxConvert 组装成 `$IR/if`（`$IR/if_branch` / `if_cond` / `if_body`）。代码生成 = **语句级 CFG（`cf.cond_br`）**：条件经 `biu_bool_test` 严格真值化（**非 Bool → 运行时报错**且不进任何分支），命中一支后其余分支在上层 `else` 区内层 → 天然跳出；分支体 `moduleScope = false`（体内 `let` 落本函数栈帧、体内可见 / 体外不可见），帧容量递归规划。**条件表达式 = commonExp 去掉 `Range`**（`:` 归语句块，要写 Range 需加括号 `if (a:b):`）。测试 `[control]`（16 用例）/ `[ExpLowering][if]`（10 用例）/ 示例 `grammar_test/control/demo_if.biu`。
 - ✅ **循环 / 块区域控制语句**（[grammar/loop.md](grammar/loop.md)）：六条语句规则——`whileStmt` / `forStmt` / `blockStmt`（category 3，`subBlock` = `commonBlock` 自递归）、`labelStmt`（`~> 名`，category 3 但 `next = tailable = false`）、`breakStmt` / `continueStmt`（category 0，标签名可选）。BlockCategory 把 `[label?, loop]` 打包成一组，`builtin/commonBlock` 的 SyntaxConvert 按 `subId` 分派（2 → `$IR/if`、3 → `$IR/loop`）。代码生成 = **语句级 CFG**：while 先校验条件、for 走迭代协议（`biu_iter_new` 进入前调一次 → 每轮 `done()` 判结束、`next()` 取元素写迭代变量；迭代变量是语句体作用域内的栈帧局部变量）、block 等价 `do … while(0)`；`break` / `continue` 由每函数独立的循环栈解析（无名 → 最内层；有名 → 由内向外第一个同名；`continue` 指向 block → 编译错误）。新增 `StmtAttr.tailable`（第 5 个分组属性，默认 true）。测试 `test/loop_test.cpp`（`[loop]`，15 用例）、`[ExpLowering][loop]`（19 用例）、`[BlockCategory]`（`tailable` 末条校验）；示例 `grammar_test/control/demo_while.biu` / `demo_block.biu`。
-- ✅ **函数定义语句与闭包捕获**（[grammar/def.md](grammar/def.md)）：三条辅助结构 `argItem`（**约束必写**，值参数与类型特化参数共用）/ `typeArgList` / `argList` + 语句规则 `builtin/defStmt`（`Keyword("def") + Identifier + typeArgList? + argList + "->" + condExp`，`subBlock` = `commonBlock` 自递归 → 缩进体即函数体），属性 `category 1 / head / next / tail / tailable` 全 true → **每条 `def` 自成一组**，分组出口 `irMakeDefFromGroup` 展平为 `$IR/def`。函数名是 **const 变量**（模块根 → 模块 closure，嵌套 block → 栈帧，被内层捕获 → 本函数 closure）。函数体生成**顶层 `llvm.func`**（MLIR 不允许嵌套 `func.func`，且每个函数需自己的栈帧与 CFG 块），定义点装配参数表 / 返回约束 / `biu_native` / **定义处 closure** 后 `biu_func_new`；参数默认值生成 thunk `llvm.func`，由 `biu_call` 以 `factory(ctx, callee, emptyTuple)` 调用（thunk 因此也能捕获外层变量）。运行期新增 §13 五原语（`biu_native_new` / `biu_func_new` / `biu_arg_at` / `biu_func_param` / `biu_closure_var_def`）并让 `biu_callee_closure` 认识函数对象（读描述对象 `body[BIU_FUNC_CLOSURE_FIELD]`，NULL 合法）。**闭包捕获**：`closure.hpp` 的 `irClosurePlanOf` 按块作用域栈分析，closure 槽号按声明出现顺序分配；**层模型**为「只有拥有被捕获变量的函数才压层」，定义点按同一判据取 closure、跳过无 closure 的层 → 编译期层栈与运行期链逐层对齐（删除旧的 `--hops` 修正）；**模块作用域不是可捕获层**（`bodyIsOuterScope`，模块 closure 是链根）。被捕获声明用 `biu_closure_var_def` 写 closure 槽、不占帧槽。测试 `test/def_test.cpp`（`[def]`，21 用例：文法 / 语义 / `$IR` / MLIR 结构与 JIT 端到端，含嵌套闭包读、写外层局部、跨帧存活、模块级访问、默认值 thunk 捕获、捕获 const 的写拒绝）、`test/closure_test.cpp`（`[closure]`，16 用例）、`test/func_test.cpp`（`[func]`，10 用例）；示例 `grammar_test/def/`。
+- ✅ **函数定义语句与闭包捕获**（[grammar/def.md](grammar/def.md)）：三条辅助结构 `argItem`（**约束必写**，值参数与类型特化参数共用）/ `typeArgList` / `argList` + 语句规则 `builtin/defStmt`（`Keyword("def") + Identifier + typeArgList? + argList + "->" + condExp`，`subBlock` = `commonBlock` 自递归 → 缩进体即函数体），属性 `category 1 / head / next / tail / tailable` 全 true → **每条 `def` 自成一组**，分组出口 `irMakeDefFromGroup` 展平为 `$IR/def`。函数名是 **const 变量**（模块根 → 模块 closure，嵌套 block → 栈帧，被内层捕获 → 本函数 closure）。函数体生成**顶层 `llvm.func`**（MLIR 不允许嵌套 `func.func`，且每个函数需自己的栈帧与 CFG 块），定义点装配参数表 / 返回约束 / `biu_native` / **定义处 closure** 后 `biu_func_new`；参数默认值生成 thunk `llvm.func`，由 `biu_call` 以 `factory(ctx, callee, emptyTuple)` 调用（thunk 因此也能捕获外层变量）。运行期新增 §13 五原语（`biu_native_new` / `biu_func_new` / `biu_arg_at` / `biu_func_param` / `biu_closure_var_def`）并让 `biu_callee_closure` 认识函数对象（读描述对象 `body[BIU_FUNC_CLOSURE_FIELD]`，NULL 合法）。**闭包捕获**：`closure.hpp` 的 `irClosurePlanOf` 按块作用域栈分析，closure 槽号按声明出现顺序分配；**层模型**为「只有拥有被捕获变量的函数才压层」，定义点按同一判据取 closure、跳过无 closure 的层 → 编译期层栈与运行期链逐层对齐（删除旧的 `--hops` 修正）；**模块作用域不是可捕获层**（`bodyIsOuterScope`，模块 closure 是链根）。被捕获声明用 `biu_closure_var_def` 写 closure 槽、不占帧槽。测试 `test/def_test.cpp`（`[def]`，22 用例：文法 / 语义 / `$IR` / MLIR 结构与 JIT 端到端，含嵌套闭包读、写外层局部、跨帧存活、模块级访问、默认值 thunk 捕获、捕获 const 的写拒绝）、`test/closure_test.cpp`（`[closure]`，16 用例）、`test/func_test.cpp`（`[func]`，10 用例）；示例 `grammar_test/def/`。
 - ✅ **enum 定义语句与 `enumBlock` 专用块**（[grammar/enum.md](grammar/enum.md)）：三条内置块/语句条目 `macro block enumBlock` / `macro stmt enumItem None Identifier()` / `macro block enumBlock + enumItem`，以及 `macro stmt enumStmt enumBlock Keyword("enum") + Identifier()`（根节点是两者**序列组合**的 `SeqNode`，第三栏 = 缩进子块）。**`enumBlock` 是第二个内置 block**（`blocks[0]` 恒为解析入口 `commonBlock`）：只装配 `enumItem`、**不配置**默认 expression 规则 → 「enum 的 block 中仅能定义枚举项」由 `BlockRule::parse` **自动**保证（非枚举项一律 `block parse failed.`）。属性 `{category=1, head, next, tail, tailable}` 全 true → 与 `defStmt` 同组号但**每条 enum 自成一组**，分组出口按**唯一子节点的规则**分派（`irMakeEnumFromGroup` 展平为 `$IR/enum` + `$IR/enum_name` + N × `$IR/enum_item`）。语义 = 在当前词法上下文**创建一个类型对象**并绑定为 **`const`** 变量（模块根 → 模块 closure，嵌套 block → 栈帧，被内层捕获 → 本函数 closure；赋值经既有 assign 通路报错）；名字唯一性在 **SemanticCheck**（同 `def` 的理由：分组先于 VarRegister），枚举项须唯一。代码生成 `irGenerateEnum`（3 个固定槽：名 / 符号名表 / 复用的项名，故 `irEnumPeak` 恒为 3）+ 新原语 **`biu_enum_new`**（`ops.h` §14）产出与 `builtin.Bool` / `builtin.Operator` **逐字段同构**的对象：用户 enum 与 `builtin.Enum` 是**实例 ↔ 元类型**关系，判定全走既有规则（`biu_type_is_type` 步骤 5b 与第 10 条），**`type_sys.*` 零改动**、**仅新增 1 个导出符号**。**非目标**：枚举项访问语法 `E.A`（`builtin.Enum` 成员索引只有 `__name` / `__symbols`）、枚举项显式取值、枚举方法 / 运算符重载、类型特化参数、`switch` / 模式匹配、**源码层空 enum 体**。
 - ✅ **返回语句 `returnStmt`**（[grammar/return.md](grammar/return.md)）：语句规则 `builtin/returnStmt`（`macro stmt returnStmt None Keyword("return") + (refExp | commonExp)(0, 1)`，`category = 0` → **不参与分组**、无可选子块），`$IR/return` 直接带 **0 或 1** 个表达式子节点（裸 `return` 不伪造空节点）。位置限制：**只允许在 `def` 函数体内**（语义检查沿父链找 `builtin/defStmt`；模块入口的契约是返回 module 对象）。代码生成 = **就地** `biu_frame_leave` + `llvm.return`（`%caller` 是块支配的 SSA 值 → 无需出口块；求值槽不弹、帧随即销毁；`llvm.return` 之后的死代码按「无前驱」剪除），落空路径（无 `return`、走到函数体末）保持返回 `builtin.None`。**返回值约束校验上收到调用协议**（[call.md](runtime/call.md) §4.2.1 步骤 9）：`biu_call_impl` 在调用实现之后先经 `biu_resolve_param_constraint_self` **消解**返回约束（特化调用按 `env` / `selfSource`，与参数约束逐字同款）、再 `biu_obj_is_type` **判定**，不满足 → 置错且结果为 `None`；**无任何特例**（`None` 能否通过完全由既有判定规则决定），**只置不清**（预先已置错时不校验、不清除）。`biu_obj_is_type` / `type_sys.*` **零改动**、**零新增导出符号**；宿主 / 内建可调用描述对象补齐 `body[4]` 返回约束（`builtin.Int.__prefill` 的 NULL = 严格 `None`，与其成功路径恒返回 `None` 一致）。**非目标**：模块级 `return`、源码层 `-> T`（约束在定义点求值，类型参数不在该作用域）、`return` 表达式化 / 多返回值 / 尾调用优化 / 不可达代码诊断。测试 `[return]`（`return_test.cpp` 文法 / `$IR` / 位置 / MLIR 结构 + `def_test.cpp` 的 JIT 行为）+ `[call]` 返回约束用例（含特化消解）+ `[BlockCategory]`；示例 `grammar_test/return/`。
 - ✅ **迭代协议**（[grammar/iter.md](grammar/iter.md)）：两个 builtin 接口对象 `builtin.Iterable`（成员 `iter` → `builtin.Iterator`）与 `builtin.Iterator`（成员 `next` → `Any`、`done` → `Bool`），导出下标 16 / 17（尾部追加，既有 0..15 不变，`BIU_BUILTIN_COUNT` 16 → 18）。运行期三原语 `biu_iter_new` / `biu_iter_done` / `biu_iter_next`（`ops.h` §12）：接口判定走两级（实例成员值 ↔ 约束；类成员索引表约束 ↔ 接口约束——方法成员的约束槽是返回值类型）；不复制函数对象、不改写 self 槽（self 在初始化时填充、调用只读 → 原语直接调成员本人）；`done` 严格真值化，`it == NULL` 直接判「已结束」（避免取迭代器失败后死循环）。测试 `[iter]`（11 用例）+ `[ExpLowering][loop]` 的 mock 迭代器端到端。
@@ -446,7 +446,7 @@ cmake -S . -B build -G Ninja
 cmake --build build
 
 # 运行单元测试（**默认并行**：test 目标带 --parallel，并发度 = 处理器数）
-# 覆盖 unit_test 内的 tokenizer、parser 引擎、宏文法、module/package 解析、queue、GC、布局层、调用协议、类型系统、builtin、builtin.Int 大整数、保序 hash 表、编译上下文、CompileManager、module 缓存、ops 通用操作（含比较协议求值、scope 定义原语）、import 语句（解析 / 语义 / `$IR` / MLIR / JIT 执行）、ref 表达式组件 / 赋值语句 / block-category 转换 / 条件控制语句 / 循环与块区域控制语句 / 迭代协议与 CLI 全部 821 个用例，外加独立注册的 MLIR 冒烟测试 mlir_smoke_test 与 $IR→MLIR 生成测试 mlir_gen_test，ctest 合计 823
+# 覆盖 unit_test 内的 tokenizer、parser 引擎、宏文法、module/package 解析、queue、GC、布局层、调用协议、类型系统、builtin、builtin.Int 大整数、保序 hash 表、编译上下文、CompileManager、module 缓存、ops 通用操作（含比较协议求值、scope 定义原语）、import 语句（解析 / 语义 / `$IR` / MLIR / JIT 执行）、ref 表达式组件 / 赋值语句 / block-category 转换 / 条件控制语句 / 循环与块区域控制语句 / 迭代协议与 CLI 全部 829 个用例，外加独立注册的 MLIR 冒烟测试 mlir_smoke_test 与 $IR→MLIR 生成测试 mlir_gen_test，ctest 合计 831
 ninja -C build test
 # 等价显式写法（裸 ctest 不会自动并行：CMake 没有构建文件级的默认并发度开关）
 ctest --test-dir build --parallel --output-on-failure
@@ -465,7 +465,7 @@ export CTEST_PARALLEL_LEVEL=$(nproc)
 
 ### 8.1 测试为什么能并行、以及默认并行度从哪来
 
-- **粒度天然对齐**：`catch_discover_tests(unit_test)` 把 821 个 Catch2 用例**逐个**注册为 ctest 用例（外加 `mlir_smoke_test` / `mlir_gen_test` 两个 `add_test`，合计 823），每个 ctest 用例是**独立进程**——所以 ctest 的 `--parallel` 是进程级真并行；反过来 `./build/unit_test` 单进程整跑（约 260 s）不受影响，仍是一次跑完全部断言。
+- **粒度天然对齐**：`catch_discover_tests(unit_test)` 把 829 个 Catch2 用例**逐个**注册为 ctest 用例（外加 `mlir_smoke_test` / `mlir_gen_test` 两个 `add_test`，合计 831），每个 ctest 用例是**独立进程**——所以 ctest 的 `--parallel` 是进程级真并行；反过来 `./build/unit_test` 单进程整跑（约 260 s）不受影响，仍是一次跑完全部断言。
 - **默认并行度的来源**：`CMakeLists.txt` 里 `set(CMAKE_CTEST_ARGUMENTS --parallel --output-on-failure)`（CMake ≥ 3.17 的变量，会附加到生成的 `test` / `RUN_TESTS` 目标）→ `ninja test`、`cmake --build build --target test`、IDE 的 Run Tests 默认并行。`--parallel` **省略数量**时并发度 = 处理器数（ctest ≥ 3.29 语义），因此核数不写死、换机器自动适配；`--output-on-failure` 让并行下只在失败时打印该用例输出。
 - **裸 `ctest` 的限制**：CMake **没有**构建文件级的默认并发度开关（`include(CTest)` 只定义 `BUILD_TESTING`，`CTestTestfile.cmake` 不含并发信息），所以 `ctest --test-dir build` 仍是串行；要并行只能显式 `--parallel`/`-j` 或设环境变量 `CTEST_PARALLEL_LEVEL`（ctest 的文档语义：空值 = 处理器数、`0` = 无上限）。这也是上面命令块给出三种写法的原因。
 - **并行安全**：测试夹具的临时目录统一走 `test/temp_dir_util.hpp` 的 `biuc::uniqueTempDir()`（`<前缀>-<pid>-<序号>`）——并行时不同用例是不同进程，只用进程内计数器会撞名并互相 `remove_all`。
@@ -487,13 +487,13 @@ export CTEST_PARALLEL_LEVEL=$(nproc)
 | `src/biuc/var.hpp` | 313 |
 | `src/biuc/assign.hpp` | 139 |
 | `src/biuc/scope.hpp` | 192 |
-| `src/biuc/mlir_gen.hpp` | 1122 |
+| `src/biuc/mlir_gen.hpp` | 2743 |
 | `src/biuc/mlir_util.hpp` | 633 |
-| `src/biuc/mlir_exp.hpp` | 1762 |
+| `src/biuc/mlir_exp.hpp` | 1765 |
 | `src/biuc/transform.hpp` | 55 |
 | `src/biuc/block_category.hpp` | 225 |
 | `src/biuc/control.hpp` | 386 |
-| `src/biuc/def.hpp` | 649 |
+| `src/biuc/def.hpp` | 682 |
 | `src/biuc/closure.hpp` | 391 |
 | `src/biuc/return.hpp` | 189 |
 | `src/biuc/enum.hpp` | 386 |
@@ -517,7 +517,7 @@ export CTEST_PARALLEL_LEVEL=$(nproc)
 | `src/biu_rt/call.h` | 88 |
 | `src/biu_rt/op_enum.h` | 118 |
 | `src/biu_rt/builtin_var_enum.h` | 138 |
-| `src/biu_rt/type_sys.c` | 2438 |
+| `src/biu_rt/type_sys.c` | 2572 |
 | `src/biu_rt/type_sys.h` | 380 |
 | `src/biu_rt/builtin.c` | 559 |
 | `src/biu_rt/str.h` | 90 |
@@ -525,13 +525,13 @@ export CTEST_PARALLEL_LEVEL=$(nproc)
 | `src/biu_rt/flt.h` | 71 |
 | `src/biu_rt/flt.c` | 685 |
 | `src/biu_rt/list.h` | 84 |
-| `src/biu_rt/list.c` | 1250 |
+| `src/biu_rt/list.c` | 1260 |
 | `src/biu_rt/utf8.h` | 148 |
 | `src/biu_rt/bigint.h` | 185 |
 | `src/biu_rt/bigint.c` | 1549 |
 | `src/biu_rt/ops.h` | 592 |
 | `src/biu_rt/module_cache.h` | 53 |
-| `src/biu_rt/ops.c` | 1977 |
+| `src/biu_rt/ops.c` | 2625 |
 | `src/biu_rt/gc/gc.c` | 490 |
 | `src/biu_rt/gc/gc.h` | 120 |
 | `src/biu_rt/gc/mm.c` | 104 |
@@ -553,13 +553,13 @@ export CTEST_PARALLEL_LEVEL=$(nproc)
 | `test/ops_test.cpp` | 2670 |
 | `test/module_cache_test.cpp` | 571 |
 | `test/import_test.cpp` | 1358 |
-| `test/exp_lowering_test.cpp` | 3811 |
+| `test/exp_lowering_test.cpp` | 3900 |
 | `test/int_test.cpp` | 1566 |
 | `test/scope_test.cpp` | 284 |
 | `test/builtin_test.cpp` | 607 |
 | `test/string_test.cpp` | 737 |
 | `test/float_test.cpp` | 491 |
-| `test/list_test.cpp` | 479 |
+| `test/list_test.cpp` | 532 |
 | `test/layout_test.cpp` | 205 |
 | `test/var_test.cpp` | 570 |
 | `test/ref_test.cpp` | 236 |
@@ -569,7 +569,7 @@ export CTEST_PARALLEL_LEVEL=$(nproc)
 | `test/iter_test.cpp` | 476 |
 | `test/func_test.cpp` | 404 |
 | `test/closure_test.cpp` | 370 |
-| `test/def_test.cpp` | 826 |
+| `test/def_test.cpp` | 1208 |
 | `test/return_test.cpp` | 410 |
 | `test/enum_test.cpp` | 764 |
 | `test/interface_test.cpp` | 1011 |

@@ -38,7 +38,7 @@
 // ---- 语义（docs/grammar/def.md §3）----
 // * def 在**当前词法上下文**中定义一个函数：创建一个函数对象，并把它定义成 **const**
 //   变量（模块根 → 模块 closure；嵌套 block → 本函数栈帧；若被内层函数捕获 → closure）。
-// * 参数名 / 类型参数名在各自表内唯一；类型特化参数的**默认值**本轮不支持（编译报错）。
+// * 参数名 / 类型参数名在各自表内唯一；类型特化参数可带默认值（biu_type_spec 尾部填充）。
 // * 函数名与同块先前语句（let / const / def）以及模块根 scope 查重。
 
 #include "block_category.hpp" // stmtRuleName（报错文案用的规则名）
@@ -454,7 +454,7 @@ namespace biuc
     // argItem = Identifier() + (':' condExp) + ('=' condExp)?
     //   **值参数与类型特化参数共用同一节点，两处的类型约束都必写**（docs/grammar/def.md §1）
     //   —— `def f(a)` / `def f(a = 1)` / `def f{T}(a: T) -> T` 在解析期即失败
-    //   （block parse failed.）。默认值仍可选（类型特化参数的默认值由语义检查拒绝）。
+    //   （block parse failed.）。默认值仍可选（类型特化参数的默认值由 biu_type_spec 尾部填充）。
     //
     //   `allowDefault == false` → 去掉末尾的默认值组，argItem 只剩**2 个子节点**
     //   （名字 / 约束组）。接口方法走这一支：`iFunc` 的参数**不接受默认值**，
@@ -604,14 +604,9 @@ namespace biuc
                                     "函数参数名重复：" +
                                         std::string(info->params[i].name.begin(), info->params[i].name.end()));
 
-            // 类型参数名唯一 + 默认值本轮不支持（docs/grammar/def.md §6）
+            // 类型参数名唯一；默认值由生成期填入 spec_desc 的 BIU_PARAM_DEFAULT_OFF。
             for (size_t i = 0; i < info->typeArgs.size(); ++i)
             {
-                if (info->typeArgs[i].defaultExpr != nullptr)
-                    throw error(*node.filename, node.position,
-                                "类型特化参数的默认值尚未实现：" +
-                                    std::string(info->typeArgs[i].name.begin(), info->typeArgs[i].name.end()) +
-                                    "（docs/grammar/def.md §6）");
                 for (size_t j = i + 1; j < info->typeArgs.size(); ++j)
                     if (info->typeArgs[i].name == info->typeArgs[j].name)
                         throw error(*node.filename, node.position,

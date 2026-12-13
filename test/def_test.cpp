@@ -554,9 +554,8 @@ TEST_CASE("Def.SemanticErrors", "[def]")
     // 类型参数重名（约束必写，故两处都带 `: Any`）
     CHECK_THAT(compileErrorText("def f{T: Any, T: Any}() -> Any:\n    pass\n"),
                Catch::Matchers::ContainsSubstring("类型特化参数名重复"));
-    // 类型参数默认值：本轮不支持
-    CHECK_THAT(compileErrorText("def f{T: Any = Int}() -> Any:\n    pass\n"),
-               Catch::Matchers::ContainsSubstring("类型特化参数的默认值尚未实现"));
+    // 类型参数默认值：语义接受（由 spec_desc 默认槽 / biu_type_spec 尾部填充）
+    CHECK_NOTHROW(compileText("def f{T: Any = Int}() -> Any:\n    pass\n"));
     // 与同块 let 重名
     CHECK_THAT(compileErrorText("let f: Any = 1\ndef f() -> Any:\n    pass\n"),
                Catch::Matchers::ContainsSubstring("已定义"));
@@ -586,6 +585,15 @@ TEST_CASE("Def.MlirStructure", "[def]")
     // 没有捕获 → 不开 closure。注意 `biu_frame_open_closure` 的**声明**恒在
     //（irDeclareRuntimeFns 统一声明运行期原语），要断言的是「没有**调用**」。
     CHECK(text.find("llvm.call @biu_frame_open_closure") == std::string::npos);
+}
+
+TEST_CASE("Def.MlirTypeParamDefault", "[def]")
+{
+    AST ir = compileText("def f{T: Any = Int}(x: Any) -> Any:\n    pass\n");
+    auto module = generateModule(ir, "def_demo.type_default");
+    const std::string text = moduleText(*module);
+    CHECK(text.find("$dflt$0") != std::string::npos);
+    CHECK(text.find("biu_func_new") != std::string::npos);
 }
 
 TEST_CASE("Def.MlirClosureCapture", "[def]")

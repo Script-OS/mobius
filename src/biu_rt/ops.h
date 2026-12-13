@@ -329,6 +329,8 @@ extern "C"
     //     函数对象（含其类型特化）→ 其描述对象的 body[BIU_FUNC_CLOSURE_FIELD]
     //       = **定义处** closure（定义点由 biu_func_new 写入，§13；NULL = 定义处无 closure
     //       = 链上一跳即模块 closure）
+    //     class → body[BIU_CLASS_CLOSURE_FIELD]（类型参数默认 thunk 使用）
+    //     函数描述对象 → body[BIU_FUNC_CLOSURE_FIELD]
     //     其余 callee 种类 → 无 __closure 布局 → NULL 并置错
     //     **每次调用都重新读取**：import 执行期间会替换 body[1]，调用方不得跨 import 缓存。
     //   biu_closure_var_at(closure, index) —— closure[BIU_CLOSURE_VAR_BASE + index]

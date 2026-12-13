@@ -1300,10 +1300,21 @@ biu_ptr biu_callee_closure(runtime_ctx *ctx, biu_ptr callee)
     }
     if (!ops_is_module(callee))
     {
-        // 函数对象（`def` 的产物，docs/grammar/def.md §5）：定义处 closure 记在描述对象的
-        // BIU_FUNC_CLOSURE_FIELD（由 biu_func_new 在定义点写入）。NULL = 定义处无 closure
-        //（链上一跳就是模块 closure），是合法值、不置错。
-        biu_object *desc = ops_func_desc_of((biu_object *)callee);
+        // class：定义处 closure 在 body[BIU_CLASS_CLOSURE_FIELD]（类型参数默认 thunk 用）。
+        if (((biu_object *)callee)->extendType == BIU_CLASS_EXTEND_TYPE)
+        {
+            if (((biu_object *)callee)->size <= BIU_CLASS_CLOSURE_FIELD)
+            {
+                ops_error(ctx); // class 缺 closure 槽
+                return NULL;
+            }
+            return biu_slot_ptr(((biu_object *)callee)->body[BIU_CLASS_CLOSURE_FIELD]);
+        }
+        // 函数描述对象：定义处 closure 记在 BIU_FUNC_CLOSURE_FIELD。
+        // 函数对象：经描述对象读取（ops_func_desc_of）。NULL = 定义处无 closure，合法。
+        biu_object *desc = ((biu_object *)callee)->extendType == BIU_FUNC_EXTEND_TYPE
+                               ? (biu_object *)callee
+                               : ops_func_desc_of((biu_object *)callee);
         if (desc == NULL || desc->size <= BIU_FUNC_CLOSURE_FIELD)
         {
             ops_error(ctx); // 非函数对象 / 描述对象无 closure 槽（实例等）

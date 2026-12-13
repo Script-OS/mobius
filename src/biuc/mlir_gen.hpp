@@ -1349,8 +1349,8 @@ namespace biuc
         // biu_call 以 (ctx, callee, emptyTuple) 调用它（call.c 步骤 7），callee 即本函数的
         // 函数对象 —— 故 thunk 能经 biu_callee_closure 拿到**定义处 closure**，
         // 与函数体一样可以捕获外层变量。
-        auto makeDefaultThunk = [&](const AST &expr, size_t paramIndex) -> mlir::Value {
-            const std::string thunkIndexText = std::to_string(paramIndex);
+        auto makeDefaultThunk = [&](const AST &expr, size_t thunkIndex) -> mlir::Value {
+            const std::string thunkIndexText = std::to_string(thunkIndex);
             const std::u8string thunkName = symName + u8"$dflt$" +
                                             std::u8string(thunkIndexText.begin(), thunkIndexText.end());
             mlir::OpBuilder tb(moduleBody, moduleBody->end());
@@ -1405,6 +1405,10 @@ namespace biuc
                 const AST *constraint = irDefExprOf(param, u8"def_param_type");
                 setSlotValue(specTable, i * kParamStride + kParamTypeOff,
                              constraint != nullptr ? evalExpr(*constraint) : anyType());
+                const AST *defaultExpr = irDefExprOf(param, u8"def_param_default");
+                setSlotValue(specTable, i * kParamStride + kParamDefaultOff,
+                             defaultExpr != nullptr ? makeDefaultThunk(*defaultExpr, i)
+                                                    : irNull(state.builder));
             }
         }
 
@@ -1423,7 +1427,8 @@ namespace biuc
                              constraint != nullptr ? evalExpr(*constraint) : anyType());
                 const AST *defaultExpr = irDefExprOf(param, u8"def_param_default");
                 setSlotValue(argTable, i * kParamStride + kParamDefaultOff,
-                             defaultExpr != nullptr ? makeDefaultThunk(*defaultExpr, i)
+                             defaultExpr != nullptr ? makeDefaultThunk(*defaultExpr,
+                                                                        specParams.size() + i)
                                                     : irNull(state.builder));
             }
         }
@@ -1996,6 +2001,7 @@ namespace biuc
             throw error(*node.filename, node.position, "generateIR：$IR/class 缺少类名");
         const std::vector<const AST *> members = irClassMembersOf(node);
         const std::vector<const AST *> mixinArgs = irClassMixinArgsOf(node);
+        const std::vector<const AST *> specParams = irClassSpecParamsOf(node);
 
         const mlir::Location savedLoc = state.loc;
         const mlir::Location nodeLoc = state.nodeLoc(node);
@@ -2010,7 +2016,7 @@ namespace biuc
         mlir::Type ptr = irPtrType(ctx);
         mlir::Type i1 = mlir::IntegerType::get(&ctx, 1);
         constexpr size_t kName = 0, kInstIdx = 1, kClassIdx = 2, kMixins = 3, kClassObj = 4,
-                         kBase = 5;
+                         kSpec = 5, kBase = 6;
 
         auto anyType = [&state]() {
             return irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
@@ -2094,6 +2100,69 @@ namespace biuc
 
         // ---- 类名 ----
         irFramePush(state, kName, irBytesLiteral(state, name));
+
+        // ---- 类型特化参数表（无该组 → NULL）----
+        // 与 def 的 spec_desc 同形：名 / 约束 / 默认值工厂。默认 thunk 在特化时求值，
+        // 经 biu_callee_closure(class) 读取本类的定义处 closure。
+        auto makeClassDefaultThunk = [&](const AST &expr) -> mlir::Value {
+            const std::string seqText = std::to_string(state.defSeq++);
+            const std::u8string thunkName = u8"biu_class_dflt$" +
+                                            irMangleModuleName(state.moduleName) + u8"$" +
+                                            irMangleModuleName(name) + u8"$" +
+                                            std::u8string(seqText.begin(), seqText.end());
+            mlir::Type fnInputs[3] = {ptr, ptr, ptr};
+            mlir::LLVM::LLVMFunctionType rawFnType = mlir::LLVM::LLVMFunctionType::get(ptr, fnInputs);
+            mlir::OpBuilder tb(moduleBody, moduleBody->end());
+            auto thunkFn = tb.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, mlir::StringAttr::get(&ctx, mlir::StringRef(reinterpret_cast<const char *>(thunkName.data()), thunkName.size())), rawFnType);
+            mlir::Block *thunkBlock = thunkFn.addEntryBlock(tb);
+            const size_t tpeak = std::max<size_t>(1, irExpPeak(expr));
+            IrGenState thunkState(ctx, thunkBlock, state.moduleName, state.debug, state.scope);
+            thunkState.frameVarBase = tpeak;
+            thunkState.moduleScope = false;
+            thunkState.hasOwnClosure = false;
+            thunkState.loops.clear();
+            mlir::OpBuilder &t = thunkState.builder;
+            mlir::Value tCaller = irCall(t, "biu_frame_current", /*hasResult=*/true,
+                                         mlir::ValueRange{thunkBlock->getArgument(0)}, nodeLoc);
+            mlir::Value tFrame = irCall(t, "biu_frame_enter", /*hasResult=*/true,
+                                        mlir::ValueRange{thunkBlock->getArgument(0),
+                                                         irI64(t, static_cast<int64_t>(tpeak))},
+                                        nodeLoc);
+            thunkState.setFuncArgs(thunkBlock->getArgument(0), thunkBlock->getArgument(1), tFrame);
+            if (state.scope != nullptr)
+                state.scope->pushBlockScope();
+            IrExpStack tstack;
+            const size_t resultSlot = irLowerExp(thunkState, tstack, expr);
+            mlir::Value result = irFrameRead(thunkState, resultSlot);
+            if (state.scope != nullptr)
+                state.scope->popBlockScope();
+            irCall(t, "biu_frame_leave", /*hasResult=*/false,
+                   mlir::ValueRange{thunkBlock->getArgument(0), tCaller}, nodeLoc);
+            t.create<mlir::LLVM::ReturnOp>(nodeLoc, mlir::ValueRange{result});
+            irFinishFunctionBody(&thunkFn.getBody(), thunkBlock, t, nodeLoc);
+            auto thunkAddr = state.builder.create<mlir::LLVM::AddressOfOp>(
+                nodeLoc, ptr, mlir::FlatSymbolRefAttr::get(&ctx, mlir::StringRef(reinterpret_cast<const char *>(thunkName.data()), thunkName.size())));
+            return irCall(state.builder, "biu_native_new", /*hasResult=*/true,
+                          mlir::ValueRange{state.ctxArg, thunkAddr.getResult()}, nodeLoc);
+        };
+
+        mlir::Value specTable = irNull(state.builder);
+        if (!specParams.empty())
+        {
+            specTable = irTupleNewAt(state, kSpec, specParams.size() * 3);
+            for (size_t i = 0; i < specParams.size(); ++i)
+            {
+                const AST &param = *specParams[i];
+                setSlotValue(specTable, i * 3, irBytesLiteral(state, irDefParamNameOf(param)));
+                const AST *constraint = irDefExprOf(param, u8"def_param_type");
+                setSlotValue(specTable, i * 3 + 1,
+                             constraint != nullptr ? evalExpr(*constraint) : anyType());
+                const AST *defaultExpr = irDefExprOf(param, u8"def_param_default");
+                setSlotValue(specTable, i * 3 + 2,
+                             defaultExpr != nullptr ? makeClassDefaultThunk(*defaultExpr)
+                                                    : irNull(state.builder));
+            }
+        }
 
         // ---- mixins 元组（逐实参求值；无 mixin → NULL）----
         mlir::Value mixinsValue = irNull(state.builder);
@@ -2265,7 +2334,7 @@ namespace biuc
         mlir::Value classObj = irCall(
             state, "biu_class_new", /*hasResult=*/true,
             mlir::ValueRange{state.ctxArg, irFrameRead(state, kName), classClosure,
-                             irNull(state.builder), irFrameRead(state, kInstIdx), mixinsValue,
+                             specTable, irFrameRead(state, kInstIdx), mixinsValue,
                              prefillObj, irNull(state.builder), classIndex});
         irFramePush(state, kClassObj, classObj);
 

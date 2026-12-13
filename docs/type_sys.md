@@ -113,10 +113,10 @@ biu_ptr biu_func_new(runtime_ctx *ctx, biu_ptr name, biu_ptr spec_desc, biu_ptr 
 |---|---|
 | `value[n*3]`（`BIU_PARAM_NAME_OFF`） | `biu_bytes` 类型对象，描述**参数名** |
 | `value[n*3+1]`（`BIU_PARAM_TYPE_OFF`） | 指向参数的**类型约束**（NULL = `builtin.None` 严格约束：仅 NULL 值通过；无约束显式用 Any） |
-| `value[n*3+2]`（`BIU_PARAM_DEFAULT_OFF`） | `biu_native` 类型对象，指向一个 `BIU_FN` 实现，用于**产生参数默认值**（可为 NULL = 无默认值） |
+| `value[n*3+2]`（`BIU_PARAM_DEFAULT_OFF`） | `biu_native` 类型对象，指向一个 `BIU_FN` 实现，用于**产生参数默认值**（可为 NULL = 无默认值）；类型特化参数表的该槽同样被 `biu_type_spec` 用于尾部缺省填充 |
 
 - 函数描述对象 `body[5]`（参数描述对象）与 class `body[2]`（类型特化参数描述）均采用本格式。
-- 供 `biu_call` 参数装配使用（[call.md](runtime/call.md) §4）。
+- 供 `biu_call` 参数装配（[call.md](runtime/call.md) §4）与 `biu_type_spec` 尾部缺省填充使用。
 
 ## 5. Class
 
@@ -317,6 +317,7 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 ```
 
 - 签名与 `biu_call` 一致（[call.md](runtime/call.md) §4）；其中 `args` / `kwargs` 是实际调用 `__init__` 的参数，`callee` 是需要实例化的类（可以是类，也可以是类型特化的类）。
+- **裸泛型类**：若 `callee` 是 class 且 `body[2]` 为非空 `spec_desc` → 置错（`List()` / `C()` 非法，必须先写 `{}`）；`spec_desc` 为 NULL 或空元组的普通 class 不受限，`C()` 合法。
 - 流程即 §5.4；实现于 `type_sys.c`（成员索引表消占位规则见 §8）。
 
 ### 5.7 扩展关系
@@ -362,14 +363,17 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 ```
 
-- `callee` 是：类、函数描述对象、类型特化的类（缺少最后一层）、类型特化的函数描述对象（缺少最后一层）；
-- 输出结果是：类型特化的类（具有全部层）、类型特化的函数描述对象（具有全部层）；
+- `callee` 是：类、函数描述对象、**函数对象**、类型特化的类（缺少最后一层）、类型特化的函数描述对象（缺少最后一层）；
+- 输出结果是：类型特化的类（具有全部层）、类型特化的函数描述对象（具有全部层）；若 `callee` 是函数对象，则返回**保留 body（self / self_type 等）的新函数对象**，其 `type` 指向类型特化的函数描述对象；
 - `args` 为 `biu_tuple`，按序提供本层的特化实参。
 
-实参约束：
+实参约束与缺省：
 
-- 首先要求实参**必须是一个类型**（`biu_is_type_object`：NULL 或 `biu_object` 且 `extendType` 不为 0）；
-- 类型约束要求实参是约束类型的扩展（经 `biu_type_is_type` 检查；约束来自原始类型的特化参数描述 `spec_desc`，无 `spec_desc` 时要求实参为空）。
+- 显式实参数 MUST ≤ `spec_desc` 参数数；多于参数数 → 错误。
+- 每个显式实参 MUST 是类型对象（`biu_is_type_object`：NULL 或 `biu_object` 且 `extendType` 不为 0），且是约束类型的扩展（经 `biu_type_is_type` 检查）。
+- 尾部缺失参数按序调用该参数 `BIU_PARAM_DEFAULT_OFF` 的默认工厂；工厂以 `(ctx, 定义对象, emptyTuple)` 调用，结果同样 MUST 是类型对象且满足约束。缺失参数无工厂、工厂置错、结果不合法 → 错误。
+- 只允许省略尾部；不允许具名类型实参或中间空洞。无 `spec_desc` 时要求实参为空。
+- 显式实参全部提供时 MUST NOT 调用默认工厂。
 
 ### 7.4 扩展关系
 

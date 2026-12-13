@@ -1557,6 +1557,29 @@ bool biu_obj_is_type(runtime_ctx *ctx, biu_ptr obj, biu_ptr type)
 
 // ---- biu_type_spec（§7.3） ----
 
+// 函数对象（type → 函数描述对象 / 类型特化函数描述对象）→ 原始函数描述对象。
+// 与 ops.c 的 ops_func_desc_of 同规则，但本文件不依赖 ops 内部 helper。
+static biu_object *biu_func_object_desc(biu_object *obj)
+{
+    if (obj == NULL || obj->head.type != GC_TYPE_OBJECT || obj->extendType != 0)
+        return NULL;
+    if (obj->type == NULL || ((biu_object *)obj->type)->head.type != GC_TYPE_OBJECT)
+        return NULL;
+    biu_object *desc = (biu_object *)obj->type;
+    if (desc->extendType == BIU_FUNC_EXTEND_TYPE)
+        return desc;
+    if (desc->extendType == BIU_TYPE_SPEC_EXTEND_TYPE && desc->size > BIU_TYPE_SPEC_RAW_FIELD)
+    {
+        biu_ptr raw = biu_slot_ptr(desc->body[BIU_TYPE_SPEC_RAW_FIELD]);
+        if (raw != NULL && ((biu_object *)raw)->head.type == GC_TYPE_OBJECT &&
+            ((biu_object *)raw)->extendType == BIU_FUNC_EXTEND_TYPE)
+            return (biu_object *)raw;
+    }
+    return NULL;
+}
+
+// 类型特化（§7.3）：尾部参数可由 spec_desc 的默认工厂补齐；函数对象特化时
+// 返回保留 body 的新函数对象（type = 特化函数描述对象）。
 biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     if (ctx == NULL || ctx->state == NULL)
@@ -1581,6 +1604,7 @@ biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     biu_object *calleeObj = (biu_object *)callee;
     biu_ptr raw = NULL;
     biu_tuple *existingLayers = NULL;
+    biu_object *functionObj = NULL; // 非 NULL = 特化一个函数对象（返回新函数对象）
     if (biu_is_type_spec(callee))
     {
         // 缺最后一层：现有层 + 追加本层
@@ -1598,61 +1622,142 @@ biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     }
     else
     {
-        biu_type_sys_error(ctx); // callee 不是可特化类型（非 class / func desc / spec'd）
-        return NULL;
+        biu_object *desc = biu_func_object_desc(calleeObj);
+        if (desc == NULL)
+        {
+            biu_type_sys_error(ctx); // callee 不是可特化类型 / 函数对象
+            return NULL;
+        }
+        raw = (biu_ptr)desc; // 函数对象 → 以它携带的原始函数描述对象为 raw
+        functionObj = calleeObj;
     }
     // 原始类型的特化参数描述（class 与函数描述对象均为 body[2]）
     biu_object *rawObj = (biu_object *)raw;
     biu_ptr specDescPtr = biu_slot_ptr(rawObj->body[BIU_FUNC_SPEC_DESC_FIELD]);
     biu_tuple *specDesc = (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE) ? (biu_tuple *)specDescPtr : NULL;
-    if (specDesc == NULL)
+    const size_t n = specDesc != NULL ? specDesc->size / BIU_PARAM_STRIDE : 0;
+    if (specDesc != NULL && specDesc->size % BIU_PARAM_STRIDE != 0)
     {
-        if (argTuple->size != 0)
-        {
-            biu_type_sys_error(ctx); // 无特化参数 → 实参必须为空
-            return NULL;
-        }
+        biu_type_sys_error(ctx); // 参数描述畸形
+        return NULL;
     }
-    else
+    if (argTuple->size > n)
     {
-        if (specDesc->size % BIU_PARAM_STRIDE != 0 || argTuple->size != specDesc->size / BIU_PARAM_STRIDE)
-        {
-            biu_type_sys_error(ctx); // 实参数量与特化参数数不符
-            return NULL;
-        }
-        for (size_t i = 0; i < argTuple->size; i++)
-        {
-            biu_ptr arg = argTuple->value[i];
-            if (!biu_is_type_object(arg))
-            {
-                biu_type_sys_error(ctx); // 实参不是类型
-                return NULL;
-            }
-            // 实参须为约束的扩展（约束槽 NULL = builtin.None（严格）→ 仅 NULL 类型满足；
-            // 无约束显式用 Any）
-            biu_ptr constraint = biu_slot_ptr(specDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
-            if (!biu_type_is_type(ctx, arg, constraint))
-            {
-                biu_type_sys_error(ctx); // 实参不满足约束
-                return NULL;
-            }
-        }
+        biu_type_sys_error(ctx); // 实参数多于特化参数数
+        return NULL;
     }
-    // 构造本层实参 tuple
-    biu_tuple *newLayer = createGCTuple(ctx->state, false, argTuple->size);
+    // 显式实参先校验；默认值在下方按序补齐。layer 先 pin 住，防止工厂分配期间被回收。
+    biu_tuple *newLayer = createGCTuple(ctx->state, true, n);
+    if (newLayer == NULL)
+    {
+        biu_type_sys_error(ctx);
+        return NULL;
+    }
     for (size_t i = 0; i < argTuple->size; i++)
-        newLayer->value[i] = argTuple->value[i];
+    {
+        biu_ptr arg = biu_slot_ptr(argTuple->value[i]);
+        if (!biu_is_type_object(arg))
+        {
+            unpinGCItem(newLayer);
+            biu_type_sys_error(ctx); // 实参不是类型
+            return NULL;
+        }
+        biu_ptr constraint = biu_slot_ptr(specDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+        if (!biu_type_is_type(ctx, arg, constraint))
+        {
+            unpinGCItem(newLayer);
+            biu_type_sys_error(ctx); // 实参不满足约束
+            return NULL;
+        }
+        newLayer->value[i] = arg;
+    }
+    // 尾部缺省：默认工厂契约见 docs/type_sys.md §4 / §7.3。
+    // callee 传给工厂：class → raw class；函数描述 → raw；函数对象 → 原函数对象。
+    biu_ptr defaultCallee = functionObj != NULL ? (biu_ptr)functionObj : raw;
+    for (size_t i = argTuple->size; i < n; i++)
+    {
+        biu_ptr factoryPtr = biu_slot_ptr(specDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF]);
+        if (factoryPtr == NULL || ((biu_object *)factoryPtr)->head.type != GC_TYPE_NATIVE)
+        {
+            unpinGCItem(newLayer);
+            biu_type_sys_error(ctx); // 缺失参数没有默认值工厂
+            return NULL;
+        }
+        BIU_FN factory = (BIU_FN)((biu_native *)factoryPtr)->value;
+        if (factory == NULL)
+        {
+            unpinGCItem(newLayer);
+            biu_type_sys_error(ctx);
+            return NULL;
+        }
+        const biu_ptr priorError = ctx->error;
+        biu_ptr fallback = factory(ctx, defaultCallee, (biu_ptr)ctx->state->emptyTuple);
+        if (ctx->error != priorError)
+        {
+            unpinGCItem(newLayer);
+            return NULL; // 默认工厂失败
+        }
+        if (!biu_is_type_object(fallback))
+        {
+            unpinGCItem(newLayer);
+            biu_type_sys_error(ctx); // 默认值不是类型
+            return NULL;
+        }
+        biu_ptr constraint = biu_slot_ptr(specDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
+        if (!biu_type_is_type(ctx, fallback, constraint))
+        {
+            unpinGCItem(newLayer);
+            biu_type_sys_error(ctx); // 默认值不满足约束
+            return NULL;
+        }
+        if (fallback != NULL)
+            pinGCItem(ctx->state, fallback); // 工厂结果在写入 layer 前保活
+        newLayer->value[i] = fallback;
+        if (fallback != NULL)
+            unpinGCItem(fallback); // layer 已 pin，写入即可达
+    }
     // 层列表：现有层 + 本层
     size_t nOld = existingLayers != NULL ? existingLayers->size : 0;
-    biu_tuple *layers = createGCTuple(ctx->state, false, nOld + 1);
+    biu_tuple *layers = createGCTuple(ctx->state, true, nOld + 1);
+    if (layers == NULL)
+    {
+        unpinGCItem(newLayer);
+        biu_type_sys_error(ctx);
+        return NULL;
+    }
     for (size_t i = 0; i < nOld; i++)
         layers->value[i] = existingLayers->value[i];
     layers->value[nOld] = (biu_ptr)newLayer;
+    unpinGCItem(newLayer); // layers 已持有
     // 构造 type_spec
     biu_object *spec = createGCObject(ctx->state, false, typeSpec, NULL, 2);
+    if (spec == NULL)
+    {
+        unpinGCItem(layers);
+        biu_type_sys_error(ctx);
+        return NULL;
+    }
     spec->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
     object_set_field(spec, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)layers, FIELD_TAG_COMMON);
     object_set_field(spec, BIU_TYPE_SPEC_RAW_FIELD, raw, FIELD_TAG_COMMON);
+    unpinGCItem(layers); // spec 已持有
+    if (functionObj != NULL)
+    {
+        // 函数对象特化：保留 body（self / self_type 等），只替换 type 为特化描述对象。
+        // spec 在 clone 分配前 pin 住，clone 的 type 槽写入后即可达。
+        pinGCItem(ctx->state, (biu_ptr)spec);
+        biu_object *clone = createGCObject(ctx->state, false, (biu_ptr)spec, NULL, functionObj->size);
+        if (clone == NULL)
+        {
+            unpinGCItem((biu_ptr)spec);
+            biu_type_sys_error(ctx);
+            return NULL;
+        }
+        for (uint32_t i = 0; i < functionObj->size; i++)
+            object_set_field(clone, i, biu_slot_ptr(functionObj->body[i]), FIELD_TAG_COMMON);
+        unpinGCItem((biu_ptr)spec);
+        return (biu_ptr)clone;
+    }
     return (biu_ptr)spec;
 }
 
@@ -2214,6 +2319,17 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
     {
         biu_type_sys_error(ctx); // callee 不是类
         return NULL;
+    }
+    // 裸泛型类必须先经 `{}` 特化；无 spec_desc / 空 spec_desc 的普通类不受限。
+    if (!isSpec)
+    {
+        biu_ptr specDescPtr = biu_slot_ptr(cls->body[BIU_CLASS_SPEC_DESC_FIELD]);
+        if (specDescPtr != NULL && ((biu_object *)specDescPtr)->head.type == GC_TYPE_TUPLE &&
+            ((biu_tuple *)specDescPtr)->size > 0)
+        {
+            biu_type_sys_error(ctx); // 泛型类须显式类型特化（List() / C() 非法）
+            return NULL;
+        }
     }
     // ---- 2. 成员索引表（原始 class body[3]）→ 实例 body 容量 ----
     biu_ptr miPtr = biu_slot_ptr(cls->body[BIU_CLASS_MEMBER_INDEX_FIELD]);

@@ -1676,8 +1676,11 @@ namespace biuc
     // 实例成员的表达式在**合成的预填充函数**里求值，其峰值由 irGenerateClass 单独估算。
     inline size_t irClassPeak(const AST &classNode)
     {
-        constexpr size_t kBase = 5;
-        size_t peak = kBase;
+        constexpr size_t kBase = 6; // 类名 / 索引表 / mixins / 类对象 / spec 表之后的求值基址
+        size_t peak = kBase + 1;    // kBase 本身是成员名 / 约束表达式的暂存槽
+        for (const AST *param : irClassSpecParamsOf(classNode))
+            if (const AST *constraint = irDefExprOf(*param, u8"def_param_type"))
+                peak = std::max(peak, kBase + irExpPeak(*constraint));
         for (const AST *arg : irClassMixinArgsOf(classNode))
             peak = std::max(peak, kBase + irExpPeak(*arg));
         auto innerOf = [](const AST &m) -> const AST * {
