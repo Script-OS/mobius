@@ -233,7 +233,7 @@ TEST_CASE("Int.ClassObject", "[int]")
     CHECK(bytesEqCStr(mi->value[BIU_MEMBER_INDEX_NAME_OFF], "$impl"));
     CHECK(biu_slot_ptr(mi->value[BIU_MEMBER_INDEX_TYPE_OFF]) == nullptr);
 
-    // __op_table：17 槽，14 项已装配（Index / LogicNot / Convert 留空），结构通过 §5.2.1 校验
+    // __op_table：17 槽，15 项已装配（Index / LogicNot 留空；Convert → Float），结构通过 §5.2.1 校验
     biu_ptr tablePtr = biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD]);
     REQUIRE(tablePtr != nullptr);
     REQUIRE(tablePtr->type == GC_TYPE_TUPLE);
@@ -243,7 +243,7 @@ TEST_CASE("Int.ClassObject", "[int]")
     for (int i = 0; i < BIU_OP_COUNT; ++i)
     {
         biu_ptr listPtr = biu_slot_ptr(table->value[i]);
-        if (i == BIU_OP_IDX_INDEX || i == BIU_OP_IDX_LOGIC_NOT || i == BIU_OP_IDX_CONVERT)
+        if (i == BIU_OP_IDX_INDEX || i == BIU_OP_IDX_LOGIC_NOT)
         {
             CHECK(listPtr == nullptr);
             continue;
@@ -256,12 +256,20 @@ TEST_CASE("Int.ClassObject", "[int]")
         biu_ptr left = biu_slot_ptr(list->value[BIU_OP_IMPL_LEFT_OFF]);
         biu_ptr right = biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF]);
         biu_ptr fnPtr = biu_slot_ptr(list->value[BIU_OP_IMPL_FUNC_OFF]);
-        CHECK(biu_is_self_type(left)); // 承载侧约束必须是 Self
         const int arity = biu_op_arity_of_index(i);
-        if (arity == 1)
+        if (i == BIU_OP_IDX_CONVERT)
+        {
+            CHECK(left == biu_builtin_var(&f.ctx, "Float")); // Convert 左槽 = 目标类型
             CHECK(right == nullptr);
+        }
         else
-            CHECK(biu_is_self_type(right));
+        {
+            CHECK(biu_is_self_type(left)); // 承载侧约束必须是 Self
+            if (arity == 1)
+                CHECK(right == nullptr);
+            else
+                CHECK(biu_is_self_type(right));
+        }
         REQUIRE(fnPtr != nullptr);
         biu_object *fn = (biu_object *)fnPtr;
         CHECK(fn->head.type == GC_TYPE_OBJECT);
@@ -271,7 +279,10 @@ TEST_CASE("Int.ClassObject", "[int]")
         REQUIRE(fn->type != nullptr);
         biu_object *desc = (biu_object *)fn->type;
         CHECK(desc->extendType == BIU_FUNC_EXTEND_TYPE);
-        CHECK(biu_is_self_type(biu_slot_ptr(desc->body[BIU_FUNC_RET_FIELD])));
+        if (i == BIU_OP_IDX_CONVERT)
+            CHECK(biu_slot_ptr(desc->body[BIU_FUNC_RET_FIELD]) == biu_builtin_var(&f.ctx, "Float"));
+        else
+            CHECK(biu_is_self_type(biu_slot_ptr(desc->body[BIU_FUNC_RET_FIELD])));
         CHECK(biu_slot_ptr(desc->body[BIU_FUNC_PTR_FIELD]) != nullptr);
         biu_ptr argPtr = biu_slot_ptr(desc->body[BIU_FUNC_ARG_DESC_FIELD]);
         REQUIRE(argPtr != nullptr);
@@ -282,7 +293,7 @@ TEST_CASE("Int.ClassObject", "[int]")
             CHECK(biu_is_self_type(
                 biu_slot_ptr(args->value[(size_t)p * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF])));
     }
-    CHECK(nonNull == BIU_OP_COUNT - 3); // 14：Index / LogicNot / Convert 未重载
+    CHECK(nonNull == BIU_OP_COUNT - 2); // 15：Index / LogicNot 未重载，Convert → Float
     f.ctx.error = nullptr;
     CHECK(biu_op_table_check(&f.ctx, tablePtr));
     CHECK(f.ctx.error == nullptr);
@@ -302,7 +313,7 @@ TEST_CASE("Int.OpFunctionNames", "[int]")
     biu_tuple *table = (biu_tuple *)tablePtr;
     REQUIRE(table->size == BIU_OP_COUNT);
 
-    // 14 个已实现运算符的完整函数描述名（小驼峰短名，docs/runtime/bigint.md §2.1）
+    // 15 个已实现运算符的完整函数描述名（小驼峰短名，docs/runtime/bigint.md §2.1）
     struct ExpectedName
     {
         int index;
@@ -323,6 +334,7 @@ TEST_CASE("Int.OpFunctionNames", "[int]")
         {BIU_OP_IDX_BIT_OR, "builtin.Int.bitOr"},
         {BIU_OP_IDX_COMPARE, "builtin.Int.compare"},
         {BIU_OP_IDX_HASH, "builtin.Int.hash"},
+        {BIU_OP_IDX_CONVERT, "builtin.Int.convert"},
     };
     for (const ExpectedName &e : expected)
     {
@@ -340,8 +352,8 @@ TEST_CASE("Int.OpFunctionNames", "[int]")
         CHECK(bytesEqCStr(biu_slot_ptr(desc->body[BIU_FUNC_NAME_FIELD]), e.name));
     }
 
-    // 未实现的三个槽位保持 NULL
-    for (int index : {BIU_OP_IDX_INDEX, BIU_OP_IDX_LOGIC_NOT, BIU_OP_IDX_CONVERT})
+    // 未实现的两个槽位保持 NULL；Convert 已装配
+    for (int index : {BIU_OP_IDX_INDEX, BIU_OP_IDX_LOGIC_NOT})
         CHECK(biu_slot_ptr(table->value[index]) == nullptr);
 }
 

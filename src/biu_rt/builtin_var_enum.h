@@ -4,11 +4,11 @@
 // builtin 模块导出变量（closure 变量环境）的**顺序契约**（docs/builtin.md §3、
 // docs/runtime/layout.md §4）。
 //
-// `builtin` 的 22 个导出变量顺序固定，编译期据此把标识符解析成「builtin 导出下标」，
+// `builtin` 的 23 个导出变量顺序固定，编译期据此把标识符解析成「builtin 导出下标」，
 // 运行期用 `biu_builtin_var_at(ctx, index)` 直取（O(1)，无名字比较）。因此本文件是
 // 名字与顺序的**唯一定义**——builtin.c 建 closure 时按这里的名字填表，前端
 // （`src/biuc/scope.hpp`）按这里的名字建编译期名字表。两边任何一方漏改都会先在
-// `static_assert(BIU_BUILTIN_COUNT == 21)` 或 `[builtin]` 用例上暴露。
+// `static_assert(BIU_BUILTIN_COUNT == 23)` 或 `[builtin]` 用例上暴露。
 //
 // 这些变量**默认可见**：源码里无需 `import builtin` 即可直接引用（docs/grammar/exp.md
 // §9.8）；模块作用域的同名绑定会遮蔽它们。
@@ -57,7 +57,9 @@ typedef enum biu_builtin_var_index
     BIU_BUILTIN_CONVERT,    // func：类型转换入口
     // UTF-8 字符串类型（docs/runtime/string.md）：**尾部追加**——既有 0..20 下标不变。
     BIU_BUILTIN_STR,        // class：UTF-8 字符串
-    BIU_BUILTIN_COUNT      // 22：上界 / 越界哨兵
+    // 64 位浮点类型（docs/runtime/float.md）：**尾部追加**——既有 0..22 下标不变。
+    BIU_BUILTIN_FLOAT,      // class：64 位 IEEE 754 binary64
+    BIU_BUILTIN_COUNT      // 23：上界 / 越界哨兵
 } biu_builtin_var_index;
 
 // 导出下标 → 变量名（越界 → NULL）。builtin.c 建 closure 与前端建编译期名字表共用。
@@ -110,6 +112,8 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
         return "convert";
     case BIU_BUILTIN_STR:
         return "Str";
+    case BIU_BUILTIN_FLOAT:
+        return "Float";
     default:
         return NULL;
     }
@@ -118,9 +122,9 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
 // 契约自检：导出变量个数被冻结。增删 builtin 导出变量必须同步本文件（以及
 // builtin.c 的 closure 填充与 docs/builtin.md §3 的表格）。
 #ifdef __cplusplus
-static_assert(BIU_BUILTIN_COUNT == 22, "builtin 必须有 22 个导出变量（docs/builtin.md §3）");
+static_assert(BIU_BUILTIN_COUNT == 23, "builtin 必须有 23 个导出变量（docs/builtin.md §3）");
 #else
-_Static_assert(BIU_BUILTIN_COUNT == 22, "builtin 必须有 22 个导出变量（docs/builtin.md §3）");
+_Static_assert(BIU_BUILTIN_COUNT == 23, "builtin 必须有 23 个导出变量（docs/builtin.md §3）");
 #endif
 
 #ifdef __cplusplus

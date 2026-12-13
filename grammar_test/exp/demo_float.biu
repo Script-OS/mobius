@@ -1,0 +1,5 @@
+let a: Any = convert(2, Float)
+let b: Any = convert(3, Float)
+let sum: Any = a + b
+let lt: Any = a < b
+let intSum: Any = convert(sum, Int)

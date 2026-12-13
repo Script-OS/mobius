@@ -26,7 +26,7 @@
 | 比较 / 取负 / 加 / 减 / 乘 / 除 / 取余（§4.2 / §4.3） | 已实现（mpn；除法截断向零） |
 | 位运算 / 移位（§4.4） | 已实现（无限二进制补码 / 算术右移） |
 | Hash（§4.5） | 已实现（非负 32 位 Int 协议） |
-| `__op_table`（14 个原生运算符实现，§2.1） | 已实现 |
+| `__op_table`（14 个原生运算符实现 + Convert→Float，§2.1） | 已实现 |
 | 十进制**输出** / `to_i64` | **未实现**（§9） |
 | `Index` / `LogicNot` 重载 | 未实现（非目标，§9） |
 
@@ -44,7 +44,7 @@
 | `body[0]`（`__name`） | `biu_bytes`「builtin.Int」 |
 | `body[3]`（`__member_index`） | `biu_tuple`，长度 `1 × BIU_MEMBER_INDEX_STRIDE`：唯一成员 `("$impl", NULL)`（约束槽 NULL = 无约束） |
 | `body[5]`（`__ast`，成员预填充函数） | 内建函数对象（§6）；`biu_new` 直调，写入零值 `$impl` |
-| `body[6]`（`__op_table`） | `biu_tuple`，长度 `BIU_OP_COUNT`（17）：14 项已装配（算术 6 + 位运算 6 + `Compare` + `Hash`），`Index` / `LogicNot` / `Convert` 为 NULL；见 §2.1 |
+| `body[6]`（`__op_table`） | `biu_tuple`，长度 `BIU_OP_COUNT`（17）：14 个原生条目（算术 6 + 位运算 6 + `Compare` + `Hash`）+ `Convert`→`Float` 条目；`Index` / `LogicNot` 为 NULL；见 §2.1 / [float.md](float.md) §4.1 |
 | closure 变量 | `Int`（第 16 个模块变量，追加于 `Operator` 之后） |
 
 **实例**是普通对象：`extendType == 0`、`type` → `builtin.Int`、容量 1、`body[0]`（`$impl`）= `biu_bytes`。
@@ -56,14 +56,14 @@
 `biu_module$init$builtin` 在 closure 挂接之后调用 `biu_int_install_ops(state, intType, funcType, typeVarType)`（此时 `intType` 经 module closure 可达）：
 
 - **共享 Self**：一个无名 `type_var`（`extendType = BIU_TYPE_VAR_EXTEND_TYPE`、`type → builtin.TypeVar`、name 槽 NULL），作为全部条目的操作数 / 返回约束。
-- **14 个函数对象**：描述对象 6 槽（`body[0]` 名称 `builtin.Int.<lowerCamelCase>`——短名首字母小写，如 `builtin.Int.neg` / `builtin.Int.bitNot` / `builtin.Int.shiftLeft` / `builtin.Int.compare`，这些是函数描述名而非 class 成员名；`body[3]` = `biu_native`、`body[4]` 返回约束 = Self、`body[5]` 参数描述表 = arity 个 `(left/right/value, Self, NULL)`）；函数对象 2 槽（`body[0]` self = NULL、**`body[1]` Self 上下文 = `intClass`**）。实现是 `bigint.c` 的 `static BIU_FN` 薄包装：校验实参元组槽数后调用对应数值原语。
-- **表**：长度 `BIU_OP_COUNT` 的 `biu_tuple`；每个已重载槽为 `(Self, Self, fn)`（二元）或 `(Self, None, fn)`（一元）；`Index` / `LogicNot` / `Convert` 保持 NULL（Int 不提供类型转换实现，[type_sys.md](../type_sys.md) §5.2.3）。
+- **14 个原生函数对象 + 1 个 Convert 函数对象**：描述对象 6 槽（`body[0]` 名称 `builtin.Int.<lowerCamelCase>`——短名首字母小写，如 `builtin.Int.neg` / `builtin.Int.bitNot` / `builtin.Int.shiftLeft` / `builtin.Int.compare` / `builtin.Int.convert`，这些是函数描述名而非 class 成员名；`body[3]` = `biu_native`、原生条目 `body[4]` 返回约束 = Self、Convert 条目返回约束 = Float、`body[5]` 参数描述表 = arity 个 `(left/right/value, Self, NULL)`）；函数对象 2 槽（`body[0]` self = NULL、**`body[1]` Self 上下文 = `intClass`**）。实现是 `bigint.c` 的 `static BIU_FN` 薄包装：校验实参元组槽数后调用对应数值原语。
+- **表**：长度 `BIU_OP_COUNT` 的 `biu_tuple`；每个已重载槽为 `(Self, Self, fn)`（二元）或 `(Self, None, fn)`（一元）；`Convert` 槽为 `(Float, None, fn)`（目标类型在左槽，[float.md](float.md) §4.1）；`Index` / `LogicNot` 保持 NULL。
 
 构造期对象一律 `pin=true`，逐层挂接后 unpin；全部成功后**一次性**写 class `body[6]`，任一分配失败则保持 NULL（运算符退化为分派报错，不阻塞 builtin 初始化）。结构不变量由 `biu_op_table_check` 在测试中校验。
 
 `Self` 上下文槽使 `biu_call` 步骤 3.1 把参数 / 返回约束的 `Self` 解析为 `builtin.Int`，从而在调用协议层校验操作数与结果（[type_sys.md](../type_sys.md) §5.2.2）。分派走既有 `biu_call_op_at` / `biu_call_op`；六个比较符经 `biu_compare`（[grammar/exp.md](../grammar/exp.md) §5.2）。
 
-测试：`Int.ClassObject`（17 槽 / 14 项 / Self / 函数对象 Self 上下文 / Convert 槽 NULL）、`Int.OpFunctionNames`（14 个完整函数描述名）、`Int.OpDispatch`、`Int.CompareProtocol`、`Int.OpErrors`、`Int.OpsSurviveGC`。
+测试：`Int.ClassObject`（17 槽 / 15 个非 NULL / Self / 函数对象 Self 上下文 / Convert 指向 Float）、`Int.OpFunctionNames`（15 个完整函数描述名）、`Int.OpDispatch`、`Int.CompareProtocol`、`Int.OpErrors`、`Int.OpsSurviveGC`。
 
 ---
 
@@ -135,7 +135,8 @@ typedef struct biu_int_impl
 | `biu_ptr biu_int_shr(runtime_ctx *ctx, biu_ptr a, biu_ptr count)` | 算术右移（负数向负无穷取整）；超位宽饱和为 0 / -1；负计数 → 置错 + NULL |
 | `bool biu_int_hash32(runtime_ctx *ctx, biu_ptr a, uint32_t *out)` | 规范编码 + `MurmurHash3_x86_32(..., 0)`，写 `[0, 2^32)` 到 `*out`；失败 → `false` + 置错 |
 | `void biu_int_install_prefill(GCState *state, biu_object *intClass, biu_object *funcMetatype)` | 安装 class `body[5]` 的成员预填充函数对象（§6）；builtin init 时调用 |
-| `void biu_int_install_ops(GCState *state, biu_object *intClass, biu_object *funcMetatype, biu_object *typeVarMetatype)` | 装配 class `body[6]` 的 `__op_table`（14 个原生运算符实现，§2.1）；builtin init 时、closure 挂接后调用 |
+| `void biu_int_install_ops(GCState *state, biu_object *intClass, biu_object *funcMetatype, biu_object *typeVarMetatype)` | 装配 class `body[6]` 的 14 个原生运算符实现（§2.1）；builtin init 时、closure 挂接后调用 |
+| `void biu_int_install_convert(GCState *state, biu_object *intClass, biu_object *floatClass, biu_object *funcMetatype, biu_object *typeVarMetatype)` | 追加 Convert→Float 条目（声明于 `flt.h`；必须在 `biu_int_install_ops` 之后调用） |
 
 ### 4.1 错误与 GC 纪律（与 `ops.h` §4 同一惯例）
 
@@ -265,8 +266,8 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 
 | 用例 | 覆盖 |
 |---|---|
-| `Int.ClassObject` | class 形态、成员索引 `$impl`、`__op_table` 结构（17 槽 / 14 项 / `(Self, …)` / 函数对象 Self 上下文 / Convert 槽 NULL / `biu_op_table_check`）、闭包变量 `Int`、预填充函数已装 |
-| `Int.OpFunctionNames` | 14 个完整函数描述名（`builtin.Int.neg` … `builtin.Int.hash`）、未实现槽位为 NULL |
+| `Int.ClassObject` | class 形态、成员索引 `$impl`、`__op_table` 结构（17 槽 / 15 个非 NULL / `(Self, …)` / 函数对象 Self 上下文 / Convert→Float / `biu_op_table_check`）、闭包变量 `Int`、预填充函数已装 |
+| `Int.OpFunctionNames` | 15 个完整函数描述名（`builtin.Int.neg` … `builtin.Int.hash`、`builtin.Int.convert`）、Index / LogicNot 槽位为 NULL |
 | `Int.PayloadLayout` | 零值仅头部、单 limb、`UINT64_MAX` 切分、多 limb 布局与载荷长度 |
 | `Int.FromI64` | `-1`（size = −1）、`INT64_MIN`、零归一 |
 | `Int.FromDecimal` | 零 / 前导零 / `2^64` / 30 位大数 / 非法入参 |
@@ -286,7 +287,7 @@ target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 | `Int.PayloadValidation` | 载荷过短 / 非 limb 整数倍 / size 超容量 / 最高位 limb 为 0 / `INT32_MIN` / `$impl` 非 bytes / 槽位缺失 / 非 Int 实例 |
 | `Int.OpDispatch` | 14 个运算符经 `biu_call_op_at` / `biu_call_op` 分派，含一元与 Hash，结果对照 API 原生值 |
 | `Int.CompareProtocol` | 六比较符经 `biu_compare` → `True`/`False`；六符号直接 `biu_call_op` 置错 |
-| `Int.OpErrors` | Index / LogicNot / Convert 未重载、非 Int、arity 不符、除零 / 负移位，失败后恢复 |
+| `Int.OpErrors` | Index / LogicNot 未重载、非 Int、arity 不符、除零 / 负移位，失败后恢复 |
 | `Int.OpsSurviveGC` | 两轮 GC 后表 / 分派 / 比较 / Hash 行为与回收前一致 |
 | `Int.BiuNewZero` | `biu_new(builtin.Int)` 经预填充得到零值实例（容量 1） |
 | `Int.MemberAccess` | `biu_get(inst, "$impl")` == 实例 `body[0]` |

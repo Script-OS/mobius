@@ -32,7 +32,8 @@
 #include "../src/biu_rt/ops.h"     // §8 原语 + biu_get / biu_scope_define
 #include "../src/biu_rt/layout.h"  // 帧槽位常量 / biu_frame_create
 #include "../src/biu_rt/bigint.h"
-#include "../src/biu_rt/str.h"  // biu_int_from_i64（mock Add 实现返回 builtin.Int）
+#include "../src/biu_rt/str.h"
+#include "../src/biu_rt/flt.h"  // biu_int_from_i64（mock Add 实现返回 builtin.Int）
 
 // MLIR：$IR → MLIR 生成、convert-to-llvm、JIT
 #include "../src/biuc/mlir_gen.hpp"
@@ -3688,4 +3689,29 @@ TEST_CASE("ExpLowering.JitStrLiteral", "[ExpLowering]")
     CHECK(bytesOf(d) == "\xC3\xA9\xC3\xA9");
     CHECK(bytesOf(add) == "abcd");
     CHECK(bytesOf(z) == std::string("\0", 1));
+}
+
+
+TEST_CASE("ExpLowering.JitFloat", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_float");
+    CHECK(f.ctx.error == nullptr);
+
+    biu_ptr sum = moduleVarRaw(mod, "sum");
+    biu_ptr lt = moduleVarRaw(mod, "lt");
+    biu_ptr intSum = moduleVarRaw(mod, "intSum");
+    REQUIRE(sum != nullptr);
+    REQUIRE(lt != nullptr);
+    REQUIRE(intSum != nullptr);
+    CHECK(biu_float_is(&f.ctx, sum));
+    double d = 0.0;
+    REQUIRE(biu_float_to_double(&f.ctx, sum, &d));
+    CHECK(d == 5.0);
+    CHECK(lt == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, intSum);
+    REQUIRE(impl != nullptr);
+    REQUIRE(impl->size == 1);
+    CHECK(impl->limbs[0] == 5);
 }
