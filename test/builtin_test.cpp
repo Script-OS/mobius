@@ -5,11 +5,11 @@
 //      经 layout.h 宏 + asm 标签绑定，导出符号可由测试链接（取址验证，
 //      同 layout_test.cpp Layout.ModuleMacros 模式）
 //   2. init 入口构造 builtin module 对象（layout.md §6.2）：body[0] = 「builtin」、
-//      body[1] = closure 变量环境（16 个 var_desc 模块变量）、type = builtin.Module；
+//      body[1] = closure 变量环境（21 个 var_desc 模块变量）、type = builtin.Module；
 //      返回 callee 本身；整图（module → closure → var_desc → 对象 → 成员索引/名）
 //      经 GC 标记在两周期收集后仍存活（gc.md §3.4/§3.5）
-//   3. closure 变量环境（builtin.md §3）：16 个变量（None/Any/Class/Func/TypeSpec/
-//      TypeVar/Enum/Symbol/Interface/TypeExp/Module/Bool/False/True/Operator/Int）逐一
+//   3. closure 变量环境（builtin.md §3）：21 个变量（None/Any/Class/Func/TypeSpec/
+//      TypeVar/Enum/Symbol/Interface/TypeExp/Module/Bool/False/True/Operator/Int/…/convert）逐一
 //      存在；None 值为 NULL（C NULL 实现）；其余为对应种类（class/enum/symbol）
 //      对象
 //   4. 元类型对象细节（builtin.md §3）：Class 自指（type → 自身）、各 metatype
@@ -23,11 +23,11 @@
 //   6. 宏入口无操作（返回 callee，不触碰任何状态）
 //   7. builtin.Operator 枚举（docs/grammar/exp.md §builtin.Operator + builtin.md §3）：
 //      枚举对象进 closure（type → Enum、extendType = BIU_ENUM_EXTEND_TYPE、符号表
-//      22 项按规格序）；22 个成员符号（type → Symbol、extendType =
+//      23 项按规格序）；23 个成员符号（type → Symbol、extendType =
 //      BIU_SYMBOL_EXTEND_TYPE、body[1] = Operator）仅经枚举符号表访问、不进 closure
 //      ——与 False/True（可作字面量引用的值、进 closure）不同；末尾的 Hash 为
 //      「仅用于运算符重载」的成员（无 commonExp 语法、不参与优先级排序，占
-//      __op_table 索引 15、arity 1）
+//      __op_table 索引 15、arity 1）；末尾的 Convert 同为仅重载成员（索引 16、arity 1，按目标类型分派）
 //
 // 测试框架：Catch2 v3（Catch2::Catch2WithMain）；链接 biu_rt（共享库，C ABI）。
 
@@ -64,11 +64,11 @@ namespace
         return b->size == len && memcmp(b->value, s, len) == 0;
     }
 
-    // closure 变量环境的 20 个变量名（builtin.md §3 表序；末尾 op 为运算符实现装饰器）
+    // closure 变量环境的 21 个变量名（builtin.md §3 表序；末尾 op / convert 为函数对象）
     static const char *const kVarNames[] = {
         "None", "Any", "Class", "Func", "TypeSpec", "TypeVar", "Enum",
         "Symbol", "Interface", "TypeExp", "Module", "Bool", "False", "True",
-        "Operator", "Int", "Iterable", "Iterator", "classmethod", "op",
+        "Operator", "Int", "Iterable", "Iterator", "classmethod", "op", "convert",
     };
 
     // 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx
@@ -162,7 +162,7 @@ TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
     // body[0] = biu_bytes 完整 module 名「builtin」
     CHECK(bytesEqCStr(biu_slot_ptr(mod->body[BIU_MODULE_NAME_FIELD]), "builtin"));
 
-    // body[1] = closure 变量环境：[0] = 父 closure + 16 个 var_desc 模块变量
+    // body[1] = closure 变量环境：[0] = 父 closure + 21 个 var_desc 模块变量
     //（builtin.md §3 / layout.md §3/§4）
     biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
     REQUIRE(varsPtr != nullptr);
@@ -199,7 +199,7 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     biu_object *mod = f.makeModuleShell();
     BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
-    // 16 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 3：名 / 类型约束 / 值）
+    // 21 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 3：名 / 类型约束 / 值）
     for (const char *name : kVarNames)
         REQUIRE(f.findVar(mod, name) != nullptr);
     biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
@@ -250,7 +250,7 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     CHECK(bytesEqCStr(biu_slot_ptr(trueSym->body[BIU_SYMBOL_NAME_FIELD]), "builtin.Bool.True"));
 
     // Operator：枚举对象（type → Enum 的实例；extendType = BIU_ENUM_EXTEND_TYPE；
-    // 符号表 22 项按序 [Index…Compare, Hash]，成员符号仅经枚举符号表访问、不进
+    // 符号表 23 项按序 [Index…Compare, Hash, Convert]，成员符号仅经枚举符号表访问、不进
     // closure——与 False/True（可作字面量引用的值）不同，详见 Builtin.OperatorSymbols）
     biu_object *operatorObj = (biu_object *)f.closureVar(mod, "Operator");
     REQUIRE(operatorObj != nullptr);
@@ -406,23 +406,23 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
     CHECK(operatorObj->extendType == BIU_ENUM_EXTEND_TYPE);
     CHECK(bytesEqCStr(biu_slot_ptr(operatorObj->body[BIU_ENUM_NAME_FIELD]), "builtin.Operator"));
 
-    // 22 个成员符号按规格序（docs/grammar/exp.md §builtin.Operator）：
+    // 23 个成员符号按规格序（docs/grammar/exp.md §builtin.Operator）：
     // 14 个直接可重载运算符 + 六个比较运算符（语言内统一经 Compare 协议重载）+ Compare
     // + Hash（末尾追加：**仅用于运算符重载**，无 commonExp 语法、不参与优先级排序）
     const char *memberNames[] = {
         "Index", "Neg", "LogicNot", "BitNot", "Mul", "Div", "Mod",
         "Add", "Sub", "ShiftLeft", "ShiftRight", "BitAnd", "BitXor", "BitOr",
         "LT", "LE", "GT", "GE", "EQ", "NEQ", "Compare",
-        "Hash",
+        "Hash", "Convert",
     };
 
-    // body[1] = 符号表：22 项 biu_tuple，按序与 memberNames 一致
+    // body[1] = 符号表：23 项 biu_tuple，按序与 memberNames 一致
     biu_ptr symsPtr = biu_slot_ptr(operatorObj->body[BIU_ENUM_SYMBOLS_FIELD]);
     REQUIRE(symsPtr != nullptr);
     REQUIRE(symsPtr->type == GC_TYPE_TUPLE);
     biu_tuple *syms = (biu_tuple *)symsPtr;
     CHECK(syms->size == (size_t)BIU_OP_POS_COUNT);
-    for (size_t i = 0; i < 22; ++i)
+    for (size_t i = 0; i < (size_t)BIU_OP_POS_COUNT; ++i)
     {
         INFO("member #" << i << " = " << memberNames[i]);
         biu_object *sym = (biu_object *)syms->value[i];
@@ -467,6 +467,10 @@ TEST_CASE("Builtin.OperatorSymbols", "[builtin]")
     CHECK(biu_op_index_of_symbol(syms->value[BIU_OP_POS_HASH]) == BIU_OP_IDX_HASH);
     CHECK(biu_op_arity_of_index(BIU_OP_IDX_HASH) == 1);
     CHECK(std::string(biu_op_index_name(BIU_OP_IDX_HASH)) == "Hash");
+    // Convert（BIU_OP_POS_CONVERT）有索引 BIU_OP_IDX_CONVERT、arity 1——同样仅重载用
+    CHECK(biu_op_index_of_symbol(syms->value[BIU_OP_POS_CONVERT]) == BIU_OP_IDX_CONVERT);
+    CHECK(biu_op_arity_of_index(BIU_OP_IDX_CONVERT) == 1);
+    CHECK(std::string(biu_op_index_name(BIU_OP_IDX_CONVERT)) == "Convert");
 }
 
 // ---------------------------------------------------------------------------
@@ -558,4 +562,46 @@ TEST_CASE("Builtin.OpDecorator", "[builtin]")
     CHECK(biu_slot_ptr(argDesc->value[BIU_PARAM_TYPE_OFF]) == f.closureVar(mod, "Operator"));
     CHECK(biu_slot_ptr(argDesc->value[BIU_PARAM_DEFAULT_OFF]) == nullptr);
     CHECK(biu_slot_ptr(desc->body[BIU_FUNC_RET_FIELD]) == f.closureVar(mod, "Any"));
+}
+
+TEST_CASE("Builtin.ConvertFunction", "[builtin]")
+{
+    // `convert` 是 builtin 导出的真实函数对象（docs/grammar/exp.md §5.3）：
+    // convert(obj, type) -> Any；默认可见（无需 import builtin）。
+    BuiltinTestFixture f;
+    biu_object *mod = f.makeModuleShell();
+    BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    REQUIRE(f.ctx.error == nullptr);
+
+    biu_object *convertFn = (biu_object *)f.closureVar(mod, "convert");
+    REQUIRE(convertFn != nullptr);
+    CHECK(convertFn->head.type == GC_TYPE_OBJECT);
+    CHECK(convertFn->extendType == 0); // 函数对象（不是类型对象）
+    CHECK(convertFn->size == BIU_FUNC_OBJ_SIZE);
+    CHECK(biu_slot_ptr(convertFn->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+    CHECK(biu_slot_ptr(convertFn->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
+    CHECK(biu_builtin_var(&f.ctx, "convert") == (biu_ptr)convertFn); // 默认可见
+
+    biu_object *desc = (biu_object *)convertFn->type;
+    REQUIRE(desc != nullptr);
+    CHECK(desc->head.type == GC_TYPE_OBJECT);
+    CHECK(desc->extendType == BIU_FUNC_EXTEND_TYPE);
+    CHECK(desc->size == 6);
+    CHECK(bytesEqCStr(biu_slot_ptr(desc->body[BIU_FUNC_NAME_FIELD]), "builtin.convert"));
+    CHECK(biu_slot_ptr(desc->body[BIU_FUNC_PTR_FIELD]) != nullptr);
+    CHECK(biu_slot_ptr(desc->body[BIU_FUNC_RET_FIELD]) == f.closureVar(mod, "Any"));
+
+    biu_ptr argPtr = biu_slot_ptr(desc->body[BIU_FUNC_ARG_DESC_FIELD]);
+    REQUIRE(argPtr != nullptr);
+    REQUIRE(((biu_object *)argPtr)->head.type == GC_TYPE_TUPLE);
+    biu_tuple *argDesc = (biu_tuple *)argPtr;
+    REQUIRE(argDesc->size == 2 * BIU_PARAM_STRIDE);
+    CHECK(bytesEqCStr(biu_slot_ptr(argDesc->value[0 * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF]), "obj"));
+    CHECK(bytesEqCStr(biu_slot_ptr(argDesc->value[1 * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF]), "type"));
+    for (size_t i = 0; i < 2; ++i)
+    {
+        CHECK(biu_slot_ptr(argDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]) ==
+              f.closureVar(mod, "Any"));
+        CHECK(biu_slot_ptr(argDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF]) == nullptr);
+    }
 }

@@ -16,6 +16,7 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -610,9 +611,26 @@ TEST_CASE("Import.SemanticsPublics", "[import]")
     CHECK(finalAst.rule == RuleKey{IR_RULE_SET, u8"module"});
 }
 
+TEST_CASE("Import.BuiltinConvert", "[import]")
+{
+    // builtin.convert 是新的导出变量（尾部追加），可通过 from builtin import convert 引入
+    const auto &publics = biuc::importBuiltinPublics();
+    CHECK(std::find(publics.begin(), publics.end(), std::u8string(u8"convert")) != publics.end());
+
+    auto ctx = makeTextContext("from builtin import convert\n", nullptr);
+    auto ast = ctx->parseTopLevel();
+    REQUIRE(ast.has_value());
+    auto stmts = topLevelStatements(*ast);
+    REQUIRE(stmts.size() == 1);
+    auto info = biuc::importStmtInfo(*stmts[0]);
+    REQUIRE(info.has_value());
+    REQUIRE(info->vars.size() == 1);
+    CHECK(info->vars[0] == u8"convert");
+}
+
 TEST_CASE("Import.SemanticsBuiltinPublics", "[import]")
 {
-    // builtin 的静态公开表 = 20 个模块变量名（与真实 biu_module$init$builtin 对表）
+    // builtin 的静态公开表 = 21 个模块变量名（与真实 biu_module$init$builtin 对表）
     JitFixture fixture; // 装配真实 builtin
     std::vector<std::u8string> actual;
     biu_ptr varsPtr = biu_slot_ptr(fixture.builtinMod->body[BIU_MODULE_VARS_FIELD]);

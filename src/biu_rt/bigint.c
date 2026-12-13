@@ -1390,8 +1390,8 @@ static const biu_int_op_entry biu_int_op_entries[] = {
     {BIU_OP_IDX_COMPARE, "Compare", 2, biu_int_op_compare},
     {BIU_OP_IDX_HASH, "Hash", 1, biu_int_op_hash},
 };
-_Static_assert(sizeof(biu_int_op_entries) / sizeof(biu_int_op_entries[0]) == BIU_OP_COUNT - 2,
-               "builtin.Int 必须重载 14 个运算符（Index / LogicNot 除外）");
+_Static_assert(sizeof(biu_int_op_entries) / sizeof(biu_int_op_entries[0]) == BIU_OP_COUNT - 3,
+               "builtin.Int 必须重载 14 个运算符（Index / LogicNot / Convert 除外）");
 
 // 新建 biu_bytes（pin=true；调用方挂接后 unpin）。
 static biu_bytes *biu_int_mk_bytes_pinned(GCState *state, const char *text)

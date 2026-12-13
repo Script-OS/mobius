@@ -168,7 +168,7 @@ extern "C"
     // builtin.Int class 的 __op_table 装配（builtin 模块 init 时、closure 挂接后调用）：
     // 构造一个共享的无名 Self type_var + 14 个原生运算符实现（Neg / BitNot / Mul / Div /
     // Mod / Add / Sub / ShiftLeft / ShiftRight / BitAnd / BitXor / BitOr / Compare / Hash），
-    // 一次性写入 class body[BIU_CLASS_OP_TABLE_FIELD]（16 槽；Index / LogicNot 保持 NULL）。
+    // 一次性写入 class body[BIU_CLASS_OP_TABLE_FIELD]（17 槽；Index / LogicNot / Convert 保持 NULL）。
     // 每个条目为 (Self, Self, fn) 或 (Self, None, fn)；函数对象的参数 / 返回约束为 Self、
     // Self 上下文槽 = intClass，使 biu_call 把操作数与结果校验为 builtin.Int。
     //   intClass           builtin.Int class 对象

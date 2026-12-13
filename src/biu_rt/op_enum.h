@@ -11,8 +11,8 @@
 // 本文件刻意**零依赖**（不 include 任何头、不含函数 / 宏 / extern 数据）：前端的
 // `src/biuc/mlir_exp.hpp` 只想要「编号」，不该被拉进 GC / GMP 之类的运行时头。
 //
-//   位置（biu_op_pos）   = 成员在 builtin.Operator 符号表元组里的下标（0..21）
-//   索引（biu_op_index） = class __op_table 的槽位（0..15，只有可重载者占槽位）
+//   位置（biu_op_pos）   = 成员在 builtin.Operator 符号表元组里的下标（0..22）
+//   索引（biu_op_index） = class __op_table 的槽位（0..16，只有可重载者占槽位）
 //
 //       位置  符号        索引
 //       ----  ----------  ----
@@ -38,6 +38,7 @@
 //       19    NEQ         —
 //       20    Compare     14
 //       21    Hash        15（仅重载用：无 commonExp 语法，不参与优先级排序）
+//       22    Convert     16（仅重载用：无 commonExp 语法；按目标类型分派，见 type_sys.md §5.2.3）
 
 #ifdef __cplusplus
 extern "C"
@@ -70,11 +71,12 @@ typedef enum biu_op_pos
     BIU_OP_POS_NEQ,
     BIU_OP_POS_COMPARE,
     BIU_OP_POS_HASH,
+    BIU_OP_POS_CONVERT,
     BIU_OP_POS_COUNT,
 } biu_op_pos;
 
 // class __op_table 的索引槽位（`biu_op_index_table` 的表序）。六个比较符不占槽位，
-// 故 `BIU_OP_COUNT`（16）< `BIU_OP_POS_COUNT`（22）；`BIU_OP_COUNT` 同时是上界与
+// 故 `BIU_OP_COUNT`（17）< `BIU_OP_POS_COUNT`（23）；`BIU_OP_COUNT` 同时是上界与
 // 「无索引」的哨兵。
 typedef enum biu_op_index
 {
@@ -94,6 +96,7 @@ typedef enum biu_op_index
     BIU_OP_IDX_BIT_OR,
     BIU_OP_IDX_COMPARE,
     BIU_OP_IDX_HASH,
+    BIU_OP_IDX_CONVERT,
     BIU_OP_COUNT,
 } biu_op_index;
 
@@ -101,11 +104,11 @@ typedef enum biu_op_index
 // operatorSymbols / type_sys.c 的 biu_op_index_table）却忘了同步这里，就编译不过。
 // 这是全仓**唯一**允许出现这两个数字的地方——其余调用点一律用枚举名。
 #ifdef __cplusplus
-static_assert(BIU_OP_POS_COUNT == 22, "builtin.Operator 必须有 22 个成员（docs/grammar/exp.md §9.4）");
-static_assert(BIU_OP_COUNT == 16, "class __op_table 必须有 16 个槽位（docs/type_sys.md §5.2.1）");
+static_assert(BIU_OP_POS_COUNT == 23, "builtin.Operator 必须有 23 个成员（docs/grammar/exp.md §9.4）");
+static_assert(BIU_OP_COUNT == 17, "class __op_table 必须有 17 个槽位（docs/type_sys.md §5.2.1）");
 #else
-_Static_assert(BIU_OP_POS_COUNT == 22, "builtin.Operator 必须有 22 个成员（docs/grammar/exp.md §9.4）");
-_Static_assert(BIU_OP_COUNT == 16, "class __op_table 必须有 16 个槽位（docs/type_sys.md §5.2.1）");
+_Static_assert(BIU_OP_POS_COUNT == 23, "builtin.Operator 必须有 23 个成员（docs/grammar/exp.md §9.4）");
+_Static_assert(BIU_OP_COUNT == 17, "class __op_table 必须有 17 个槽位（docs/type_sys.md §5.2.1）");
 #endif
 
 #ifdef __cplusplus

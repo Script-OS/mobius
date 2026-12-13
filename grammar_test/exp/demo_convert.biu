@@ -1,0 +1,15 @@
+class B:
+    let tag: Int = 1
+class C:
+    let tag: Int = 2
+class A:
+    let x: Int = 0
+    @op(Operator.Convert)
+    def to_b(o: Self) -> B:
+        return B()
+    @op(Operator.Convert)
+    def to_c(o: Self) -> C:
+        return C()
+let a: Any = A()
+let b: Any = convert(a, B)
+let c: Any = convert(a, C)

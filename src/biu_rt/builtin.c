@@ -8,7 +8,7 @@
 // 入口（符号经 layout.h 宏 + asm 标签绑定，见 layout.h §6）：
 //   biu_module$init$builtin  —— 初始化入口：构造 builtin module 对象
 //                                （body[0] = biu_bytes 完整 module 名「builtin」、
-//                                 body[1] = closure 变量环境（18 个模块变量，
+//                                 body[1] = closure 变量环境（21 个模块变量，
 //                                 builtin 内容对象见 docs/builtin.md §3）、
 //                                 type = builtin.Module 类型对象）
 //   biu_module$macro$builtin —— 宏入口：无操作（builtin 由 runtime 实现，
@@ -32,6 +32,15 @@
 // 前置声明携带 asm 标签绑定导出符号（GNU 扩展）；定义不可携带 asm
 // （GCC 禁止 asm 规格出现在函数定义上），符号绑定经前置声明完成
 // （layout.md §6.3；本文件为 C 翻译单元，无 C++ 名称修饰）。
+
+// 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
+static gc_head biu_builtin_error_sentinel = {0};
+
+static void biu_builtin_error(runtime_ctx *ctx)
+{
+    if (ctx != NULL)
+        ctx->error = (biu_ptr)&biu_builtin_error_sentinel;
+}
 biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     asm(BIU_MODULE_INIT_SYMBOL(builtin));
 biu_ptr BIU_MODULE_MACRO_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
@@ -182,6 +191,73 @@ static biu_object *mkOpDecorator(GCState *state, biu_ptr funcMetatype, biu_ptr o
     return fn;
 }
 
+// builtin.convert(obj, type) 的原生躯干（docs/grammar/exp.md §5.3）：
+// 校验 2 槽实参元组，type 必须是具体类型对象（非 None / 非实例 / 非 type_var），
+// 然后委托 biu_call_convert 按目标类型分派。错误由本函数或下游置 ctx->error。
+static biu_ptr biu_builtin_convert(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+{
+    (void)callee;
+    if (ctx == NULL)
+        return NULL;
+    if (args == NULL || ((biu_object *)args)->head.type != GC_TYPE_TUPLE ||
+        ((biu_tuple *)args)->size != 2)
+    {
+        biu_builtin_error(ctx); // 参数个数 / 形状非法
+        return NULL;
+    }
+    biu_tuple *a = (biu_tuple *)args;
+    biu_ptr obj = biu_slot_ptr(a->value[0]);
+    biu_ptr target = biu_slot_ptr(a->value[1]);
+    if (target == NULL || ((biu_object *)target)->head.type != GC_TYPE_OBJECT ||
+        ((biu_object *)target)->extendType == 0 ||
+        ((biu_object *)target)->extendType == BIU_TYPE_VAR_EXTEND_TYPE)
+    {
+        biu_builtin_error(ctx); // 目标必须是具体类型对象
+        return NULL;
+    }
+    return biu_call_convert(ctx, obj, target);
+}
+
+// builtin.convert 的函数描述 / 函数对象（args = (obj: Any, type: Any) → Any）。
+// 描述对象 6 槽（name / ptr / ret / arg_desc）；函数对象 BIU_FUNC_OBJ_SIZE 槽，
+// self / Self 上下文留空（不是方法）。
+static biu_object *mkConvertFunction(GCState *state, biu_ptr funcMetatype, biu_ptr anyType)
+{
+    biu_object *desc = createGCObject(state, true, funcMetatype, NULL, 6);
+    if (desc == NULL)
+        return NULL;
+    desc->extendType = BIU_FUNC_EXTEND_TYPE;
+    object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin.convert"),
+                     FIELD_TAG_COMMON);
+    biu_tuple *argDesc = createGCTuple(state, true, 2 * BIU_PARAM_STRIDE);
+    if (argDesc == NULL)
+    {
+        unpinGCItem(desc);
+        return NULL;
+    }
+    argDesc->value[0 * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = (biu_ptr)mkBytes(state, "obj");
+    argDesc->value[0 * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = anyType;
+    argDesc->value[0 * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF] = NULL;
+    argDesc->value[1 * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = (biu_ptr)mkBytes(state, "type");
+    argDesc->value[1 * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = anyType;
+    argDesc->value[1 * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF] = NULL;
+    biu_native *native = createGCNative(state, true, (uintptr_t)biu_builtin_convert);
+    if (native == NULL)
+    {
+        unpinGCItem(argDesc);
+        unpinGCItem(desc);
+        return NULL;
+    }
+    object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)native, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_RET_FIELD, anyType, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)argDesc, FIELD_TAG_COMMON);
+    biu_object *fn = createGCObject(state, false, (biu_ptr)desc, NULL, BIU_FUNC_OBJ_SIZE);
+    unpinGCItem(argDesc); // 经 desc 保活
+    unpinGCItem(native);  // 经 desc 保活
+    unpinGCItem(desc);    // 经 fn->type 保活
+    return fn;
+}
+
 // 初始化入口（layout.md §6.2）：
 //   callee = 不完全的 module 对象（extendType = BIU_MODULE_EXTEND_TYPE、body 2 槽，
 //     body[1] 与 type 尚未填充）；args = 空的 biu_tuple；返回构造好的 module 对象
@@ -193,17 +269,17 @@ static biu_object *mkOpDecorator(GCState *state, biu_ptr funcMetatype, biu_ptr o
 //     Enum 2 名 / Symbol 2 名 / Interface 2 名，其余成员名未定义 → 不填）；
 //     Bool 为枚举（type → Enum），符号 False / True（type → Symbol，属于 Bool，
 //     完整类型名 builtin.Bool.False / builtin.Bool.True，type_sys.md §15）；
-//     Operator 为枚举（type → Enum），符号表 22 项（docs/grammar/exp.md §builtin.Operator：
-//     14 个直接可重载运算符 + 六个比较运算符 + Compare + Hash（仅重载、无 commonExp
-//     语法）；成员符号仅经枚举符号表访问，
+//     Operator 为枚举（type → Enum），符号表 23 项（docs/grammar/exp.md §builtin.Operator：
+//     14 个直接可重载运算符 + 六个比较运算符 + Compare + Hash + Convert（后两者仅重载、
+//     无 commonExp 语法；Convert 按目标类型分派）；成员符号仅经枚举符号表访问，
 //     不进 closure 变量——与 Bool 的 False/True（可作字面量引用）不同，Operator 成员
 //     是运算符名）；Int 为普通 class（唯一成员 $impl，承载大整数，
 //     docs/runtime/bigint.md；class body[5] 装成员预填充函数，使 biu_new 的实例
 //     $impl 恒为零值）；None 无实体对象（C NULL，closure 中变量值为 NULL）。
-//   - body[0] = biu_bytes「builtin」；body[1] = closure（18 个 var_desc 模块变量，
+//   - body[0] = biu_bytes「builtin」；body[1] = closure（21 个 var_desc 模块变量，
 //     按 builtin.md §3 表序：None, Any, Class, Func, TypeSpec, TypeVar, Enum,
 //     Symbol, Interface, TypeExp, Module, Bool, False, True, Operator, Int,
-//     Iterable, Iterator）；
+//     Iterable, Iterator, classmethod, op, convert）；
 //     type = builtin.Module（layout.md §6.1 旧约定「构造 builtin module 时 type
 //     可能尚未填充」随 builtin.Module 实体构造完成而解除）。
 //   - ctx->builtins = (biu_ptr)mod（builtin 锚点迁移，docs/builtin.md §4：runtime_ctx 中
@@ -282,14 +358,16 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     object_set_field(boolObj, BIU_ENUM_SYMBOLS_FIELD, (biu_ptr)boolSyms, FIELD_TAG_COMMON);
 
     // builtin.Operator：可重载运算符枚举（docs/grammar/exp.md §builtin.Operator、
-    // docs/builtin.md §3）。符号表 22 项 = 14 个直接可重载运算符（Index/Neg/LogicNot/
+    // docs/builtin.md §3）。符号表 23 项 = 14 个直接可重载运算符（Index/Neg/LogicNot/
     // BitNot/Mul/Div/Mod/Add/Sub/ShiftLeft/ShiftRight/BitAnd/BitXor/BitOr）+ 六个比较
     // 运算符（LT/LE/GT/GE/EQ/NEQ，语言内统一经 Compare 协议重载）+ Compare（比较协议
     // 符号：重载函数参数数不含 self = 1，返回值必须是 builtin.Int——负/零/正 = 左<右/
     // 相等/左>右）+ Hash（**仅用于运算符重载**：commonExp 中没有对应语法、不参与运算
-    // 优先级排序，只能经 biu_call_op 以重载方式分派）。成员符号 type → builtin.Symbol、
-    // body[1] = Operator；完整类型名 builtin.Operator.<名>。其中 16 项（14 个直接可重载
-    // 运算符 + Compare + Hash）映射到连续 0..BIU_OP_COUNT-1 的索引（type_sys.c 的
+    // 优先级排序，只能经 biu_call_op 以重载方式分派）+ Convert（同样仅重载用；按目标
+    // 类型分派，经 biu_call_convert / builtin.convert 求值，见 type_sys.md §5.2.3）。
+    // 成员符号 type → builtin.Symbol、
+    // body[1] = Operator；完整类型名 builtin.Operator.<名>。其中 17 项（14 个直接可重载
+    // 运算符 + Compare + Hash + Convert）映射到连续 0..BIU_OP_COUNT-1 的索引（type_sys.c 的
     // biu_op_index_table），用于 class 的 __op_table 槽定位（type_sys.md §5.2.1）；
     // 六个比较符号不占索引。可重载运算符最终转换为一次类方法调用（操作数作位置实参，
     // 见 type_sys.md §5.2.2）。
@@ -320,6 +398,7 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
         [BIU_OP_POS_NEQ] = "builtin.Operator.NEQ",
         [BIU_OP_POS_COMPARE] = "builtin.Operator.Compare",
         [BIU_OP_POS_HASH] = "builtin.Operator.Hash", // 仅重载用（无 commonExp 语法），索引 15
+        [BIU_OP_POS_CONVERT] = "builtin.Operator.Convert", // 仅重载用，按目标类型分派，索引 16
     };
     biu_object *operatorObj = createGCObject(state, false, (biu_ptr)enumType, NULL, 2);
     operatorObj->extendType = BIU_ENUM_EXTEND_TYPE;
@@ -351,7 +430,7 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     biu_object *iterableObj = mkInterface(state, (biu_ptr)interfaceType, "builtin.Iterable",
                                           mkIfaceDesc(state, 1, iterableMembers, iterableConstraints));
 
-    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 18 个 var_desc ---
+    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 21 个 var_desc ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
     // closure 布局（layout.h）：[0] = 父 closure（builtin 是模块作用域之外的全局
     // 作用域 → 链根，父 = NULL）、[BIU_CLOSURE_VAR_BASE + i] = 第 i 个导出变量。
@@ -416,6 +495,11 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_OP] =
         (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_OP), (biu_ptr)anyObj,
                            (biu_ptr)opDecorator);
+    // 类型转换入口（docs/grammar/exp.md §5.3）：真实函数对象 convert(obj, type) → Any
+    biu_object *convertFn = mkConvertFunction(state, (biu_ptr)funcType, (biu_ptr)anyObj);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_CONVERT] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_CONVERT), (biu_ptr)anyObj,
+                           (biu_ptr)convertFn);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
 
     // builtin.Int 的 __op_table（docs/runtime/bigint.md §9）：closure 已挂接，intType

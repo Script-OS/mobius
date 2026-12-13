@@ -402,7 +402,7 @@ TEST_CASE("TypeSys.LayoutConstants", "[type_sys]")
     CHECK(BIU_CLASS_MEMBERS_BASE == 8);
     CHECK(BIU_CLASS_EXTEND_TYPE == 2);
     // 运算符重载表（§5.2.1）
-    CHECK((int)BIU_OP_COUNT == 16); // 契约值（op_enum.h 的 static_assert 冻结）
+    CHECK((int)BIU_OP_COUNT == 17); // 契约值（op_enum.h 的 static_assert 冻结）
     CHECK(BIU_OP_IMPL_STRIDE == 3);
     CHECK(BIU_OP_IMPL_LEFT_OFF == 0);
     CHECK(BIU_OP_IMPL_RIGHT_OFF == 1);
@@ -1379,7 +1379,7 @@ TEST_CASE("TypeSys.ResolveParamConstraint", "[type_sys]")
 // ---------------------------------------------------------------------------
 TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
 {
-    // 16 项顺序即索引：14 个直接可重载运算符 + Compare + Hash（enumPos 为 Operator 符号表位置）
+    // 17 项顺序即索引：14 个直接可重载运算符 + Compare + Hash + Convert（enumPos 为 Operator 符号表位置）
     struct Row
     {
         biu_op_pos enumPos;
@@ -1404,6 +1404,7 @@ TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
         {BIU_OP_POS_BIT_OR, "BitOr", 2},
         {BIU_OP_POS_COMPARE, "Compare", 2},
         {BIU_OP_POS_HASH, "Hash", 1},
+        {BIU_OP_POS_CONVERT, "Convert", 1},
     };
     for (int i = 0; i < BIU_OP_COUNT; ++i)
     {
@@ -1423,6 +1424,7 @@ TEST_CASE("TypeSys.OperatorIndexTable", "[type_sys]")
         CHECK(biu_op_index_of_enum_pos((biu_op_pos)pos) == -1);
     CHECK(biu_op_index_of_enum_pos(BIU_OP_POS_COMPARE) == BIU_OP_IDX_COMPARE);
     CHECK(biu_op_index_of_enum_pos(BIU_OP_POS_HASH) == BIU_OP_IDX_HASH); // 仅重载：有槽位、无 commonExp 语法
+    CHECK(biu_op_index_of_enum_pos(BIU_OP_POS_CONVERT) == BIU_OP_IDX_CONVERT); // 仅重载：按目标类型分派
     CHECK(biu_op_index_of_enum_pos(BIU_OP_POS_COUNT) == -1);
     CHECK(biu_op_index_of_enum_pos((biu_op_pos)-1) == -1);
     // 比较运算符名无索引
@@ -1445,6 +1447,7 @@ TEST_CASE("TypeSys.OperatorIndexSymbol", "[type_sys]")
     biu_object *symNeg = f.makeSymbol(f.state, "builtin.Operator.Neg", nullptr);
     biu_object *symCmp = f.makeSymbol(f.state, "builtin.Operator.Compare", nullptr);
     biu_object *symHash = f.makeSymbol(f.state, "builtin.Operator.Hash", nullptr);
+    biu_object *symConvert = f.makeSymbol(f.state, "builtin.Operator.Convert", nullptr);
     CHECK(biu_op_index_of_symbol((biu_ptr)symAdd) == 7);
     CHECK(biu_op_index_of_symbol((biu_ptr)symNeg) == 1);
     CHECK(biu_op_index_of_symbol((biu_ptr)symCmp) == 14);
@@ -1453,6 +1456,11 @@ TEST_CASE("TypeSys.OperatorIndexSymbol", "[type_sys]")
     CHECK(biu_op_index_of_name("Hash") == 15);
     CHECK(biu_op_index_of_name("builtin.Operator.Hash") == 15);
     CHECK(biu_op_arity_of_index(BIU_OP_IDX_HASH) == 1);
+    // Convert：索引 16、arity 1（仅重载用，按目标类型分派）
+    CHECK(biu_op_index_of_symbol((biu_ptr)symConvert) == BIU_OP_IDX_CONVERT);
+    CHECK(biu_op_index_of_name("Convert") == BIU_OP_IDX_CONVERT);
+    CHECK(biu_op_index_of_name("builtin.Operator.Convert") == BIU_OP_IDX_CONVERT);
+    CHECK(biu_op_arity_of_index(BIU_OP_IDX_CONVERT) == 1);
 
     // 比较运算符符号量无索引
     biu_object *symLT = f.makeSymbol(f.state, "builtin.Operator.LT", nullptr);
@@ -2497,7 +2505,7 @@ TEST_CASE("OpDecorator.NameTable", "[type_sys]")
 {
     // 前端名字 / arity 表（src/biuc/op.hpp）与运行时 biu_op_index_table 必须逐项一致：
     // 任何一侧单方面增删运算符，这里先失败（另一侧在编译期由 static_assert 冻结个数）。
-    REQUIRE(BIU_OP_COUNT == 16);
+    REQUIRE(BIU_OP_COUNT == 17);
     for (int i = 0; i < BIU_OP_COUNT; ++i)
     {
         INFO("index: " << i);
@@ -2527,4 +2535,421 @@ TEST_CASE("OpDecorator.NameTable", "[type_sys]")
     CHECK(biuc::opIndexName(BIU_OP_COUNT) == nullptr);
     CHECK(biuc::opArityOfIndex(-1) == 0);
     CHECK(biuc::opArityOfIndex(BIU_OP_COUNT) == 0);
+}
+
+// ---------------------------------------------------------------------------
+// 14. Convert（§5.2.3）：目标类型注册 / 表校验 / 专用分派
+// ---------------------------------------------------------------------------
+namespace
+{
+    OpCallRecord g_convB;
+    OpCallRecord g_convB2;
+    OpCallRecord g_convC;
+    OpCallRecord g_convSelf;
+    biu_object *g_convertTarget = nullptr;
+
+    biu_ptr mockConvertB(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        opRecord(g_convB, callee, args);
+        return (biu_ptr)createGCObject(ctx->state, true, (biu_ptr)g_convertTarget, nullptr, 0);
+    }
+    biu_ptr mockConvertB2(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        opRecord(g_convB2, callee, args);
+        return (biu_ptr)createGCObject(ctx->state, true, (biu_ptr)g_convertTarget, nullptr, 0);
+    }
+    biu_ptr mockConvertC(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        opRecord(g_convC, callee, args);
+        return (biu_ptr)createGCObject(ctx->state, true, (biu_ptr)g_convertTarget, nullptr, 0);
+    }
+    biu_ptr mockConvertSelf(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        opRecord(g_convSelf, callee, args);
+        return (biu_ptr)createGCObject(ctx->state, true, (biu_ptr)g_convertTarget, nullptr, 0);
+    }
+
+    // 构造 Convert 实现：参数 (x: Self)、返回约束 = 目标类型；函数对象 Self 上下文 =
+    // 源类（与 @op 的类方法形态一致，使 biu_call 能把参数 Self 解析为源类）。
+    biu_object *makeConvertFn(TypeSysTestFixture &f, biu_object *srcClass, biu_ptr selfVar,
+                              biu_ptr target, BIU_FN native)
+    {
+        biu_tuple *params = makeParamDesc(f.state, {"x"}, {selfVar}, {nullptr});
+        biu_object *desc = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, native), target,
+                                          params);
+        biu_object *fn = f.makeFunction(f.state, desc, nullptr);
+        object_set_field(fn, BIU_FUNC_OBJ_SELF_TYPE_FIELD, (biu_ptr)srcClass, FIELD_TAG_COMMON);
+        return fn;
+    }
+
+    biu_tuple *convertTable(GCState *state)
+    {
+        biu_tuple *t = createGCTuple(state, true, BIU_OP_COUNT);
+        for (int i = 0; i < BIU_OP_COUNT; ++i)
+            t->value[i] = nullptr;
+        return t;
+    }
+} // namespace
+
+TEST_CASE("TypeSys.OpImplAddConvert", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_ptr selfVar = (biu_ptr)f.makeTypeVar(f.state, nullptr);
+    biu_object *cls = f.makeClass(f.state, "A", nullptr, nullptr);
+    biu_object *targetB = f.makeClass(f.state, "B", nullptr, nullptr);
+    biu_tuple *paramsSelf = mkParamDescTable(f.state, {selfVar});
+    biu_object *fn = makeConvertFn(f, cls, selfVar, (biu_ptr)targetB, mockConvertB);
+
+    biu_op_impl_add(&f.ctx, (biu_ptr)cls, BIU_OP_IDX_CONVERT, (biu_ptr)fn);
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr listPtr = biu_op_impl_list((biu_ptr)cls, BIU_OP_IDX_CONVERT);
+    REQUIRE(listPtr != nullptr);
+    biu_tuple *list = (biu_tuple *)listPtr;
+    REQUIRE(list->size == BIU_OP_IMPL_STRIDE);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_LEFT_OFF]) == (biu_ptr)targetB); // 左槽 = 目标
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF]) == nullptr);         // 无第二操作数
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_FUNC_OFF]) == (biu_ptr)fn);
+    CHECK(biu_op_table_check(&f.ctx, biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD])));
+    CHECK(f.ctx.error == nullptr);
+
+    // `-> Self`：左槽存 Self，分派时解析为源类（显式恒等重载）
+    biu_object *clsSelf = f.makeClass(f.state, "S", nullptr, nullptr);
+    biu_object *fnSelf = makeConvertFn(f, clsSelf, selfVar, selfVar, mockConvertSelf);
+    biu_op_impl_add(&f.ctx, (biu_ptr)clsSelf, BIU_OP_IDX_CONVERT, (biu_ptr)fnSelf);
+    CHECK(f.ctx.error == nullptr);
+    list = (biu_tuple *)biu_op_impl_list((biu_ptr)clsSelf, BIU_OP_IDX_CONVERT);
+    REQUIRE(list != nullptr);
+    CHECK(biu_is_self_type(biu_slot_ptr(list->value[BIU_OP_IMPL_LEFT_OFF])));
+    CHECK(biu_op_table_check(&f.ctx, biu_slot_ptr(clsSelf->body[BIU_CLASS_OP_TABLE_FIELD])));
+
+    // 返回 None（NULL）→ 拒绝，不写表
+    biu_object *clsNone = f.makeClass(f.state, "N", nullptr, nullptr);
+    biu_object *fnNone = makeConvertFn(f, clsNone, selfVar, nullptr, mockConvertB);
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)clsNone, BIU_OP_IDX_CONVERT, (biu_ptr)fnNone);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_slot_ptr(clsNone->body[BIU_CLASS_OP_TABLE_FIELD]) == nullptr);
+
+    // 返回非类型对象 → 拒绝
+    biu_object *clsBadRet = f.makeClass(f.state, "R", nullptr, nullptr);
+    biu_object *fnBadRet = makeConvertFn(f, clsBadRet, selfVar, (biu_ptr)makeNative(f.state, mockInit),
+                                         mockConvertB);
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)clsBadRet, BIU_OP_IDX_CONVERT, (biu_ptr)fnBadRet);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_slot_ptr(clsBadRet->body[BIU_CLASS_OP_TABLE_FIELD]) == nullptr);
+
+    // 参数个数不是 1（2 个）→ 拒绝
+    biu_object *clsTwo = f.makeClass(f.state, "T2", nullptr, nullptr);
+    biu_tuple *params2 = mkParamDescTable(f.state, {selfVar, selfVar});
+    biu_object *fnTwo = f.makeFunction(
+        f.state,
+        f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockConvertB), (biu_ptr)targetB, params2),
+        nullptr);
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)clsTwo, BIU_OP_IDX_CONVERT, (biu_ptr)fnTwo);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_slot_ptr(clsTwo->body[BIU_CLASS_OP_TABLE_FIELD]) == nullptr);
+
+    // 参数约束不是 Self → 拒绝
+    biu_object *clsNoSelf = f.makeClass(f.state, "T3", nullptr, nullptr);
+    biu_tuple *paramsAny = mkParamDescTable(f.state, {(biu_ptr)f.any});
+    biu_object *fnNoSelf = f.makeFunction(
+        f.state,
+        f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockConvertB), (biu_ptr)targetB, paramsAny),
+        nullptr);
+    f.ctx.error = nullptr;
+    biu_op_impl_add(&f.ctx, (biu_ptr)clsNoSelf, BIU_OP_IDX_CONVERT, (biu_ptr)fnNoSelf);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(biu_slot_ptr(clsNoSelf->body[BIU_CLASS_OP_TABLE_FIELD]) == nullptr);
+    (void)paramsSelf;
+}
+
+TEST_CASE("TypeSys.OpTableCheckConvert", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);
+    biu_object *targetB = f.makeClass(f.state, "B", nullptr, nullptr);
+    biu_object *targetC = f.makeClass(f.state, "C", nullptr, nullptr);
+    biu_object *fn = makeConvertFn(f, targetB, (biu_ptr)selfVar, (biu_ptr)targetB, mockConvertB);
+    biu_object *desc = f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockInit), (biu_ptr)targetB,
+                                      nullptr);
+    biu_object *fnDesc = f.makeFunction(f.state, desc, nullptr);
+
+    auto list = [&](std::initializer_list<biu_ptr> items) {
+        biu_tuple *t = createGCTuple(f.state, true, items.size());
+        size_t i = 0;
+        for (biu_ptr v : items)
+            t->value[i++] = v;
+        return t;
+    };
+
+    // 合法：(目标类型, None, impl) 与 (Self, None, impl)
+    biu_tuple *okTarget = convertTable(f.state);
+    okTarget->value[BIU_OP_IDX_CONVERT] =
+        (biu_ptr)list({(biu_ptr)targetB, nullptr, (biu_ptr)fn});
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, (biu_ptr)okTarget));
+    CHECK(f.ctx.error == nullptr);
+
+    biu_tuple *okSelf = convertTable(f.state);
+    okSelf->value[BIU_OP_IDX_CONVERT] =
+        (biu_ptr)list({(biu_ptr)selfVar, nullptr, (biu_ptr)fn});
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, (biu_ptr)okSelf));
+    CHECK(f.ctx.error == nullptr);
+
+    // 合法：实现槽为函数描述对象
+    biu_tuple *okDesc = convertTable(f.state);
+    okDesc->value[BIU_OP_IDX_CONVERT] =
+        (biu_ptr)list({(biu_ptr)targetB, nullptr, (biu_ptr)fnDesc});
+    f.ctx.error = nullptr;
+    CHECK(biu_op_table_check(&f.ctx, (biu_ptr)okDesc));
+    CHECK(f.ctx.error == nullptr);
+
+    // 非法：左槽 NULL / 右槽非 None / 左槽非类型对象 / 实现槽非函数
+    for (int kind = 0; kind < 4; ++kind)
+    {
+        biu_tuple *bad = convertTable(f.state);
+        if (kind == 0)
+            bad->value[BIU_OP_IDX_CONVERT] = (biu_ptr)list({nullptr, nullptr, (biu_ptr)fn});
+        else if (kind == 1)
+            bad->value[BIU_OP_IDX_CONVERT] =
+                (biu_ptr)list({(biu_ptr)targetB, (biu_ptr)targetC, (biu_ptr)fn});
+        else if (kind == 2)
+            bad->value[BIU_OP_IDX_CONVERT] =
+                (biu_ptr)list({(biu_ptr)makeNative(f.state, mockInit), nullptr, (biu_ptr)fn});
+        else
+            bad->value[BIU_OP_IDX_CONVERT] =
+                (biu_ptr)list({(biu_ptr)targetB, nullptr, (biu_ptr)targetC});
+        f.ctx.error = nullptr;
+        CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)bad));
+        CHECK(f.ctx.error != nullptr);
+    }
+
+    // 普通一元规则不被 Convert 的放宽影响：BitNot 左槽仍须 Self
+    biu_tuple *unary = convertTable(f.state);
+    unary->value[BIU_OP_IDX_BIT_NOT] =
+        (biu_ptr)list({(biu_ptr)targetC, nullptr, (biu_ptr)fn});
+    f.ctx.error = nullptr;
+    CHECK(!biu_op_table_check(&f.ctx, (biu_ptr)unary));
+    CHECK(f.ctx.error != nullptr);
+}
+
+TEST_CASE("TypeSys.CallConvert", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_ptr selfVar = (biu_ptr)f.makeTypeVar(f.state, nullptr);
+    biu_object *classT = f.makeClass(f.state, "T", nullptr, nullptr);
+    biu_tuple *mixinsB = createGCTuple(f.state, true, 1);
+    mixinsB->value[0] = (biu_ptr)classT;
+    biu_object *classB = f.makeClass(f.state, "B", nullptr, mixinsB); // B extends T
+    biu_object *classC = f.makeClass(f.state, "C", nullptr, nullptr);
+    biu_object *classA = f.makeClass(f.state, "A", nullptr, nullptr);
+    biu_object *a = createGCObject(f.state, true, (biu_ptr)classA, nullptr, 0);
+
+    biu_object *fnB = makeConvertFn(f, classA, selfVar, (biu_ptr)classB, mockConvertB);
+    biu_object *fnB2 = makeConvertFn(f, classA, selfVar, (biu_ptr)classB, mockConvertB2);
+    biu_object *fnC = makeConvertFn(f, classA, selfVar, (biu_ptr)classC, mockConvertC);
+    biu_op_impl_add(&f.ctx, (biu_ptr)classA, BIU_OP_IDX_CONVERT, (biu_ptr)fnB);
+    biu_op_impl_add(&f.ctx, (biu_ptr)classA, BIU_OP_IDX_CONVERT, (biu_ptr)fnC);
+    REQUIRE(f.ctx.error == nullptr);
+    CHECK(biu_op_table_check(&f.ctx, biu_slot_ptr(classA->body[BIU_CLASS_OP_TABLE_FIELD])));
+    CHECK(f.ctx.error == nullptr);
+
+    auto reset = [&]() {
+        g_convB = OpCallRecord{};
+        g_convB2 = OpCallRecord{};
+        g_convC = OpCallRecord{};
+        g_convSelf = OpCallRecord{};
+        f.ctx.error = nullptr;
+    };
+
+    // 1. 目标 B：选中 -> B 的实现，obj 作唯一位置实参
+    reset();
+    g_convertTarget = classB;
+    biu_ptr rB = biu_call_convert(&f.ctx, (biu_ptr)a, (biu_ptr)classB);
+    REQUIRE(rB != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(((biu_object *)rB)->type == (biu_ptr)classB);
+    CHECK(g_convB.calls == 1);
+    CHECK(g_convB.callee == (biu_ptr)fnB);
+    CHECK(g_convB.argCount == 1);
+    CHECK(g_convB.arg0 == (biu_ptr)a);
+    CHECK(g_convB.selfSlot == nullptr); // 类方法条目：self 槽不被改写
+    CHECK(biu_slot_ptr(fnB->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == (biu_ptr)classA);
+
+    // 2. 目标 C：同一源类的另一条实现
+    reset();
+    g_convertTarget = classC;
+    biu_ptr rC = biu_call_convert(&f.ctx, (biu_ptr)a, (biu_ptr)classC);
+    REQUIRE(rC != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(((biu_object *)rC)->type == (biu_ptr)classC);
+    CHECK(g_convC.calls == 1);
+    CHECK(g_convB.calls == 0);
+
+    // 3. 精确匹配：B 扩展 T，但目标 T 不命中 -> B 的实现被拒绝
+    reset();
+    f.ctx.error = nullptr;
+    CHECK(biu_call_convert(&f.ctx, (biu_ptr)a, (biu_ptr)classT) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(g_convB.calls == 0);
+    CHECK(g_convC.calls == 0);
+
+    // 4. 同一目标重复登记：后登记者优先
+    biu_op_impl_add(&f.ctx, (biu_ptr)classA, BIU_OP_IDX_CONVERT, (biu_ptr)fnB2);
+    REQUIRE(f.ctx.error == nullptr);
+    reset();
+    g_convertTarget = classB;
+    biu_ptr rB2 = biu_call_convert(&f.ctx, (biu_ptr)a, (biu_ptr)classB);
+    REQUIRE(rB2 != nullptr);
+    CHECK(g_convB.calls == 0);
+    CHECK(g_convB2.calls == 1);
+
+    // 5. `-> Self` 显式恒等重载：目标解析为源类
+    biu_object *classD = f.makeClass(f.state, "D", nullptr, nullptr);
+    biu_object *d = createGCObject(f.state, true, (biu_ptr)classD, nullptr, 0);
+    biu_object *fnSelf = makeConvertFn(f, classD, selfVar, selfVar, mockConvertSelf);
+    biu_op_impl_add(&f.ctx, (biu_ptr)classD, BIU_OP_IDX_CONVERT, (biu_ptr)fnSelf);
+    REQUIRE(f.ctx.error == nullptr);
+    reset();
+    g_convertTarget = classD;
+    biu_ptr rD = biu_call_convert(&f.ctx, (biu_ptr)d, (biu_ptr)classD);
+    REQUIRE(rD != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(((biu_object *)rD)->type == (biu_ptr)classD);
+    CHECK(g_convSelf.calls == 1);
+    CHECK(g_convSelf.arg0 == (biu_ptr)d);
+
+    // 输入对象未被修改
+    CHECK(((biu_object *)a)->type == (biu_ptr)classA);
+}
+
+TEST_CASE("TypeSys.CallConvertErrors", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_ptr selfVar = (biu_ptr)f.makeTypeVar(f.state, nullptr);
+    biu_object *classB = f.makeClass(f.state, "B", nullptr, nullptr);
+    biu_object *classC = f.makeClass(f.state, "C", nullptr, nullptr);
+    biu_object *classA = f.makeClass(f.state, "A", nullptr, nullptr);
+    biu_object *a = createGCObject(f.state, true, (biu_ptr)classA, nullptr, 0);
+    biu_object *b = createGCObject(f.state, true, (biu_ptr)classB, nullptr, 0);
+
+    biu_object *fnB = makeConvertFn(f, classA, selfVar, (biu_ptr)classB, mockConvertB);
+    biu_op_impl_add(&f.ctx, (biu_ptr)classA, BIU_OP_IDX_CONVERT, (biu_ptr)fnB);
+    REQUIRE(f.ctx.error == nullptr);
+
+    auto expectError = [&](biu_ptr obj, biu_ptr target) {
+        f.ctx.error = nullptr;
+        CHECK(biu_call_convert(&f.ctx, obj, target) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+    };
+
+    // 目标非法：NULL / 普通实例 / 未解析 type_var
+    expectError((biu_ptr)a, nullptr);
+    expectError((biu_ptr)a, (biu_ptr)b);
+    expectError((biu_ptr)a, selfVar);
+    // 源对象缺失 / 无 table / 无匹配
+    expectError(nullptr, (biu_ptr)classB);
+    biu_object *classE = f.makeClass(f.state, "E", nullptr, nullptr);
+    biu_object *e = createGCObject(f.state, true, (biu_ptr)classE, nullptr, 0);
+    expectError((biu_ptr)e, (biu_ptr)classB);
+    expectError((biu_ptr)a, (biu_ptr)classC); // A 只有 -> B
+
+    // 既有按操作数分派入口拒绝 Convert（没有目标类型）
+    f.ctx.error = nullptr;
+    CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_CONVERT, (biu_ptr)a, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    biu_ptr symConvert = (biu_ptr)makeOpSymbol(f.state, "builtin.Operator.Convert");
+    f.ctx.error = nullptr;
+    CHECK(biu_call_op(&f.ctx, symConvert, (biu_ptr)a, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 表结构非法：Convert 右槽必须为 NULL
+    biu_object *classG = f.makeClass(f.state, "G", nullptr, nullptr);
+    biu_object *g = createGCObject(f.state, true, (biu_ptr)classG, nullptr, 0);
+    biu_tuple *badTable = convertTable(f.state);
+    biu_tuple *badList = createGCTuple(f.state, true, BIU_OP_IMPL_STRIDE);
+    badList->value[BIU_OP_IMPL_LEFT_OFF] = (biu_ptr)classB;
+    badList->value[BIU_OP_IMPL_RIGHT_OFF] = (biu_ptr)classC;
+    badList->value[BIU_OP_IMPL_FUNC_OFF] = (biu_ptr)fnB;
+    badTable->value[BIU_OP_IDX_CONVERT] = (biu_ptr)badList;
+    object_set_field(classG, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)badTable, FIELD_TAG_COMMON);
+    f.ctx.error = nullptr;
+    CHECK(biu_call_convert(&f.ctx, (biu_ptr)g, (biu_ptr)classB) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // 结果类型不符：表项目标 B，但实现声明返回 C（结构上仍合法）
+    biu_object *classH = f.makeClass(f.state, "H", nullptr, nullptr);
+    biu_object *h = createGCObject(f.state, true, (biu_ptr)classH, nullptr, 0);
+    biu_object *fnRetC = makeConvertFn(f, classH, selfVar, (biu_ptr)classC, mockConvertC);
+    biu_tuple *mismatchTable = convertTable(f.state);
+    biu_tuple *mismatchList = createGCTuple(f.state, true, BIU_OP_IMPL_STRIDE);
+    mismatchList->value[BIU_OP_IMPL_LEFT_OFF] = (biu_ptr)classB;
+    mismatchList->value[BIU_OP_IMPL_RIGHT_OFF] = nullptr;
+    mismatchList->value[BIU_OP_IMPL_FUNC_OFF] = (biu_ptr)fnRetC;
+    mismatchTable->value[BIU_OP_IDX_CONVERT] = (biu_ptr)mismatchList;
+    object_set_field(classH, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)mismatchTable, FIELD_TAG_COMMON);
+    g_convC = OpCallRecord{};
+    g_convertTarget = classC;
+    f.ctx.error = nullptr;
+    CHECK(biu_call_convert(&f.ctx, (biu_ptr)h, (biu_ptr)classB) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+    CHECK(g_convC.calls == 1); // 实现被调用后结果校验失败
+}
+
+TEST_CASE("TypeSys.CallConvertCallShape", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_ptr selfVar = (biu_ptr)f.makeTypeVar(f.state, nullptr);
+    biu_object *classB = f.makeClass(f.state, "B", nullptr, nullptr);
+    biu_object *classA = f.makeClass(f.state, "A", nullptr, nullptr);
+    biu_object *a = createGCObject(f.state, true, (biu_ptr)classA, nullptr, 0);
+    biu_object *fnB = makeConvertFn(f, classA, selfVar, (biu_ptr)classB, mockConvertB);
+    biu_op_impl_add(&f.ctx, (biu_ptr)classA, BIU_OP_IDX_CONVERT, (biu_ptr)fnB);
+    REQUIRE(f.ctx.error == nullptr);
+
+    g_convB = OpCallRecord{};
+    g_convertTarget = classB;
+    f.ctx.error = nullptr;
+    biu_ptr r = biu_call_convert(&f.ctx, (biu_ptr)a, (biu_ptr)classB);
+    REQUIRE(r != nullptr);
+    CHECK(f.ctx.error == nullptr);
+
+    // 类方法形态：callee = 共享函数对象、self 槽 NULL、Self 上下文 = 源类、1 个位置实参
+    CHECK(g_convB.callee == (biu_ptr)fnB);
+    CHECK(g_convB.selfSlot == nullptr);
+    CHECK(biu_slot_ptr(fnB->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == (biu_ptr)classA);
+    CHECK(g_convB.argCount == 1);
+    CHECK(g_convB.arg0 == (biu_ptr)a);
+    CHECK(((biu_object *)r)->type == (biu_ptr)classB);
+}
+
+TEST_CASE("TypeSys.CallConvertGC", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_ptr selfVar = (biu_ptr)f.makeTypeVar(f.state, nullptr);
+    biu_object *classB = f.makeClass(f.state, "B", nullptr, nullptr);
+    biu_object *classA = f.makeClass(f.state, "A", nullptr, nullptr);
+    biu_object *a = createGCObject(f.state, true, (biu_ptr)classA, nullptr, 0);
+    biu_object *fnB = makeConvertFn(f, classA, selfVar, (biu_ptr)classB, mockConvertB);
+    biu_op_impl_add(&f.ctx, (biu_ptr)classA, BIU_OP_IDX_CONVERT, (biu_ptr)fnB);
+    REQUIRE(f.ctx.error == nullptr);
+
+    g_convertTarget = classB;
+    f.ctx.error = nullptr;
+    biu_ptr before = biu_call_convert(&f.ctx, (biu_ptr)a, (biu_ptr)classB);
+    REQUIRE(before != nullptr);
+    CHECK(((biu_object *)before)->type == (biu_ptr)classB);
+
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(biu_op_table_check(&f.ctx, biu_slot_ptr(classA->body[BIU_CLASS_OP_TABLE_FIELD])));
+    CHECK(f.ctx.error == nullptr);
+
+    biu_ptr after = biu_call_convert(&f.ctx, (biu_ptr)a, (biu_ptr)classB);
+    REQUIRE(after != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(((biu_object *)after)->type == (biu_ptr)classB);
 }

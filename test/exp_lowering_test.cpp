@@ -479,11 +479,11 @@ TEST_CASE("ExpLowering.OpSymbolAt", "[ExpLowering]")
 
     // builtin.Operator 的枚举顺序是固定约定（ops.h §8 的位置表）：按位置逐一取符号量，
     // 名字必须逐项对上——这是「按索引直取」这一优化的正确性锚点。
-    // 数组下标即 biu_op_pos（BIU_OP_POS_INDEX … BIU_OP_POS_HASH）；长度由上界枚举给出。
+    // 数组下标即 biu_op_pos（BIU_OP_POS_INDEX … BIU_OP_POS_CONVERT）；长度由上界枚举给出。
     static const char *const expected[BIU_OP_POS_COUNT] = {
         "Index", "Neg", "LogicNot", "BitNot", "Mul", "Div", "Mod", "Add", "Sub",
         "ShiftLeft", "ShiftRight", "BitAnd", "BitXor", "BitOr",
-        "LT", "LE", "GT", "GE", "EQ", "NEQ", "Compare", "Hash",
+        "LT", "LE", "GT", "GE", "EQ", "NEQ", "Compare", "Hash", "Convert",
     };
     for (size_t i = 0; i < (size_t)BIU_OP_POS_COUNT; ++i)
     {
@@ -3572,4 +3572,41 @@ TEST_CASE("LoopLowering.JitLoopBodyVar", "[ExpLowering][loop]")
     CHECK(g_captureCalls == 2); // 两轮各定义一次
     REQUIRE(g_captured != nullptr);
     CHECK(biu_int_impl_of(&f.ctx, g_captured)->limbs[0] == 7);
+}
+
+TEST_CASE("ExpLowering.JitConvert", "[ExpLowering]")
+{
+    // `@op(Operator.Convert)` + builtin `convert(obj, type)` 的 JIT 端到端：
+    // 源类 A 的 -> B / -> C 两条实现按目标类型精确分派。
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_convert");
+    CHECK(f.ctx.error == nullptr);
+
+    biu_ptr clsA = moduleVarRaw(mod, "A");
+    biu_ptr clsB = moduleVarRaw(mod, "B");
+    biu_ptr clsC = moduleVarRaw(mod, "C");
+    biu_ptr a = moduleVarRaw(mod, "a");
+    biu_ptr b = moduleVarRaw(mod, "b");
+    biu_ptr c = moduleVarRaw(mod, "c");
+    REQUIRE(clsA != nullptr);
+    REQUIRE(clsB != nullptr);
+    REQUIRE(clsC != nullptr);
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    REQUIRE(c != nullptr);
+
+    CHECK(((biu_object *)b)->type == clsB);
+    CHECK(((biu_object *)c)->type == clsC);
+
+    // 无重载目标 -> 运行期错误（无隐式恒等回退）
+    ExpFixture f2;
+    biu_object *mod2 = f2.makeModuleShell("exp_demo.convert_missing");
+    biu_ptr returned = jitRunSource(f2,
+                                    "class D:\n"
+                                    "    let x: Int = 0\n"
+                                    "let d: Any = D()\n"
+                                    "convert(d, Int)\n",
+                                    "exp_demo.convert_missing", mod2);
+    CHECK(returned == (biu_ptr)mod2);
+    CHECK(f2.ctx.error != nullptr);
 }

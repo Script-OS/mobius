@@ -603,3 +603,32 @@ namespace
                   "    def h(o: Self) -> Any:\n        return 1\n") == "<no exception>");
     }
 } // namespace
+
+TEST_CASE("Class.OpDecoratorConvert", "[class]")
+{
+    // Convert 的声明形状与其他一元运算符一致：1 个 Self 参数；返回类型即目标（运行期注册校验）
+    CHECK(compileErrorText(
+              "class C:\n    @op(Operator.Convert)\n"
+              "    def m(o: Self) -> Any:\n        return o\n") == "<no exception>");
+    // 0 / 2 个参数
+    CHECK(compileErrorText(
+              "class C:\n    @op(Operator.Convert)\n"
+              "    def m() -> Any:\n        return 1\n") != "<no exception>");
+    CHECK(compileErrorText(
+              "class C:\n    @op(Operator.Convert)\n"
+              "    def m(o: Self, p: Self) -> Any:\n        return o\n") != "<no exception>");
+    // 参数约束不是 Self
+    CHECK(compileErrorText(
+              "class C:\n    @op(Operator.Convert)\n"
+              "    def m(o: Any) -> Any:\n        return o\n") != "<no exception>");
+    // __init__ 不允许
+    CHECK(compileErrorText(
+              "class C:\n    @op(Operator.Convert)\n"
+              "    def __init__(o: Self) -> Any:\n        return o\n") != "<no exception>");
+    // 类体外
+    CHECK(generateErrorText(
+              "@op(Operator.Convert)\ndef m(o: Self) -> Any:\n    return o\n",
+              "cls_op_convert_top") != "<no exception>");
+    // Convert 没有中缀语法；`convert(a, B)` 只是普通函数调用
+    CHECK(compileErrorText("a convert b\n") != "<no exception>");
+}

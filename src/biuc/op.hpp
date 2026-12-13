@@ -33,9 +33,9 @@ namespace biuc
     inline constexpr const char *opIndexNames[BIU_OP_COUNT] = {
         "Index",     "Neg",      "LogicNot", "BitNot",  "Mul",      "Div",
         "Mod",       "Add",      "Sub",      "ShiftLeft", "ShiftRight", "BitAnd",
-        "BitXor",    "BitOr",    "Compare",  "Hash"};
+        "BitXor",    "BitOr",    "Compare",  "Hash",     "Convert"};
     inline constexpr int opIndexArities[BIU_OP_COUNT] = {
-        2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1};
+        2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1};
     // 六比较符：属 builtin.Operator，但不占 __op_table 槽位（经 Compare 协议统一实现）。
     inline constexpr const char *opCompareNames[6] = {"LT", "LE", "GT", "GE", "EQ", "NEQ"};
 

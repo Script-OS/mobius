@@ -75,6 +75,8 @@ namespace biuc
             u8"classmethod",
             // 运算符实现装饰器（docs/grammar/class.md §6.3；尾部追加，与 builtin_var_enum.h 同序）
             u8"op",
+            // 类型转换入口（docs/grammar/exp.md §5.3；尾部追加，与 builtin_var_enum.h 同序）
+            u8"convert",
         };
         return names;
     }

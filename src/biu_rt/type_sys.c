@@ -316,6 +316,7 @@ const biu_op_desc biu_op_index_table[BIU_OP_COUNT] = {
     {BIU_OP_POS_BIT_OR, "BitOr", 2},             // BIU_OP_IDX_BIT_OR
     {BIU_OP_POS_COMPARE, "Compare", 2},          // BIU_OP_IDX_COMPARE
     {BIU_OP_POS_HASH, "Hash", 1},                // BIU_OP_IDX_HASH（仅重载用）
+    {BIU_OP_POS_CONVERT, "Convert", 1},          // BIU_OP_IDX_CONVERT（仅重载用，按目标类型分派）
 };
 
 int biu_op_index_of_enum_pos(biu_op_pos enumPos)
@@ -483,9 +484,18 @@ bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable)
                     biu_type_sys_error(ctx);
                     return false;
                 }
-                // 右为 None → Self 只能出现在左操作数（规则 5）
-                if (!biu_is_self_type(left))
+                if (i == (int)BIU_OP_IDX_CONVERT)
                 {
+                    // Convert 的左槽是目标类型（具体类型或 Self），不是操作数约束
+                    if (left == NULL || !biu_is_type_object(left))
+                    {
+                        biu_type_sys_error(ctx);
+                        return false;
+                    }
+                }
+                else if (!biu_is_self_type(left))
+                {
+                    // 其余一元：右为 None → Self 只能出现在左操作数（规则 5）
                     biu_type_sys_error(ctx);
                     return false;
                 }
@@ -581,8 +591,30 @@ void biu_op_impl_add(runtime_ctx *ctx, biu_ptr cls, size_t index, biu_ptr fn)
     biu_ptr right = arity == 2
                         ? biu_slot_ptr(argDesc->value[BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF])
                         : NULL;
-    if ((arity == 1 && !biu_is_self_type(left)) ||
-        (arity == 2 && !biu_is_self_type(left) && !biu_is_self_type(right)))
+    if (index == BIU_OP_IDX_CONVERT)
+    {
+        // Convert：参数 = 被转换对象（必须 Self）；返回约束 = 目标类型，存进左槽。
+        if (arity != 1 || !biu_is_self_type(left))
+        {
+            biu_type_sys_error(ctx); // Convert 只允许 1 个 Self 参数（源类型）
+            return;
+        }
+        if (desc->size <= BIU_FUNC_RET_FIELD)
+        {
+            biu_type_sys_error(ctx); // 函数描述缺返回约束槽
+            return;
+        }
+        biu_ptr target = biu_slot_ptr(desc->body[BIU_FUNC_RET_FIELD]);
+        if (target == NULL || !biu_is_type_object(target))
+        {
+            biu_type_sys_error(ctx); // 目标类型必须是非 None 的类型对象
+            return;
+        }
+        left = target;  // 左槽 = 目标类型（不是左操作数）
+        right = NULL;   // Convert 没有第二个操作数
+    }
+    else if ((arity == 1 && !biu_is_self_type(left)) ||
+             (arity == 2 && !biu_is_self_type(left) && !biu_is_self_type(right)))
     {
         // 至少一个参数的约束必须是 Self（§5.2.1 规则 5：承载侧据此匹配）
         biu_type_sys_error(ctx);
@@ -729,6 +761,11 @@ biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu
         biu_type_sys_error(ctx); // 索引越界（生成代码传入了非法常量）
         return NULL;
     }
+    if (opIndex == BIU_OP_IDX_CONVERT)
+    {
+        biu_type_sys_error(ctx); // Convert 需要目标类型；用 biu_call_convert
+        return NULL;
+    }
     const int index = (int)opIndex;
     int arity = biu_op_arity_of_index(index);
     if (left == NULL)
@@ -812,6 +849,128 @@ biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
         return NULL;
     }
     return biu_call_op_at(ctx, (biu_op_index)index, left, right);
+}
+
+// 类型精确相等（§5.2.3）：同一类型对象，或互相扩展（结构相同的 type_spec / interface
+// 视为同一类型；类仍按身份精确匹配）。仅用于 Convert 的目标类型匹配。
+static bool biu_type_exact_equal(runtime_ctx *ctx, biu_ptr a, biu_ptr b)
+{
+    if (a == b)
+        return a != NULL;
+    if (a == NULL || b == NULL)
+        return false;
+    if (!biu_is_type_object(a) || !biu_is_type_object(b))
+        return false;
+    return biu_type_is_type(ctx, a, b) && biu_type_is_type(ctx, b, a);
+}
+
+biu_ptr biu_call_convert(runtime_ctx *ctx, biu_ptr obj, biu_ptr targetType)
+{
+    if (ctx == NULL || ctx->state == NULL || ctx->callerFrame == NULL)
+        return NULL; // 无法装配调用（ctx == NULL 亦无法置错）
+    if (obj == NULL)
+    {
+        biu_type_sys_error(ctx); // 被转换对象缺失（None 没有所属类）
+        return NULL;
+    }
+    if (targetType == NULL || ((biu_object *)targetType)->head.type != GC_TYPE_OBJECT ||
+        !biu_is_type_object(targetType) ||
+        ((biu_object *)targetType)->extendType == BIU_TYPE_VAR_EXTEND_TYPE)
+    {
+        biu_type_sys_error(ctx); // 目标必须是具体类型对象（非 None / 实例 / 类型占位符）
+        return NULL;
+    }
+
+    biu_object *srcClass = biu_class_of(biu_self_type_of(obj));
+    if (srcClass == NULL)
+    {
+        biu_type_sys_error(ctx); // 源对象没有可承载 __op_table 的 class
+        return NULL;
+    }
+    biu_ptr listPtr = biu_op_impl_list((biu_ptr)srcClass, BIU_OP_IDX_CONVERT);
+    if (listPtr == NULL)
+    {
+        biu_type_sys_error(ctx); // 源类没有 Convert 重载
+        return NULL;
+    }
+    if (((biu_object *)listPtr)->head.type != GC_TYPE_TUPLE)
+    {
+        biu_type_sys_error(ctx); // op_impl_list 须为 biu_tuple
+        return NULL;
+    }
+    biu_tuple *list = (biu_tuple *)listPtr;
+    if (list->size % BIU_OP_IMPL_STRIDE != 0)
+    {
+        biu_type_sys_error(ctx); // 长度须为 3 的整数倍
+        return NULL;
+    }
+
+    // 逆序匹配：同目标多实现时后登记者优先（与 §5.2.2 规则 2 一致）
+    for (size_t g = list->size; g >= BIU_OP_IMPL_STRIDE; g -= BIU_OP_IMPL_STRIDE)
+    {
+        size_t base = g - BIU_OP_IMPL_STRIDE;
+        biu_ptr declared = biu_slot_ptr(list->value[base + BIU_OP_IMPL_LEFT_OFF]);
+        biu_ptr right = biu_slot_ptr(list->value[base + BIU_OP_IMPL_RIGHT_OFF]);
+        if (right != NULL)
+        {
+            biu_type_sys_error(ctx); // Convert 没有第二个操作数（构建期缺陷，不静默跳过）
+            return NULL;
+        }
+        if (declared == NULL || !biu_is_type_object(declared))
+        {
+            biu_type_sys_error(ctx); // 目标类型槽非法（构建期缺陷）
+            return NULL;
+        }
+        if (biu_is_self_type(declared))
+            declared = (biu_ptr)srcClass; // `-> Self`：显式恒等重载的目标 = 源类
+        if (!biu_type_exact_equal(ctx, declared, targetType))
+            continue;
+
+        biu_ptr fn = biu_slot_ptr(list->value[base + BIU_OP_IMPL_FUNC_OFF]);
+        if (fn == NULL || !biu_is_op_impl_func(fn))
+        {
+            biu_type_sys_error(ctx); // 命中但实现槽非法
+            return NULL;
+        }
+
+        // 与 biu_call_op_at 相同的类方法调用形态：描述对象形态包一层函数对象；
+        // 操作数只有 obj 一个位置实参。
+        bool descLike = biu_is_func_desc(fn) || biu_is_type_spec(fn);
+        biu_object *callee = (biu_object *)fn;
+        if (descLike)
+        {
+            callee = createGCObject(ctx->state, /*pin=*/true, fn, NULL, BIU_FUNC_OBJ_SIZE);
+            if (callee == NULL)
+            {
+                biu_type_sys_error(ctx);
+                return NULL;
+            }
+        }
+        biu_tuple *args = createGCTuple(ctx->state, /*pin=*/true, 1);
+        if (args == NULL)
+        {
+            if (descLike)
+                unpinGCItem(callee);
+            biu_type_sys_error(ctx);
+            return NULL;
+        }
+        args->value[0] = obj;
+        biu_ptr result = biu_call(ctx, (biu_ptr)callee, (biu_ptr)args, NULL);
+        unpinGCItem(args);
+        if (descLike)
+            unpinGCItem(callee);
+        if (ctx->error != NULL)
+            return NULL; // 实现自身失败（错误标志由 biu_call / 实现置）
+        if (result == NULL || !biu_obj_is_type(ctx, result, targetType))
+        {
+            biu_type_sys_error(ctx); // 结果不满足目标类型（None 也不是有效转换结果）
+            return NULL;
+        }
+        return result;
+    }
+
+    biu_type_sys_error(ctx); // 无匹配实现
+    return NULL;
 }
 
 // ---- 占位符消去辅助（§8.2 规则 5 复合实参递归） ----

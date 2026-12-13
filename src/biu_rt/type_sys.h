@@ -97,11 +97,13 @@ extern "C"
     // biu_tuple 长度恰 BIU_OP_COUNT（可为 NULL = 该类完全未重载任何运算符）；
     // value[i] 为 NULL（该运算符完全未重载）或 op_impl_list（biu_tuple，
     // 长度 BIU_OP_IMPL_STRIDE 的整数倍，每 BIU_OP_IMPL_STRIDE 个元素一组：
-    //   [+BIU_OP_IMPL_LEFT_OFF]  = 左操作数类型，可为 Self（未命名 type_var，§8）
+    //   [+BIU_OP_IMPL_LEFT_OFF]  = 左操作数类型，可为 Self（未命名 type_var，§8）；
+    //                              **Convert 例外**：左槽是目标类型（声明返回类型），
+    //                              不是左操作数（源类型由承载类隐式给出，见 §5.2.3）
     //   [+BIU_OP_IMPL_RIGHT_OFF] = 右操作数类型；单操作数运算符必须为 NULL（builtin.None）
     //   [+BIU_OP_IMPL_FUNC_OFF]  = 实现该运算符的函数对象 / 函数描述对象
-    // 每组左、右操作数类型至少有一个是 Self）。
-    // BIU_OP_COUNT（槽位数 = 16）与各运算符的槽位 / 符号表位置见 op_enum.h 的
+    // 每组左、右操作数类型至少有一个是 Self；Convert 的左槽可为具体类型或 Self）。
+    // BIU_OP_COUNT（槽位数 = 17）与各运算符的槽位 / 符号表位置见 op_enum.h 的
     // biu_op_index / biu_op_pos（本文件不再重复定义数字）。
 #define BIU_OP_IMPL_STRIDE    3
 #define BIU_OP_IMPL_LEFT_OFF  0
@@ -301,7 +303,19 @@ extern "C"
     // op_enum.h 的顺序表与 type_sys.c 的 biu_op_index_table），因此完全没有符号量
     // 构造与名字查找。opIndex 越界 → 置 ctx->error。
     // biu_call_op 即「biu_op_index_of_symbol(op) → 委托本函数」的薄包装。
+    // **Convert 例外**：它按目标类型分派、没有第二个操作数，`biu_call_op_at` /
+    // `biu_call_op` 对 BIU_OP_IDX_CONVERT 一律置错；请用 biu_call_convert。
     biu_ptr biu_call_op_at(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right);
+
+    // 类型转换（docs/type_sys.md §5.2.3）：在 obj 所属类的 __op_table[Convert] 中
+    // 按**目标类型精确相等**匹配实现，以类方法调用执行（obj 作唯一位置实参），并校验
+    // 结果满足 targetType。
+    //   obj         被转换对象（非 NULL；其所属类承载 Convert 表）
+    //   targetType  具体类型对象（非 NULL、extendType != 0、不是 type_var）
+    // 精确相等 = 同一对象或互相扩展（biu_type_is_type 双向）；基类 / 子类关系不匹配。
+    // 无匹配 / 目标非法 / 表结构非法 / 结果类型不符 → NULL + ctx->error。
+    // 本函数不清 ctx->error（与 biu_call_op_at 一致）。
+    biu_ptr biu_call_convert(runtime_ctx *ctx, biu_ptr obj, biu_ptr targetType);
 
     // 类型对象 → 其 class（docs/type_sys.md §2）：输入为 class → 原样返回；
     // 类型特化的 class（type_spec）→ 返回其原始 class（最内层）；其余（含 NULL /

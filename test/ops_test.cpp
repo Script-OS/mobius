@@ -935,7 +935,7 @@ TEST_CASE("Import.BuiltinRoot", "[ops]")
 
     // module 布局：body[0] = 名、16 个变量、type = builtin.Module
     CHECK(bytesEqCStr(biu_slot_ptr(m1->body[BIU_MODULE_NAME_FIELD]), "builtin"));
-    CHECK(f.moduleVarCount(m1) == 20); // 20 个 builtin 导出变量（builtin_var_enum.h）
+    CHECK(f.moduleVarCount(m1) == 21); // 21 个 builtin 导出变量（builtin_var_enum.h）
     biu_ptr moduleType = f.closureVar(m1, "Module");
     CHECK(m1->type == moduleType);
     CHECK(((biu_ptr)m1)->gcInfo.unpin == true); // 缓存可用 → 静止 unpin（经根表可达）
@@ -2591,4 +2591,80 @@ TEST_CASE("Assign.SetModuleVarConstraint", "[ops][assign]")
     biu_set(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "n"), instance);
     CHECK(f.ctx.error == nullptr);
     CHECK(biu_get(&f.ctx, (biu_ptr)mod, makeBytes(f.state, "n")) == instance);
+}
+
+namespace
+{
+    biu_object *g_opsConvertTarget = nullptr;
+    int g_opsConvertCalls = 0;
+    biu_ptr opsConvertMock(runtime_ctx *ctx, biu_ptr, biu_ptr)
+    {
+        ++g_opsConvertCalls;
+        return (biu_ptr)createGCObject(ctx->state, true, (biu_ptr)g_opsConvertTarget, nullptr, 0);
+    }
+} // namespace
+
+TEST_CASE("Ops.BuiltinConvert", "[ops]")
+{
+    OpsTestFixture f;
+    biu_object *classA = f.mkTestClass("A");
+    biu_object *classB = f.mkTestClass("B");
+    biu_object *a = f.mkInstance(classA, 0);
+
+    // Convert 实现：参数 (x: Self) -> B，函数对象 Self 上下文 = 源类 A
+    biu_object *selfVar = createGCObject(f.state, true,
+                                         (biu_ptr)f.closureVar(f.builtinMod, "TypeVar"), nullptr, 1);
+    selfVar->extendType = BIU_TYPE_VAR_EXTEND_TYPE;
+    biu_tuple *params = createGCTuple(f.state, true, BIU_PARAM_STRIDE);
+    params->value[BIU_PARAM_NAME_OFF] = (biu_ptr)makeBytes(f.state, "x");
+    params->value[BIU_PARAM_TYPE_OFF] = (biu_ptr)selfVar;
+    params->value[BIU_PARAM_DEFAULT_OFF] = nullptr;
+    biu_object *desc = createGCObject(f.state, true,
+                                      (biu_ptr)f.closureVar(f.builtinMod, "Func"), nullptr, 6);
+    desc->extendType = BIU_FUNC_EXTEND_TYPE;
+    object_set_field(desc, BIU_FUNC_NAME_FIELD, (biu_ptr)makeBytes(f.state, "to_b"), FIELD_TAG_COMMON);
+    biu_native *native = createGCNative(f.state, true, (uintptr_t)opsConvertMock);
+    object_set_field(desc, BIU_FUNC_PTR_FIELD, (biu_ptr)native, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_RET_FIELD, (biu_ptr)classB, FIELD_TAG_COMMON);
+    object_set_field(desc, BIU_FUNC_ARG_DESC_FIELD, (biu_ptr)params, FIELD_TAG_COMMON);
+    biu_object *impl = createGCObject(f.state, true, (biu_ptr)desc, nullptr, BIU_FUNC_OBJ_SIZE);
+    object_set_field(impl, BIU_FUNC_OBJ_SELF_TYPE_FIELD, (biu_ptr)classA, FIELD_TAG_COMMON);
+    biu_op_impl_add(&f.ctx, (biu_ptr)classA, BIU_OP_IDX_CONVERT, (biu_ptr)impl);
+    REQUIRE(f.ctx.error == nullptr);
+
+    biu_ptr convertFn = f.closureVar(f.builtinMod, "convert");
+    REQUIRE(convertFn != nullptr);
+    auto makeArgs = [&](biu_ptr obj, biu_ptr target) {
+        biu_tuple *args = createGCTuple(f.state, true, 2);
+        args->value[0] = obj;
+        args->value[1] = target;
+        return (biu_ptr)args;
+    };
+
+    // 成功：convert(a, B) → B 实例
+    g_opsConvertTarget = classB;
+    g_opsConvertCalls = 0;
+    f.ctx.error = nullptr;
+    biu_ptr r = biu_call(&f.ctx, convertFn, makeArgs((biu_ptr)a, (biu_ptr)classB), nullptr);
+    REQUIRE(r != nullptr);
+    CHECK(f.ctx.error == nullptr);
+    CHECK(((biu_object *)r)->type == (biu_ptr)classB);
+    CHECK(g_opsConvertCalls == 1);
+
+    // 目标非法：NULL（None）/ 普通实例 / type_var
+    auto expectConvertError = [&](biu_ptr target) {
+        f.ctx.error = nullptr;
+        CHECK(biu_call(&f.ctx, convertFn, makeArgs((biu_ptr)a, target), nullptr) == nullptr);
+        CHECK(f.ctx.error != nullptr);
+    };
+    expectConvertError(nullptr);
+    expectConvertError((biu_ptr)f.mkInstance(classB, 0));
+    expectConvertError((biu_ptr)selfVar);
+
+    // 参数个数不符：convert 只有 1 个实参
+    f.ctx.error = nullptr;
+    biu_tuple *oneArg = createGCTuple(f.state, true, 1);
+    oneArg->value[0] = (biu_ptr)a;
+    CHECK(biu_call(&f.ctx, convertFn, (biu_ptr)oneArg, nullptr) == nullptr);
+    CHECK(f.ctx.error != nullptr);
 }

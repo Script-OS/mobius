@@ -59,7 +59,7 @@ qualifiedName = (Identifier() + Symbol("."))(0, inf) + Identifier()
 ### 2.2 变量名
 
 - `from … import v` 的 `v` 必须**确实存在于目标模块的公开名集合**（`publics`，[compile.md](../compile.md) §4：非下划线开头的名字）。不存在 → 「import 变量不存在：`<模块名>.<变量名>`」；下划线开头 → 「import 语句引入的变量名不是公开名：`<名>`」。
-- `builtin` 的公开名集合是**静态表**（`src/biuc/import.hpp` 的 `importBuiltinPublics()`，16 项，与 `biu_module$init$builtin` 填充的模块变量环境一致，由 `test/import_test.cpp` 的 `Import.SemanticsBuiltinPublics` 用真实 builtin 对表守护）。
+- `builtin` 的公开名集合是**静态表**（`src/biuc/import.hpp` 的 `importBuiltinPublics()`，21 项（尾部追加 `convert`），与 `biu_module$init$builtin` 填充的模块变量环境一致，由 `test/import_test.cpp` 的 `Import.SemanticsBuiltinPublics` 用真实 builtin 对表守护）。
 
 ### 2.3 别名与绑定名
 

@@ -233,7 +233,7 @@ TEST_CASE("Int.ClassObject", "[int]")
     CHECK(bytesEqCStr(mi->value[BIU_MEMBER_INDEX_NAME_OFF], "$impl"));
     CHECK(biu_slot_ptr(mi->value[BIU_MEMBER_INDEX_TYPE_OFF]) == nullptr);
 
-    // __op_table：16 槽，14 项已装配（Index / LogicNot 留空），结构通过 §5.2.1 校验
+    // __op_table：17 槽，14 项已装配（Index / LogicNot / Convert 留空），结构通过 §5.2.1 校验
     biu_ptr tablePtr = biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD]);
     REQUIRE(tablePtr != nullptr);
     REQUIRE(tablePtr->type == GC_TYPE_TUPLE);
@@ -243,7 +243,7 @@ TEST_CASE("Int.ClassObject", "[int]")
     for (int i = 0; i < BIU_OP_COUNT; ++i)
     {
         biu_ptr listPtr = biu_slot_ptr(table->value[i]);
-        if (i == BIU_OP_IDX_INDEX || i == BIU_OP_IDX_LOGIC_NOT)
+        if (i == BIU_OP_IDX_INDEX || i == BIU_OP_IDX_LOGIC_NOT || i == BIU_OP_IDX_CONVERT)
         {
             CHECK(listPtr == nullptr);
             continue;
@@ -282,7 +282,7 @@ TEST_CASE("Int.ClassObject", "[int]")
             CHECK(biu_is_self_type(
                 biu_slot_ptr(args->value[(size_t)p * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF])));
     }
-    CHECK(nonNull == BIU_OP_COUNT - 2);
+    CHECK(nonNull == BIU_OP_COUNT - 3); // 14：Index / LogicNot / Convert 未重载
     f.ctx.error = nullptr;
     CHECK(biu_op_table_check(&f.ctx, tablePtr));
     CHECK(f.ctx.error == nullptr);
@@ -1348,6 +1348,12 @@ TEST_CASE("Int.OpErrors", "[int]")
     CHECK(f.ctx.error != nullptr);
     biu_ptr negCount = f.keep(biu_int_from_i64(&f.ctx, -3));
     CHECK(dispatch(BIU_OP_IDX_SHIFT_LEFT, a, negCount) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+
+    // Convert 未重载：Int 没有 Convert 表项；convert(int, Int) 失败（无隐式恒等）
+    biu_object *intCls = f.intClass();
+    f.ctx.error = nullptr;
+    CHECK(biu_call_convert(&f.ctx, a, (biu_ptr)intCls) == nullptr);
     CHECK(f.ctx.error != nullptr);
 
     // 失败后合法分派仍成功

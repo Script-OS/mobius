@@ -1540,3 +1540,63 @@ namespace
         CHECK(f.intEquals(y, 2));
     }
 } // namespace
+
+TEST_CASE("ClassRuntime.OpConvertRegistration", "[class-runtime]")
+{
+    // @op(Operator.Convert) 端到端：源类 A 声明 -> B / -> C，convert(a, B/C) 按目标类型分派，
+    // 返回对应目标类型的实例（docs/type_sys.md §5.2.3 / docs/grammar/exp.md §5.3）。
+    ClassRuntimeFixture f;
+    biu_object *mod = f.jitRun(
+        "class B:\n"
+        "    let tag: Int = 1\n"
+        "class C:\n"
+        "    let tag: Int = 2\n"
+        "class A:\n"
+        "    let x: Int = 0\n"
+        "    @op(Operator.Convert)\n"
+        "    def to_b(o: Self) -> B:\n"
+        "        return B()\n"
+        "    @op(Operator.Convert)\n"
+        "    def to_c(o: Self) -> C:\n"
+        "        return C()\n"
+        "let a: Any = A()\n"
+        "let b: Any = convert(a, B)\n"
+        "let c: Any = convert(a, C)\n",
+        "crt_op_convert");
+    REQUIRE(f.ctx.error == nullptr);
+
+    biu_ptr clsA = f.moduleVarValue(mod, "A");
+    biu_ptr clsB = f.moduleVarValue(mod, "B");
+    biu_ptr clsC = f.moduleVarValue(mod, "C");
+    biu_ptr a = f.moduleVarValue(mod, "a");
+    biu_ptr b = f.moduleVarValue(mod, "b");
+    biu_ptr c = f.moduleVarValue(mod, "c");
+    REQUIRE(clsA != nullptr);
+    REQUIRE(clsB != nullptr);
+    REQUIRE(clsC != nullptr);
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    REQUIRE(c != nullptr);
+
+    CHECK(((biu_object *)b)->type == clsB);
+    CHECK(((biu_object *)c)->type == clsC);
+
+    // __op_table[Convert]：两个条目，左槽 = 目标类型、右槽 = NULL
+    biu_ptr table = biu_slot_ptr(((biu_object *)clsA)->body[BIU_CLASS_OP_TABLE_FIELD]);
+    REQUIRE(table != nullptr);
+    CHECK(biu_op_table_check(&f.ctx, table));
+    REQUIRE(f.ctx.error == nullptr);
+    biu_ptr listPtr = biu_op_impl_list(clsA, BIU_OP_IDX_CONVERT);
+    REQUIRE(listPtr != nullptr);
+    biu_tuple *list = (biu_tuple *)listPtr;
+    REQUIRE(list->size == 2 * BIU_OP_IMPL_STRIDE);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_LEFT_OFF]) == clsB);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_RIGHT_OFF]) == nullptr);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_STRIDE + BIU_OP_IMPL_LEFT_OFF]) == clsC);
+    CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_STRIDE + BIU_OP_IMPL_RIGHT_OFF]) == nullptr);
+
+    // 无隐式恒等：A 没有 -> A 的实现，convert(a, A) 失败
+    f.ctx.error = nullptr;
+    CHECK(biu_call_convert(&f.ctx, a, clsA) == nullptr);
+    CHECK(f.ctx.error != nullptr);
+}

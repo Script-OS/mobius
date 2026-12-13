@@ -56,7 +56,7 @@
 **builtin 内置模块（builtin）组件已实现**（`src/biu_rt/builtin.c`）：
 
 - builtin 是 mobius 语言的内置模块（所有其他模块都会引入；实际实现是 runtime 的一部分，非 `.biu` 源码编译）；
-- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号 + `builtin.Int` class，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 22 个成员符号仅存于枚举符号表（含仅重载用的 `Hash`），见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**20 个 var_desc 模块变量**，按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
+- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号 + `builtin.Int` class，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 23 个成员符号仅存于枚举符号表（含仅重载用的 `Hash` / `Convert`），见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**21 个 var_desc 模块变量**（含 `convert`），按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
 - 一般对象布局（`biu_object`：`type` 指向具体类型、`extendType == 0`、`body` 按顺序存储成员）与 builtin 中的对象细节见 [builtin.md](../builtin.md)；入口标准见 [layout.md](layout.md) §6.2/§6.3。
 
 **大整数（bigint）组件已实现（表示 + 构造 + 全部数值运算符）**（`src/biu_rt/bigint.h` / `bigint.c`；规格见 [bigint.md](bigint.md)）：
@@ -95,7 +95,7 @@
   - `biu_frame_current(ctx)` —— 返回 `ctx->callerFrame`（生成代码在函数入口先存下调用方帧）；
   - `biu_frame_enter(ctx, extraSlots)` / `biu_frame_leave(ctx, callerFrame)` —— 被调用方入口建帧（容量 `BIU_FRAME_VAR_BASE + extraSlots`）+ 挂链 + 切换 `ctx->callerFrame`，出口断链 + 还原（[layout.md](layout.md) §2.1 协议的落地形态）；
   - `biu_frame_push` / `biu_frame_read` / `biu_frame_pop(ctx, frame, slot[, value])` —— 帧内临时槽的写入 / 非破坏读取 / 读取并清槽（`slot` 是编译期常量，运行期只做边界校验；**中间结果落进帧才受 GC 保护**——SSA 值不是 GC 根）；
-  - `biu_op_symbol_at(ctx, biu_op_pos)` —— 运算符符号量按**枚举位置**直取（22 个 `builtin.Operator` 成员，含六个不占索引的比较符）。位置用 `src/biu_rt/op_enum.h` 的 `biu_op_pos`（`BIU_OP_POS_*`）表达、由代码生成给成编译期常量（表见 [grammar/exp.md](../grammar/exp.md) §9.4），符号表缓存在 `ctx->operatorSymbols`，**没有名字遍历**；供 `biu_compare` 作 `op` 实参（可重载运算符改用 `biu_call_op_at`，连符号量都不需要）。越界 → NULL 并置错。
+  - `biu_op_symbol_at(ctx, biu_op_pos)` —— 运算符符号量按**枚举位置**直取（23 个 `builtin.Operator` 成员，含六个不占索引的比较符与 Convert）。位置用 `src/biu_rt/op_enum.h` 的 `biu_op_pos`（`BIU_OP_POS_*`）表达、由代码生成给成编译期常量（表见 [grammar/exp.md](../grammar/exp.md) §9.4），符号表缓存在 `ctx->operatorSymbols`，**没有名字遍历**；供 `biu_compare` 作 `op` 实参（可重载运算符改用 `biu_call_op_at`，连符号量都不需要）。越界 → NULL 并置错。
   - `biu_call_op_at(ctx, biu_op_index, left, right)` —— 按 `__op_table` 索引直取（`biu_op_index`，`BIU_OP_IDX_*`），无符号量构造、无名字查找。
   - **变量按编译期位置直取**（词法作用域，[grammar/exp.md](../grammar/exp.md) §9.8）。名字只在编译期用于解析，运行期只认槽号：
     - `biu_callee_closure(ctx, callee)` —— `callee` 的 `__closure` 成员，即**上层作用域**的 closure（module 对象 → `body[BIU_MODULE_VARS_FIELD]`；其余 callee 种类尚无该布局 → 置错）。**每次调用都重新读取**：import 执行期间会替换 `body[1]`，不要把结果缓存后跨 import 复用。

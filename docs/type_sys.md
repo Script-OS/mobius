@@ -147,7 +147,7 @@ biu_ptr biu_func_new(runtime_ctx *ctx, biu_ptr name, biu_ptr spec_desc, biu_ptr 
 
 `body[6]` 记录该 class 的**运算符重载**信息。这一节定义**数据模型**；检索与调用链路见 §5.2.2（`biu_call_op`）。
 
-**运算符索引**：可重载运算符按 [exp.md](grammar/exp.md) §5.1 的固定顺序映射到连续索引 `0 .. BIU_OP_COUNT-1`。索引与枚举位置两套编号都由**零依赖头** `src/biu_rt/op_enum.h` 定义（`biu_op_index` 的 `BIU_OP_IDX_*` / 上界 `BIU_OP_COUNT` = 16；`biu_op_pos` 的 `BIU_OP_POS_*` / 上界 `BIU_OP_POS_COUNT` = 22），运行时与前端代码生成共用同一份，调用点不写裸数字（[exp.md](grammar/exp.md) §9.4）——
+**运算符索引**：可重载运算符按 [exp.md](grammar/exp.md) §5.1 的固定顺序映射到连续索引 `0 .. BIU_OP_COUNT-1`。索引与枚举位置两套编号都由**零依赖头** `src/biu_rt/op_enum.h` 定义（`biu_op_index` 的 `BIU_OP_IDX_*` / 上界 `BIU_OP_COUNT` = 17；`biu_op_pos` 的 `BIU_OP_POS_*` / 上界 `BIU_OP_POS_COUNT` = 23），运行时与前端代码生成共用同一份，调用点不写裸数字（[exp.md](grammar/exp.md) §9.4）——
 
 | 索引（`biu_op_index`） | 运算符 | `builtin.Operator` 枚举位置（`biu_op_pos enumPos`） | 操作数个数（`arity`） |
 |---|---|---|---|
@@ -167,21 +167,23 @@ biu_ptr biu_func_new(runtime_ctx *ctx, biu_ptr name, biu_ptr spec_desc, biu_ptr 
 | `BIU_OP_IDX_BIT_OR`（13） | `BitOr` | `BIU_OP_POS_BIT_OR`（13） | 2 |
 | `BIU_OP_IDX_COMPARE`（14） | `Compare` | `BIU_OP_POS_COMPARE`（20） | 2 |
 | `BIU_OP_IDX_HASH`（15） | `Hash` | `BIU_OP_POS_HASH`（21） | 1 |
+| `BIU_OP_IDX_CONVERT`（16） | `Convert` | `BIU_OP_POS_CONVERT`（22） | 1 |
 
 - 六个比较运算符 `LT` / `LE` / `GT` / `GE` / `EQ` / `NEQ`（`BIU_OP_POS_LT`..`BIU_OP_POS_NEQ`，即枚举位置 14..19）统一经 `Compare` 协议实现，**不占索引**：`biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` 对它们返回 `-1`；六个比较符的**求值入口**是 ops 组件的 `biu_compare`（`ops.h` §6 / [runtime.md](runtime/runtime.md) §2）：它把这些符号解析成一次 `Compare` 分派，再把 `builtin.Int` 结果的符号推导为 `builtin.Bool.True` / `False`。
 - `Hash`（`BIU_OP_POS_HASH` / `BIU_OP_IDX_HASH`、`arity = 1`）是**仅用于运算符重载**的成员：`biu_op_index_of_*` 对它返回 `BIU_OP_IDX_HASH`，但它在 `commonExp` 中**没有语法形式、不参与运算优先级排序**（[exp.md](grammar/exp.md) §5）——运行期唯一入口是 `biu_call_op(ctx, Hash符号, 被哈希对象, NULL)`。**哈希协议已定义**：返回 `[0, 2^32)` 的非负 `builtin.Int`（规范编码 = 符号码 + 小端 limb 字节，MurmurHash3 x86_32、固定 seed 0；等值 ⇒ 同哈希，与容量 / 实例身份 / GC 周期无关；无跨架构契约）；`builtin.Int` 的实现已由 builtin init 装配。`hash_map` 消费方接线仍留后续。
+- `Convert`（`BIU_OP_POS_CONVERT` / `BIU_OP_IDX_CONVERT`、`arity = 1`）同为**仅用于运算符重载**的成员：没有 `commonExp` 语法；与其它一元运算符不同，它的 `op_impl_list` 组左槽是**目标类型**（声明返回类型），右槽为 `None`，实现槽为函数对象 —— 求值入口是 §5.2.3 的 `biu_call_convert`（需要目标类型，不能走 `biu_call_op`）。
 - 表本身为 `src/biu_rt/type_sys.c` 的 `biu_op_index_table`（`biu_op_desc { biu_op_pos enumPos; const char *name; int arity; }`），表项顺序即索引；`biu_op_index_of_name` 同时接受短名（`"Add"`）与完整类型名（`"builtin.Operator.Add"`）。
 
 **格式不变量**：
 
-1. `__op_table` 是一个 `biu_tuple`，长度**恰为** `BIU_OP_COUNT`（`biu_op_index` 的上界成员，= 16）；第 `i` 项对应索引 `i` 的运算符。
+1. `__op_table` 是一个 `biu_tuple`，长度**恰为** `BIU_OP_COUNT`（`biu_op_index` 的上界成员，= 17）；第 `i` 项对应索引 `i` 的运算符。
 2. 每一项要么是 **NULL**（该运算符**完全没有**被重载），要么是一个 `op_impl_list`。
 3. `op_impl_list` 也是一个 `biu_tuple`，长度是 `BIU_OP_IMPL_STRIDE`（3）的**整数倍**；每 3 个元素为一组，描述一个重载实现：
-   - `+BIU_OP_IMPL_LEFT_OFF`（0）左操作数类型；
-   - `+BIU_OP_IMPL_RIGHT_OFF`（1）右操作数类型；
+   - `+BIU_OP_IMPL_LEFT_OFF`（0）左操作数类型；**Convert 例外**：目标类型（§5.2.3）；
+   - `+BIU_OP_IMPL_RIGHT_OFF`（1）右操作数类型；Convert 同样必须为 `None`；
    - `+BIU_OP_IMPL_FUNC_OFF`（2）实现该运算符的函数对象（或函数描述对象）。
-4. 每组中**至少有一个**操作数类型是 `Self`（不带名字的 `type_var`，§8）。
-5. `arity == 1` 的运算符（`Neg` / `LogicNot` / `BitNot` / `Hash`）右操作数类型**必须为 `None`**（NULL）；其余运算符的右操作数类型必须是非 `None` 类型。
+4. 每组中**至少有一个**操作数类型是 `Self`（不带名字的 `type_var`，§8）；**Convert 例外**：左槽是目标类型，可为具体类型或 `Self`，右槽必须为 `None`。
+5. `arity == 1` 的运算符（`Neg` / `LogicNot` / `BitNot` / `Hash` / `Convert`）右操作数类型**必须为 `None`**（NULL）；其余运算符的右操作数类型必须是非 `None` 类型。
 6. 一个 class 如果**完全没有重载任何运算符**，`__op_table` 可以为 **NULL**（整个槽留空）。
 
 **校验入口**：
@@ -191,7 +193,7 @@ bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable);   // 表为 NULL →
 biu_ptr biu_op_impl_list(biu_ptr cls, int index);             // 取某项的 op_impl_list；未重载/越界/非 class → NULL
 ```
 
-`biu_op_table_check` 逐条检查上述不变量，任一不满足即置 `ctx->error` 并返回 `false`。
+`biu_op_table_check` 逐条检查上述不变量，任一不满足即置 `ctx->error` 并返回 `false`；Convert 的合法条目形如 `(目标类型, NULL, fn)` 或 `(Self, NULL, fn)`（目标为 `Self` 表示显式恒等重载，分派时解析为源类）。
 
 ### 5.2.2 运算符重载分派与求值（`biu_call_op`）
 
@@ -215,7 +217,7 @@ biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
 |---|---|---|
 | 二元，命中左表 | 条目自身（类方法 → 所属 class） | 2 个：左操作数、右操作数 |
 | 二元，反射命中右表 | 条目自身（同上） | 2 个：左操作数、右操作数 |
-| 一元（`arity == 1`，含 `Neg` / `LogicNot` / `BitNot` / **`Hash`**） | 条目自身（同上） | 1 个：左操作数（`Hash` 即被哈希对象） |
+| 一元（`arity == 1`，含 `Neg` / `LogicNot` / `BitNot` / **`Hash`**；`Convert` 见 §5.2.3） | 条目自身（同上） | 1 个：左操作数（`Hash` 即被哈希对象） |
 
 即「把 Self 上下文计入参数表」时，二元运算符的 Mobius 函数签名为 3 个参数（Self + 左、右操作数），一元为 2 个参数（Self + 左操作数），与 [exp.md](grammar/exp.md) §5.1 的「不含 self：二元 2 / 一元 1」等价。反射只影响「在哪张表里检索」，不影响实参顺序。
 
@@ -234,13 +236,38 @@ biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
 - 两侧均无匹配 → **置错返回 NULL**（不静默返回 `None`）。
 - `op_impl_list` 长度非 3 的整数倍、命中的实现槽为 NULL 或非函数对象 / 函数描述对象 → 置错返回 NULL（属构建期缺陷，不静默跳过）。
 - 本函数**不清除**既有 `ctx->error`（与 `biu_call` / 本文件其余函数一致；入口清零的约定属 `ops.*`）。
+- **`Convert` 不接受本入口**：它缺少目标类型参数；`biu_call_op_at` / `biu_call_op` 对 `BIU_OP_IDX_CONVERT` 一律置错，必须使用 §5.2.3 的 `biu_call_convert`。
 
 **已知限制**：
 
 - 命名 `type_var` 作约束时落到 §16.1 步骤 12「仅恒等」，分派不会命中；类型特化对象作约束时同样只按同一性命中。
 - 实现参数描述里的 `Self` 依赖条目自身的 Self 上下文槽（类方法 → 所属 class）：条目该槽为空时不消解，字面写 `Self` 的约束按原样参与判定（即实例不通过）。
 - `Compare` 可分派，且「`Compare` 结果 → 六个比较运算符」的推导**已实现**——求值入口是 ops 组件的 `biu_compare`（六个比较符号 → 分派 `Compare` → 取 `builtin.Int` 结果载荷 `size` 的符号 → `builtin.Bool.True` / `False`），见 `src/biu_rt/ops.h` §6 与 [runtime.md](runtime/runtime.md) §2；`builtin.Int` 自身已由 builtin init 装配 `Compare` 等 14 个原生实现，可直接参与比较（[runtime/bigint.md](runtime/bigint.md) §2.1）。
-- `op_impl_list` 的构造 / 写入由生成阶段经 `biu_op_impl_add` 完成（`@op(Operator.<名>)` 声明，见 [grammar/class.md](grammar/class.md) §6.3）；运行期原语按实现函数的**声明参数约束**组三元组，并在写入前再次校验 arity 与 `Self`。
+- `op_impl_list` 的构造 / 写入由生成阶段经 `biu_op_impl_add` 完成（`@op(Operator.<名>)` 声明，见 [grammar/class.md](grammar/class.md) §6.3）；运行期原语按实现函数的**声明参数约束**组三元组，并在写入前再次校验 arity 与 `Self`。**Convert 特判**：参数必须恰 1 个且为 `Self`，返回约束必须是非 NULL 类型对象，写入 `(返回约束, NULL, 实现)`（见 §5.2.3）。
+
+### 5.2.3 类型转换分派（`biu_call_convert`）
+
+```c
+biu_ptr biu_call_convert(runtime_ctx *ctx, biu_ptr obj, biu_ptr targetType);
+```
+
+`Convert` 的唯一按目标类型分派入口（`builtin.convert(obj, type)` 的底层实现）。
+
+**参数**：
+
+- `obj`：被转换对象（非 NULL）；其所属类（`biu_class_of(biu_self_type_of(obj))`）承载 `__op_table[Convert]`。
+- `targetType`：具体类型对象（非 NULL、`extendType != 0`、不是未解析的 `type_var`）。`builtin.None`（NULL）与普通实例不接受。
+
+**匹配**：
+
+1. 源类没有 `__op_table[Convert]` → 无匹配错误。
+2. 逆序遍历 `op_impl_list`（后登记者优先）；右槽必须为 `NULL`（Convert 没有第二个操作数），左槽为目标类型；左槽为 `Self` 时解析为源类。
+3. 左槽与 `targetType` 按**类型精确相等**比较：同一对象，或 `biu_type_is_type(ctx, a, b) && biu_type_is_type(ctx, b, a)`（互相扩展）。类仍按身份精确匹配；分别构造但结构相同的 `type_spec` / `interface` 视为同一类型。
+4. 基类 / 子类 / 接口扩展等**单向**可赋值关系不匹配。
+
+**调用与结果**：命中实现后按 §5.2.2 的类方法形态调用：Self 上下文 = 源类，`obj` 作为唯一位置实参，目标类型不作为实参传入；结果必须满足 `targetType`（`biu_obj_is_type` 且非 NULL），否则置错。**无隐式恒等回退**：即使 `obj` 已满足目标类型，也必须存在显式 Convert 重载；没有匹配 → NULL + `ctx->error`。
+
+**错误与 GC**：`ctx` / `state` / `callerFrame` 缺失、目标非法、表结构非法、实现槽非法、实现失败或结果不符 → NULL + 置错；本函数不清除既有错误。实参元组 pin=true 创建、调用后 unpin；函数描述对象形态的实现包一层函数对象的处理与 `biu_call_op_at` 相同。
 
 ### 5.3 成员索引表格式
 
@@ -606,7 +633,7 @@ biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object 
 | `biu_resolve_param_constraint(ctx, env, rawDesc, constraint)` | `type_sys.c` | 特化调用参数约束的**逐参数惰性消解**：type_var → 按名取 env 最内层实参（`biu_fill_named_var`）；复合 → 递归消去（`biu_fill_composite`）；其余 / 无占位 → 原样（见 [call.md](runtime/call.md) §4.2 与 [roadmap.md](roadmap.md)）；等价于 `biu_resolve_param_constraint_self(..., selfSource = NULL)` |
 | `biu_resolve_param_constraint_self(ctx, env, rawDesc, constraint, selfSource)` | `type_sys.c` | 同上，另解析 `Self`（不带名字的 `type_var`）：`env == NULL` 时裸 `Self` → `biu_self_type_of(selfSource)`；`env != NULL` 时经 fill 流程递归解析复合约束中的 `Self`（§8.2） |
 | `biu_is_self_type(type)` / `biu_self_type_of(source)` | `type_sys.c` | `Self` 判定与「当前类型对应的 class」求解（§8.1） |
-| `biu_op_index_table` / `biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` / `biu_op_index_name` / `biu_op_arity_of_index` | `type_sys.c` | 可重载运算符 → 连续索引 `0..15` 的映射表与查询（§5.2.1；六个比较运算符无索引 → `-1`；`Hash` = 索引 15、arity 1，仅重载用） |
+| `biu_op_index_table` / `biu_op_index_of_enum_pos` / `biu_op_index_of_name` / `biu_op_index_of_symbol` / `biu_op_index_name` / `biu_op_arity_of_index` | `type_sys.c` | 可重载运算符 → 连续索引 `0..16` 的映射表与查询（§5.2.1；六个比较运算符无索引 → `-1`；`Hash` = 索引 15、`Convert` = 索引 16、arity 1，仅重载用） |
 | `biu_op_table_check(ctx, opTable)` / `biu_op_impl_list(cls, index)` | `type_sys.c` | `__op_table` / `op_impl_list` 格式不变量校验与访问（§5.2.1） |
 | `biu_call_op_at(ctx, opIndex, left, right)` | `type_sys.c` | 运算符重载分派与求值（§5.2.2）：查 `__op_table` → 逆序匹配 `op_impl_list` → 以类方法调用执行实现（操作数作位置实参、不改写 self / Self 上下文槽）；失败置错返回 NULL。**按索引入口**（`biu_op_index_table` 表序），生成代码用——索引是编译期常量，无符号量、无名字查找 |
 | `biu_call_op(ctx, op, left, right)` | `type_sys.c` | 同上，以运算符**符号量**为入口：`biu_op_index_of_symbol` 解析后委托 `biu_call_op_at`；保留给测试 / 反射路径 |

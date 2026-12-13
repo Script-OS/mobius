@@ -287,6 +287,19 @@ mlir::Value memberOwner;   // 非空 → 类成员写  biu_member_def(ctx, membe
 （一元运算符右槽 = `builtin.None`）。此后 `a + b` / `-a` / `a < b` 经既有
 `biu_call_op` / `biu_compare` 分派到该实现（[type_sys.md](../type_sys.md) §5.2.2）。
 
+**`@op(Operator.Convert)` 的特例**（[type_sys.md](../type_sys.md) §5.2.3）：声明仍要求
+恰好 1 个参数且约束为 `Self`，但**声明的返回类型即目标类型**；`biu_op_impl_add` 读取函数
+描述的返回约束，写入 `(目标类型, NULL, 实现)`（左槽不是操作数）。`convert(obj, target)`
+经 `biu_call_convert` 在源类的 Convert 表中按目标类型精确匹配；**没有隐式恒等回退**。
+示例：
+
+```
+class A:
+    @op(Operator.Convert)
+    def to_b(x: Self) -> B:
+        ...
+```
+
 | 规则 | 处理 |
 |---|---|
 | `@op` 只能修饰 `def` | 修饰 `enum` / `interface` / `class` → 编译期报错 |
@@ -296,12 +309,15 @@ mlir::Value memberOwner;   // 非空 → 类成员写  biu_member_def(ctx, membe
 | 实参必须是 `Operator.<名>` | 非 `builtin.Operator` 成员 / 未知名 → 编译期报错 |
 | 实参必须占 `__op_table` 槽位 | **六比较符**（`LT`/`LE`/`GT`/`GE`/`EQ`/`NEQ`）经 `Compare` 协议统一实现、不占槽位 → 报错并提示改用 `Operator.Compare` |
 | 参数个数 = arity | 一元 1、二元 2；不符 → 编译期报错 |
-| **至少一个参数的约束是 `Self`** | 无 → 编译期报错（括号包裹的 `(Self)` 也算） |
+| **至少一个参数的约束是 `Self`** | 无 → 编译期报错（括号包裹的 `(Self)` 也算）；Convert arity 1，因此唯一参数必须为 `Self` |
+| Convert 的返回类型 | 运行期注册要求非 `None` 的类型对象；不是类型对象 → 类初始化置错、不写入表 |
 | 只能用于**类方法**（类体中的 `def`） | 模块级 / 函数内使用 → 生成期报错（`irGenerateDecorated`） |
 
 `biu_op_impl_add` 在运行期**再次**校验参数个数 / `Self` 约束 / 索引范围（防宿主或装配
-缺陷），失败置错且**不写入** `__op_table`（无半成品）。`__op_table` 与类成员索引表一样
-**不随 `mixin` 合并**：实现只属于声明它的类。
+缺陷），失败置错且**不写入** `__op_table`（无半成品）。Convert 另要求返回约束是非 NULL
+类型对象，并把它存为目标类型（[type_sys.md](../type_sys.md) §5.2.1 / §5.2.3）。
+`__op_table` 与类成员索引表一样**不随 `mixin` 合并**：实现只属于声明它的类（Convert
+同样只查源对象所属类，基类的 Convert 表不继承给子类）。
 
 ## 7. 实例化流程
 
@@ -446,7 +462,7 @@ class Derived:
 | `test/class_test.cpp` | `[class]` 标签（编译期 / MLIR 产物级）：文法、属性、`$IR`、语义检查、`biu_member_def` 调用与 `biu_invoke` 计数、实例方法 `biu_func_obj_bind_self` / 类方法 `biu_func_obj_bind_self_type` 的生成、`@op` 的摘链 / 落点 / `biu_op_impl_add` 生成与全部拒绝路径 |
 | `test/class_runtime_test.cpp` | `[class-runtime]` 标签（**执行级**）：`biu_class_new` / `biu_member_def` 的形状与错误路径、运行期 `const` 只读、`classmethod` 是对象不是函数；JIT 端到端（实例成员预填充、无 `__init__`、mixin、类方法落点、**类方法 self=NULL 且 Self 上下文=所属类**、**`@op` 经 `__op_table` 分派 `+` / `-` / `<`**、嵌套类型、const 写被拒） |
 | `test/compile_test.cpp` | `classStmt` / `mixinStmt` 的 `TransformRule` 形态与计数 |
-| `test/builtin_test.cpp` | `classmethod` 作为第 19 个 builtin 导出变量（符号量）；`op` 作为第 20 个（**函数对象**，`Builtin.OpDecorator`） |
+| `test/builtin_test.cpp` | `classmethod` 作为第 19 个 builtin 导出变量（符号量）；`op` 作为第 20 个、`convert` 作为第 21 个（**函数对象**，`Builtin.OpDecorator` / `Builtin.ConvertFunction`） |
 
 ## 11. 交叉引用
 
