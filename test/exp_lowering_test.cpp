@@ -35,6 +35,7 @@
 #include "../src/biu_rt/str.h"
 #include "../src/biu_rt/flt.h"
 #include "../src/biu_rt/list.h"  // biu_int_from_i64（mock Add 实现返回 builtin.Int）
+#include "../src/biu_rt/dict.h"
 
 // MLIR：$IR → MLIR 生成、convert-to-llvm、JIT
 #include "../src/biuc/mlir_gen.hpp"
@@ -3897,4 +3898,46 @@ TEST_CASE("ExpLowering.JitTypeDefaultClosureCapture", "[ExpLowering]")
     REQUIRE(vi != nullptr);
     CHECK(vi->size == 1);
     CHECK(vi->limbs[0] == 1);
+}
+
+
+TEST_CASE("ExpLowering.JitDict", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_dict");
+    CHECK(f.ctx.error == nullptr);
+    auto asInt = [&](const char *name) {
+        biu_ptr p = moduleVarRaw(mod, name);
+        REQUIRE(p != nullptr);
+        const biu_int_impl *i = biu_int_impl_of(&f.ctx, p);
+        REQUIRE(i != nullptr);
+        REQUIRE(i->size <= 1);
+        return i->size == 0 ? 0 : static_cast<int64_t>(i->limbs[0]);
+    };
+    CHECK(moduleVarRaw(mod, "h") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(moduleVarRaw(mod, "da") != nullptr);
+    CHECK(moduleVarRaw(mod, "daa") == nullptr);
+    CHECK(asInt("s") == 2);
+    CHECK(asInt("f") == 2);
+    CHECK(asInt("total") == 5); // remove(1) 后只剩 2 + 3
+    biu_ptr v = moduleVarRaw(mod, "v");
+    const biu_bytes *vb = biu_str_impl_of(&f.ctx, v);
+    REQUIRE(vb != nullptr);
+    CHECK(vb->size == 1);
+    CHECK(vb->value[0] == 'x');
+    biu_ptr r = moduleVarRaw(mod, "r");
+    const biu_bytes *rb = biu_str_impl_of(&f.ctx, r);
+    REQUIRE(rb != nullptr);
+    CHECK(rb->size == 1);
+    CHECK(rb->value[0] == 'x');
+
+    biu_ptr dict = moduleVarRaw(mod, "d");
+    REQUIRE(dict != nullptr);
+    biu_ptr sz = biu_dict_size(&f.ctx, dict);
+    REQUIRE(sz != nullptr);
+    pinGCItem(f.state, sz);
+    const biu_int_impl *si = biu_int_impl_of(&f.ctx, sz);
+    REQUIRE(si != nullptr);
+    REQUIRE(si->size == 1);
+    CHECK(si->limbs[0] == 2);
 }

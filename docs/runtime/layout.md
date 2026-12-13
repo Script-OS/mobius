@@ -114,7 +114,7 @@ closure 对象是一个 `biu_tuple`，是**作用域链的一节**（词法作�
   的 closure 挂载于 `module.body[1]`。
 - **模块变量环境**：module 对象 `body[1]`（`BIU_MODULE_VARS_FIELD`）的 closure 即模块的
   变量环境（链根，父槽 NULL），元素同样为 var_desc（§4）——builtin module 的 init 入口已
-  按此填充 24 个模块变量（`None` … `List` 于 `BIU_CLOSURE_VAR_BASE + 0..23`，见
+  按此填充 25 个模块变量（`None` … `Dict` 于 `BIU_CLOSURE_VAR_BASE + 0..24`，见
   [builtin.md](../builtin.md) §3 变量表）。
 - **谁住在这里**：模块 closure 同时承载 **import 绑定**（`biu_scope_define`）与
   **模块级 `let` / `const`**（`biu_scope_var_def`）——两者都是「模块根 scope 的名字」，共用
@@ -136,7 +136,7 @@ closure 对象是一个 `biu_tuple`，是**作用域链的一节**（词法作�
 
 - var_desc 对象是一个 `biu_tuple` 类型对象。
 - **具体定义细节暂时保留**（变量名、类型、值、读写语义等留待类型系统/变量语义相关文档补全后另行实现；见 [roadmap.md](../roadmap.md) §4）。
-- **部分定义（模块变量环境专用）**：作 closure 元素（模块变量 / 函数级 closure 变量）时，var_desc 采用最小约定——size 2，`value[0]` = `biu_bytes` 变量名、`value[1]` = 变量值（可为 NULL = `builtin.None`）。builtin module 的 init 入口已按此填充 24 个模块变量（[builtin.md](../builtin.md) §3 变量表）。
+- **部分定义（模块变量环境专用）**：作 closure 元素（模块变量 / 函数级 closure 变量）时，var_desc 采用最小约定——size 2，`value[0]` = `biu_bytes` 变量名、`value[1]` = 变量值（可为 NULL = `builtin.None`）。builtin module 的 init 入口已按此填充 25 个模块变量（[builtin.md](../builtin.md) §3 变量表）。
 - **值槽可带 field tag**：`value[1]` 允许带 `FIELD_TAG_CONST`（import 绑定即 const，见 [grammar/import.md](../grammar/import.md) §4）——`biu_get` 读时经 `biu_slot_ptr` 归一化，`biu_set` 遇 CONST 拒绝覆盖；GC 对 tuple 槽位本就按 tag 掩码（[gc.md](gc.md) §3.4）。新增模块变量只能经 `biu_scope_define`（`ops.h` §7），`biu_set` 仅可覆盖既有变量。
 - 本阶段仅提供创建原语（`biu_var_create`，槽位清零），并约定其作为 closure 的元素类型。
   帧变量区（`value[3]` 起）**直接存值**，不套 var_desc：局部变量按槽号直取
@@ -202,7 +202,7 @@ module 对象是一个 `biu_object`（§1 表格），布局如下：
 
 - `body[]` 槽位经 `object_set_field(..., FIELD_TAG_COMMON)` 写入，GC 自动标记（见 [gc.md](gc.md) §3.4）。
 - module 对象可被 `runtime_ctx.moduleCache`（模块实例缓存）引用：缓存键 = `body[0]` 的完整 module 名（逐段 trie），`value[0]` = module 实例本身（导入后），见 [call.md](call.md) §3.1。
-- **构造期不完全**：一般 module 的 init 入口构造 module 对象时 `body[1]` 尚未填充（init 契约见 §6.2，callee 传入不完全对象、返回构造好的对象）；**builtin module 例外**——其 init 入口（`biu_module$init$builtin`，见 [builtin.md](../builtin.md) §5）在构造期同时填充 `body[1]`（24 个模块变量 var_desc）与 `type`（= `builtin.Module`，随 builtin.Module 实体构造完成，「构造 builtin module 时 type 可能尚未填充」的旧约定已解除；`extendType != 0` 仍始终是区分 module 对象与普通对象的可靠标记）。
+- **构造期不完全**：一般 module 的 init 入口构造 module 对象时 `body[1]` 尚未填充（init 契约见 §6.2，callee 传入不完全对象、返回构造好的对象）；**builtin module 例外**——其 init 入口（`biu_module$init$builtin`，见 [builtin.md](../builtin.md) §5）在构造期同时填充 `body[1]`（25 个模块变量 var_desc）与 `type`（= `builtin.Module`，随 builtin.Module 实体构造完成，「构造 builtin module 时 type 可能尚未填充」的旧约定已解除；`extendType != 0` 仍始终是区分 module 对象与普通对象的可靠标记）。
 
 ### 6.2 编译产物入口函数
 
@@ -293,4 +293,4 @@ biu_ptr biu_frame_var_value(runtime_ctx *ctx, biu_ptr frame, size_t slot);  // �
 - **module 对象与编译产物入口**：§6——module 的 init / 宏入口函数均为标准 `BIU_FN`（符号 `biu_module$init$*` / `biu_module$macro$*`，宏定义于 `layout.h`）；builtin 模块的两个入口已由 runtime 实现（[builtin.md](../builtin.md) §5）。
 - **builtin 内置模块**：[builtin.md](../builtin.md)（一般对象布局 §2、builtin 中的对象 §3、两个标准接口 §5）。
 - **GC 可达性**：[gc.md](gc.md) §3.4（tuple 全元素标记；`GC_TYPE_OBJECT` 统一遍历 `type` + `body[0..size)`，与 extendType 无关）与 §3.5（两周期回收）是本层 GC 语义的依据。
-- **测试基准**：`test/layout_test.cpp`（Catch2，6 用例，oracle 本节）覆盖帧创建/槽位清零/非法尺寸、帧链接与断链、closure/var_desc 创建、帧链从 pin 底部帧两周期存活与断链后回收（`heap->used` 记账断言）、module 布局宏与入口符号宏（字段索引 / extendType 常量 / `biu_module$init$*`、`biu_module$macro$*` 符号编译链接）；`test/builtin_test.cpp`（10 用例，oracle [builtin.md](../builtin.md)）覆盖 builtin module 的 init 构造（含 24 个模块变量 closure 与 `type` = builtin.Module）、closure 变量、元类型对象细节、Operator 枚举符号表（23 符号含 `Hash` / `Convert`、成员不进 closure）、类型系统集成与宏入口。
+- **测试基准**：`test/layout_test.cpp`（Catch2，6 用例，oracle 本节）覆盖帧创建/槽位清零/非法尺寸、帧链接与断链、closure/var_desc 创建、帧链从 pin 底部帧两周期存活与断链后回收（`heap->used` 记账断言）、module 布局宏与入口符号宏（字段索引 / extendType 常量 / `biu_module$init$*`、`biu_module$macro$*` 符号编译链接）；`test/builtin_test.cpp`（10 用例，oracle [builtin.md](../builtin.md)）覆盖 builtin module 的 init 构造（含 25 个模块变量 closure 与 `type` = builtin.Module）、closure 变量、元类型对象细节、Operator 枚举符号表（23 符号含 `Hash` / `Convert`、成员不进 closure）、类型系统集成与宏入口。

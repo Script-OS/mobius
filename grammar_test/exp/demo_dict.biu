@@ -1,0 +1,14 @@
+let d: Any = Dict{Int, Str}()
+let da: Any = Dict{}()
+let daa: Any = da.insert(1, "any")
+let a: Any = d.insert(1, "x")
+let b: Any = d.insert(2, "y")
+let h: Any = d.has(1)
+let s: Any = d.size()
+let v: Any = d[1]
+d[3] = "z"
+let f: Any = d.find("y")
+let r: Any = d.remove(1)
+let total: Any = 0
+for k in d:
+    total = total + k

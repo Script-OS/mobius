@@ -103,6 +103,16 @@ for x in List{Int}():
     pass
 ```
 
+### 1.5 builtin.Dict 的迭代器
+
+`builtin.Dict` 的 `iter()` 返回隐藏的 `builtin.Dict.Iterator`（`dict` / `pos`）；`next()` 按插入顺序返回 key，`done()` 在 hash map 无更多活条目时结束。`for k in dict` 走同一三原语；迭代期间修改 Dict 未定义。
+
+```biu
+let d: Any = Dict{Int, Str}()
+for k in d:
+    pass
+```
+
 ## 2. 运行期三原语（`ops.h` §12）
 
 `for` 的代码生成只发射三次固定调用，全部按「对象 + 方法」在 C 侧闭合——生成代码里
