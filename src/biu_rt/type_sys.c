@@ -14,17 +14,17 @@
 // 说明：biu_ptr 即 gc_head*（runtime.h）；访问 biu_object 成员须显式转型
 // ((biu_object *)p)，本文件统一采用该内联转型写法。
 
-#include "call.h" // 包含 type_sys.h；提供完整 runtime_ctx 定义与 biu_call 声明
+#include "call.h"
+#include "exception.h" // 包含 type_sys.h；提供完整 runtime_ctx 定义与 biu_call 声明
 #include "ops.h"  // biu_call_keep_ref（Index keep-ref 分派）
 #include "hash_map.h" // biu_hash_map_*（biu_vtable_get 的全局缓存，§9.4）
 #include <string.h>
 
 // 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
-static gc_head biu_type_sys_error_sentinel = {0};
 
 static void biu_type_sys_error(runtime_ctx *ctx)
 {
-    ctx->error = (biu_ptr)&biu_type_sys_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 
 // ---- 通用辅助 ----
@@ -551,7 +551,6 @@ void biu_op_impl_add(runtime_ctx *ctx, biu_ptr cls, size_t index, biu_ptr fn)
 {
     if (ctx == NULL)
         return; // 无法置错
-    ctx->error = NULL;
     if (ctx->state == NULL)
     {
         biu_type_sys_error(ctx);
@@ -834,7 +833,7 @@ static biu_ptr biu_call_op_at_impl(runtime_ctx *ctx, biu_op_index opIndex, biu_p
     unpinGCItem(args);
     if (descLike)
         unpinGCItem(callee);
-    if (ctx->error != NULL)
+    if (ctx->exception != NULL)
         return NULL; // 装配/执行失败（错误标志由 biu_call 置，本函数不清除）
     return result;
 }
@@ -974,7 +973,7 @@ biu_ptr biu_call_convert(runtime_ctx *ctx, biu_ptr obj, biu_ptr targetType)
         unpinGCItem(args);
         if (descLike)
             unpinGCItem(callee);
-        if (ctx->error != NULL)
+        if (ctx->exception != NULL)
             return NULL; // 实现自身失败（错误标志由 biu_call / 实现置）
         if (result == NULL || !biu_obj_is_type(ctx, result, targetType))
         {
@@ -1116,7 +1115,7 @@ static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr val
         {
             biu_ptr member = biu_slot_ptr(o->body[BIU_TYPE_EXP_MEMBERS_BASE + m]);
             biu_ptr filled = biu_fill_composite(ctx, env, member, nameTable, selfType);
-            if (filled == NULL && ctx->error != NULL)
+            if (filled == NULL && ctx->exception != NULL)
                 return NULL;
             object_set_field(result, BIU_TYPE_EXP_MEMBERS_BASE + m, filled, FIELD_TAG_COMMON);
         }
@@ -1148,7 +1147,7 @@ static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr val
                 if (constraint != NULL)
                 {
                     filled = biu_fill_composite(ctx, env, constraint, nameTable, selfType);
-                    if (filled == NULL && ctx->error != NULL)
+                    if (filled == NULL && ctx->exception != NULL)
                         return NULL;
                 }
                 newDesc->value[k + 1] = (biu_ptr)biu_field_create(filled, biu_field_get_tag(rawConstraint));
@@ -1168,7 +1167,7 @@ static biu_ptr biu_fill_composite(runtime_ctx *ctx, biu_object *env, biu_ptr val
 //   env == NULL 且无 Self 上下文 → 约束即最终形态，原样返回；
 //   type_var → Self（不带名字）→ selfType；其余 biu_fill_named_var（按名 → env 最内层实参）；
 //   复合含占位符 → biu_fill_composite 递归消去；其余 → 原样。
-// 出错返回 NULL 且置 ctx->error（与 biu_fill_type_var 的消去失败约定一致）。
+// 出错返回 NULL 且置 ctx->exception（与 biu_fill_type_var 的消去失败约定一致）。
 biu_ptr biu_resolve_param_constraint_self(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc,
                                           biu_ptr constraint, biu_ptr selfSource)
 {
@@ -1690,9 +1689,9 @@ biu_ptr biu_type_spec(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
             biu_type_sys_error(ctx);
             return NULL;
         }
-        const biu_ptr priorError = ctx->error;
+        const biu_ptr priorError = ctx->exception;
         biu_ptr fallback = factory(ctx, defaultCallee, (biu_ptr)ctx->state->emptyTuple);
-        if (ctx->error != priorError)
+        if (ctx->exception != priorError)
         {
             unpinGCItem(newLayer);
             return NULL; // 默认工厂失败
@@ -1845,7 +1844,7 @@ biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr envPtr, biu_ptr targetPtr)
             {
                 // 非占位符：复合实参递归消去，否则原样
                 newLayer->value[ji] = biu_fill_composite(ctx, env, targetArg, nameTable, selfType);
-                if (newLayer->value[ji] == NULL && ctx->error != NULL)
+                if (newLayer->value[ji] == NULL && ctx->exception != NULL)
                     return NULL;
             }
         }
@@ -1913,12 +1912,12 @@ static bool biu_run_prefill(runtime_ctx *ctx, biu_ptr clsObj, biu_object *inst, 
     pArgs->value[1] = (biu_ptr)fillIndex;
     pArgs->value[2] = clsObj;
     ctx->callerFrame->value[BIU_FRAME_ARGS] = (biu_ptr)pArgs; // 挂载（GC 保护）
-    const biu_ptr priorError = ctx->error;
+    const biu_ptr priorError = ctx->exception;
     prefill(ctx, astPtr, (biu_ptr)pArgs);
     ctx->callerFrame->value[BIU_FRAME_ARGS] = NULL;
     // 预填充函数**新置**错误（如 List() 缺少 Elem、用户 __init__ 预填充失败）→ 构造失败；
     // 调用前已有的错误不归本次预填充负责（下游只置不清的纪律）。
-    return ctx->error == priorError || ctx->error == NULL;
+    return ctx->exception == priorError || ctx->exception == NULL;
 }
 
 // 成员索引表消占位（§8.2 规则经 biu_new 复用）：名字槽原样复制；
@@ -1937,13 +1936,13 @@ static biu_tuple *biu_fill_member_index(runtime_ctx *ctx, biu_object *env, biu_o
         {
             biu_ptr filled = biu_fill_named_var(ctx, env, constraint, nameTable, selfType);
             if (filled == NULL)
-                return NULL; // ctx->error 已置
+                return NULL; // ctx->exception 已置
             result->value[j + 1] = filled;
         }
         else if (constraint != NULL)
         {
             biu_ptr filled = biu_fill_composite(ctx, env, constraint, nameTable, selfType);
-            if (filled == NULL && ctx->error != NULL)
+            if (filled == NULL && ctx->exception != NULL)
                 return NULL;
             result->value[j + 1] = filled;
         }
@@ -2137,7 +2136,7 @@ biu_ptr biu_class_new(runtime_ctx *ctx, biu_ptr name, biu_ptr closure, biu_ptr s
     {
         biu_tuple *merged = biu_class_merge_member_index(ctx, member_index, mixins);
         if (merged == NULL)
-            return NULL; // ctx->error 已置（OOM）
+            return NULL; // ctx->exception 已置（OOM）
         merged_index = (biu_ptr)merged;
     }
     biu_ptr class_type = biu_builtin_var_at(ctx, BIU_BUILTIN_CLASS);
@@ -2248,7 +2247,7 @@ static bool biu_class_prefill_postorder(runtime_ctx *ctx, biu_ptr clsPtr, biu_ob
     if (biu_visited_contains(visited, clsPtr))
         return true; // 已访问（菱形 / 重复基类）→ 只跑一次
     if (!biu_visited_add(ctx, visited, clsPtr))
-        return false; // ctx->error 已置（visited 扩容 OOM）
+        return false; // ctx->exception 已置（visited 扩容 OOM）
     biu_object *cls = (biu_object *)clsPtr;
     biu_ptr mixinsPtr = biu_slot_ptr(cls->body[BIU_CLASS_MIXINS_FIELD]);
     if (mixinsPtr != NULL)
@@ -2266,7 +2265,7 @@ static bool biu_class_prefill_postorder(runtime_ctx *ctx, biu_ptr clsPtr, biu_ob
             if (isSpec && baseEntry != NULL)
             {
                 resolved = biu_fill_composite(ctx, env, baseEntry, nameTable, selfType);
-                if (resolved == NULL && ctx->error != NULL)
+                if (resolved == NULL && ctx->exception != NULL)
                     return false;
             }
             if (!biu_class_prefill_postorder(ctx, resolved, inst, fillIndex, nameTable, isSpec,
@@ -2350,7 +2349,7 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
         if (filledIndex == NULL)
         {
             unpinGCItem(inst);
-            return NULL; // ctx->error 已置
+            return NULL; // ctx->exception 已置
         }
         fillIndex = filledIndex;
     }
@@ -2371,7 +2370,7 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
         if (fillIndex != memberIndex)
             unpinGCItem(fillIndex);
         unpinGCItem(inst);
-        return NULL; // ctx->error 已置
+        return NULL; // ctx->exception 已置
     }
     // ---- 7. __init__：按名在成员索引表定位并调用 ----
     size_t initSlot = (size_t)-1;
@@ -2402,7 +2401,7 @@ biu_ptr biu_new(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
             if (initArgs == NULL)
                 initArgs = (biu_ptr)ctx->state->emptyTuple;
             biu_call(ctx, (biu_ptr)initFn, initArgs, kwargs);
-            if (ctx->error != NULL)
+            if (ctx->exception != NULL)
             {
                 if (fillIndex != memberIndex)
                     unpinGCItem(fillIndex);

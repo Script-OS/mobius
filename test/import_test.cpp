@@ -250,7 +250,7 @@ namespace
                              FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
             REQUIRE(r == (biu_ptr)mod);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             builtinMod = mod;
         }
 
@@ -270,7 +270,7 @@ namespace
         {
             biu_ptr got = biu_import(&ctx, nullptr, makeBytes(state, "builtin"), nullptr);
             REQUIRE(got != nullptr);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             return (biu_object *)got;
         }
 
@@ -279,7 +279,7 @@ namespace
         {
             biu_ptr got = biu_get(&ctx, (biu_ptr)runtimeBuiltin(), makeBytes(state, name));
             REQUIRE(got != nullptr);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             return got;
         }
     };
@@ -641,6 +641,21 @@ TEST_CASE("Import.BuiltinDict", "[import]")
     CHECK(info->vars[0] == u8"Dict");
 }
 
+TEST_CASE("Import.BuiltinException", "[import]")
+{
+    const auto &publics = biuc::importBuiltinPublics();
+    CHECK(std::find(publics.begin(), publics.end(), std::u8string(u8"Exception")) != publics.end());
+    auto ctx = makeTextContext("from builtin import Exception\n", nullptr);
+    auto ast = ctx->parseTopLevel();
+    REQUIRE(ast.has_value());
+    auto stmts = topLevelStatements(*ast);
+    REQUIRE(stmts.size() == 1);
+    auto info = biuc::importStmtInfo(*stmts[0]);
+    REQUIRE(info.has_value());
+    REQUIRE(info->vars.size() == 1);
+    CHECK(info->vars[0] == u8"Exception");
+}
+
 TEST_CASE("Import.BuiltinList", "[import]")
 {
     const auto &publics = biuc::importBuiltinPublics();
@@ -690,7 +705,7 @@ TEST_CASE("Import.BuiltinConvert", "[import]")
 
 TEST_CASE("Import.SemanticsBuiltinPublics", "[import]")
 {
-    // builtin 的静态公开表 = 25 个模块变量名（与真实 biu_module$init$builtin 对表）
+    // builtin 的静态公开表 = 26 个模块变量名（与真实 biu_module$init$builtin 对表）
     JitFixture fixture; // 装配真实 builtin
     std::vector<std::u8string> actual;
     biu_ptr varsPtr = biu_slot_ptr(fixture.builtinMod->body[BIU_MODULE_VARS_FIELD]);
@@ -1278,7 +1293,7 @@ namespace
         biu_object *mod = fixture.makeModuleShell(name);
         biu_ptr returned = fn(&fixture.ctx, (biu_ptr)mod, (biu_ptr)fixture.state->emptyTuple);
         CHECK(returned == (biu_ptr)mod); // init 契约：返回构造好的 module 对象
-        CHECK(fixture.ctx.error == nullptr);
+        CHECK(fixture.ctx.exception == nullptr);
         return mod;
     }
 } // namespace
@@ -1300,11 +1315,11 @@ TEST_CASE("Import.JitImportMod", "[import]")
     biu_bytes *name = makeBytes(fixture.state, "builtin");
     biu_ptr got = biu_get(&fixture.ctx, (biu_ptr)mod, name);
     CHECK(got == (biu_ptr)expectedBuiltin);
-    CHECK(fixture.ctx.error == nullptr);
+    CHECK(fixture.ctx.exception == nullptr);
 
     // const 不可覆盖：biu_set 拒绝
     biu_set(&fixture.ctx, (biu_ptr)mod, name, nullptr);
-    CHECK(fixture.ctx.error != nullptr);
+    CHECK(fixture.ctx.exception != nullptr);
     CHECK((biu_ptr)biu_slot_ptr(findVar(mod, "builtin")->value[BIU_VAR_VALUE_FIELD]) == (biu_ptr)expectedBuiltin);
 }
 

@@ -31,14 +31,14 @@
 // （成员语义未定义 / 无可穿透的实际类）。写（biu_set / biu_set_fast）维持「内部类型
 // 对象只读」拒绝。
 // 读：CONST/REF 槽位可读（经 biu_slot_ptr 归一，type_sys.h §槽位取值）；失败返回
-// NULL 并置 ctx->error。
+// NULL 并置 ctx->exception。
 // 写（biu_set / biu_set_fast）：一律要求目标成员可写——
 //   * field tag CONST → 拒绝；tag REF → 拒绝（ref 语义未实现，保守拒绝，roadmap 注明）；
 //   * 内部类型对象（extendType != 0 且非 module：class / enum / symbol / func_desc /
 //     type_spec / type_var / interface / type_exp / hash map）只读 → 拒绝；
 //   * module：子模块只读、变量仅可覆盖已存在（不可新增），见 §2；
 //   * 普通实例（extendType == 0）：写前校验类型约束（见 §3；约束 NULL/全 F = 无约束）。
-// set / set_fast 返回 void：失败仅经 ctx->error 标志。
+// set / set_fast 返回 void：失败仅经 ctx->exception 标志。
 
 // ── 1. biu_iface 寻址（四函数一致）───────────────────────────────
 // biu_iface = {vTable, data}：语义上是对 data（impl 对象）的寻址——
@@ -87,7 +87,7 @@
 // class → error（两条读路径一致）。
 
 // ── 4. 错误与 GC 纪律 ────────────────────────────────────────────
-// 八函数入口将 ctx->error 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
+// 八函数入口将 ctx->exception 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
 // 不同；biu_import 对 mod_init 的失败判定依赖入口清零后的非 NULL）；失败置静态哨兵
 // 并返回 NULL（void 函数仅置错）。内部 helpers（module_cache / hash_map /
 // biu_obj_is_type / biu_call_op / biu_int_impl_of）只可能「置」错（失败即非 NULL），
@@ -120,7 +120,7 @@
 //     + body[0] = 完整名；body[1] / type 由 mod_init 填充。
 //   * mod_init 非 NULL：按 layout.md §6.2 init 协议直调
 //     mod_init(ctx, mod, state->emptyTuple)（body[1] / type 留空、body[0] 预填）；
-//     失败（返回值 != mod，或 ctx->error 非 NULL）→ 释放 → NULL。
+//     失败（返回值 != mod，或 ctx->exception 非 NULL）→ 释放 → NULL。
 //   * mod_init == NULL：目录型空白 module——body[1] = 新建空 closure
 //     （createGCTuple pin=true size 0）、type = builtin.Module 锚点（经 ctx->builtins
 //     closure 变量环境扫 "Module" 变量；缺失 → type = NULL 防御容忍）。
@@ -133,7 +133,7 @@
 //   14..19；Compare 自身与其余运算符符号一律不受理）；left / right = 左右操作数。
 // 执行：
 //   1) 校验 ctx（NULL 直接返回 NULL，无法置错）/ ctx->state / ctx->callerFrame、
-//      left、right 非 NULL；入口清 ctx->error（§4）；
+//      left、right 非 NULL；入口清 ctx->exception（§4）；
 //   2) 由 op 的 body[BIU_SYMBOL_NAME_FIELD] 全名定位六符之一（短名不认）；
 //   3) 经 ctx->builtins 的 closure 变量环境解析 "Operator" → 其符号表
 //      （body[BIU_ENUM_SYMBOLS_FIELD]）中全名 "builtin.Operator.Compare" 的成员；
@@ -146,7 +146,7 @@
 //   6) 映射：LT → sign<0、LE → sign<=0、GT → sign>0、GE → sign>=0、EQ → sign==0、
 //      NEQ → sign!=0。
 // 返回：builtin.Bool.True / builtin.Bool.False 符号量对象（经 ctx->builtins 的
-// closure 变量 "True" / "False" 解析；缺失 → error）。失败返回 NULL 并置 ctx->error。
+// closure 变量 "True" / "False" 解析；缺失 → error）。失败返回 NULL 并置 ctx->exception。
 // GC：本函数自身零分配（分派侧实参元组 / 包装函数对象由 biu_call_op 自理）；Compare
 // 结果在推导期间临时 pin（推导结束即 unpin）；返回符号归 builtin module 所有（经其
 // closure 可达），本函数不改其 pin 状态；入参须由调用方在调用期间保持可达。
@@ -165,7 +165,7 @@
 // 写侧 biu_set 拒绝覆盖；GC 的 tuple 槽位标记本就按 tag 掩码（docs/runtime/gc.md §3.4），
 // 故带 tag 的值对 GC 安全。非 const 写入用 FIELD_TAG_COMMON（tag 0 = 裸指针，与既有
 // builtin 变量兼容）。
-// 错误与 GC 纪律：与 §4 一致（入口清 ctx->error、失败置哨兵）；两个函数失败的出口均
+// 错误与 GC 纪律：与 §4 一致（入口清 ctx->exception、失败置哨兵）；两个函数失败的出口均
 // 不遗留 pin 对象（已创建未挂接的一律 unpin）。
 
 // ── 8. 栈帧生命周期与求值栈（biu_frame_* / biu_op_symbol_at）──────────────────
@@ -202,7 +202,7 @@
 //     作为 §6 的 biu_compare 的 op 实参（可重载运算符改用 type_sys 的 biu_call_op_at，
 //     连符号量都不需要）。
 //
-// 错误纪律（与 §7 的差别）：本组函数**只置不清** ctx->error——它们参与一段线性生成
+// 错误纪律（与 §7 的差别）：本组函数**只置不清** ctx->exception——它们参与一段线性生成
 // 代码，任一环节失败必须存活到函数返回（§4 的「入口清错」会让后续 push/pop 抹掉前一步
 // 的错误）。generated code 不在每步之间检查错误，故跨语句的错误可见性为「最后一次
 // 置错者」；错误/异常传播的完整语义留待后续轮次（docs/grammar/exp.md §9）。
@@ -242,7 +242,7 @@ extern "C"
     //   （class 对象含元表 + 自身 body[7] 双表）；type_spec 对象目标 → §0 分派
     //   （raw 为 class → 视同原始 class 对象；raw 非 class → error）；非
     //   OBJECT/IFACE、NULL 入参、空名/非 bytes 名 → error。命中返回成员值
-    //   （CONST/REF 可读）；失败返回 NULL 并置 ctx->error。
+    //   （CONST/REF 可读）；失败返回 NULL 并置 ctx->exception。
     biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name);
 
     // 取成员（by-index，fast）：已知对象布局下直取，避免字符串匹配/搜索——
@@ -255,7 +255,7 @@ extern "C"
     //   其余 / NULL → error。不分配、无字符串比较。
     biu_ptr biu_get_fast(runtime_ctx *ctx, biu_ptr obj, size_t index);
 
-    // 写成员（by-name，返回 void，失败仅置 ctx->error）：
+    // 写成员（by-name，返回 void，失败仅置 ctx->exception）：
     //   分派同 biu_get（§0/§1/§2/§3）——
     //   biu_iface → 穿透写 data（§1）；module → 子模块只读 / 覆盖已存在变量 /
     //   不可新增（§2）；内部类型对象 → 只读 error；普通实例 → 定位 → 槽 tag
@@ -264,7 +264,7 @@ extern "C"
     //   或 Any 类时通过）。无分配；不 pin/不改 value 的 GC 状态。
     void biu_set(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name, biu_ptr value);
 
-    // 写成员（by-index，返回 void，失败仅置 ctx->error）：
+    // 写成员（by-index，返回 void，失败仅置 ctx->exception）：
     //   biu_object：module → error（body[0]/[1] 为内部布局）；extendType != 0
     //   （内部类型对象，含 hash map）→ 只读 error；实例 → index < obj->size 否则
     //   error → 槽 tag CONST/REF → error → 约束可选校验（所属 class body[3] 合法
@@ -277,7 +277,7 @@ extern "C"
     // import：import base_mod 的子模块（逐级使用：name 为单段、不含 '.'）；
     // base_mod == NULL → 根模块（完整名即 name）。语义见上 §5。
     // 成功返回被 import 的 module 对象（缓存命中 / mod_init 构造 / 目录型空白构造
-    // 三种形态；返回对象 GC 契约见 §4）；失败返回 NULL 并置 ctx->error。
+    // 三种形态；返回对象 GC 契约见 §4）；失败返回 NULL 并置 ctx->exception。
     biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN mod_init);
 
     // 比较：六个比较运算符（builtin.Operator 的 LT/LE/GT/GE/EQ/NEQ 符号量）经比较协议
@@ -285,12 +285,12 @@ extern "C"
     //   op     六符之一的 operator 符号量（Compare 自身 / 其余符号 → error）
     //   left   左操作数；right 右操作数（均须非 NULL）
     // 成功返回 builtin.Bool.True / builtin.Bool.False 符号量对象（归 builtin module
-    // 所有，见 §6 GC 契约）；失败返回 NULL 并置 ctx->error。
+    // 所有，见 §6 GC 契约）；失败返回 NULL 并置 ctx->exception。
     biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
 
     // 新建 biu_bytes（§7，代码生成支撑）：data[0..len) 复制进新对象，pin 决定初始 pin
     // 状态（代码生成用 true，用毕由生成代码显式 unpinGCItem）。data 可为 NULL（len == 0）。
-    // 成功返回新对象；失败（ctx/state 为 NULL、非法入参、OOM）返回 NULL 并置 ctx->error。
+    // 成功返回新对象；失败（ctx/state 为 NULL、非法入参、OOM）返回 NULL 并置 ctx->exception。
     biu_bytes *biu_bytes_new(runtime_ctx *ctx, const char *data, size_t len, bool pin);
 
     // 在 module 的变量环境（body[1] closure）中定义变量（§7，import 语句的落地原语）：
@@ -300,7 +300,7 @@ extern "C"
     //   isConst true → 值槽以 FIELD_TAG_CONST 标记（biu_get 读时归一化、biu_set 拒绝覆盖）
     // 同名已存在 → 失败。成功把 [name, Any, 带 tag 的 value] 作为新 var_desc 追加到变量
     // 环境（重建更长的 closure 元组，旧元素原样保留），并返回 true；失败返回 false 并置
-    // ctx->error。类型约束槽填 builtin.Any（import 绑定没有源码级约束语法，由本构造器
+    // ctx->exception。类型约束槽填 builtin.Any（import 绑定没有源码级约束语法，由本构造器
     // 自己声明该默认值——**不是**把 var_desc 类型槽的 NULL 重解释成 Any：NULL 恒为
     // builtin.None，见 layout.h）；builtin 锚点不可用时留 NULL（降级，无人依赖该内容）。
     bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst);
@@ -379,7 +379,7 @@ extern "C"
     biu_ptr biu_frame_current(runtime_ctx *ctx);
 
     // 建本帧（容量 BIU_FRAME_VAR_BASE + extraSlots）+ 挂链到当前帧 + 切换 ctx->callerFrame；
-    // 返回本帧。失败返回 NULL 并置 ctx->error（只置不清）。
+    // 返回本帧。失败返回 NULL 并置 ctx->exception（只置不清）。
     biu_ptr biu_frame_enter(runtime_ctx *ctx, size_t extraSlots);
 
     // 出口断链（callerFrame->value[0] = NULL）+ 还原 ctx->callerFrame；与 enter 严格配对。
@@ -418,7 +418,7 @@ extern "C"
     // 需要把求值后的实参装成元组，`Self` / 函数类型表达式需要构造类型对象，
     // `is` / `and` / `xor` / `or` 需要产出 builtin.Bool 符号量。
     //
-    // 错误纪律同 §8：**只置不清** ctx->error（参与线性生成代码，失败必须存活到函数返回）。
+    // 错误纪律同 §8：**只置不清** ctx->exception（参与线性生成代码，失败必须存活到函数返回）。
     // GC 纪律：本组函数会分配（元组 / 类型对象），返回的新对象在**下一次分配前**须由
     // 调用方挂到可达处（生成代码立即 `biu_frame_push` 进帧槽，docs/runtime/layout.md §2.5）；
     // 本组函数不 pin 入参、也不改变入参的 GC 状态。
@@ -447,7 +447,7 @@ extern "C"
     // 语言层调用入口（FuncCall 的求值）：callee 为 class 或 class 的 type_spec →
     // biu_new（实例化）；否则 → biu_call（函数对象 / 类型特化的函数描述对象）。
     // args / kwargs 约定同 biu_call（kwargs = 成对 (biu_bytes 名, 值) 的元组，NULL = 无）。
-    // 失败返回 NULL（ctx->error 由下游置位，本函数只置不清）。
+    // 失败返回 NULL（ctx->exception 由下游置位，本函数只置不清）。
     biu_ptr biu_invoke(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 
     // `is`（左操作数这个对象是否实现右操作数这个类型，docs/grammar/exp.md §3 层 10）：
@@ -533,7 +533,7 @@ extern "C"
     //   * 类型约束槽非 NULL → biu_obj_is_type(ctx, value, type) 判定，不满足 → 置错；
     //   * 通过 → 值槽写**裸指针**（tag = FIELD_TAG_COMMON），与 biu_set 的 module 分支
     //     同款；写入即经 closure / 帧可达链保活，本组不 pin / 不改入参 GC 状态。
-    // 错误纪律同 §8/§9：**只置不清** ctx->error（参与线性生成代码，失败必须存活到
+    // 错误纪律同 §8/§9：**只置不清** ctx->exception（参与线性生成代码，失败必须存活到
     // 函数返回）。返回 bool：true = 已写入，false = 未写入（错误已置）。
     // 注：编译期已按「const 变量 / builtin 导出变量」拦截过的目标不会走到这里；
     // 运行期这两道检查是**兜底**（嵌入宿主可能绕过前端直接喂 $IR 树）。
@@ -574,7 +574,7 @@ extern "C"
     // 与 biu_new 的关系：`biu_new` 在调用 `__init__` 前也会写同一个槽（同值、幂等），
     //   本原语让**所有**实例方法在填充阶段就带正确 self，而不只是 `__init__`。
     // 校验：ctx / state 缺失、fn 非 biu_object、容量 <= BIU_FUNC_OBJ_SELF_FIELD → 置错。
-    // self 允许为 NULL（显式解绑）。无返回值（错误经 ctx->error 反映）。
+    // self 允许为 NULL（显式解绑）。无返回值（错误经 ctx->exception 反映）。
     void biu_func_obj_bind_self(runtime_ctx *ctx, biu_ptr fn, biu_ptr self);
 
     // 方法函数对象的 **Self 上下文槽**绑定（docs/grammar/class.md §6 / §7）：
@@ -606,7 +606,7 @@ extern "C"
     //        → unpin → 返回被调 `__init__` 的结果。
     // 不改写原型 / 实例槽 / 任何共享函数对象（因此 `Self` 约束按**当前实例**解析）。
     // 失败（ctx 缺失、callee 非函数对象、self 非实例、目标非 class、未定义 __init__、
-    //   原型非函数对象）→ 置错 + NULL。入口清 ctx->error（ops 惯例）。
+    //   原型非函数对象）→ 置错 + NULL。入口清 ctx->exception（ops 惯例）。
     biu_ptr biu_super(runtime_ctx *ctx, biu_ptr callee, biu_ptr cls, biu_ptr args);
 
     // 运算符实现装饰器 `op(operator: Operator)` 的**运行期躯干**
@@ -618,7 +618,7 @@ extern "C"
     //   （六个比较运算符经 Compare 协议统一实现、不占槽位 → 置错）；成功**原样返回**
     //   该符号量（恒等）。
     // 校验：ctx / state 缺失、args 非 biu_tuple、实参个数 != 1、实参不是可重载运算符
-    //   → 置错并返回 NULL。入口清 ctx->error（ops 惯例）。
+    //   → 置错并返回 NULL。入口清 ctx->exception（ops 惯例）。
     biu_ptr biu_op_marker(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 
     // ---- §12：迭代协议原语（docs/grammar/iter.md）----
@@ -636,7 +636,7 @@ extern "C"
     // 调用过程（`biu_call`）只读它来解析 Self 约束、从不修改。因此本组原语直接调用
     // 成员取到的**那个**函数对象：既不复制函数对象，也不改写 self 槽。
     //
-    // 错误纪律同 §8/§9/§10/§11：**只置不清** ctx->error。
+    // 错误纪律同 §8/§9/§10/§11：**只置不清** ctx->exception。
 
     // 取迭代器（`for` 循环进入前调用一次，iter.md §2）：
     //   obj 实现 builtin.Iterator → 原样返回（已经是迭代器）；
@@ -676,7 +676,7 @@ extern "C"
     //     body[BIU_FUNC_OBJ_SELF_FIELD]      self（实例方法 = 实例；其余 NULL）
     //     body[BIU_FUNC_OBJ_SELF_TYPE_FIELD] Self 上下文来源（类方法 = 所属 class；其余 NULL）
     //
-    // 错误纪律同 §8/§9/§10/§11/§12：**只置不清** ctx->error。
+    // 错误纪律同 §8/§9/§10/§11/§12：**只置不清** ctx->exception。
 
     // 裸函数指针 → biu_native（供描述对象的函数指针槽与参数默认值工厂槽使用）。
     // fn_ptr 为 NULL → 置错 + NULL。
@@ -703,7 +703,7 @@ extern "C"
     // 从 callee 的函数描述对象取（类型特化的函数对象 → 取原始描述对象），读参数表的
     // BIU_PARAM_TYPE_OFF 槽并经 biu_slot_ptr 归一。
     // 返回值约束槽的取值**恰为 NULL 时返回 NULL 且不置错**（NULL = builtin.None 严格约束，
-    // 是合法值；调用方以 ctx->error 区分「None 约束」与「失败」）。
+    // 是合法值；调用方以 ctx->exception 区分「None 约束」与「失败」）。
     // callee 非函数对象 / 无参数表 / 越界 → 置错 + NULL。
     biu_ptr biu_func_param(runtime_ctx *ctx, biu_ptr callee, int64_t index);
 
@@ -742,7 +742,7 @@ extern "C"
     // 任一入参非法 / builtin 锚点缺失（Enum / Symbol）/ OOM → 置错 + NULL。
     // 返回 pin=false 的枚举对象（写入变量槽 / 帧 / closure 后即经可达链保活）。
     //
-    // 错误纪律同 §8/§9/§10/§11/§12/§13：**只置不清** ctx->error。
+    // 错误纪律同 §8/§9/§10/§11/§12/§13：**只置不清** ctx->exception。
     biu_ptr biu_enum_new(runtime_ctx *ctx, biu_ptr name, biu_ptr symbol_names);
 
     // ================================================================
@@ -770,7 +770,7 @@ extern "C"
     // 任一入参非法 / builtin 锚点缺失（Interface）/ OOM → 置错 + NULL。
     // 返回 pin=false 的接口对象（写入变量槽 / 帧 / closure 后即经可达链保活）。
     //
-    // 错误纪律同 §8–§14：**只置不清** ctx->error。
+    // 错误纪律同 §8–§14：**只置不清** ctx->exception。
     biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t constMask);
 
 #ifdef __cplusplus

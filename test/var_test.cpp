@@ -173,7 +173,7 @@ namespace
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(state, "builtin"),
                              FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
-            return r == (biu_ptr)mod && ctx.error == nullptr;
+            return r == (biu_ptr)mod && ctx.exception == nullptr;
         }
 
         biu_ptr builtinVar(const char *name) { return biu_builtin_var(&ctx, name); }
@@ -426,7 +426,7 @@ TEST_CASE("VarRuntime.DefAndRead", "[var]")
     biu_ptr value = f.builtinVar("Int");
     REQUIRE(biu_var_def(&f.ctx, (biu_ptr)f.frame, slot, (biu_ptr)makeBytes(f.state, "x"),
                         f.builtinVar("Any"), value, /*isConst=*/false));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 帧槽内是 var_desc：恒 3 槽（名 / 类型约束 / 值）
     biu_tuple *vd = (biu_tuple *)f.frame->value[BIU_FRAME_VAR_BASE + slot];
@@ -440,7 +440,7 @@ TEST_CASE("VarRuntime.DefAndRead", "[var]")
 
     // 读回
     CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, slot) == value);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -473,26 +473,26 @@ TEST_CASE("VarRuntime.TypeConstraint", "[var]")
     // (a) 显式 Any → 恒真
     REQUIRE(biu_var_def(&f.ctx, (biu_ptr)f.frame, slot, (biu_ptr)makeBytes(f.state, "a"),
                         f.builtinVar("Any"), someValue, false));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // (b) 值 = NULL（None）对任意类型恒真 → `let x: Int`（无初始化）合法
     REQUIRE(biu_var_def(&f.ctx, (biu_ptr)f.frame, slot, (biu_ptr)makeBytes(f.state, "b"),
                         intType, nullptr, false));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, slot) == nullptr);
 
     // (c) 类型槽 NULL（= builtin.None 约束）+ 值非 NULL → 拒绝。这条用例正是
     //     「运行期没有 type == NULL → Any 特判」的反向守护。
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_var_def(&f.ctx, (biu_ptr)f.frame, slot, (biu_ptr)makeBytes(f.state, "c"),
                             nullptr, someValue, false));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // (d) 类型槽 NULL + 值 NULL → 通过（None 约束只接受 None）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     REQUIRE(biu_var_def(&f.ctx, (biu_ptr)f.frame, slot, (biu_ptr)makeBytes(f.state, "d"),
                         nullptr, nullptr, false));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -505,37 +505,37 @@ TEST_CASE("VarRuntime.InvalidArguments", "[var]")
 
     // 槽越界（帧容量 16 → 可用相对槽 0..12；index = BIU_FRAME_VAR_BASE + slot 须 < 16）
     CHECK_FALSE(biu_var_def(&f.ctx, (biu_ptr)f.frame, 13, (biu_ptr)name, nullptr, nullptr, false));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 名字不是 biu_bytes
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_var_def(&f.ctx, (biu_ptr)f.frame, 0, nullptr, nullptr, nullptr, false));
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_var_def(&f.ctx, (biu_ptr)f.frame, 0, (biu_ptr)f.builtinVar("Int"),
                             nullptr, nullptr, false));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 帧非法（非 tuple）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_var_def(&f.ctx, (biu_ptr)f.builtinVar("Int"), 0, (biu_ptr)name,
                             nullptr, nullptr, false));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 读：槽未填充 / 槽内不是 var_desc / 越界
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 5) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     f.frame->value[BIU_FRAME_VAR_BASE + 5] = (biu_ptr)createGCTuple(f.state, true, 2); // 非 3 槽
     CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 5) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     f.frame->value[BIU_FRAME_VAR_BASE + 5] = nullptr;
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_frame_var_value(&f.ctx, (biu_ptr)f.frame, 13) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---------------------------------------------------------------------------

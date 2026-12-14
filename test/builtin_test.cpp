@@ -5,10 +5,10 @@
 //      经 layout.h 宏 + asm 标签绑定，导出符号可由测试链接（取址验证，
 //      同 layout_test.cpp Layout.ModuleMacros 模式）
 //   2. init 入口构造 builtin module 对象（layout.md §6.2）：body[0] = 「builtin」、
-//      body[1] = closure 变量环境（25 个 var_desc 模块变量）、type = builtin.Module；
+//      body[1] = closure 变量环境（26 个 var_desc 模块变量）、type = builtin.Module；
 //      返回 callee 本身；整图（module → closure → var_desc → 对象 → 成员索引/名）
 //      经 GC 标记在两周期收集后仍存活（gc.md §3.4/§3.5）
-//   3. closure 变量环境（builtin.md §3）：25 个变量（None/Any/Class/Func/TypeSpec/
+//   3. closure 变量环境（builtin.md §3）：26 个变量（None/Any/Class/Func/TypeSpec/
 //      TypeVar/Enum/Symbol/Interface/TypeExp/Module/Bool/False/True/Operator/Int/…/convert）逐一
 //      存在；None 值为 NULL（C NULL 实现）；其余为对应种类（class/enum/symbol）
 //      对象
@@ -64,11 +64,11 @@ namespace
         return b->size == len && memcmp(b->value, s, len) == 0;
     }
 
-    // closure 变量环境的 25 个变量名（builtin.md §3 表序；末尾 op / convert / Str / Float / List 为函数/类对象）
+    // closure 变量环境的 26 个变量名（builtin.md §3 表序；末尾 op / convert / Str / Float / List 为函数/类对象）
     static const char *const kVarNames[] = {
         "None", "Any", "Class", "Func", "TypeSpec", "TypeVar", "Enum",
         "Symbol", "Interface", "TypeExp", "Module", "Bool", "False", "True",
-        "Operator", "Int", "Iterable", "Iterator", "classmethod", "op", "convert", "Str", "Float", "List", "Dict",
+        "Operator", "Int", "Iterable", "Iterator", "classmethod", "op", "convert", "Str", "Float", "List", "Dict", "Exception",
     };
 
     // 夹具：独立 GCState + pin 固定底部帧 + runtime_ctx
@@ -87,7 +87,7 @@ namespace
         {
             ctx.state = state;
             ctx.callerFrame = frame;
-            ctx.error = nullptr;
+            ctx.exception = nullptr;
         }
 
         ~BuiltinTestFixture()
@@ -162,7 +162,7 @@ TEST_CASE("Builtin.InitEntryConstructsModule", "[builtin]")
     // body[0] = biu_bytes 完整 module 名「builtin」
     CHECK(bytesEqCStr(biu_slot_ptr(mod->body[BIU_MODULE_NAME_FIELD]), "builtin"));
 
-    // body[1] = closure 变量环境：[0] = 父 closure + 25 个 var_desc 模块变量
+    // body[1] = closure 变量环境：[0] = 父 closure + 26 个 var_desc 模块变量
     //（builtin.md §3 / layout.md §3/§4）
     biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
     REQUIRE(varsPtr != nullptr);
@@ -199,7 +199,7 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     biu_object *mod = f.makeModuleShell();
     BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
-    // 25 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 3：名 / 类型约束 / 值）
+    // 26 个变量逐一存在；每个元素均为 var_desc（biu_tuple size 3：名 / 类型约束 / 值）
     for (const char *name : kVarNames)
         REQUIRE(f.findVar(mod, name) != nullptr);
     biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
@@ -220,7 +220,7 @@ TEST_CASE("Builtin.ClosureVariables", "[builtin]")
     // body[0] = 完整类型名）
     const char *classVars[] = {
         "Any", "Class", "Func", "TypeSpec", "TypeVar",
-        "Enum", "Symbol", "Interface", "TypeExp", "Module", "Int", "Str", "Float", "List", "Dict",
+        "Enum", "Symbol", "Interface", "TypeExp", "Module", "Int", "Str", "Float", "List", "Dict", "Exception",
     };
     for (const char *name : classVars)
     {
@@ -275,7 +275,7 @@ TEST_CASE("Builtin.MetatypeDetails", "[builtin]")
     // 其余 14 个 class 对象（含 builtin.Int / builtin.Str / builtin.Float / builtin.List / builtin.Dict）的 type → Class
     const char *classVars[] = {
         "Any", "Func", "TypeSpec", "TypeVar", "Enum",
-        "Symbol", "Interface", "TypeExp", "Module", "Int", "Str", "Float", "List", "Dict",
+        "Symbol", "Interface", "TypeExp", "Module", "Int", "Str", "Float", "List", "Dict", "Exception",
     };
     for (const char *name : classVars)
         CHECK(((biu_object *)f.closureVar(mod, name))->type == (biu_ptr)classObj);
@@ -484,7 +484,7 @@ TEST_CASE("Builtin.VarIndexContract", "[builtin]")
     BuiltinTestFixture f;
     biu_object *mod = f.makeModuleShell();
     BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     REQUIRE(f.ctx.builtins == (biu_ptr)mod);
 
     biu_tuple *vars = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
@@ -533,7 +533,7 @@ TEST_CASE("Builtin.OpDecorator", "[builtin]")
     BuiltinTestFixture f;
     biu_object *mod = f.makeModuleShell();
     BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_object *opFn = (biu_object *)f.closureVar(mod, "op");
     REQUIRE(opFn != nullptr);
@@ -571,7 +571,7 @@ TEST_CASE("Builtin.ConvertFunction", "[builtin]")
     BuiltinTestFixture f;
     biu_object *mod = f.makeModuleShell();
     BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_object *convertFn = (biu_object *)f.closureVar(mod, "convert");
     REQUIRE(convertFn != nullptr);

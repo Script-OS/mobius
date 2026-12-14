@@ -68,6 +68,11 @@ namespace biuc
     //   * 未命中（非语句节点：分组 block、或宿主直接构造的树）→ StmtAttr 的默认值，
     //     即「category = 0、head = next = true、tail = false」——block 节点因此天然
     //     可被后续同组语句合并（tail 默认为 false）。
+    inline bool isExceptionFinallyStmt(const AST &stmt)
+    {
+        return std::get<0>(stmt.rule) == BUILTIN_RULE_SET && std::get<1>(stmt.rule) == u8"finallyStmt";
+    }
+
     inline StmtAttr stmtAttrOf(const BlockRule &commonBlock, const AST &stmt)
     {
         for (const auto &rule : commonBlock.subRules)
@@ -103,7 +108,7 @@ namespace biuc
                 throw error(*stmt.filename, stmt.position,
                             "分组 block（category = " + cat +
                                 "）的第一条语句不允许作为开头（head = false）：" + what);
-            if (index > 1 && !attr.next)
+            if (index > 1 && !attr.next && !(group.subId == 4 && isExceptionFinallyStmt(stmt)))
                 throw error(*stmt.filename, stmt.position,
                             "分组 block（category = " + cat + "）的第 " + std::to_string(index) +
                                 " 条语句不允许作为接续语句（next = false）：" + what);
@@ -152,13 +157,15 @@ namespace biuc
         //   ③ **入组语句自己的 next == true**（next 是「能否作接续语句」的准入判据）。
         // ③ 是 docs/compile.md §5.3.2 的一环：`ifStmt` 的 next = false，故连续两个 `if`
         // 各自成组（而不是被并进同一组再判成「ifStmt 不允许作为接续语句」）。
-        const auto mergeTarget = [&commonBlock, &out](const StmtAttr &attr) -> AST * {
+        const auto mergeTarget = [&commonBlock, &out](const AST &stmt, const StmtAttr &attr) -> AST * {
             if (out.empty() || !std::holds_alternative<AST>(out.back()))
                 return nullptr;
             AST &last = std::get<AST>(out.back());
             if (last.rule != commonBlock.rule || last.subId != attr.category)
                 return nullptr;
-            if (!attr.next)
+            // category 4 的 finally 按规格 next = false，但它必须能接在 try/except 后；
+            // 这里对 finally 放行 ③，其余语句仍严格执行 next。
+            if (!attr.next && !(attr.category == 4 && isExceptionFinallyStmt(stmt)))
                 return nullptr; // ③ 本语句不允许作接续语句 → 另起新分组
             // 该 block 的「最后一条」语句的 tail 为 true → 必须收尾，另起新分组
             const AST *tailStmt = nullptr;
@@ -184,7 +191,7 @@ namespace biuc
                 out.push_back(std::move(sub)); // 默认分组：原样留在列表里
                 continue;
             }
-            if (AST *target = mergeTarget(attr))
+            if (AST *target = mergeTarget(stmt, attr))
             {
                 target->subNodes.push_back(std::move(sub)); // 并入紧邻的同号分组
                 continue;

@@ -99,6 +99,7 @@ namespace biuc
         mlir::Block *breakTarget = nullptr;    // break 的去处（区域的退出块）
         bool isLoop = true;                // false = 一次性 block 区域（continue 非法）
         const AST *node = nullptr;         // 该区域的 $IR 节点（报错位置）
+        size_t cleanupDepth = 0;           // 进入该区域时的 finally cleanup 栈深度
     };
 
     // 装饰器的「延迟绑定」（docs/grammar/decorator.md §4）：定义在 $IR/decorated 内生成时
@@ -142,7 +143,19 @@ namespace biuc
         bool moduleScope = false;         // 当前承载 block 是否为**模块作用域**（$IR/func subId 0）：
                                           // true → 变量定义落模块 closure（biu_scope_var_def），
                                           // false → 落本函数栈帧（biu_var_def，嵌套 block 用）
-        // 语句级 CFG（docs/grammar/loop.md §4）：break / continue 的目标块栈。
+        // 异常处理（docs/grammar/exception.md）：当前活动的 try dispatch 块栈。
+    std::vector<mlir::Block *> tryDispatch;
+    // 本函数的异常出口块（rethrow + frame_leave + return NULL）；由入口生成器设置。
+    mlir::Block *exceptionExit = nullptr;
+    // 当前活动的 finally 清理（先留空，cleanup 任务填充）。
+    struct IrCleanup
+    {
+        const AST *body = nullptr;
+        size_t tryDepth = 0;
+    };
+    std::vector<IrCleanup> cleanups;
+
+    // 语句级 CFG（docs/grammar/loop.md §4）：break / continue 的目标块栈。
         // 每函数独立——irGenerateFunc 入口 clear()（跨函数跳转因此不可能）。
         std::vector<IrLoopContext> loops;
         // ---- `def` 与闭包捕获（docs/grammar/def.md §4/§5）----
@@ -420,6 +433,14 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_list_push", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_dict_new", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_dict_put", ptr, {ptr, ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_exception_raise", voidTy, {ptr, ptr, ptr, i64, i64});
+        irEnsureDecl(moduleBody, "biu_exception_pending", i1, {ptr});
+        irEnsureDecl(moduleBody, "biu_exception_current", ptr, {ptr});
+        irEnsureDecl(moduleBody, "biu_exception_take", ptr, {ptr});
+        irEnsureDecl(moduleBody, "biu_exception_clear", voidTy, {ptr});
+        irEnsureDecl(moduleBody, "biu_exception_rethrow", voidTy, {ptr});
+        irEnsureDecl(moduleBody, "biu_exception_entry_boundary", voidTy, {ptr});
+        irEnsureDecl(moduleBody, "biu_obj_is_type", i1, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_str_from_utf8", ptr, {ptr, ptr, i64});
         irEnsureDecl(moduleBody, "biu_call_op_at", ptr, {ptr, i64, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_call_op_at_keep_ref", ptr, {ptr, i64, ptr, ptr});
@@ -432,12 +453,12 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_builtin_var_at", ptr, {ptr, i64});
         // §7.2 变量定义与按槽读取（docs/grammar/var.md §5/§6）：
         //   biu_var_def(frame, slot, name, type, value, isConst) → bool（丢弃结果，错误经
-        //     ctx->error 反映；name/type/value 均为 ptr，isConst 为 i1）
+        //     ctx->exception 反映；name/type/value 均为 ptr，isConst 为 i1）
         //   biu_frame_var_value(frame, slot) → 变量值（帧变量槽 → var_desc → value）
         irEnsureDecl(moduleBody, "biu_var_def", i1, {ptr, ptr, i64, ptr, ptr, ptr, i1});
         irEnsureDecl(moduleBody, "biu_frame_var_value", ptr, {ptr, ptr, i64});
         // §11 赋值落地（docs/grammar/assign.md §5）：按槽写帧 / closure 变量（bool 丢弃，
-        // 错误经 ctx->error 反映）+ 经 ref 的 setter 赋值（bool 丢弃）＋既有的 biu_set（void）
+        // 错误经 ctx->exception 反映）+ 经 ref 的 setter 赋值（bool 丢弃）＋既有的 biu_set（void）
         irEnsureDecl(moduleBody, "biu_frame_var_set", i1, {ptr, ptr, i64, ptr});
         irEnsureDecl(moduleBody, "biu_closure_var_set", i1, {ptr, ptr, i64, ptr});
         irEnsureDecl(moduleBody, "biu_ref_assign", i1, {ptr, ptr, ptr});
@@ -470,7 +491,7 @@ namespace biuc
         //   biu_class_new(name, closure, spec_desc, member_index, mixins, prefill,
         //                 op_table, class_member_index) → class 对象
         //     （type → builtin.Class、extendType = BIU_CLASS_EXTEND_TYPE；容量 = 8 + 类成员数）
-        //   biu_member_def(obj, name, value, isConst) → bool（丢弃结果，错误经 ctx->error 反映）
+        //   biu_member_def(obj, name, value, isConst) → bool（丢弃结果，错误经 ctx->exception 反映）
         //     普通实例 → 成员索引表（槽 = 序数）；class 对象 → 类成员索引表（槽 = 8 + 序数）
         irEnsureDecl(moduleBody, "biu_class_new", ptr,
                      {ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr});

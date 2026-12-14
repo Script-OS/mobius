@@ -1,0 +1,7 @@
+let result: Any = 0
+try:
+    raise 1
+except Int:
+    raise 2
+except Int as e:
+    result = e

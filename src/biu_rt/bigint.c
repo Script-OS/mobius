@@ -1,3 +1,4 @@
+#include "exception.h"
 // builtin.Int —— 大整数载荷校验、构造、算术 / 位运算 / 移位 / 比较 / 哈希与运算符装配
 //（docs/runtime/bigint.md）。
 //
@@ -33,12 +34,10 @@ _Static_assert(offsetof(biu_bytes, value) % _Alignof(mp_limb_t) == 0,
                "biu_bytes.value 必须满足 mp_limb_t 对齐");
 
 // 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
-static gc_head biu_int_error_sentinel = {0};
 
 static void biu_int_error(runtime_ctx *ctx)
 {
-    if (ctx != NULL)
-        ctx->error = (biu_ptr)&biu_int_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 
 // biu_bytes 与 C 字符串比较（成员名定位用）
@@ -766,7 +765,7 @@ static bool biu_int_divmod_impl(runtime_ctx *ctx, const biu_int_impl *a, const b
     free(rden);
     if (q == NULL || r == NULL)
     {
-        if (q == NULL && ctx->error == NULL)
+        if (q == NULL && ctx->exception == NULL)
             biu_int_error(ctx);
         return false;
     }
@@ -1213,7 +1212,7 @@ bool biu_int_hash32(runtime_ctx *ctx, biu_ptr a, uint32_t *out)
 // ---- biu_new 成员预填充：$impl 零值 ----
 
 // 预填充函数（BIU_FN）：args = (实例, 实例化用成员索引表)；按名定位 $impl 并写入
-// 零值载荷。失败置 ctx->error（biu_run_prefill 不检查返回值，调用方经 error 感知）。
+// 零值载荷。失败置 ctx->exception（biu_run_prefill 不检查返回值，调用方经 error 感知）。
 static biu_ptr biu_int_prefill(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     (void)callee;

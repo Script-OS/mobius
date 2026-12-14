@@ -1,0 +1,6 @@
+let log: Any = 0
+for i in [1]:
+    try:
+        break
+    finally:
+        log = 7

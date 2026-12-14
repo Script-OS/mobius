@@ -76,7 +76,10 @@ struct runtime_ctx
     biu_ptr operatorSymbols; // builtin.Operator 的符号表元组（builtin init 填充；ops.h §8 按位置直取）
     biu_tuple *callerFrame; // 调用方虚拟栈帧（帧链接与 args 挂载使用；应保证非 NULL）
     biu_ptr builtins; // builtin module 对象锚点（biu_ptr；NULL = 未注册 → 类型判定保守降级；由 builtin 模块 init 入口填充，见 builtin.md §5.1）
-    biu_ptr error;          // 错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
+    biu_ptr exception;      // 唯一异常/错误载体（NULL = 无；docs/runtime/exception.md）
+    biu_ptr exceptionTrace; // raise 站点 trace（file / line / col / frameDepth）
+    biu_ptr exceptionRoot;  // 内部 GC 根（pin tuple）
+    uint32_t entryDepth;    // import 嵌套深度；0 = 程序入口边界
     biu_object *vtableCache; // 全局 vTable 缓存：biu_hash_map（pin=true 保活，见 type_sys.md §9.4）；
                              // biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
                              // NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
@@ -90,7 +93,7 @@ struct runtime_ctx
 ```
 
 - 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`ctx->builtins` = builtin module 对象，init 入口填充；锚点按名解析见 [type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）。
-- `error` 现阶段仅作「是否出错」标志（非 NULL 即出错，见 §4.3），未来替换为真实异常对象。
+- `error` 已删除；`exception` 是唯一异常/错误状态（NULL = 无），`exceptionTrace` 提供位置，`exceptionRoot` 是内部 GC 根，`entryDepth` 保护 import 的入口边界（[exception.md](exception.md)）。
 - **`void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)`**：运行时上下文初始化——清零全部字段、设置 `state`；`state` 非 NULL 时**立即分配** `vtableCache` 与 `moduleCache`（pin=true 的 `biu_hash_map`，hash/eq 固定为 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`，无惰性创建）。分配失败 → 相应字段保持 NULL（缓存为优化而非必需：`biu_vtable_get` 遇 NULL 降级不缓存；`biu_module_cache_put/get` 遇 NULL 降级失败/未命中，见 §3.1）。`ctx == NULL` → no-op。
 
 ## 3.1 moduleCache（模块实例缓存）
@@ -135,7 +138,7 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 - `callee`：被调用目标（函数对象，布局见 [layout.md](layout.md) §5.1）。
 - `args`：实际的**非命名参数**输入（`biu_tuple`）。
 - `kwargs`：实际的**命名参数**输入（`biu_tuple`，成对排列 `(biu_bytes 参数名, 值)`）；`NULL` 表示无命名参数。
-- 返回被调用函数的返回值；出错时返回 NULL 并置 `ctx->error`（§4.3）。
+- 返回被调用函数的返回值；出错时返回 NULL 并置 `ctx->exception`（§4.3）。
 
 ### 4.1 算法步骤
 
@@ -156,7 +159,7 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 每个参数按其参数描述中的类型信息做类型检查：
 
 - 参数的类型信息来自参数描述 `value[n*BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]`，经 `biu_slot_ptr` 读取（防全 F 哨兵）——**槽位 NULL = `builtin.None`（严格：仅 NULL 值通过）**；**无约束显式写 Any**，不再「NULL 跳过」。
-- **特化调用的约束惰性消解**：`env`（类型特化的函数描述对象）非 NULL 时，先经 `biu_resolve_param_constraint(ctx, env, rawDesc, typeDesc)` 将约束中的类型占位符按 env 最内层实参消解（复合递归；见 [type_sys.md](../type_sys.md) §16.1）；消解出错返回 NULL 且 `ctx->error` 置位 → 装配失败；返回 NULL 无错 = None 约束（继续判定）。
+- **特化调用的约束惰性消解**：`env`（类型特化的函数描述对象）非 NULL 时，先经 `biu_resolve_param_constraint(ctx, env, rawDesc, typeDesc)` 将约束中的类型占位符按 env 最内层实参消解（复合递归；见 [type_sys.md](../type_sys.md) §16.1）；消解出错返回 NULL 且 `ctx->exception` 置位 → 装配失败；返回 NULL 无错 = None 约束（继续判定）。
 - **`Self` 约束（步骤 3.1）**：被调函数对象的 **Self 上下文来源**经 `biu_func_obj_self_source` 读取——`body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]` 非 NULL 时优先（类方法 = 所属 class），否则回退 `body[BIU_FUNC_OBJ_SELF_FIELD]`（实例方法 = 实例），再经 `biu_self_type_of` 得 `selfType`（实例 → 其 class、class → 自身、类型特化 → raw class；其余 → NULL）。位置填充与命名填充两处一律改用 `biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfSource)`：不带名字的 `type_var`（= `Self`，[type_sys.md](../type_sys.md) §8.1）解析为 `selfType`。**`selfType == NULL` 时行为与实现前完全一致**（约束原样 → 既有类型检查失败路径），不新增错误分支。
 - 类型检查使用 `biu_obj_is_type(ctx, obj, type)` 实现（§5），判定规则见 [type_sys.md](../type_sys.md) §16.1——已按类型系统规则实现（实例 → 其类 / 基类链 / 接口 duck-type / type_exp / 符号量所属枚举等）。
 - 检查不通过 → 装配失败（`BIU_CALL_ASSEMBLY_FAIL`：复位挂载、置错误、返回 NULL）。
@@ -172,21 +175,21 @@ biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 - **先消解**：与参数约束**同一个**消解函数、同一份 `env` / `selfSource` ——
   `ret = biu_resolve_param_constraint_self(ctx, env, rawDesc, ret, selfSource)`。特化调用
   （`callee` 的描述对象是 `typeSpec`）时按 env 把类型占位符换成实参类型；非特化时原样返回。
-- **再判定**：消解失败（`ret == NULL && ctx->error != NULL`）→ 结果置 None；否则
+- **再判定**：消解失败（`ret == NULL && ctx->exception != NULL`）→ 结果置 None；否则
   `biu_obj_is_type(ctx, result, ret)` —— 不满足 → 置错、结果置 None。
 - **没有特例**：`None`（NULL）能否通过完全由 §5 / [type_sys.md](../type_sys.md) §16.1 的
   既有规则决定（`NULL` 是所有类型的扩展）。因此裸 `return` 与「执行到函数体结束」的
   None 在具体类型约束下**通过**，而 `-> None`（该槽为 NULL）**拒绝**任何非 NULL 结果。
-- **只置不清**：调用前 `ctx->error` 已置（函数体内先前失败）时**不校验**、也不清除已有
+- **只置不清**：调用前 `ctx->exception` 已置（函数体内先前失败）时**不校验**、也不清除已有
   错误，避免用返回值错误掩盖上游错误。
 - **保活**：消解与判定可能分配，故先把 `result` 挂到 `ctx->callerFrame->value[BIU_FRAME_ARGS]`
   （步骤 4 起该槽承载 `final`，本就参与 GC 根扫描），结束后复位为 `NULL`。
 
 ### 4.3 错误语义
 
-- 出错：`biu_call` 返回 NULL，且 `ctx->error` 置为 call.c 内**静态哨兵**（仅作非 NULL 标志，绝非 GC 对象，不会被 GC 追踪）。
-- 成功：`ctx->error` 保持 NULL。
-- 现阶段 error 仅作「是否出错」标志，未来替换为真实异常对象。
+- 出错：`biu_call` 返回 NULL，且 `ctx->exception` 保存通用 `builtin.Exception`（旧错误路径）或显式异常对象。
+- 成功：不新增异常；已有异常因粘性保持。
+- 异常/错误统一由 `ctx->exception` 承载；ops 入口不清空。
 
 ## 5. 类型检查辅助函数
 
@@ -209,7 +212,7 @@ bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是
 4. **类型检查已实现**：`biu_obj_is_type` / `biu_type_is_type` 已按类型系统规则实现（[type_sys.md](../type_sys.md) §16.1）；参数类型描述与返回值类型字段现按规则参与判定（参数约束逆变 / 返回类型协变见 [type_sys.md](../type_sys.md) §3）；**类型槽 NULL = `builtin.None`（严格），无约束显式用 Any**。
 5. **特化调用参数约束惰性消解**：特化函数调用逐参数经 `biu_resolve_param_constraint` 惰性消解约束（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存。
 6. **`ctx->builtins` = builtin module 对象**：`runtime_ctx.builtins` 为 biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；锚点按名解析（[type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）；NULL = 未注册 → 保守降级。
-7. **`error` 为哨兵**：现阶段仅作非 NULL 标志，未来替换为真实异常对象。
+7. **错误状态**：`ctx->exception` 是唯一载体；旧错误写通用 Exception；不再有 `error` 哨兵。
 8. **运算符重载分派已实现、生成未实现**：`biu_call_op`（[type_sys.md](../type_sys.md) §5.2.2）承接「查 `__op_table` → 逆序匹配 → 类方法调用」整条链路；**比较协议求值已实现**——六个比较符经 ops 的 `biu_compare` 分派 `Compare` 并推导 `builtin.Bool.True`/`False`（`src/biu_rt/ops.h` §6）；`__op_table` / `op_impl_list` 的**构造与写入**属代码生成阶段（`src/biuc` 尚未产出），`builtin.Int` 自身的 `Compare` 实现与算术仍留后续（[bigint.md](bigint.md)）。
 
 ## 7. 交叉引用与测试基准

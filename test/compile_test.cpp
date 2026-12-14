@@ -196,7 +196,7 @@ TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 
     REQUIRE(ctx.blocks.size() == 4); // commonBlock + enumBlock（docs/grammar/enum.md §1）+ interfaceBlock（docs/grammar/interface.md §1）
     REQUIRE(ctx.expressions.size() == 1);
-    REQUIRE(ctx.transforms.size() == 30); // builtin/moduleRoot + builtin/commonBlock + 3 条内置 macro + builtin/pass + builtin/expression-stmt + 4 条 import 规则 + 2 条变量定义规则（let / const）+ 1 条赋值语句规则 + 3 条条件控制语句规则（if / elif / else）+ 6 条循环/块区域规则（while / for / block / label / break / continue）+ 1 条函数定义规则（defStmt）+ 1 条返回语句规则（returnStmt）+ 1 条 enum 定义规则（enumStmt）+ 1 条 interface 定义规则（interfaceStmt）+ 1 条装饰器规则（decoratorStmt）+ 1 条类定义规则（classStmt）+ 1 条 mixin 规则（mixinStmt）
+    REQUIRE(ctx.transforms.size() == 34); // builtin/moduleRoot + builtin/commonBlock + 3 条内置 macro + builtin/pass + builtin/expression-stmt + 4 条 import 规则 + 2 条变量定义规则（let / const）+ 1 条赋值语句规则 + 3 条条件控制语句规则（if / elif / else）+ 6 条循环/块区域规则（while / for / block / label / break / continue）+ 1 条函数定义规则（defStmt）+ 1 条返回语句规则（returnStmt）+ 1 条 enum 定义规则（enumStmt）+ 1 条 interface 定义规则（interfaceStmt）+ 1 条装饰器规则（decoratorStmt）+ 1 条类定义规则（classStmt）+ 1 条 mixin 规则（mixinStmt）+ 4 条异常规则（raise / try / except / finally）
     REQUIRE(ctx.publics.empty());
 
     auto ast = ctx.parseTopLevel();
@@ -240,7 +240,7 @@ TEST_CASE("Compile.TransformTableExtensible", "[Compile]")
     // + 一条函数定义规则 defStmt + 一条返回语句规则 returnStmt
     // + 一条 enum 定义规则 enumStmt + 一条 interface 定义规则 interfaceStmt），
     // 第 28 条为手动追加的 pass 规则；按规则键查找 pass 条目（不依赖下标）。
-    REQUIRE(ctx.transforms.size() == 31);
+    REQUIRE(ctx.transforms.size() == 35);
     const TransformRule *passRule = nullptr;
     for (const auto &tr : ctx.transforms)
         if (std::get<1>(tr.rule) == u8"pass")
@@ -340,7 +340,7 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
     // 与一条函数定义语句规则（builtin/defStmt，语义检查 + 变量名注册（const）+ SyntaxConvert
     // → $IR/def，docs/grammar/def.md §3）。
     CompileContext ctx = makeCtx("pass\n");
-    REQUIRE(ctx.transforms.size() == 30);
+    REQUIRE(ctx.transforms.size() == 34);
     std::set<std::u8string> macroNames;
     std::set<std::u8string> importNames;
     std::set<std::u8string> varRuleNames;
@@ -556,7 +556,8 @@ TEST_CASE("Compile.TransformTableMacroRules", "[Compile]")
         REQUIRE(tr.syntaxConvert.has_value());
     }
     REQUIRE(macroNames == std::set<std::u8string>{
-                             u8"macro_block", u8"macro_block_add", u8"macro_stmt"});
+                             u8"macro_block", u8"macro_block_add", u8"macro_stmt",
+                             u8"raiseStmt", u8"tryStmt", u8"exceptStmt", u8"finallyStmt"});
     REQUIRE(importNames == std::set<std::u8string>{
                                u8"importMod", u8"importModAlias",
                                u8"importVar", u8"importVarAlias"});
@@ -1005,5 +1006,29 @@ TEST_CASE("Compile.SemanticCheckReturnsImportList", "[Compile]")
     CHECK(imports[0].parts == std::vector<std::u8string>{u8"imported"});
     // 语义检查后 runTransforms 正常进行（不再重复驱动语义检查阶段）
     REQUIRE_NOTHROW(ctx.runTransforms(ast));
-    CHECK(ctx.transforms.size() == 31); // 29 条内置规则 + 1 条自定义规则
+    CHECK(ctx.transforms.size() == 35); // 29 条内置规则 + 1 条自定义规则
+}
+
+
+TEST_CASE("Compile.ExceptionGrouping", "[Compile]")
+{
+    // try + except + finally 属于 category 4 分组；try-only 必须被 tailable 拒绝。
+    {
+        CompileContext ctx = makeCtx("try:\n    pass\nexcept:\n    pass\nfinally:\n    pass\n");
+        auto ast = ctx.parseTopLevel();
+        REQUIRE(ast.has_value());
+        CHECK_NOTHROW(ctx.runTransforms(*ast));
+    }
+    {
+        CompileContext ctx = makeCtx("try:\n    pass\n");
+        auto ast = ctx.parseTopLevel();
+        REQUIRE(ast.has_value());
+        CHECK_THROWS(ctx.runTransforms(*ast));
+    }
+    {
+        CompileContext ctx = makeCtx("try:\n    pass\nfinally:\n    pass\nexcept:\n    pass\n");
+        auto ast = ctx.parseTopLevel();
+        REQUIRE(ast.has_value());
+        CHECK_THROWS(ctx.runTransforms(*ast));
+    }
 }

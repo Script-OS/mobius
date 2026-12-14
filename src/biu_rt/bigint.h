@@ -23,7 +23,7 @@
 //   _mp_alloc（容量）        不单独存：capacity = (bytes.size - sizeof(biu_int_impl))
 //                                                / sizeof(mp_limb_t)
 //
-// 不变量（biu_int_impl_of 逐项校验，不符 → ctx->error）：
+// 不变量（biu_int_impl_of 逐项校验，不符 → ctx->exception）：
 //   1. bytes.size >= sizeof(biu_int_impl) 且余数为 sizeof(mp_limb_t) 的整数倍；
 //   2. |size| <= capacity、size != INT32_MIN、capacity <= INT32_MAX；
 //   3. size == 0 ⟺ 零值（无 limb）；size != 0 时最高位 limb 非 0（无冗余前导零）；
@@ -51,7 +51,7 @@
 // 不含：十进制**输出**（to_decimal / to_i64）、Index / LogicNot 运算符重载。
 //
 // ---- 错误与 GC 纪律（与 ops.h §4 同一惯例）----
-//   - 入口不清 ctx->error；失败置静态哨兵并返回 NULL/false；
+//   - 入口不清 ctx->exception；失败置静态哨兵并返回 NULL/false；
 //     biu_int_class / biu_int_is 为纯查询，不置错。
 //   - 返回的 Int 与 biu_new 一致：构造期 pin=true，挂接完成后 unpin 再返回；
 //     调用方须在下次分配前让其可达（挂接到 pin 根）。
@@ -87,7 +87,7 @@ extern "C"
     // biu_class_of(obj->type) == builtin.Int）。纯查询，不置错。
     bool biu_int_is(runtime_ctx *ctx, biu_ptr obj);
 
-    // 校验并返回 obj 的 $impl 载荷视图；任一不变量不符 → 置 ctx->error 并返回 NULL。
+    // 校验并返回 obj 的 $impl 载荷视图；任一不变量不符 → 置 ctx->exception 并返回 NULL。
     const biu_int_impl *biu_int_impl_of(runtime_ctx *ctx, biu_ptr obj);
 
     // 由「符号 × 幅值」构造 builtin.Int 实例（规范化副本）。
@@ -95,7 +95,7 @@ extern "C"
     //   limbs  幅值 limb 数组（n == 0 时可为 NULL）
     //   n      limb 个数（分配容量 = n；须 <= INT32_MAX）
     // 失败（NULL ctx / builtin 未注册 / n 越界 / limbs 为 NULL 且 n > 0 / 分配失败）
-    // → 置 ctx->error 并返回 NULL。
+    // → 置 ctx->exception 并返回 NULL。
     biu_ptr biu_int_new(runtime_ctx *ctx, int sign, const mp_limb_t *limbs, size_t n);
 
     // 由无符号 / 有符号 64 位整数构造（按 GMP_LIMB_BITS 切分为若干 limb）。
@@ -110,16 +110,16 @@ extern "C"
     // 注：不用 `mpn_set_str`——它接受**二进制编码的数字**（每字节 0..base-1）而不是
     // ASCII 数字字符，直接喂 "12345" 会得到 49*10^4+50*10^3+… 的错误结果。
     // 失败（ctx/state 为 NULL、digits 为 NULL 或 len == 0、含非数字字节、容量溢出 / 超
-    // INT32_MAX、builtin 未注册、分配失败）→ 置 ctx->error 并返回 NULL。
+    // INT32_MAX、builtin 未注册、分配失败）→ 置 ctx->exception 并返回 NULL。
     biu_ptr biu_int_from_decimal(runtime_ctx *ctx, const char *digits, size_t len);
 
     // ---- 数值原语（docs/runtime/bigint.md §4）----
     //
     // 全部原语的公共契约：
     //   * 操作数须为合法 builtin.Int（经 biu_int_impl_of 校验）；非 Int / 非法载荷 →
-    //     置 ctx->error 并返回 NULL。
+    //     置 ctx->exception 并返回 NULL。
     //   * 成功返回**新构造**的 builtin.Int 实例（输入不被修改）；零结果规范化（size == 0）。
-    //   * 入口不清 ctx->error；失败置静态哨兵。返回实例未 pin（与 biu_int_new 一致），
+    //   * 入口不清 ctx->exception；失败置静态哨兵。返回实例未 pin（与 biu_int_new 一致），
     //     调用方须在下一次分配前让其可达。
 
     // 比较：返回 -1 / 0 / 1 的新 Int（左 < / == / > 右）。先比符号与 |size|，等长用 mpn_cmp。

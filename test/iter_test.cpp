@@ -119,7 +119,7 @@ namespace
         {
             ctx.state = state;
             ctx.callerFrame = frame;
-            ctx.error = nullptr;
+            ctx.exception = nullptr;
             g_calls = IterCalls{};
 
             // 真实 builtin init：构造 18 个导出变量（含 Iterable / Iterator 两个接口）
@@ -262,7 +262,7 @@ TEST_CASE("Iter.InterfaceObjects", "[iter]")
     // 导出下标：Iterable / Iterator 是**尾部追加**的第 16 / 17 个（既有 0..15 不变）
     CHECK((size_t)BIU_BUILTIN_ITERABLE == 16);
     CHECK((size_t)BIU_BUILTIN_ITERATOR == 17);
-    CHECK((size_t)BIU_BUILTIN_COUNT == 25); // 18..22 = classmethod/op/convert/Str/Float，23 = List，24 = Dict（尾部追加）
+    CHECK((size_t)BIU_BUILTIN_COUNT == 26); // 18..22 = classmethod/op/convert/Str/Float，23 = List，24 = Dict，25 = Exception（尾部追加）
 
     biu_ptr iterable = f.iterableType();
     biu_ptr iterator = f.iteratorType();
@@ -292,7 +292,7 @@ TEST_CASE("Iter.InterfaceObjects", "[iter]")
     REQUIRE(iterableMembers.size() == 1);
     CHECK(iterableMembers[0].first == "iter");
     CHECK(iterableMembers[0].second == iterator);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +305,7 @@ TEST_CASE("Iter.NewFromIterator", "[iter]")
     // 已实现 builtin.Iterator → 原样返回（不调用 iter）
     biu_ptr it = biu_iter_new(&f.ctx, (biu_ptr)mock.inst);
     CHECK(it == (biu_ptr)mock.inst);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_calls.iter == 0);
 }
 
@@ -317,7 +317,7 @@ TEST_CASE("Iter.NewFromIterable", "[iter]")
     // 只实现 builtin.Iterable → 调一次 iter() 取实际迭代器
     biu_ptr it = biu_iter_new(&f.ctx, (biu_ptr)iterable);
     CHECK(it == (biu_ptr)mock.inst);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_calls.iter == 1);
 }
 
@@ -329,12 +329,12 @@ TEST_CASE("Iter.NewRejectsNonIterable", "[iter]")
     biu_object *value = createGCObject(f.state, true, (biu_ptr)intCls, nullptr, 1);
     biu_ptr it = biu_iter_new(&f.ctx, (biu_ptr)value);
     CHECK(it == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // NULL（builtin.None）同样被拒绝（None 对任意类型都「实现」，故显式排除）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_iter_new(&f.ctx, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +346,7 @@ TEST_CASE("Iter.DoneAndNext", "[iter]")
     auto mock = f.makeIterator(2);
 
     CHECK_FALSE(biu_iter_done(&f.ctx, (biu_ptr)mock.inst)); // pos 0 < 2
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     biu_ptr first = biu_iter_next(&f.ctx, (biu_ptr)mock.inst);
     REQUIRE(first != nullptr);
@@ -357,7 +357,7 @@ TEST_CASE("Iter.DoneAndNext", "[iter]")
     REQUIRE(second != nullptr);
     CHECK(biu_int_impl_of(&f.ctx, second)->limbs[0] == 1); // 第 1 个元素
     CHECK(biu_iter_done(&f.ctx, (biu_ptr)mock.inst));      // pos 2 >= 2 → 已结束
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_calls.done == 3);
     CHECK(g_calls.next == 2);
 
@@ -373,7 +373,7 @@ TEST_CASE("Iter.DoneStrictTruthy", "[iter]")
     biu_object *badDesc = mkFuncDesc(f.state, (biu_object *)f.anchor(BIU_BUILTIN_FUNC), f.any(), "done", &IterTestFixture::mockDoneNonBool);
     object_set_field((biu_object *)mock.inst, 1, (biu_ptr)mkFuncObj(f.state, badDesc), FIELD_TAG_COMMON);
     CHECK_FALSE(biu_iter_done(&f.ctx, (biu_ptr)mock.inst));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Iter.MissingMethod", "[iter]")
@@ -390,13 +390,13 @@ TEST_CASE("Iter.MissingMethod", "[iter]")
     biu_object *inst = createGCObject(f.state, true, (biu_ptr)cls, nullptr, 1);
     object_set_field(inst, 0, (biu_ptr)mkFuncObj(f.state, nextDesc), FIELD_TAG_COMMON);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_iter_new(&f.ctx, (biu_ptr)inst) == nullptr); // 不满足任一接口
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_iter_done(&f.ctx, (biu_ptr)inst)); // 缺 done
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Iter.MemberNotCallable", "[iter]")
@@ -414,9 +414,9 @@ TEST_CASE("Iter.MemberNotCallable", "[iter]")
     object_set_field(inst, 0, (biu_ptr)mkBytes(f.state, "not-a-function"), FIELD_TAG_COMMON);
     object_set_field(inst, 1, (biu_ptr)mkBytes(f.state, "not-a-function"), FIELD_TAG_COMMON);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_iter_done(&f.ctx, (biu_ptr)inst));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -433,7 +433,7 @@ TEST_CASE("Iter.NoFunctionObjectCopy", "[iter]")
 
     CHECK(biu_iter_done(&f.ctx, (biu_ptr)a.inst) == false);
     CHECK(biu_iter_next(&f.ctx, (biu_ptr)a.inst) != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     // 被调对象就是实例成员槽里那个函数对象本身（没有复制品）
     CHECK(g_calls.calleeOfNext == (biu_ptr)storedNext);
@@ -451,7 +451,7 @@ TEST_CASE("Iter.SelfSlotReadOnly", "[iter]")
 
     CHECK(biu_iter_done(&f.ctx, (biu_ptr)a.inst) == false);
     CHECK(biu_iter_next(&f.ctx, (biu_ptr)a.inst) != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     // 调用过程读到初始化时填的 self，且**不修改**它
     CHECK(g_calls.selfOfNext == (biu_ptr)a.inst);
@@ -469,7 +469,7 @@ TEST_CASE("Iter.SelfStaysUnsetWhenUninitialized", "[iter]")
 
     CHECK(biu_iter_done(&f.ctx, (biu_ptr)a.inst) == false);
     CHECK(biu_iter_next(&f.ctx, (biu_ptr)a.inst) != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     CHECK(g_calls.selfOfNext == nullptr);
     CHECK(biu_slot_ptr(storedNext->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);

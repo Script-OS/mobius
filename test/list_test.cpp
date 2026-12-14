@@ -86,7 +86,7 @@ namespace
 TEST_CASE("List.ClassObject", "[List]")
 {
     ListFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_object *cls = f.listClass();
     REQUIRE(cls != nullptr);
     CHECK(biu_builtin_var(&f.ctx, "List") == (biu_ptr)cls);
@@ -109,9 +109,9 @@ TEST_CASE("List.ClassObject", "[List]")
     CHECK(cmi->size == 8 * BIU_MEMBER_INDEX_STRIDE);
     REQUIRE(biu_slot_ptr(cls->body[BIU_LIST_ITERATOR_CLASS_SLOT]) != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_new(&f.ctx, (biu_ptr)cls, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr); // 裸 List() 不允许
+    CHECK(f.ctx.exception != nullptr); // 裸 List() 不允许
 }
 
 TEST_CASE("List.Storage", "[List]")
@@ -136,9 +136,9 @@ TEST_CASE("List.Methods", "[List]")
 
     for (int64_t v : {10, 20, 30})
     {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_list_push(&f.ctx, l, f.makeInt(v)) == nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
     }
     size_t n = 0;
     REQUIRE(biu_list_size_of(&f.ctx, l, &n));
@@ -149,7 +149,7 @@ TEST_CASE("List.Methods", "[List]")
     CHECK(f.valueAt(l, 2, &x));
     CHECK(x == 30);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr popped = f.keep(biu_list_pop(&f.ctx, l));
     REQUIRE(popped != nullptr);
     REQUIRE(biu_list_size_of(&f.ctx, l, &n));
@@ -158,16 +158,16 @@ TEST_CASE("List.Methods", "[List]")
     CHECK(x == 20);
 
     // insert 到中间
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_list_insert(&f.ctx, l, f.makeInt(1), f.makeInt(15)) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(biu_list_size_of(&f.ctx, l, &n));
     CHECK(n == 3);
     CHECK(f.valueAt(l, 1, &x));
     CHECK(x == 15);
 
     // remove 返回被删元素
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr removed = f.keep(biu_list_remove(&f.ctx, l, f.makeInt(0)));
     REQUIRE(removed != nullptr);
     REQUIRE(biu_list_size_of(&f.ctx, l, &n));
@@ -180,10 +180,10 @@ TEST_CASE("List.Methods", "[List]")
     REQUIRE(ins != nullptr);
     CHECK(biu_list_push(&f.ctx, ins, f.makeInt(7)) == nullptr);
     CHECK(biu_list_push(&f.ctx, ins, f.makeInt(8)) == nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr removedList = f.keep(biu_list_splice(&f.ctx, l, f.makeInt(1), f.makeInt(1), ins));
     REQUIRE(removedList != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(biu_list_size_of(&f.ctx, l, &n));
     CHECK(n == 3);
     CHECK(f.valueAt(l, 0, &x));
@@ -198,11 +198,11 @@ TEST_CASE("List.Methods", "[List]")
     CHECK(x == 20);
 
     // 错误路径
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(1)) == nullptr);
-    CHECK(f.ctx.error == nullptr); // 追加成功（返回 None）
+    CHECK(f.ctx.exception == nullptr); // 追加成功（返回 None）
     // 错误 Elem：List{Str} 不接受 Int
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr obj = f.keep(biu_list_new(&f.ctx, (biu_ptr)biu_builtin_var(&f.ctx, "Str")));
     REQUIRE(obj != nullptr);
     CHECK(biu_list_size_of(&f.ctx, obj, &n));
@@ -210,9 +210,9 @@ TEST_CASE("List.Methods", "[List]")
     ListFixture g;
     biu_ptr e = g.makeList();
     REQUIRE(e != nullptr);
-    g.ctx.error = nullptr;
+    g.ctx.exception = nullptr;
     CHECK(biu_list_pop(&g.ctx, e) == nullptr);
-    CHECK(g.ctx.error != nullptr);
+    CHECK(g.ctx.exception != nullptr);
 }
 
 TEST_CASE("List.Capacity", "[List]")
@@ -252,10 +252,10 @@ TEST_CASE("List.Index", "[List]")
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(10)) == nullptr);
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(20)) == nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr ref = f.keep(biu_list_index(&f.ctx, l, f.makeInt(0)));
     REQUIRE(ref != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(((biu_object *)ref)->head.type == GC_TYPE_REF);
     biu_ptr got = f.keep(biu_ref_resolve(&f.ctx, ref));
     REQUIRE(got != nullptr);
@@ -265,27 +265,27 @@ TEST_CASE("List.Index", "[List]")
     CHECK(got != nullptr);
     CHECK(biu_int_impl_of(&f.ctx, got)->size == 1);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_ref_assign(&f.ctx, ref, f.makeInt(7)));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.valueAt(l, 0, &x));
     CHECK(x == 7);
 
     // stub: 错误索引 / 非 Int
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_list_index(&f.ctx, l, f.makeInt(2)) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_list_index(&f.ctx, l, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 已有 ref 在收缩后重新校验
     biu_ptr tail = f.keep(biu_list_index(&f.ctx, l, f.makeInt(1)));
     REQUIRE(tail != nullptr);
     f.keep(biu_list_pop(&f.ctx, l));
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_ref_resolve(&f.ctx, tail) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("List.CallKeepRef", "[List]")
@@ -294,7 +294,7 @@ TEST_CASE("List.CallKeepRef", "[List]")
     biu_ptr l = f.makeList();
     REQUIRE(l != nullptr);
     REQUIRE(biu_list_push(&f.ctx, l, f.makeInt(3)) == nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr ref = f.keep(biu_call_op_at_keep_ref(&f.ctx, BIU_OP_IDX_INDEX, l, f.makeInt(0)));
     REQUIRE(ref != nullptr);
     CHECK(((biu_object *)ref)->head.type == GC_TYPE_REF);
@@ -311,13 +311,13 @@ TEST_CASE("List.Iterator", "[List]")
     REQUIRE(l != nullptr);
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(2)) == nullptr);
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(7)) == nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr it = f.keep(biu_list_iter(&f.ctx, l));
     REQUIRE(it != nullptr);
-    CHECK(f.ctx.error == nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception == nullptr);
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_list_iter_done(&f.ctx, it));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     int64_t x = 0;
     biu_ptr a = f.keep(biu_list_iter_next(&f.ctx, it));
     REQUIRE(a != nullptr);
@@ -339,13 +339,13 @@ TEST_CASE("List.IteratorOps", "[List]")
     REQUIRE(l != nullptr);
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(2)) == nullptr);
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(7)) == nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr it = f.keep(biu_iter_new(&f.ctx, l));
     REQUIRE(it != nullptr);
-    CHECK(f.ctx.error == nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception == nullptr);
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_iter_done(&f.ctx, it));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_ptr a = f.keep(biu_iter_next(&f.ctx, it));
     REQUIRE(a != nullptr);
     CHECK(biu_int_impl_of(&f.ctx, a)->limbs[0] == 2);
@@ -374,15 +374,15 @@ TEST_CASE("List.Find", "[List]")
     REQUIRE(l != nullptr);
     for (int64_t v : {2, 7, 3})
         CHECK(biu_list_push(&f.ctx, l, f.makeInt(v)) == nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr idx = f.keep(biu_list_find(&f.ctx, l, f.makeInt(7)));
     REQUIRE(idx != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     const biu_int_impl *i = biu_int_impl_of(&f.ctx, idx);
     REQUIRE(i != nullptr);
     REQUIRE(i->size == 1);
     CHECK(i->limbs[0] == 1);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr miss = f.keep(biu_list_find(&f.ctx, l, f.makeInt(9)));
     REQUIRE(miss != nullptr);
     const biu_int_impl *m = biu_int_impl_of(&f.ctx, miss);
@@ -395,10 +395,10 @@ TEST_CASE("List.Find", "[List]")
     biu_ptr obj = f.keep((biu_ptr)biu_int_class(&f.ctx));
     CHECK(biu_list_push(&f.ctx, anyList, obj) == nullptr);
     CHECK(biu_list_push(&f.ctx, anyList, obj) == nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr hit = f.keep(biu_list_find(&f.ctx, anyList, obj));
     REQUIRE(hit != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     const biu_int_impl *h = biu_int_impl_of(&f.ctx, hit);
     REQUIRE(h != nullptr);
     CHECK(h->size == 0); // 索引 0 = Int 零（规范表示无 limb）
@@ -412,43 +412,43 @@ TEST_CASE("List.Errors", "[List]")
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(1)) == nullptr);
 
     // 错误 Elem
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_list_push(&f.ctx, l, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // splice 的 elements Elem 不一致
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr other = f.keep(biu_list_new(&f.ctx, (biu_ptr)biu_builtin_var(&f.ctx, "Any")));
     REQUIRE(other != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_list_splice(&f.ctx, l, f.makeInt(0), f.makeInt(0), other) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 索引 setter 错误 Elem
     biu_ptr ref = f.keep(biu_list_index(&f.ctx, l, f.makeInt(0)));
     REQUIRE(ref != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_ref_assign(&f.ctx, ref, biu_builtin_var(&f.ctx, "True")));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 畸形 $impl / $size
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr badImpl = f.keep(biu_list_new(&f.ctx, (biu_ptr)f.intClass()));
     REQUIRE(badImpl != nullptr);
     object_set_field((biu_object *)badImpl, BIU_LIST_IMPL_SLOT, f.makeInt(1), FIELD_TAG_COMMON);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     size_t n = 0;
     CHECK_FALSE(biu_list_size_of(&f.ctx, badImpl, &n));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr badSize = f.keep(biu_list_new(&f.ctx, (biu_ptr)f.intClass()));
     REQUIRE(badSize != nullptr);
     biu_ptr seven = f.makeInt(9);
     object_set_field((biu_object *)badSize, BIU_LIST_SIZE_SLOT, seven, FIELD_TAG_COMMON);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_list_size_of(&f.ctx, badSize, &n)); // 9 > capacity 4
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("List.GC", "[List]")
@@ -467,15 +467,15 @@ TEST_CASE("List.GC", "[List]")
     GCCollect(f.state, nullptr);
     CHECK(biu_list_is(&f.ctx, l));
     CHECK(biu_list_push(&f.ctx, l, f.makeInt(4)) == nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr got = f.keep(biu_ref_resolve(&f.ctx, ref));
     REQUIRE(got != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_int_impl_of(&f.ctx, got)->limbs[0] == 2);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr nxt = f.keep(biu_list_iter_next(&f.ctx, it));
     REQUIRE(nxt != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_int_impl_of(&f.ctx, nxt)->limbs[0] == 1);
 }
 
@@ -487,15 +487,15 @@ TEST_CASE("List.EmptySpec", "[List]")
     biu_ptr empty = (biu_ptr)f.state->emptyTuple;
 
     // 裸 List 必须先显式 {}
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_new(&f.ctx, listClass, empty, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // List{} → List{Any}
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr anySpec = f.keep(biu_type_spec(&f.ctx, listClass, empty));
     REQUIRE(anySpec != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_object *specObj = (biu_object *)anySpec;
     biu_ptr layersPtr = biu_slot_ptr(specObj->body[BIU_TYPE_SPEC_ARGS_FIELD]);
     REQUIRE(layersPtr != nullptr);
@@ -506,27 +506,27 @@ TEST_CASE("List.EmptySpec", "[List]")
     CHECK(layer->value[0] == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_ANY));
     biu_ptr anyList = f.keep(biu_new(&f.ctx, anySpec, empty, nullptr));
     REQUIRE(anyList != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(biu_list_is(&f.ctx, anyList));
     CHECK(biu_list_push(&f.ctx, anyList, f.makeInt(1)) == nullptr);
     biu_ptr str = f.keep(biu_str_from_utf8(&f.ctx, (const char *)u8"x", 1));
     REQUIRE(str != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_list_push(&f.ctx, anyList, str) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     size_t n = 0;
     REQUIRE(biu_list_size_of(&f.ctx, anyList, &n));
     CHECK(n == 2);
 
     // List{Int} 仍约束
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple *one = createGCTuple(f.state, true, 1);
     one->value[0] = (biu_ptr)f.intClass();
     biu_ptr intSpec = f.keep(biu_type_spec(&f.ctx, listClass, (biu_ptr)one));
     REQUIRE(intSpec != nullptr);
     biu_ptr intList = f.keep(biu_new(&f.ctx, intSpec, empty, nullptr));
     REQUIRE(intList != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_list_push(&f.ctx, intList, str) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }

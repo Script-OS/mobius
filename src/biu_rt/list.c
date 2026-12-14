@@ -1,3 +1,4 @@
+#include "exception.h"
 // builtin.List —— 泛型可变顺序容器（docs/runtime/list.md）。
 
 #include "list.h"
@@ -12,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static gc_head list_error_sentinel = {0};
 
 // builtin.List 的 Elem 默认值：Any（`List{}` 等价 `List{Any}`）。
 // 与参数默认值工厂同一契约：特化时以 (ctx, class, emptyTuple) 调用。
@@ -25,8 +25,7 @@ static biu_ptr list_default_elem(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 
 static void list_error(runtime_ctx *ctx)
 {
-    if (ctx != NULL)
-        ctx->error = (biu_ptr)&list_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 
 // ---- class / 小工具 ----
@@ -208,9 +207,9 @@ static bool list_same_elem(runtime_ctx *ctx, biu_ptr a, biu_ptr b)
         return true;
     if (a == NULL || b == NULL)
         return false;
-    if (!biu_type_is_type(ctx, a, b) || ctx->error != NULL)
+    if (!biu_type_is_type(ctx, a, b) || ctx->exception != NULL)
         return false;
-    return biu_type_is_type(ctx, b, a) && ctx->error == NULL;
+    return biu_type_is_type(ctx, b, a) && ctx->exception == NULL;
 }
 
 // ---- 存储 ----
@@ -561,7 +560,7 @@ biu_ptr biu_list_splice(runtime_ctx *ctx, biu_ptr list, biu_ptr index, biu_ptr n
     pinGCItem(ctx->state, removedList); // 填充期间必须保活（push 会分配）
     for (size_t k = 0; k < count; ++k)
     {
-        if (biu_list_push(ctx, removedList, impl->value[at + k]) == NULL && ctx->error != NULL)
+        if (biu_list_push(ctx, removedList, impl->value[at + k]) == NULL && ctx->exception != NULL)
         {
             unpinGCItem(removedList);
             free(ins);
@@ -609,21 +608,22 @@ static bool list_equal(runtime_ctx *ctx, biu_ptr a, biu_ptr b)
         return true;
     if (a == NULL || b == NULL)
         return false;
-    ctx->error = NULL;
+    const biu_ptr prior = ctx->exception;
+    ctx->exception = NULL; // Compare 的失败由本函数转换为 identity fallback
     biu_ptr sym = biu_op_symbol_at(ctx, BIU_OP_POS_EQ);
     if (sym == NULL)
     {
-        ctx->error = NULL;
+        ctx->exception = prior;
         return false;
     }
     biu_ptr r = biu_compare(ctx, sym, a, b);
     if (r == NULL)
     {
-        ctx->error = NULL; // Compare 不可用 / 失败 → identity fallback
+        ctx->exception = prior; // Compare 不可用 / 失败 → identity fallback
         return false;
     }
     const bool eq = list_pointer_true(ctx, r);
-    ctx->error = NULL;
+    ctx->exception = prior;
     return eq;
 }
 
@@ -1019,7 +1019,7 @@ static biu_ptr list_iter_done_native(runtime_ctx *ctx, biu_ptr callee, biu_ptr a
     }
     if (biu_list_iter_done(ctx, self))
         return biu_builtin_var_at(ctx, BIU_BUILTIN_TRUE);
-    if (ctx->error != NULL)
+    if (ctx->exception != NULL)
         return NULL;
     return biu_builtin_var_at(ctx, BIU_BUILTIN_FALSE);
 }

@@ -8,7 +8,7 @@
 //   4. $IR 形状：`$IR/decorated` = N × `$IR/decorator`（源码顺序）+ 1 个定义
 //   5. 代码生成：每个装饰器一次 `llvm.call @biu_invoke` + 一次 `llvm.call @biu_tuple_new`
 //   6. JIT 端到端：恒等装饰器、两层装饰的**自下而上**应用顺序、嵌套在 def 体内（落栈帧）
-//   7. 运行期错误：装饰器不是函数 → ctx->error
+//   7. 运行期错误：装饰器不是函数 → ctx->exception
 //
 // 测试框架：Catch2 v3；MLIR 部分用 C++ API（libMLIR.so），JIT 走 convert-scf-to-cf +
 // convert-to-llvm（与 interface_test.cpp / def_test.cpp 同一通路）。
@@ -238,7 +238,7 @@ namespace
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin"), FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
             REQUIRE(r == (biu_ptr)mod);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             builtinMod = mod;
         }
         ~DecoratorFixture() { releaseGCState(state); }
@@ -629,14 +629,14 @@ namespace
             "def foo() -> Any:\n"
             "    return 7\n",
             "identity");
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
         CHECK(fx.lastReturn == (biu_ptr)mod);
 
         // 恒等装饰器：foo 仍是原函数对象（可调用，返回值 7）
         biu_ptr fooObj = fx.moduleVarValue(mod, "foo");
         REQUIRE(fooObj != nullptr);
         biu_ptr result = fx.call(fooObj);
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
         int64_t value = 0;
         REQUIRE(intValueOf(fx.ctx, result, value));
         CHECK(value == 7);
@@ -674,12 +674,12 @@ namespace
             "def foo() -> Any:\n"
             "    return 0\n",
             "order");
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
 
         biu_ptr fooObj = fx.moduleVarValue(mod, "foo");
         REQUIRE(fooObj != nullptr);
         biu_ptr result = fx.call(fooObj);
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
         int64_t value = 0;
         REQUIRE(intValueOf(fx.ctx, result, value));
         CHECK(value == 1); // 外层胜出 ⇒ 自下而上
@@ -699,12 +699,12 @@ namespace
             "        return 5\n"
             "    return inner_fn()\n",
             "nested");
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
 
         biu_ptr hostObj = fx.moduleVarValue(mod, "host");
         REQUIRE(hostObj != nullptr);
         biu_ptr result = fx.call(hostObj);
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
         int64_t value = 0;
         REQUIRE(intValueOf(fx.ctx, result, value));
         CHECK(value == 5);
@@ -727,7 +727,7 @@ namespace
             "interface I:\n"
             "    let a: Any\n",
             "defs");
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
 
         biu_ptr enumObj = fx.moduleVarValue(mod, "E");
         REQUIRE(enumObj != nullptr);
@@ -741,7 +741,7 @@ namespace
     {
         // 装饰器**是否为可调用对象不在编译期检查**：`$IR/decorator` 只是普通表达式，
         // 生成代码把它交给 biu_invoke 分派（class / class 的 type_spec → biu_new，
-        // 其余 → biu_call；不可调用时由 biu_call_error 置 ctx->error）。
+        // 其余 → biu_call；不可调用时由 biu_call_error 置 ctx->exception）。
         // 这是 decorator.md §5 的**非目标**：不做装饰器的静态类型检查。
         //
         // 因此 `@1` 这类写法**编译通过**，且确实生成了装饰链调用（invoke 被发射），
@@ -769,12 +769,12 @@ namespace
             "def caller() -> Any:\n"
             "    return foo()\n",
             "ref");
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
 
         biu_ptr callerObj = fx.moduleVarValue(mod, "caller");
         REQUIRE(callerObj != nullptr);
         biu_ptr result = fx.call(callerObj);
-        REQUIRE(fx.ctx.error == nullptr);
+        REQUIRE(fx.ctx.exception == nullptr);
         int64_t value = 0;
         REQUIRE(intValueOf(fx.ctx, result, value));
         CHECK(value == 11);

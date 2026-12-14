@@ -294,9 +294,9 @@ TEST_CASE("Int.ClassObject", "[int]")
                 biu_slot_ptr(args->value[(size_t)p * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF])));
     }
     CHECK(nonNull == BIU_OP_COUNT - 2); // 15：Index / LogicNot 未重载，Convert → Float
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_op_table_check(&f.ctx, tablePtr));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // class body[5]（成员预填充函数）已安装（biu_new 零值构造，bigint.md §biu_new）
     CHECK(biu_slot_ptr(cls->body[BIU_CLASS_AST_FIELD]) != nullptr);
@@ -467,18 +467,18 @@ TEST_CASE("Int.FromDecimal", "[int]")
     CHECK(big.back() != (mp_limb_t)0);
 
     // 非法入参：空串 / 非数字（含符号与分隔符）/ NULL → NULL 且置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_from_decimal(&f.ctx, "", 0) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_from_decimal(&f.ctx, "1_0", 3) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_from_decimal(&f.ctx, "-1", 2) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_from_decimal(&f.ctx, nullptr, 4) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.CompareApi", "[int]")
@@ -526,9 +526,9 @@ TEST_CASE("Int.CompareApi", "[int]")
     // 非 Int 操作数 → 置错
     biu_ptr sym = biu_builtin_var(&f.ctx, "True");
     REQUIRE(sym != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_compare(&f.ctx, ia, sym) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.Neg", "[int]")
@@ -578,9 +578,9 @@ TEST_CASE("Int.Neg", "[int]")
     checkIntEqMpz(&f.ctx, pos, minAbs.v, "neg INT64_MIN");
 
     // 非 Int 操作数 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_neg(&f.ctx, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.AddSub", "[int]")
@@ -650,12 +650,12 @@ TEST_CASE("Int.AddSub", "[int]")
 
     // 非 Int 操作数 → 置错
     biu_ptr sym = biu_builtin_var(&f.ctx, "True");
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_add(&f.ctx, ibigA, sym) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_sub(&f.ctx, sym, ibigA) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.Mul", "[int]")
@@ -714,9 +714,9 @@ TEST_CASE("Int.Mul", "[int]")
                   "negative mul");
 
     // 非 Int 操作数 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_mul(&f.ctx, ia, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.DivMod", "[int]")
@@ -795,30 +795,30 @@ TEST_CASE("Int.DivModErrors", "[int]")
     snapshotInt(&f.ctx, x, before.v);
 
     // 除零：div / mod 都置错、返回 NULL、操作数不变
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_div(&f.ctx, x, zero) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_mod(&f.ctx, x, zero) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     Mpz after;
     snapshotInt(&f.ctx, x, after.v);
     CHECK(mpz_cmp(before.v, after.v) == 0);
 
     // 失败后合法运算仍可正常求值
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr sum = f.keep(biu_int_add(&f.ctx, x, zero));
     CHECK(sum != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     checkIntEqMpz(&f.ctx, sum, value.v, "after failure add");
 
     // 非 Int 操作数
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_div(&f.ctx, x, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_mod(&f.ctx, biu_builtin_var(&f.ctx, "True"), x) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // NULL ctx
     CHECK(biu_int_div(nullptr, x, x) == nullptr);
@@ -870,9 +870,9 @@ TEST_CASE("Int.BitNot", "[int]")
     CHECK(mpz_cmp(before.v, after.v) == 0);
 
     // 非 Int 操作数 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_bit_not(&f.ctx, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.Bitwise", "[int]")
@@ -924,9 +924,9 @@ TEST_CASE("Int.Bitwise", "[int]")
     checkIntEqMpz(&f.ctx, f.keep(biu_int_bit_xor(&f.ctx, ineg, iz)), expNeg1.v, "-1 ^ 0");
 
     // 非 Int 操作数 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_bit_and(&f.ctx, ithree, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.Shift", "[int]")
@@ -982,20 +982,20 @@ TEST_CASE("Int.Shift", "[int]")
     CHECK(mpz_cmp(before.v, after.v) == 0);
 
     // 负移位计数 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_shl(&f.ctx, ione, countOf(-1)) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_shr(&f.ctx, ione, countOf(-1)) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 超大计数（2^37 → limbShift = 2^31 > INT32_MAX）：非零左移报错；右移饱和
     Mpz hugeMpz;
     mpz_set_str(hugeMpz.v, "137438953472", 10);
     biu_ptr ihuge = intFromMpz(f, hugeMpz.v);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_shl(&f.ctx, ione, ihuge) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     checkIntEqMpz(&f.ctx, shr(ione, ihuge), exp0.v, "1 >> huge");
     checkIntEqMpz(&f.ctx, shr(ineg, ihuge), expNeg1.v, "-1 >> huge");
 
@@ -1005,9 +1005,9 @@ TEST_CASE("Int.Shift", "[int]")
     checkIntEqMpz(&f.ctx, shl(intFromMpz(f, z.v), ihuge), z.v, "0 << huge");
 
     // 非 Int 计数 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_shl(&f.ctx, ione, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.Hash", "[int]")
@@ -1056,13 +1056,13 @@ TEST_CASE("Int.Hash", "[int]")
     CHECK(hashOf(inegBig) != hashOf(ibig));
 
     // 错误路径：非 Int / out == NULL / NULL ctx
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     uint32_t h = 0;
     CHECK(!biu_int_hash32(&f.ctx, biu_builtin_var(&f.ctx, "True"), &h));
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(!biu_int_hash32(&f.ctx, ibig, nullptr));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(!biu_int_hash32(nullptr, ibig, &h));
 }
 
@@ -1141,22 +1141,22 @@ TEST_CASE("Int.NewErrors", "[int]")
 
     // limbs 为 NULL 但 n > 0
     CHECK(biu_int_new(&f.ctx, 1, nullptr, 1) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
 
     // n 超出 int32 计数范围（在分配前拒绝）
     CHECK(biu_int_new(&f.ctx, 1, nullptr, (size_t)INT32_MAX + 1) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
 
     // builtin 未注册 → 无法确定实例类型
     runtime_ctx noBuiltins = f.ctx;
     noBuiltins.builtins = nullptr;
-    noBuiltins.error = nullptr;
+    noBuiltins.exception = nullptr;
     CHECK(biu_int_new(&noBuiltins, 1, nullptr, 0) == nullptr);
-    CHECK(noBuiltins.error != nullptr);
+    CHECK(noBuiltins.exception != nullptr);
     CHECK(biu_int_class(&noBuiltins) == nullptr); // 纯查询不置错
-    CHECK(noBuiltins.error != nullptr);
+    CHECK(noBuiltins.exception != nullptr);
 
     // NULL ctx
     CHECK(biu_int_new(nullptr, 1, nullptr, 0) == nullptr);
@@ -1174,9 +1174,9 @@ TEST_CASE("Int.PayloadValidation", "[int]")
     CHECK(biu_int_impl_of(&f.ctx, okInst) != nullptr);
 
     auto expectInvalid = [&](biu_ptr inst) {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_int_impl_of(&f.ctx, inst) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     };
 
     // 载荷过短（< sizeof(biu_int_impl)）
@@ -1212,9 +1212,9 @@ TEST_CASE("Int.PayloadValidation", "[int]")
     biu_object *plain = createGCObject(f.state, true, nullptr, nullptr, 1);
     CHECK(!biu_int_is(&f.ctx, (biu_ptr)plain));
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_impl_of(&f.ctx, (biu_ptr)f.intClass()) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Int.OpDispatch", "[int]")
@@ -1222,10 +1222,10 @@ TEST_CASE("Int.OpDispatch", "[int]")
     IntFixture f;
 
     auto dispatch = [&](biu_op_index index, biu_ptr a, biu_ptr b) -> biu_ptr {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr r = biu_call_op_at(&f.ctx, index, a, b);
         REQUIRE(r != nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         return f.keep(r);
     };
 
@@ -1299,10 +1299,10 @@ TEST_CASE("Int.OpDispatch", "[int]")
     // 符号路径入口（biu_call_op）与按索引入口一致：Add
     biu_ptr addSym = biu_op_symbol_at(&f.ctx, BIU_OP_POS_ADD);
     REQUIRE(addSym != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr symbolResult = biu_call_op(&f.ctx, addSym, a, b);
     REQUIRE(symbolResult != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     Mpz symbolExpected;
     mpz_add(symbolExpected.v, aMpz.v, bMpz.v);
     checkIntEqMpz(&f.ctx, symbolResult, symbolExpected.v, "symbol add");
@@ -1315,10 +1315,10 @@ TEST_CASE("Int.CompareProtocol", "[int]")
     auto boolResult = [&](biu_op_pos pos, biu_ptr a, biu_ptr b) -> biu_ptr {
         biu_ptr op = biu_op_symbol_at(&f.ctx, pos);
         REQUIRE(op != nullptr);
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr r = biu_compare(&f.ctx, op, a, b);
         REQUIRE(r != nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         return r;
     };
     biu_ptr t = biu_builtin_var(&f.ctx, "True");
@@ -1362,9 +1362,9 @@ TEST_CASE("Int.CompareProtocol", "[int]")
     {
         biu_ptr sym = biu_op_symbol_at(&f.ctx, (biu_op_pos)pos);
         REQUIRE(sym != nullptr);
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_call_op(&f.ctx, sym, i1, i2) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     }
 }
 
@@ -1373,7 +1373,7 @@ TEST_CASE("Int.OpErrors", "[int]")
     IntFixture f;
 
     auto dispatch = [&](biu_op_index index, biu_ptr a, biu_ptr b) -> biu_ptr {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         return biu_call_op_at(&f.ctx, index, a, b);
     };
 
@@ -1386,47 +1386,47 @@ TEST_CASE("Int.OpErrors", "[int]")
 
     // Index / LogicNot 未重载 → 两侧均无匹配 → 置错
     CHECK(dispatch(BIU_OP_IDX_INDEX, a, b) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(dispatch(BIU_OP_IDX_LOGIC_NOT, a, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 非 Int 操作数：参数约束 Self（= builtin.Int）在 biu_call 装配层拒绝
     CHECK(dispatch(BIU_OP_IDX_ADD, a, sym) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(dispatch(BIU_OP_IDX_ADD, sym, a) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 非法载荷（size 超出容量）：类型是 builtin.Int，但原语的 biu_int_impl_of 校验拒绝
     biu_bytes *badPayload = f.makePayload(1, 2, {0, 0});
     biu_object *badInst = createGCObject(f.state, true, (biu_ptr)f.intClass(), nullptr, 1);
     object_set_field(badInst, BIU_INT_IMPL_SLOT, (biu_ptr)badPayload, FIELD_TAG_COMMON);
     CHECK(dispatch(BIU_OP_IDX_ADD, (biu_ptr)badInst, a) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // arity 不符：二元缺右操作数 / 一元多给右操作数
     CHECK(dispatch(BIU_OP_IDX_ADD, a, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(dispatch(BIU_OP_IDX_NEG, a, b) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 实现内部错误：除零、负移位计数
     CHECK(dispatch(BIU_OP_IDX_DIV, a, zero) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     biu_ptr negCount = f.keep(biu_int_from_i64(&f.ctx, -3));
     CHECK(dispatch(BIU_OP_IDX_SHIFT_LEFT, a, negCount) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // Convert 未重载：Int 没有 Convert 表项；convert(int, Int) 失败（无隐式恒等）
     biu_object *intCls = f.intClass();
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_call_convert(&f.ctx, a, (biu_ptr)intCls) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 失败后合法分派仍成功
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr ok = biu_call_op_at(&f.ctx, BIU_OP_IDX_ADD, a, b);
     REQUIRE(ok != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     Mpz expected;
     mpz_add(expected.v, value.v, value.v);
     checkIntEqMpz(&f.ctx, ok, expected.v, "after dispatch errors");
@@ -1451,7 +1451,7 @@ TEST_CASE("Int.OpsSurviveGC", "[int]")
     REQUIRE(sum1 != nullptr);
     REQUIRE(and1 != nullptr);
     REQUIRE(cmp1 != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     Mpz expectedSum, expectedAnd;
     mpz_add(expectedSum.v, aMpz.v, bMpz.v);
@@ -1467,9 +1467,9 @@ TEST_CASE("Int.OpsSurviveGC", "[int]")
     REQUIRE(cls != nullptr);
     biu_ptr tablePtr = biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD]);
     REQUIRE(tablePtr != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_op_table_check(&f.ctx, tablePtr));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 回收前的操作数 / 结果仍完好
     checkIntEqMpz(&f.ctx, sum1, expectedSum.v, "post-GC sum1");
@@ -1485,7 +1485,7 @@ TEST_CASE("Int.OpsSurviveGC", "[int]")
     REQUIRE(sum2 != nullptr);
     REQUIRE(and2 != nullptr);
     REQUIRE(cmp2 != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     checkIntEqMpz(&f.ctx, sum2, expectedSum.v, "post-GC add");
     checkIntEqMpz(&f.ctx, and2, expectedAnd.v, "post-GC and");
     Mpz cmp2Mpz;
@@ -1500,7 +1500,7 @@ TEST_CASE("Int.OpsSurviveGC", "[int]")
     // 回收后比较协议仍可用
     biu_ptr lt = biu_op_symbol_at(&f.ctx, BIU_OP_POS_LT);
     REQUIRE(lt != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr boolRes = biu_compare(&f.ctx, lt, a, b);
     REQUIRE(boolRes != nullptr);
     CHECK(boolRes == biu_builtin_var(&f.ctx, "False")); // a > b → a < b 为假
@@ -1513,7 +1513,7 @@ TEST_CASE("Int.BiuNewZero", "[int]")
     // biu_new(builtin.Int) → 实例（容量 1），成员预填充把 $impl 写为零值载荷
     biu_ptr instPtr = (biu_ptr)biu_new(&f.ctx, (biu_ptr)f.intClass(), (biu_ptr)f.state->emptyTuple, nullptr);
     REQUIRE(instPtr != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     biu_object *inst = (biu_object *)instPtr;
     CHECK(inst->head.type == GC_TYPE_OBJECT);
@@ -1539,7 +1539,7 @@ TEST_CASE("Int.MemberAccess", "[int]")
     biu_bytes *name = makeBytes(f.state, "$impl");
     biu_ptr got = biu_get(&f.ctx, v, name);
     REQUIRE(got != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(got == biu_slot_ptr(((biu_object *)v)->body[BIU_INT_IMPL_SLOT]));
     CHECK(((biu_object *)got)->head.type == GC_TYPE_BYTES);
 }

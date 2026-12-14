@@ -60,7 +60,8 @@
 #include "interface.hpp" // $IR/interface 形状（irIsInterfaceNode / irInterfaceNameOf / 成员访问器）
 #include "decorator.hpp" // $IR/decorated 形状（irIsDecoratedNode / irDecoratorsOf / …）
 #include "class.hpp"     // $IR/class 形状（irIsClassNode / irClassMembersOf / irClassPeak 用）
-#include "loop.hpp"      // $IR/loop 形状（irLoopBodyOf / irLoopCondOf / irLoopIterableOf）
+#include "loop.hpp"
+#include "exception.hpp"      // $IR/loop 形状（irLoopBodyOf / irLoopCondOf / irLoopIterableOf）
 #include "biu_rt/utf8.h" // 字符串字面量的严格 UTF-8 校验 / 编码
 #include "exp.hpp"          // CommonExpId
 #include "mlir_util.hpp"    // IrGenState / irCall / irI64 / irNull / irStringPtr
@@ -1459,6 +1460,7 @@ namespace biuc
     }
 
     inline size_t irVarDefCountOfBlock(const AST &block, const IrClosurePlan *plan);
+    inline size_t irTryAliasCount(const AST &tryNode);
 
     inline size_t irVarDefCountOfIf(const AST &ifNode, const IrClosurePlan *plan)
     {
@@ -1633,6 +1635,18 @@ namespace biuc
             else if (irIsLoopNode(*child))
                 total += irHiddenVarCountOfLoop(*child, plan) +
                          irVarDefCountOfBlock(irLoopBodyOf(*child), plan);
+            else if (child->rule == RuleKey{IR_RULE_SET, u8"try"})
+            {
+                total += irTryAliasCount(*child);
+                if (const AST *body = irTryBodyOf(*child))
+                    total += irVarDefCountOfBlock(*body, plan);
+                for (const AST *except : irTryExcepts(*child))
+                    if (const AST *body = irExceptBody(*except))
+                        total += irVarDefCountOfBlock(*body, plan);
+                if (const AST *fin = irTryFinally(*child))
+                    if (const AST *body = irFinallyBody(*fin))
+                        total += irVarDefCountOfBlock(*body, plan);
+            }
         }
         return total;
     }
@@ -1783,6 +1797,34 @@ namespace biuc
         return peak;
     }
 
+    inline size_t irExpPeakOfTry(const AST &tryNode)
+    {
+        size_t peak = 0;
+        if (const AST *body = irTryBodyOf(tryNode))
+            peak = std::max(peak, irExpPeakOfBlock(*body));
+        for (const AST *except : irTryExcepts(tryNode))
+        {
+            if (const AST *type = irExceptType(*except))
+                peak = std::max(peak, irExpPeak(*type));
+            if (const AST *body = irExceptBody(*except))
+                peak = std::max(peak, irExpPeakOfBlock(*body));
+        }
+        if (const AST *fin = irTryFinally(tryNode))
+            if (const AST *body = irFinallyBody(*fin))
+                peak = std::max(peak, irExpPeakOfBlock(*body));
+        return peak;
+    }
+
+    // try 的 alias 每个占一个帧变量槽（含模块作用域——alias 是分支局部变量）。
+    inline size_t irTryAliasCount(const AST &tryNode)
+    {
+        size_t count = 0;
+        for (const AST *except : irTryExcepts(tryNode))
+            if (irExceptName(*except) != nullptr)
+                ++count;
+        return count;
+    }
+
     inline size_t irExpPeakOfBlock(const AST &block)
     {
         size_t peak = 0;
@@ -1798,6 +1840,14 @@ namespace biuc
                 peak = std::max(peak, irExpPeakOfIf(*child));
             else if (irIsLoopNode(*child))
                 peak = std::max(peak, irExpPeakOfLoop(*child));
+            else if (child->rule == RuleKey{IR_RULE_SET, u8"try"})
+                peak = std::max(peak, irExpPeakOfTry(*child));
+            else if (child->rule == RuleKey{IR_RULE_SET, u8"raise"})
+            {
+                const std::vector<const AST *> kids = irAstChildren(*child);
+                if (!kids.empty())
+                    peak = std::max(peak, irExpPeak(*kids.front()));
+            }
             else if (irIsDefNode(*child))
                 peak = std::max(peak, irDefPeak(*child));
             else if (irIsEnumNode(*child))

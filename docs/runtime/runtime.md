@@ -47,7 +47,7 @@
 **函数调用协议（call）组件已实现**（`src/biu_rt/call.h` / `call.c`）：
 
 - 标准函数接口 `BIU_FN`（三参：`runtime_ctx *ctx` / `biu_ptr callee` / `biu_ptr args`，定义于 `runtime.h`，同时作为 `biu_object.finalizer` 的类型；旧两参格式已移除）；
-- 运行时基础上下文 `runtime_ctx`（caller 虚拟栈帧、builtin module 对象锚点 `builtins`（biu_ptr）、错误标志、vTable 缓存 `vtableCache`、模块实例缓存 `moduleCache`（读写 helpers 见 [module_cache](call.md) §3.1 / `src/biu_rt/module_cache.h`））；
+- 运行时基础上下文 `runtime_ctx`（caller 虚拟栈帧、builtin module 对象锚点 `builtins`（biu_ptr）、异常/错误状态、vTable 缓存 `vtableCache`、模块实例缓存 `moduleCache`（读写 helpers 见 [module_cache](call.md) §3.1 / `src/biu_rt/module_cache.h`））；
 - 参数装配辅助 `biu_call`（位置/命名填充、越界与覆盖报错、默认值工厂、类型检查经 `biu_obj_is_type` 按类型系统规则执行、args 经帧 `value[2]` 全程 GC 可达）；
 - 函数对象布局（见 [layout.md](layout.md) §5.1）；函数描述对象 / 参数描述对象（类型系统对象）见 [type_sys.md](../type_sys.md) §2 / §4。
 
@@ -56,7 +56,7 @@
 **builtin 内置模块（builtin）组件已实现**（`src/biu_rt/builtin.c`）：
 
 - builtin 是 mobius 语言的内置模块（所有其他模块都会引入；实际实现是 runtime 的一部分，非 `.biu` 源码编译）；
-- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号 + `builtin.Int` / `builtin.Str` / `builtin.Float` / `builtin.List` / `builtin.Dict` class，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 23 个成员符号仅存于枚举符号表（含仅重载用的 `Hash` / `Convert`），见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**25 个 var_desc 模块变量**（含 `convert` / `Str` / `Float` / `List` / `Dict`），按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
+- 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号 + `builtin.Int` / `builtin.Str` / `builtin.Float` / `builtin.List` / `builtin.Dict` / `builtin.Exception` class，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 23 个成员符号仅存于枚举符号表（含仅重载用的 `Hash` / `Convert`），见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**26 个 var_desc 模块变量**（含 `convert` / `Str` / `Float` / `List` / `Dict` / `Exception`），按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
 - 一般对象布局（`biu_object`：`type` 指向具体类型、`extendType == 0`、`body` 按顺序存储成员）与 builtin 中的对象细节见 [builtin.md](../builtin.md)；入口标准见 [layout.md](layout.md) §6.2/§6.3。
 
 **大整数（bigint）组件已实现（表示 + 构造 + 全部数值运算符）**（`src/biu_rt/bigint.h` / `bigint.c`；规格见 [bigint.md](bigint.md)）：
@@ -82,7 +82,7 @@
 - module 语义：`biu_get` 对 module **先做子模块探测**（`moduleCache` 按完整点分名查直接子模块，命中优先于模块变量），未命中回落到 closure 的 var_desc 按名解析（None = NULL 无错）；完整名 = **规范 module 名**（[module.md](../module.md) §5.4：package 名 + 规范模块段），故缓存树首层即 package，跨包同名 module 互不共享（[call.md](call.md) §3.1）；
 - `biu_iface` 目标统一寻址（ops.h §1）：`biu_get`/`biu_set` **穿透 data（impl）** 直接访问具体成员；`biu_get_fast`/`biu_set_fast` 的 index = toType（接口）成员序数，经 vTable `field_index` 翻译到 data 实际成员槽（vTable 缺失 / 越界 → error）；写校验一律按 **data 自身 class 成员表**；
 - type_spec 对象本身作为目标（如 `List<Int>` 这类特化类型对象，非实例；ops.h §0/§3）：**两条读路径同走目标替换**——raw（`body[1]`）为 class → 视同原始 class 对象解析：`biu_get` 按名定位（元表核心槽 / 自身 `body[7]` 类级成员表，读 raw 存储，与 `get(raw, name)` 等价）、`biu_get_fast` 按 index 直读 raw body 槽（`fast(spec, i)` ≡ `fast(raw, i)`，越界按 raw size）；spec 无独立成员存储，含实参的特化显示名不提供，自身内部槽（0 = 分层实参、1 = raw）不经 ops 开放；raw 非 class（func_desc 等）→ error；写（`biu_set`/`biu_set_fast`）维持内部类型对象只读；
-- 写成员 `biu_set(ctx, obj, name, value)` / `biu_set_fast(ctx, obj, index, value)`（**均返回 void**，失败仅经 `ctx->error`）——module：**已存在变量可覆盖**（含置 NULL）、不可新增、**子模块只读**；**内部类型对象只读**（extendType != 0 且非 module）；槽 tag CONST / REF 拒绝写；约束槽非 NULL 时经 `biu_obj_is_type` 校验（NULL / 全 F = 无约束）；
+- 写成员 `biu_set(ctx, obj, name, value)` / `biu_set_fast(ctx, obj, index, value)`（**均返回 void**，失败仅经 `ctx->exception`）——module：**已存在变量可覆盖**（含置 NULL）、不可新增、**子模块只读**；**内部类型对象只读**（extendType != 0 且非 module）；槽 tag CONST / REF 拒绝写；约束槽非 NULL 时经 `biu_obj_is_type` 校验（NULL / 全 F = 无约束）；
 - hash map（type == NULL、extendType == 9）为运行时内部结构，**四函数不开放**（type 不可解析 → 元表定位失败；写按内部类型只读拒绝），语言层读写经 hash_map API（ops.h §0.2）；
 - import 原语 `biu_import(ctx, base_mod, name, mod_init)`——**有缓存时优先返回缓存结果**（`moduleCache`，命中不重复执行 init）；`base_mod` NULL = 根模块；`mod_init` 提供 `biu_module$init` 入口（NULL = 目录型空白 module：空 closure + builtin.Module 锚点）；**逐级使用**（name 不含 `.`）——链从 **package 层**起（`biu_import(NULL, pkg, NULL)` → `biu_import(pkg, 段…, init)`，故 `body[0]` = 规范全名 `pkg.a.b`；`builtin` 为无 package 段的全局名）；返回被 import 的 module（缓存不可用降级时返回对象保持 pin=true 防悬垂，ops.h §5）；
 - 比较 `biu_compare(ctx, op, left, right)`（**ops.h §6**）——六个比较运算符（`builtin.Operator.LT/LE/GT/GE/EQ/NEQ` 符号量）的求值入口：识别 `op` → 经 `ctx->builtins` 解析 `builtin.Operator.Compare` → `biu_call_op` 分派（左表优先 / 逆序匹配 / 反射右表 / 类方法调用，操作数作位置实参）→ 结果须为 `builtin.Int`，判定量取其载荷 `size` 的**符号**（负 / 零 / 正，无需大整数算术，见 [bigint.md](bigint.md) §3）→ 按运算符映射为 **`builtin.Bool.True` / `False`** 符号量返回；`Compare` 自身与其它运算符符号、非符号量 `op`、NULL 操作数、`Compare` 返回非 Int 或载荷非法、builtin 未注册均置错返回 NULL；
@@ -90,7 +90,7 @@
   - `biu_bytes_new(ctx, data, len, pin)` —— 把裸字节（MLIR 的 global 常量）转成 `biu_bytes`（名字载体）；`data` 可为 NULL（`len == 0`）；失败返回 NULL 并置错；
   - `biu_scope_define(ctx, module, name, value, isConst)` —— 把 `[name, builtin.Any, 带 tag 的 value]` 追加进 module 的变量环境（重建更长的 closure，旧元素原样保留），这是**新增模块变量**的入口之一（`biu_set` 对 module 只可覆盖既有变量）；同名已存在 → 失败；`isConst` 写 `FIELD_TAG_CONST`（读路径 `biu_get` 归一化、写路径 `biu_set` 拒绝覆盖）。类型槽固定填 `builtin.Any` 且**不做**约束检查——import 绑定没有源码级约束语法，且值可为任意对象。
   - `biu_scope_var_def(ctx, module, name, type, value, isConst)` —— 同上，但类型约束槽由调用方给出，并**执行** `biu_obj_is_type(ctx, value, type)`（不满足 → 置错 + 失败，不写 closure）。`type == NULL` **不**被特判成 `Any`：`NULL` 保持本义 = `builtin.None`（「只允许 None」），省略约束时由生成代码显式传 `biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)`（编译期义务）。这是模块级 `let` / `const` 的落地原语（[grammar/var.md](../grammar/var.md) §2/§5.1）。
-  - 两函数遵循 ops 的「入口清 `ctx->error`、失败置哨兵」纪律，失败出口不遗留 pin 对象；
+  - 两函数遵循统一异常纪律（失败写 `ctx->exception`，入口不清），失败出口不遗留 pin 对象；
 - 栈帧生命周期与求值栈（**ops.h §8**，代码生成支撑，消费方 = 表达式语句的 MLIR 降级，见 [grammar/exp.md](../grammar/exp.md) §9 与 [layout.md](layout.md) §2.5）：
   - `biu_frame_current(ctx)` —— 返回 `ctx->callerFrame`（生成代码在函数入口先存下调用方帧）；
   - `biu_frame_enter(ctx, extraSlots)` / `biu_frame_leave(ctx, callerFrame)` —— 被调用方入口建帧（容量 `BIU_FRAME_VAR_BASE + extraSlots`）+ 挂链 + 切换 `ctx->callerFrame`，出口断链 + 还原（[layout.md](layout.md) §2.1 协议的落地形态）；
@@ -123,7 +123,7 @@
   - `biu_bool_is_type(ctx, obj, type)` / `biu_bool_and` / `biu_bool_or` / `biu_bool_xor(ctx, l, r)` —— `is` 与逻辑三符，一律产出 `builtin.Bool.True` / `False` **符号量**（不经 C `bool` 返回 ABI）；逻辑运算**严格真值化**（只认那两个锚点）；
   - `biu_bool_test(ctx, value)` → C `bool`（LLVM `i1`）与 `biu_bool_normalize(ctx, value)` → 符号量 —— `and` / `or` **短路**的两块底座：生成代码用前者取 `scf.if` 的条件、用后者确认分支交出的结果仍是 `builtin.Bool`；
   - 类型特化复用 type_sys 的 `biu_type_spec(ctx, callee, args)`（ops 不重复实现）。
-  - 与 §7 的差别：**本组只置不清 `ctx->error`**（参与线性生成代码，失败必须存活到函数返回）；
+  - 与 §7 的差别：**本组只置不清 `ctx->exception`**（参与线性生成代码，失败必须存活到函数返回）；
 - ref 对象（**ops.h §10**，规格 [grammar/ref.md](../grammar/ref.md)）：`biu_ref` 是**值代理**
   （`{ getter, setter }`，`GC_TYPE_REF`，布局与 GC 遍历见 [gc.md](gc.md) §3.4/§6）；
   - `biu_ref_new(ctx, getter, setter)` —— 新建 ref；`setter` 可为 `NULL`；`pin=false`（调用方
@@ -173,7 +173,7 @@
   `extendType = BIU_INTERFACE_EXTEND_TYPE`、`body[0]` 名、`body[1]` 描述表），故
   `biu_obj_interface_check` / `biu_fill_composite` **零改动**即可工作。tag 决策留在运行期
   （生成代码只传普通指针 + 立即量），构造期 pin/unpin 纪律同 `biu_enum_new`；
-- 六函数入口 `ctx->error` = NULL（本次调用自洽，ops.h §4）；§8 / §9 / §11 / §14 / §15 原语只置不清（它们参与线性生成代码）；GC 纪律与返回对象契约见 ops.h。
+- 异常为粘性状态，六函数入口不清 `ctx->exception`；§8 / §9 / §11 / §14 / §15 原语只置不清（它们参与线性生成代码）；GC 纪律与返回对象契约见 ops.h。
 
 > **ops 契约（分派表 / iface 寻址 / module 与 import 语义 / 错误与 GC 纪律 / ref 原语 / 赋值原语）详见 `src/biu_rt/ops.h` 头注释**；测试基准 `test/ops_test.cpp`（含 `[ops][ref]` 与 `[ops][assign]` 的原语用例）。
 

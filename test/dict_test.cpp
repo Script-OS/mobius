@@ -89,7 +89,7 @@ namespace
 TEST_CASE("Dict.ClassObject", "[Dict]")
 {
     DictFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_object *cls = f.dictClass();
     REQUIRE(cls != nullptr);
     CHECK(biu_builtin_var(&f.ctx, "Dict") == (biu_ptr)cls);
@@ -111,14 +111,14 @@ TEST_CASE("Dict.ClassObject", "[Dict]")
     CHECK(cmi->size == 6 * BIU_MEMBER_INDEX_STRIDE);
     REQUIRE(biu_slot_ptr(cls->body[BIU_DICT_ITERATOR_CLASS_SLOT]) != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_new(&f.ctx, (biu_ptr)cls, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr); // 裸 Dict() 不允许
+    CHECK(f.ctx.exception != nullptr); // 裸 Dict() 不允许
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr emptySpec = f.keep(biu_type_spec(&f.ctx, (biu_ptr)cls, (biu_ptr)f.state->emptyTuple));
     REQUIRE(emptySpec != nullptr); // Dict{} ≡ Dict{Any, Any}
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_object *emptySpecObj = (biu_object *)emptySpec;
     biu_ptr layersPtr = biu_slot_ptr(emptySpecObj->body[BIU_TYPE_SPEC_ARGS_FIELD]);
     REQUIRE(layersPtr != nullptr);
@@ -154,14 +154,14 @@ TEST_CASE("Dict.Methods", "[Dict]")
     biu_ptr b = f.makeStr("b");
 
     CHECK(biu_dict_insert(&f.ctx, dict, one, a) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_dict_insert(&f.ctx, dict, two, b) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_dict_insert(&f.ctx, dict, f.makeInt(1), f.makeStr("dup")) == nullptr);
-    CHECK(f.ctx.error != nullptr); // 重复 key 错误
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr); // 重复 key 错误
+    f.ctx.exception = nullptr;
 
     biu_ptr has1 = f.keep(biu_dict_has(&f.ctx, dict, f.makeInt(1)));
     REQUIRE(has1 != nullptr);
@@ -176,15 +176,15 @@ TEST_CASE("Dict.Methods", "[Dict]")
     REQUIRE(size != nullptr);
     CHECK(f.intValue(size) == 2);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr removed = f.keep(biu_dict_remove(&f.ctx, dict, f.makeInt(1)));
     REQUIRE(removed != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.strEq(removed, "a"));
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_dict_remove(&f.ctx, dict, f.makeInt(1)) == nullptr);
-    CHECK(f.ctx.error == nullptr); // 缺失 key = None，不置错
+    CHECK(f.ctx.exception == nullptr); // 缺失 key = None，不置错
 
     biu_ptr size2 = f.keep(biu_dict_size(&f.ctx, dict));
     REQUIRE(size2 != nullptr);
@@ -200,15 +200,15 @@ TEST_CASE("Dict.Find", "[Dict]")
     CHECK(biu_dict_insert(&f.ctx, dict, f.makeInt(1), f.makeStr("y")) == nullptr);
     CHECK(biu_dict_insert(&f.ctx, dict, f.makeInt(2), f.makeStr("z")) == nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr found = f.keep(biu_dict_find(&f.ctx, dict, f.makeStr("y")));
     REQUIRE(found != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.intValue(found) == 1);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_dict_find(&f.ctx, dict, f.makeStr("nope")) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // Value 无 Compare：identity fallback
     biu_ptr anyDict = f.keep(biu_dict_new(&f.ctx, (biu_ptr)f.intClass(),
@@ -216,10 +216,10 @@ TEST_CASE("Dict.Find", "[Dict]")
     REQUIRE(anyDict != nullptr);
     biu_ptr obj = biu_builtin_var_at(&f.ctx, BIU_BUILTIN_OPERATOR);
     CHECK(biu_dict_insert(&f.ctx, anyDict, f.makeInt(7), obj) == nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr foundObj = f.keep(biu_dict_find(&f.ctx, anyDict, obj));
     REQUIRE(foundObj != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.intValue(foundObj) == 7);
 }
 
@@ -230,7 +230,7 @@ TEST_CASE("Dict.Put", "[Dict]")
     REQUIRE(dict != nullptr);
     CHECK(biu_dict_put(&f.ctx, dict, f.makeInt(1), f.makeStr("a")) == nullptr);
     CHECK(biu_dict_put(&f.ctx, dict, f.makeInt(1), f.makeStr("b")) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_ptr sz = f.keep(biu_dict_size(&f.ctx, dict));
     REQUIRE(sz != nullptr);
     CHECK(f.intValue(sz) == 1);
@@ -245,9 +245,9 @@ TEST_CASE("Dict.Put", "[Dict]")
                                           (biu_ptr)biu_builtin_var(&f.ctx, "Any")));
     REQUIRE(anyDict != nullptr);
     biu_ptr op = biu_builtin_var_at(&f.ctx, BIU_BUILTIN_OPERATOR);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_dict_put(&f.ctx, anyDict, op, f.makeInt(1)) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Dict.Index", "[Dict]")
@@ -258,17 +258,17 @@ TEST_CASE("Dict.Index", "[Dict]")
     biu_ptr key = f.makeInt(1);
 
     // 缺失读取：None，不置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr ref0 = f.keep(biu_dict_index(&f.ctx, dict, key));
     REQUIRE(ref0 != nullptr);
-    CHECK(f.ctx.error == nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception == nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_ref_resolve(&f.ctx, ref0) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 写入 upsert
     CHECK(biu_ref_assign(&f.ctx, ref0, f.makeStr("one")));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_ptr ref1 = f.keep(biu_dict_index(&f.ctx, dict, f.makeInt(1)));
     REQUIRE(ref1 != nullptr);
     biu_ptr got = f.keep(biu_ref_resolve(&f.ctx, ref1));
@@ -282,9 +282,9 @@ TEST_CASE("Dict.Index", "[Dict]")
     CHECK(f.strEq(got2, "uno"));
 
     // 非法 Value
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_ref_assign(&f.ctx, ref1, f.makeInt(7)));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Dict.Iterator", "[Dict]")
@@ -325,17 +325,17 @@ TEST_CASE("Dict.Errors", "[Dict]")
     // 非 Hashable key：Operator 枚举对象没有 Hash 实现
     biu_ptr nonHashable = biu_builtin_var_at(&f.ctx, BIU_BUILTIN_OPERATOR);
     REQUIRE(nonHashable != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_dict_insert(&f.ctx, dict, nonHashable, f.makeStr("x")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 畸形 $impl
     biu_ptr bad = f.makeDict();
     REQUIRE(bad != nullptr);
     object_set_field((biu_object *)bad, BIU_DICT_IMPL_SLOT, f.makeInt(1), FIELD_TAG_COMMON);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_dict_size(&f.ctx, bad) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Dict.GC", "[Dict]")

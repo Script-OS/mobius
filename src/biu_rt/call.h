@@ -17,7 +17,7 @@ extern "C"
     //                类型检查保守降级）；由 builtin 模块的 init 入口填充
     //                （biu_module$init$builtin 写 ctx->builtins = mod，见 docs/builtin.md
     //                §4/§5.1）；类型检查经其 closure 变量环境按名解析锚点
-    //   error        错误标志：非 NULL = 出错（现阶段为静态哨兵，未来替换为异常对象）
+    //   exception    当前异常/错误对象（NULL = 无；docs/runtime/exception.md）
     //   vtableCache  全局 vTable 缓存：biu_hash_map（pin=true 保活，见 type_sys.md §9.4）；
     //                biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 / 初始化时 state 为
     //                NULL / 分配失败 OOM → biu_vtable_get 降级为不缓存直接创建）；
@@ -42,7 +42,10 @@ extern "C"
         // 不做任何名字遍历。不是新的 GC 根——元组经 builtins → module → closure →
         // Operator → body[1] 可达（docs/runtime/call.md §3）。
         biu_ptr operatorSymbols;
-        biu_ptr error;
+        biu_ptr exception;      // 当前异常对象（NULL = 无；docs/runtime/exception.md）
+        biu_ptr exceptionTrace; // 最近 raise 的 trace（file / line / col / frameDepth）
+        biu_ptr exceptionRoot;  // 内部 GC 根（pin tuple：exception / trace / 通用模板）
+        uint32_t entryDepth;    // import 嵌套深度；0 = 程序入口边界
         biu_object *vtableCache;
         biu_object *moduleCache;
     };
@@ -69,7 +72,7 @@ extern "C"
     //   4) 最终参数对象在装配开始（步骤 4）即挂载于 ctx->callerFrame->value[2]
     //      （BIU_FRAME_ARGS），装配与调用期间全程可被 GC 标记；调用结束
     //      （含装配失败）复位为 NULL。
-    // 返回被调用函数的结果；出错时返回 NULL 并置 ctx->error（现阶段仅作非 NULL 标志）。
+    // 返回被调用函数的结果；出错时返回 NULL 并置 ctx->exception（现阶段仅作非 NULL 标志）。
     // kwargs 为 biu_tuple（成对排列：(biu_bytes 参数名, 值)），NULL 表示无命名参数。
     biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 

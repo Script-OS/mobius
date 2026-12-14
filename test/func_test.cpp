@@ -75,7 +75,7 @@ namespace
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin"), FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
             REQUIRE(r == (biu_ptr)mod);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             builtinMod = mod;
         }
 
@@ -112,14 +112,14 @@ TEST_CASE("Func.NativeNew", "[func]")
 
     biu_ptr native = biu_native_new(&f.ctx, (biu_ptr)&passthrough);
     REQUIRE(native != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(((biu_object *)native)->head.type == GC_TYPE_NATIVE);
     CHECK(((biu_native *)native)->value == reinterpret_cast<uintptr_t>(&passthrough));
 
     // NULL 函数指针 → 置错 + NULL
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_native_new(&f.ctx, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +137,7 @@ TEST_CASE("Func.FuncNewLayout", "[func]")
     biu_ptr fnObj = biu_func_new(&f.ctx, name, /*spec_desc=*/nullptr, (biu_ptr)args, native, anyT,
                                  /*closure=*/nullptr);
     REQUIRE(fnObj != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     // 函数对象：BIU_FUNC_OBJ_SIZE 槽（self / Self 上下文均零初始化 = NULL）、
     // type → 函数描述对象
@@ -170,11 +170,11 @@ TEST_CASE("Func.FuncNewWithClosure", "[func]")
     // 定义处 closure = 一个真实的 closure 元组
     biu_ptr closure = biu_frame_open_closure(&f.ctx, (biu_ptr)f.bottom, /*parent=*/nullptr, 1);
     REQUIRE(closure != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr fnObj = biu_func_new(&f.ctx, name, nullptr, nullptr, native, anyT, closure);
     REQUIRE(fnObj != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     CHECK(biu_slot_ptr(((biu_object *)((biu_object *)fnObj)->type)->body[BIU_FUNC_CLOSURE_FIELD]) == closure);
 }
 
@@ -188,33 +188,33 @@ TEST_CASE("Func.FuncNewRejectsBadInput", "[func]")
     biu_tuple *args = f.makeParams(1, anyT);
 
     // 函数名不是 biu_bytes
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_func_new(&f.ctx, (biu_ptr)args, nullptr, (biu_ptr)args, native, anyT, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 描述表不是元组
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_func_new(&f.ctx, name, name, (biu_ptr)args, native, anyT, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 描述表长度不是 stride 的整数倍
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple *badTable = createGCTuple(f.state, /*pin=*/true, 4);
     CHECK(biu_func_new(&f.ctx, name, nullptr, (biu_ptr)badTable, native, anyT, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 函数指针缺失 / 不是 biu_native
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_func_new(&f.ctx, name, nullptr, (biu_ptr)args, nullptr, anyT, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_func_new(&f.ctx, name, nullptr, (biu_ptr)args, (biu_ptr)args, anyT, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 返回值约束不是类型对象
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_func_new(&f.ctx, name, nullptr, (biu_ptr)args, native, (biu_ptr)args, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -238,20 +238,20 @@ TEST_CASE("Func.ArgAt", "[func]")
     CHECK(biu_arg_at(&f.ctx, (biu_ptr)args, 0) == i1);
     CHECK(biu_arg_at(&f.ctx, (biu_ptr)args, 1) == i2);
     CHECK(biu_arg_at(&f.ctx, (biu_ptr)args, 2) == nullptr); // None 是合法值
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 越界
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_arg_at(&f.ctx, (biu_ptr)args, 3) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_arg_at(&f.ctx, (biu_ptr)args, -1) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 非元组
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_arg_at(&f.ctx, i1, 0) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -275,28 +275,28 @@ TEST_CASE("Func.FuncParam", "[func]")
 
     biu_ptr fnObj = biu_func_new(&f.ctx, name, nullptr, (biu_ptr)args, native, anyT, nullptr);
     REQUIRE(fnObj != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     CHECK(biu_func_param(&f.ctx, fnObj, 0) == intT);
     CHECK(biu_func_param(&f.ctx, fnObj, 1) == anyT);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 越界 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_func_param(&f.ctx, fnObj, 2) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 非函数对象（用 builtin 的 Int 类型对象）→ 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_func_param(&f.ctx, intT, 0) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 无参数表的函数对象 → 置错
     biu_ptr bare = biu_func_new(&f.ctx, name, nullptr, nullptr, native, anyT, nullptr);
     REQUIRE(bare != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_func_param(&f.ctx, bare, 0) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // Self 上下文解析（docs/runtime/call.md §4.1 / ops.h §13）：
@@ -328,7 +328,7 @@ TEST_CASE("Func.FuncParamSelfContext", "[func]")
 
     biu_ptr fnObj = biu_func_new(&f.ctx, name, nullptr, (biu_ptr)args, native, anyT, nullptr);
     REQUIRE(fnObj != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     // 无 Self 上下文 → 裸 Self 原样返回（既有失败路径）
     CHECK(biu_func_param(&f.ctx, fnObj, 0) == (biu_ptr)selfVar);
@@ -336,18 +336,18 @@ TEST_CASE("Func.FuncParamSelfContext", "[func]")
 
     // body[1] = class → 裸 Self 解析为该 class；其它约束仍原样
     biu_func_obj_bind_self_type(&f.ctx, fnObj, (biu_ptr)cls);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     CHECK(biu_func_param(&f.ctx, fnObj, 0) == (biu_ptr)cls);
     CHECK(biu_func_param(&f.ctx, fnObj, 1) == anyT);
 
     // body[0] = 实例 → 从实例推导其 class
     biu_object *inst = createGCObject(f.state, /*pin=*/true, (biu_ptr)cls, nullptr, 0);
     REQUIRE(inst != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_func_obj_bind_self_type(&f.ctx, fnObj, nullptr); // 清 Self 上下文
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_func_obj_bind_self(&f.ctx, fnObj, (biu_ptr)inst);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     CHECK(biu_func_param(&f.ctx, fnObj, 0) == (biu_ptr)cls);
 }
 
@@ -365,18 +365,18 @@ TEST_CASE("Func.CalleeClosureOfFunctionObject", "[func]")
     // 定义处无 closure：返回 NULL 且**不置错**
     biu_ptr plain = biu_func_new(&f.ctx, name, nullptr, nullptr, native, anyT, nullptr);
     REQUIRE(plain != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_callee_closure(&f.ctx, plain) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 定义处有 closure：原样返回
     biu_ptr closure = biu_frame_open_closure(&f.ctx, (biu_ptr)f.bottom, /*parent=*/nullptr, 2);
     REQUIRE(closure != nullptr);
     biu_ptr nested = biu_func_new(&f.ctx, name, nullptr, nullptr, native, anyT, closure);
     REQUIRE(nested != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_callee_closure(&f.ctx, nested) == closure);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -391,28 +391,28 @@ TEST_CASE("Func.ClosureVarDef", "[func]")
 
     biu_ptr closure = biu_frame_open_closure(&f.ctx, (biu_ptr)f.bottom, /*parent=*/nullptr, 2);
     REQUIRE(closure != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     // 正常写入 → 可经 biu_closure_var_at 读回
     REQUIRE(biu_closure_var_def(&f.ctx, closure, 0, (biu_ptr)mkBytes(f.state, "x"), anyT, value,
                                 /*isConst=*/false));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_closure_var_at(&f.ctx, closure, 0) == value);
 
     // 同一槽再定义一个 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_closure_var_def(&f.ctx, closure, 0, (biu_ptr)mkBytes(f.state, "y"), anyT, value, false));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 越界 → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_closure_var_def(&f.ctx, closure, 2, (biu_ptr)mkBytes(f.state, "z"), anyT, value, false));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 名字不是 biu_bytes → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_closure_var_def(&f.ctx, closure, 1, value, anyT, value, false));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Func.ClosureVarDefConstIsReadOnly", "[func]")
@@ -429,14 +429,14 @@ TEST_CASE("Func.ClosureVarDefConstIsReadOnly", "[func]")
 
     REQUIRE(biu_closure_var_def(&f.ctx, closure, 0, (biu_ptr)mkBytes(f.state, "k"), anyT, value,
                                 /*isConst=*/true));
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     // const 变量：写被拒绝（值槽带 FIELD_TAG_CONST）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_closure_var_set(&f.ctx, closure, 0, other));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     // 原值不变
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_closure_var_at(&f.ctx, closure, 0) == value);
 }
 
@@ -452,7 +452,7 @@ TEST_CASE("Func.ClosureVarDefChecksConstraint", "[func]")
     REQUIRE(closure != nullptr);
 
     // 值与约束不符（Int 值 + Bool 约束）→ 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_closure_var_def(&f.ctx, closure, 0, (biu_ptr)mkBytes(f.state, "v"), boolT, value, false));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }

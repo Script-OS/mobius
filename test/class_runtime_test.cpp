@@ -165,7 +165,7 @@ namespace
                              (biu_ptr)mkBytes(state, "builtin"), FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
             REQUIRE(r == (biu_ptr)mod);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             builtinMod = mod;
         }
         ~ClassRuntimeFixture() { releaseGCState(state); }
@@ -197,7 +197,7 @@ namespace
             biu_ptr r = biu_class_new(&ctx, (biu_ptr)mkBytes(state, name), nullptr, nullptr,
                                       clsIndex, nullptr, nullptr, nullptr, cmi);
             REQUIRE(r != nullptr);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             return (biu_object *)r;
         }
 
@@ -217,7 +217,7 @@ namespace
             const biu_int_impl *impl = biu_int_impl_of(&ctx, value);
             if (impl == nullptr)
             {
-                ctx.error = nullptr; // 非 Int 实例：断言失败，但不污染后续检查
+                ctx.exception = nullptr; // 非 Int 实例：断言失败，但不污染后续检查
                 return false;
             }
             if (expected == 0)
@@ -444,7 +444,7 @@ namespace
                                   nullptr, (biu_ptr)clsIndex, nullptr, nullptr, nullptr,
                                   (biu_ptr)cmi);
         REQUIRE(r != nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
 
         biu_object *cls = (biu_object *)r;
         // type → builtin.Class（class 对象的元类型）
@@ -481,31 +481,31 @@ namespace
         biu_ptr emptyName = (biu_ptr)createGCBytes(f.state, /*pin=*/true, 0);
         CHECK(biu_class_new(&f.ctx, emptyName, nullptr, nullptr, goodIndex, nullptr, nullptr,
                             nullptr, nullptr) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 名不是 biu_bytes
         CHECK(biu_class_new(&f.ctx, (biu_ptr)f.state->emptyTuple, nullptr, nullptr, goodIndex,
                             nullptr, nullptr, nullptr, nullptr) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 成员索引表缺失
         CHECK(biu_class_new(&f.ctx, name, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                             nullptr) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 成员索引表非 tuple（用 biu_bytes 顶替）
         CHECK(biu_class_new(&f.ctx, name, nullptr, nullptr, (biu_ptr)mkBytes(f.state, "idx"),
                             nullptr, nullptr, nullptr, nullptr) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 注意：**空元组是合法的空成员索引表**（长度 0 是偶数）—— 原语不拒绝它；
         // 生成端总是至少放入 `__init__`，故这里只记录该行为，不当作错误路径。
         {
-            f.ctx.error = nullptr;
+            f.ctx.exception = nullptr;
             biu_tuple *empty = createGCTuple(f.state, /*pin=*/true, 0);
             CHECK(biu_class_new(&f.ctx, name, nullptr, nullptr, (biu_ptr)empty, nullptr, nullptr,
                                 nullptr, nullptr) != nullptr);
-            CHECK(f.ctx.error == nullptr);
+            CHECK(f.ctx.exception == nullptr);
         }
 
         // 成员索引表奇数长
@@ -513,28 +513,28 @@ namespace
         odd->value[0] = (biu_ptr)mkBytes(f.state, "x");
         CHECK(biu_class_new(&f.ctx, name, nullptr, nullptr, (biu_ptr)odd, nullptr, nullptr,
                             nullptr, nullptr) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 类成员索引表奇数长
         CHECK(biu_class_new(&f.ctx, name, nullptr, nullptr, goodIndex, nullptr, nullptr, nullptr,
                             (biu_ptr)odd) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // mixins 非 tuple
         CHECK(biu_class_new(&f.ctx, name, nullptr, nullptr, goodIndex, (biu_ptr)mkBytes(f.state, "m"),
                             nullptr, nullptr, nullptr) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // prefill 非对象（bytes）
         CHECK(biu_class_new(&f.ctx, name, nullptr, nullptr, goodIndex, nullptr,
                             (biu_ptr)mkBytes(f.state, "p"), nullptr, nullptr) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 正常路径仍可用（确认上面的失败不是环境问题）；先清掉前面残留的错误
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_class_new(&f.ctx, name, nullptr, nullptr, goodIndex, nullptr, nullptr, nullptr,
                             nullptr) != nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
     }
 
     TEST_CASE("ClassRuntime.MemberDefLocates", "[class-runtime]")
@@ -545,13 +545,13 @@ namespace
                                     {{"m", nullptr}});
         biu_object *inst = f.instantiate(cls);
         REQUIRE(inst != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         CHECK(inst->size == 3); // 实例容量 = 成员索引表长度
 
         // 实例：按成员序数定位（x = 1、y = 2）
         biu_ptr one = biu_int_from_i64(&f.ctx, 1);
         REQUIRE(biu_member_def(&f.ctx, (biu_ptr)inst, (biu_ptr)mkBytes(f.state, "x"), one, false));
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(biu_slot_ptr(inst->body[1]) == one);
 
         biu_ptr two = biu_int_from_i64(&f.ctx, 2);
@@ -560,12 +560,13 @@ namespace
 
         // 未知成员名 → 失败
         CHECK(!biu_member_def(&f.ctx, (biu_ptr)inst, (biu_ptr)mkBytes(f.state, "nope"), one, false));
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
+        f.ctx.exception = nullptr;
 
         // class 对象：按 8 + 序数定位（m = 8）
         biu_ptr fnish = biu_int_from_i64(&f.ctx, 7);
         REQUIRE(biu_member_def(&f.ctx, (biu_ptr)cls, (biu_ptr)mkBytes(f.state, "m"), fnish, true));
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(biu_slot_ptr(cls->body[BIU_CLASS_MEMBERS_BASE]) == fnish);
 
         // 非实例 / 非 class 的内部类型对象（enum 对象）→ 拒绝
@@ -574,7 +575,7 @@ namespace
         biu_ptr enumObj = biu_enum_new(&f.ctx, (biu_ptr)mkBytes(f.state, "E"), (biu_ptr)names);
         REQUIRE(enumObj != nullptr);
         CHECK(!biu_member_def(&f.ctx, enumObj, (biu_ptr)mkBytes(f.state, "x"), one, false));
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     }
 
     TEST_CASE("ClassRuntime.ConstMemberReadOnly", "[class-runtime]")
@@ -589,23 +590,23 @@ namespace
 
         // const 成员：定义期打 FIELD_TAG_CONST
         REQUIRE(biu_member_def(&f.ctx, (biu_ptr)inst, (biu_ptr)mkBytes(f.state, "ro"), one, true));
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         // 用户写入被拒（运行期 const 只读的唯一证据）
         biu_set(&f.ctx, (biu_ptr)inst, mkBytes(f.state, "ro"), nine);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
         CHECK(biu_slot_ptr(inst->body[1]) == one); // 值未变
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
 
         // 同一 CONST 槽再次定义也被拒
         CHECK(!biu_member_def(&f.ctx, (biu_ptr)inst, (biu_ptr)mkBytes(f.state, "ro"), nine, true));
-        CHECK(f.ctx.error != nullptr);
-        f.ctx.error = nullptr;
+        CHECK(f.ctx.exception != nullptr);
+        f.ctx.exception = nullptr;
 
         // 可写成员：定义后仍能被 biu_set 改写
         REQUIRE(biu_member_def(&f.ctx, (biu_ptr)inst, (biu_ptr)mkBytes(f.state, "rw"), one, false));
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         biu_set(&f.ctx, (biu_ptr)inst, mkBytes(f.state, "rw"), nine);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(biu_slot_ptr(inst->body[2]) == nine);
     }
 
@@ -624,7 +625,7 @@ namespace
         biu_ptr r = biu_class_new(&f.ctx, (biu_ptr)mkBytes(f.state, "D"), nullptr, nullptr, own,
                                   (biu_ptr)mixins, nullptr, nullptr, nullptr);
         REQUIRE(r != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_object *cls = (biu_object *)r;
         // 合并 = 基类(__init__, a, s) + 自身(__init__, s, b)，按名去重 → __init__ / a / s / b
@@ -689,7 +690,7 @@ namespace
             "    const y: Int = 2\n"
             "let p: Any = C()\n",
             "crt_members");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         // 类名绑为模块级 const 变量
         biu_ptr cls = f.moduleVarValue(mod, "C");
@@ -704,7 +705,7 @@ namespace
         // **成员预填充真的执行了**：成员值就是初值
         biu_ptr x = biu_get(&f.ctx, instPtr, mkBytes(f.state, "x"));
         REQUIRE(x != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         CHECK(f.intEquals(x, 1));
 
         biu_ptr y = biu_get(&f.ctx, instPtr, mkBytes(f.state, "y"));
@@ -721,7 +722,7 @@ namespace
             "let p: Any = C()\n",
             "crt_noinit");
         // 未定义 __init__ 也能实例化（成员索引表第 0 项留空 → biu_new 跳过）
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         biu_ptr instPtr = f.moduleVarValue(mod, "p");
         REQUIRE(instPtr != nullptr);
         biu_ptr only = biu_get(&f.ctx, instPtr, mkBytes(f.state, "only"));
@@ -749,7 +750,7 @@ namespace
         // **基类成员已合并**（docs/grammar/class.md §3）：实例上可取到，且预填充真的写了值
         biu_ptr a = biu_get(&f.ctx, dPtr, mkBytes(f.state, "a"));
         REQUIRE(a != nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(f.intEquals(a, 1));
         CHECK(f.countMemberName(f.classOfInstance(dPtr), "a") == 1);
     }
@@ -801,7 +802,7 @@ namespace
         biu_ptr d = biu_get(&f.ctx, ptr, mkBytes(f.state, "d"));
         REQUIRE(d != nullptr);
         CHECK(f.intEquals(d, 3));
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
     }
 
     TEST_CASE("ClassRuntime.MixinDiamondOnce", "[class-runtime]")
@@ -828,7 +829,7 @@ namespace
         CHECK(f.intEquals(n, 2));
         // 共同基类的字段只有一份
         CHECK(f.countMemberName(f.classOfInstance(dPtr), "n") == 1);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
     }
 
     TEST_CASE("ClassRuntime.MixinManyBasesGrow", "[class-runtime]")
@@ -842,7 +843,7 @@ namespace
         src += "class D:\n    mixin(B0, B1, B2, B3, B4, B5, B6, B7, B8, B9)\nlet obj: Any = D()\n";
 
         biu_object *mod = f.jitRun(src, "crt_manybases");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_ptr ptr = f.moduleVarValue(mod, "obj");
         REQUIRE(ptr != nullptr);
 
@@ -864,7 +865,7 @@ namespace
             const std::string field = "f" + std::to_string(i);
             CHECK(f.countMemberName(cls, field.c_str()) == 1);
         }
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
     }
 
     // ---- §6 方法函数对象的 self 绑定（docs/grammar/class.md §6）----
@@ -878,12 +879,12 @@ namespace
             "        return 1\n"
             "let p: Any = C()\n",
             "crt_self_bound");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_ptr pPtr = f.moduleVarValue(mod, "p");
         REQUIRE(pPtr != nullptr);
         biu_ptr m = biu_get(&f.ctx, pPtr, mkBytes(f.state, "m"));
         REQUIRE(m != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *mObj = (biu_object *)m;
         REQUIRE(mObj->head.type == GC_TYPE_OBJECT);
         REQUIRE(mObj->size >= BIU_FUNC_OBJ_SIZE);
@@ -903,12 +904,12 @@ namespace
             "        return 1\n"
             "let p: Any = C()\n",
             "crt_self_classmethod");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_ptr cls = f.moduleVarValue(mod, "C");
         REQUIRE(cls != nullptr);
         biu_ptr m = biu_get(&f.ctx, cls, mkBytes(f.state, "m"));
         REQUIRE(m != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *mObj = (biu_object *)m;
         REQUIRE(mObj->head.type == GC_TYPE_OBJECT);
         REQUIRE(mObj->size >= BIU_FUNC_OBJ_SIZE);
@@ -927,12 +928,12 @@ namespace
             "    let f: Any = g\n"
             "let p: Any = C()\n",
             "crt_self_value");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_ptr pPtr = f.moduleVarValue(mod, "p");
         REQUIRE(pPtr != nullptr);
         biu_ptr fv = biu_get(&f.ctx, pPtr, mkBytes(f.state, "f"));
         REQUIRE(fv != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *fObj = (biu_object *)fv;
         REQUIRE(fObj->head.type == GC_TYPE_OBJECT);
         REQUIRE(fObj->size >= BIU_FUNC_OBJ_SIZE);
@@ -953,12 +954,12 @@ namespace
             "        return 1\n"
             "let p: Any = C()\n",
             "crt_self_decorated");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_ptr pPtr = f.moduleVarValue(mod, "p");
         REQUIRE(pPtr != nullptr);
         biu_ptr m = biu_get(&f.ctx, pPtr, mkBytes(f.state, "m"));
         REQUIRE(m != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *mObj = (biu_object *)m;
         REQUIRE(mObj->head.type == GC_TYPE_OBJECT);
         REQUIRE(mObj->size >= BIU_FUNC_OBJ_SIZE);
@@ -978,13 +979,13 @@ namespace
             "    let x: Int = MOD\n"
             "let p: Any = C()\n",
             "crt_prefill_closure");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_ptr pPtr = f.moduleVarValue(mod, "p");
         REQUIRE(pPtr != nullptr);
         // 模块级名字：预填充函数的定义处 closure = 模块 closure
         biu_ptr x = biu_get(&f.ctx, pPtr, mkBytes(f.state, "x"));
         REQUIRE(x != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         CHECK(f.intEquals(x, 5));
     }
 
@@ -1000,12 +1001,12 @@ namespace
             "    return D()\n"
             "let q: Any = outer()\n",
             "crt_prefill_closure_local");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_ptr qPtr = f.moduleVarValue(mod, "q");
         REQUIRE(qPtr != nullptr);
         biu_ptr y = biu_get(&f.ctx, qPtr, mkBytes(f.state, "y"));
         REQUIRE(y != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         CHECK(f.intEquals(y, 9));
     }
 
@@ -1014,17 +1015,17 @@ namespace
         ClassRuntimeFixture f;
 
         // 1) fn 非 biu_object → 置错
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_func_obj_bind_self(&f.ctx, (biu_ptr)mkBytes(f.state, "notAnObject"), nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 2) fn 为 NULL → 置错
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_func_obj_bind_self(&f.ctx, nullptr, nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 3) 正常函数对象 → 写入 self，tag = COMMON
-        f.ctx.error = nullptr; // 前两步故意置错：biu_class_new 不清错，先复位
+        f.ctx.exception = nullptr; // 前两步故意置错：biu_class_new 不清错，先复位
         biu_object *cls = f.mkClass("C", {{"__init__", nullptr}});
         biu_object *inst = f.instantiate(cls);
         REQUIRE(inst != nullptr);
@@ -1033,18 +1034,18 @@ namespace
         biu_ptr fnObj = biu_func_new(&f.ctx, (biu_ptr)mkBytes(f.state, "m"), nullptr, nullptr,
                                      native, nullptr, nullptr);
         REQUIRE(fnObj != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         CHECK(biu_slot_ptr(((biu_object *)fnObj)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
 
         biu_func_obj_bind_self(&f.ctx, fnObj, (biu_ptr)inst);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(biu_slot_ptr(((biu_object *)fnObj)->body[BIU_FUNC_OBJ_SELF_FIELD]) == (biu_ptr)inst);
         CHECK(biu_field_get_tag(((biu_object *)fnObj)->body[BIU_FUNC_OBJ_SELF_FIELD]) ==
               FIELD_TAG_COMMON);
 
         // 4) 显式解绑（self = NULL）合法
         biu_func_obj_bind_self(&f.ctx, fnObj, nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(biu_slot_ptr(((biu_object *)fnObj)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
     }
 
@@ -1053,38 +1054,38 @@ namespace
         ClassRuntimeFixture f;
 
         // 1) fn 非 biu_object → 置错
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_func_obj_bind_self_type(&f.ctx, (biu_ptr)mkBytes(f.state, "notAnObject"), nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 2) fn 为 NULL → 置错
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_func_obj_bind_self_type(&f.ctx, nullptr, nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 3) 容量不足（仅 1 槽）→ 置错
-        f.ctx.error = nullptr; // 前两步故意置错；biu_native_new / biu_func_new 不清错
+        f.ctx.exception = nullptr; // 前两步故意置错；biu_native_new / biu_func_new 不清错
         biu_ptr native = biu_native_new(&f.ctx, (biu_ptr)&crtNoopFn);
         REQUIRE(native != nullptr);
         biu_ptr full = biu_func_new(&f.ctx, (biu_ptr)mkBytes(f.state, "m"), nullptr, nullptr,
                                     native, nullptr, nullptr);
         REQUIRE(full != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *oneSlot = createGCObject(f.state, /*pin=*/true,
                                              ((biu_object *)full)->type, nullptr, 1);
         REQUIRE(oneSlot != nullptr);
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_func_obj_bind_self_type(&f.ctx, (biu_ptr)oneSlot, nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 4) 正常函数对象 → 写 Self 上下文槽，tag = COMMON，self 槽不受影响
-        f.ctx.error = nullptr; // 上一步故意置错；mkClass 要求无错误
+        f.ctx.exception = nullptr; // 上一步故意置错；mkClass 要求无错误
         biu_object *cls = f.mkClass("C", {{"__init__", nullptr}});
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_slot_ptr(((biu_object *)full)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
         CHECK(biu_slot_ptr(((biu_object *)full)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
         biu_func_obj_bind_self_type(&f.ctx, full, (biu_ptr)cls);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(biu_slot_ptr(((biu_object *)full)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == (biu_ptr)cls);
         CHECK(biu_field_get_tag(((biu_object *)full)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) ==
               FIELD_TAG_COMMON);
@@ -1092,7 +1093,7 @@ namespace
 
         // 5) 显式解绑（self_source = NULL）合法
         biu_func_obj_bind_self_type(&f.ctx, full, nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(biu_slot_ptr(((biu_object *)full)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
     }
 
@@ -1107,7 +1108,7 @@ namespace
             "        return 1\n"
             "let p: Any = C()\n",
             "crt_classmethod");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_ptr cls = f.moduleVarValue(mod, "C");
         REQUIRE(cls != nullptr);
@@ -1117,7 +1118,7 @@ namespace
         // 类方法在**类成员**部分：经类对象可取到，且是函数对象
         biu_ptr m = biu_get(&f.ctx, cls, mkBytes(f.state, "m"));
         REQUIRE(m != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *mObj = (biu_object *)m;
         CHECK(mObj->head.type == GC_TYPE_OBJECT);
         // 函数对象：type 指向函数描述对象（extendType = BIU_FUNC_EXTEND_TYPE）
@@ -1126,7 +1127,7 @@ namespace
         CHECK(((biu_object *)descPtr)->extendType == BIU_FUNC_EXTEND_TYPE);
 
         // 实例上取不到（类方法不进实例成员索引表）
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_get(&f.ctx, instPtr, mkBytes(f.state, "m")) == nullptr);
     }
 
@@ -1144,7 +1145,7 @@ namespace
             "let p: Any = C()\n"
             "let r: Any = C.echo(p)\n",
             "crt_classmethod_self");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_ptr cls = f.moduleVarValue(mod, "C");
         REQUIRE(cls != nullptr);
@@ -1159,7 +1160,7 @@ namespace
         // 类方法函数对象：self 仍为 NULL，Self 上下文 = C
         biu_ptr echo = biu_get(&f.ctx, cls, mkBytes(f.state, "echo"));
         REQUIRE(echo != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *echoObj = (biu_object *)echo;
         REQUIRE(echoObj->size >= BIU_FUNC_OBJ_SIZE);
         CHECK(biu_slot_ptr(echoObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
@@ -1189,7 +1190,7 @@ namespace
             "let b: Any = c < c\n"
             "let le: Any = c <= c\n",
             "crt_op_decorator");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_ptr cls = f.moduleVarValue(mod, "C");
         biu_ptr c = f.moduleVarValue(mod, "c");
@@ -1203,7 +1204,7 @@ namespace
         biu_ptr table = biu_slot_ptr(((biu_object *)cls)->body[BIU_CLASS_OP_TABLE_FIELD]);
         REQUIRE(table != nullptr);
         CHECK(biu_op_table_check(&f.ctx, table));
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         for (int index : {BIU_OP_IDX_ADD, BIU_OP_IDX_NEG, BIU_OP_IDX_COMPARE})
         {
             biu_ptr listPtr = biu_op_impl_list(cls, index);
@@ -1238,7 +1239,7 @@ namespace
         // 实现函数对象仍是**类方法**形态：self 槽 NULL、Self 上下文 = 所属 class
         biu_ptr add = biu_get(&f.ctx, cls, mkBytes(f.state, "add"));
         REQUIRE(add != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *addObj = (biu_object *)add;
         REQUIRE(addObj->size >= BIU_FUNC_OBJ_SIZE);
         CHECK(biu_slot_ptr(addObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
@@ -1249,22 +1250,22 @@ namespace
     TEST_CASE("ClassRuntime.FuncObjDerive", "[class-runtime]")
     {
         ClassRuntimeFixture f;
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr native = biu_native_new(&f.ctx, (biu_ptr)&crtNoopFn);
         REQUIRE(native != nullptr);
         biu_ptr proto = biu_func_new(&f.ctx, (biu_ptr)mkBytes(f.state, "proto"), nullptr, nullptr,
                                      native, nullptr, nullptr);
         REQUIRE(proto != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_object *cls = f.mkClass("C", {{"x", nullptr}});
         biu_object *inst = f.instantiate(cls);
         REQUIRE(inst != nullptr);
 
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr derived = biu_func_obj_derive(&f.ctx, proto, (biu_ptr)inst, /*pin=*/false);
         REQUIRE(derived != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         // 描述对象**共享**（不复制），self = 实例、Self 上下文留空（由 self 推导）
         CHECK(((biu_object *)derived)->type == ((biu_object *)proto)->type);
         CHECK(biu_slot_ptr(((biu_object *)derived)->body[BIU_FUNC_OBJ_SELF_FIELD]) == (biu_ptr)inst);
@@ -1276,21 +1277,21 @@ namespace
         CHECK(biu_slot_ptr(((biu_object *)proto)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
 
         // 错误路径：proto 非函数对象（实例）/ NULL / 容量不足
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_func_obj_derive(&f.ctx, (biu_ptr)inst, nullptr, false) == nullptr);
-        CHECK(f.ctx.error != nullptr);
-        f.ctx.error = nullptr;
+        CHECK(f.ctx.exception != nullptr);
+        f.ctx.exception = nullptr;
         CHECK(biu_func_obj_derive(&f.ctx, nullptr, nullptr, false) == nullptr);
-        CHECK(f.ctx.error != nullptr);
-        f.ctx.error = nullptr;
+        CHECK(f.ctx.exception != nullptr);
+        f.ctx.exception = nullptr;
         biu_object *oneSlot = createGCObject(f.state, /*pin=*/true,
                                              ((biu_object *)proto)->type, nullptr, 1);
         REQUIRE(oneSlot != nullptr);
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_func_obj_derive(&f.ctx, (biu_ptr)oneSlot, nullptr, false) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
         // self 允许为 NULL（派生「无 self」副本）
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr noSelf = biu_func_obj_derive(&f.ctx, proto, nullptr, /*pin=*/false);
         REQUIRE(noSelf != nullptr);
         CHECK(biu_slot_ptr(((biu_object *)noSelf)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
@@ -1302,7 +1303,7 @@ namespace
     {
         ClassRuntimeFixture f;
         // Base.__init__：1 个 **Self** 约束参数、返回 Any；原生体原样返回第 0 个实参
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr native = biu_native_new(&f.ctx, (biu_ptr)&crtEchoArg);
         REQUIRE(native != nullptr);
         biu_ptr selfVar = biu_self_type_var(&f.ctx);
@@ -1313,17 +1314,17 @@ namespace
         argDesc->value[BIU_PARAM_DEFAULT_OFF] = nullptr;
         biu_ptr anyType = biu_builtin_var_at(&f.ctx, BIU_BUILTIN_ANY);
         REQUIRE(anyType != nullptr);
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr proto = biu_func_new(&f.ctx, (biu_ptr)mkBytes(f.state, "Base.__init__"), nullptr,
                                      (biu_ptr)argDesc, native, anyType, nullptr);
         REQUIRE(proto != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         // Base：实例成员表 + 类成员表都有 __init__；**原型**写进类成员槽（const）
         biu_object *base = f.mkClass("Base", {{"__init__", nullptr}}, {{"__init__", nullptr}});
         REQUIRE(biu_member_def(&f.ctx, (biu_ptr)base, (biu_ptr)mkBytes(f.state, "__init__"), proto,
                                /*isConst=*/true));
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         // 派生类实例：作为「当前方法」的 self
         biu_object *derived = f.mkClass("Derived", {{"__init__", nullptr}});
@@ -1331,12 +1332,12 @@ namespace
         REQUIRE(inst != nullptr);
 
         // 外层方法函数对象（callee）：self = 派生类实例
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr callee = biu_func_new(&f.ctx, (biu_ptr)mkBytes(f.state, "Derived.__init__"), nullptr,
                                       nullptr, native, anyType, nullptr);
         REQUIRE(callee != nullptr);
         biu_func_obj_bind_self(&f.ctx, callee, (biu_ptr)inst);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_tuple *args = createGCTuple(f.state, /*pin=*/true, 1);
         args->value[0] = (biu_ptr)inst;
@@ -1344,45 +1345,45 @@ namespace
         // 成功路径：临时派生对象 self = 当前实例 ⇒ Self 约束解析为 Derived（inst 通过）
         biu_ptr result = biu_super(&f.ctx, callee, (biu_ptr)base, (biu_ptr)args);
         CHECK(result == (biu_ptr)inst);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         // 原型不被改写（每次调用都派生新对象）
         CHECK(biu_slot_ptr(((biu_object *)proto)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
         CHECK(biu_slot_ptr(((biu_object *)proto)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
 
         // 错误路径 1：callee 为 NULL / 非函数对象 / 无 self
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_super(&f.ctx, nullptr, (biu_ptr)base, (biu_ptr)args) == nullptr);
-        CHECK(f.ctx.error != nullptr);
-        f.ctx.error = nullptr;
+        CHECK(f.ctx.exception != nullptr);
+        f.ctx.exception = nullptr;
         CHECK(biu_super(&f.ctx, (biu_ptr)inst, (biu_ptr)base, (biu_ptr)args) == nullptr);
-        CHECK(f.ctx.error != nullptr);
-        f.ctx.error = nullptr;
+        CHECK(f.ctx.exception != nullptr);
+        f.ctx.exception = nullptr;
         CHECK(biu_super(&f.ctx, proto, (biu_ptr)base, (biu_ptr)args) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 错误路径 2：目标不是 class（实例）
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_super(&f.ctx, callee, (biu_ptr)inst, (biu_ptr)args) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
         // 错误路径 3：目标类没有类成员 __init__（类成员索引不随 mixin 合并）
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_super(&f.ctx, callee, (biu_ptr)derived, (biu_ptr)args) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
         // 错误路径 4：args 不是元组
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_super(&f.ctx, callee, (biu_ptr)base, (biu_ptr)inst) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
 
         // 错误路径 5：Self 约束不满足（另一个类的实例）
-        f.ctx.error = nullptr; // 上一步故意置错：mkClass 要求无错误
+        f.ctx.exception = nullptr; // 上一步故意置错：mkClass 要求无错误
         biu_object *other = f.mkClass("Other", {{"z", nullptr}});
         biu_object *otherInst = f.instantiate(other);
         REQUIRE(otherInst != nullptr);
         biu_tuple *badArgs = createGCTuple(f.state, /*pin=*/true, 1);
         badArgs->value[0] = (biu_ptr)otherInst;
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_super(&f.ctx, callee, (biu_ptr)base, (biu_ptr)badArgs) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     }
 
     // 示例程序 oracle（grammar_test/README.md 约定）：以 grammar_test/class/demo_super.biu 为输入，
@@ -1399,7 +1400,7 @@ namespace
 
         ClassRuntimeFixture f;
         biu_object *mod = f.jitRun(text, "class_demo.demo_super");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         // 对照：**与 super 无关**的基线 —— 方法体内写模块级变量（闭包写）是否生效
 
@@ -1421,7 +1422,7 @@ namespace
         // Base 的类成员 __init__ 是**类方法形态**的原型（self NULL / Self 上下文 = Base）
         biu_ptr proto = biu_get(&f.ctx, base, mkBytes(f.state, "__init__"));
         REQUIRE(proto != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *protoObj = (biu_object *)proto;
         REQUIRE(protoObj->size >= BIU_FUNC_OBJ_SIZE);
         CHECK(biu_slot_ptr(protoObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
@@ -1442,7 +1443,7 @@ namespace
 
         ClassRuntimeFixture f;
         biu_object *mod = f.jitRun(text, "op_demo.demo_op");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_ptr cls = f.moduleVarValue(mod, "Number");
         biu_ptr a = f.moduleVarValue(mod, "a");
@@ -1468,7 +1469,7 @@ namespace
         biu_ptr table = biu_slot_ptr(((biu_object *)cls)->body[BIU_CLASS_OP_TABLE_FIELD]);
         REQUIRE(table != nullptr);
         CHECK(biu_op_table_check(&f.ctx, table));
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         for (int index : {BIU_OP_IDX_ADD, BIU_OP_IDX_NEG, BIU_OP_IDX_COMPARE})
         {
             biu_ptr listPtr = biu_op_impl_list(cls, index);
@@ -1486,7 +1487,7 @@ namespace
         // 实现函数对象仍是类方法形态（抽查 Add）：self 槽 NULL、Self 上下文 = 所属 class
         biu_ptr add = biu_get(&f.ctx, cls, mkBytes(f.state, "add"));
         REQUIRE(add != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *addObj = (biu_object *)add;
         REQUIRE(addObj->size >= BIU_FUNC_OBJ_SIZE);
         CHECK(biu_slot_ptr(addObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
@@ -1504,7 +1505,7 @@ namespace
             "    class Inner:\n"
             "        let z: Int = 3\n",
             "crt_nested");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_ptr cls = f.moduleVarValue(mod, "C");
         REQUIRE(cls != nullptr);
@@ -1514,12 +1515,12 @@ namespace
         REQUIRE(kind != nullptr);
         biu_ptr inner = biu_get(&f.ctx, cls, mkBytes(f.state, "Inner"));
         REQUIRE(inner != nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
 
         // 嵌套类可再实例化，且其成员被预填充
         biu_ptr innerInst = biu_new(&f.ctx, inner, (biu_ptr)f.state->emptyTuple, nullptr);
         REQUIRE(innerInst != nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         biu_ptr z = biu_get(&f.ctx, innerInst, mkBytes(f.state, "z"));
         REQUIRE(z != nullptr);
         CHECK(f.intEquals(z, 3));
@@ -1533,7 +1534,7 @@ namespace
             "    const y: Int = 2\n"
             "let p: Any = C()\n",
             "crt_constwrite");
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
 
         biu_ptr instPtr = f.moduleVarValue(mod, "p");
         REQUIRE(instPtr != nullptr);
@@ -1541,8 +1542,8 @@ namespace
         // 运行期写入 const 成员被拒（tag 已由成员预填充打上）
         biu_ptr nine = biu_int_from_i64(&f.ctx, 9);
         biu_set(&f.ctx, instPtr, mkBytes(f.state, "y"), nine);
-        CHECK(f.ctx.error != nullptr);
-        f.ctx.error = nullptr;
+        CHECK(f.ctx.exception != nullptr);
+        f.ctx.exception = nullptr;
 
         // 值仍是原值
         biu_ptr y = biu_get(&f.ctx, instPtr, mkBytes(f.state, "y"));
@@ -1573,7 +1574,7 @@ TEST_CASE("ClassRuntime.OpConvertRegistration", "[class-runtime]")
         "let b: Any = convert(a, B)\n"
         "let c: Any = convert(a, C)\n",
         "crt_op_convert");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr clsA = f.moduleVarValue(mod, "A");
     biu_ptr clsB = f.moduleVarValue(mod, "B");
@@ -1595,7 +1596,7 @@ TEST_CASE("ClassRuntime.OpConvertRegistration", "[class-runtime]")
     biu_ptr table = biu_slot_ptr(((biu_object *)clsA)->body[BIU_CLASS_OP_TABLE_FIELD]);
     REQUIRE(table != nullptr);
     CHECK(biu_op_table_check(&f.ctx, table));
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr listPtr = biu_op_impl_list(clsA, BIU_OP_IDX_CONVERT);
     REQUIRE(listPtr != nullptr);
     biu_tuple *list = (biu_tuple *)listPtr;
@@ -1606,9 +1607,9 @@ TEST_CASE("ClassRuntime.OpConvertRegistration", "[class-runtime]")
     CHECK(biu_slot_ptr(list->value[BIU_OP_IMPL_STRIDE + BIU_OP_IMPL_RIGHT_OFF]) == nullptr);
 
     // 无隐式恒等：A 没有 -> A 的实现，convert(a, A) 失败
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_call_convert(&f.ctx, a, clsA) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("ClassRuntime.JitStrIteration", "[class-runtime]")
@@ -1623,7 +1624,7 @@ TEST_CASE("ClassRuntime.JitStrIteration", "[class-runtime]")
         "    count = count + 1\n"
         "    last = c\n",
         "crt_str_iterator");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr s = f.moduleVarValue(mod, "s");
     biu_ptr count = f.moduleVarValue(mod, "count");
@@ -1637,5 +1638,5 @@ TEST_CASE("ClassRuntime.JitStrIteration", "[class-runtime]")
     biu_ptr order = biu_str_order(&f.ctx, last);
     REQUIRE(order != nullptr);
     CHECK(f.intEquals(order, 0x1F600));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }

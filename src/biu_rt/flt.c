@@ -1,3 +1,4 @@
+#include "exception.h"
 // builtin.Float —— 64 位 IEEE 754 binary64、算术 / 比较 / 显式转换
 // （docs/runtime/float.md）。
 
@@ -14,12 +15,10 @@
 #include <string.h>
 
 // 错误哨兵：仅作非 NULL 标志（非 GC 对象）。
-static gc_head float_error_sentinel = {0};
 
 static void float_error(runtime_ctx *ctx)
 {
-    if (ctx != NULL)
-        ctx->error = (biu_ptr)&float_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 
 // ---- 小工具 ----

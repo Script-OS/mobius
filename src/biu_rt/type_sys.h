@@ -242,7 +242,7 @@ extern "C"
     // 占位符消去（docs/type_sys.md §8.2）：env 与 target 均为类型特化对象，层数须一致；
     // 同层按位置替换占位符（env 对应实参仍为占位符 → 报错）；最内层校验占位符名字；
     // 复合实参（type_spec / type_exp / interface）递归消去。返回新建消去结果；
-    // 无法完全消去 → 返回 NULL 并置 ctx->error。
+    // 无法完全消去 → 返回 NULL 并置 ctx->exception。
     // 注：三参签名（含 ctx）与计划初稿的「biu_fill_type_var(env, target)」不同——
     // 消去过程需要分配新对象（GCState）与错误上报（见 docs/type_sys.md §8.2）。
     biu_ptr biu_fill_type_var(runtime_ctx *ctx, biu_ptr env, biu_ptr target);
@@ -267,7 +267,7 @@ extern "C"
     // 每项为 NULL 或 op_impl_list——长度 BIU_OP_IMPL_STRIDE 的整数倍、每组的
     // 左/右操作数类型至少一个为 Self（biu_is_self_type）、单操作数运算符右操作数
     // 类型必须为 NULL（builtin.None）、双操作数运算符右操作数类型必须非 NULL、
-    // 实现槽须为函数对象或函数描述对象。任一不符 → 置 ctx->error 并返回 false。
+    // 实现槽须为函数对象或函数描述对象。任一不符 → 置 ctx->exception 并返回 false。
     bool biu_op_table_check(runtime_ctx *ctx, biu_ptr opTable);
 
     // 运算符实现登记（docs/grammar/class.md §6.3）：把 fn 按其**声明参数约束**登记为
@@ -275,7 +275,7 @@ extern "C"
     //   左 / 右 = 参数描述表（BIU_FUNC_ARG_DESC_FIELD，步长 BIU_PARAM_STRIDE）里对应
     //   参数的约束槽（`Self` 原样保留为无名 type_var）；一元运算符右槽 = NULL
     //   （builtin.None，与 §5.2.1 规则 6 一致）。
-    // 校验（任一不符 → 置 ctx->error、不写入）：ctx / state 缺失；cls 非 class；
+    // 校验（任一不符 → 置 ctx->exception、不写入）：ctx / state 缺失；cls 非 class；
     //   index 越界；fn 非函数对象 / 函数描述对象；参数个数 != biu_op_arity_of_index；
     //   前 arity 个参数约束中没有一个 `Self`（biu_is_self_type）。
     // 写入语义：__op_table 懒建（NULL → BIU_OP_COUNT 槽、全 NULL），op_impl_list 懒建 /
@@ -294,14 +294,14 @@ extern "C"
     // 操作数实例，故本函数**不改写任何 self 槽**；全部操作数作位置实参（二元 2 个：
     // 左、右；一元 1 个：左）。参数描述中的 Self 由 biu_call 步骤 3.1 从 callee 的
     // self 槽消解（类方法 → 所属 class）；条目 self 槽为空 → Self 不消解（既有失败路径）。
-    // 返回实现结果；失败（含两侧均无匹配）返回 NULL 并置 ctx->error——不清除既有
+    // 返回实现结果；失败（含两侧均无匹配）返回 NULL 并置 ctx->exception——不清除既有
     // 错误标志（与 biu_call 一致；入口清零的约定属 ops.*）。
     biu_ptr biu_call_op(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right);
 
     // 同上，但**按运算符索引**入口（`biu_op_index_table` 的表序，即 `biu_op_index`）：
     // 生成代码用这一形态——索引是编译期常量（builtin.Operator 的顺序固定，见
     // op_enum.h 的顺序表与 type_sys.c 的 biu_op_index_table），因此完全没有符号量
-    // 构造与名字查找。opIndex 越界 → 置 ctx->error。
+    // 构造与名字查找。opIndex 越界 → 置 ctx->exception。
     // biu_call_op 即「biu_op_index_of_symbol(op) → 委托本函数」的薄包装。
     // **Convert 例外**：它按目标类型分派、没有第二个操作数，`biu_call_op_at` /
     // `biu_call_op` 对 BIU_OP_IDX_CONVERT 一律置错；请用 biu_call_convert。
@@ -315,8 +315,8 @@ extern "C"
     //   obj         被转换对象（非 NULL；其所属类承载 Convert 表）
     //   targetType  具体类型对象（非 NULL、extendType != 0、不是 type_var）
     // 精确相等 = 同一对象或互相扩展（biu_type_is_type 双向）；基类 / 子类关系不匹配。
-    // 无匹配 / 目标非法 / 表结构非法 / 结果类型不符 → NULL + ctx->error。
-    // 本函数不清 ctx->error（与 biu_call_op_at 一致）。
+    // 无匹配 / 目标非法 / 表结构非法 / 结果类型不符 → NULL + ctx->exception。
+    // 本函数不清 ctx->exception（与 biu_call_op_at 一致）。
     biu_ptr biu_call_convert(runtime_ctx *ctx, biu_ptr obj, biu_ptr targetType);
 
     // 类型对象 → 其 class（docs/type_sys.md §2）：输入为 class → 原样返回；
@@ -363,7 +363,7 @@ extern "C"
     //   constraint == NULL → 返回 NULL（= builtin.None 约束，不置错）；
     //   env == NULL → 原样返回；type_var → biu_fill_named_var（名字 → 最内层实参）；
     //   复合含占位符 → biu_fill_composite 递归消去；其余 → 原样。
-    // 出错返回 NULL 且置 ctx->error（与 biu_fill_type_var 的消去失败约定一致）。
+    // 出错返回 NULL 且置 ctx->exception（与 biu_fill_type_var 的消去失败约定一致）。
     biu_ptr biu_resolve_param_constraint(runtime_ctx *ctx, biu_object *env, biu_object *rawDesc, biu_ptr constraint);
 
     // 同上，但额外把 Self（不带名字的 type_var）解析为 selfSource 对应的 class

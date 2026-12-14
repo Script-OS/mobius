@@ -267,7 +267,7 @@ namespace
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin"), FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
             REQUIRE(r == (biu_ptr)mod);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             builtinMod = mod;
         }
         ~InterfaceFixture() { releaseGCState(state); }
@@ -807,7 +807,7 @@ TEST_CASE("Interface.JitObjectShape", "[interface]")
         "    let count: Int\n"
         "    def greet(x: Any) -> Bool\n";
     biu_object *mod = f.jitRun(src, "shape");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr v = f.moduleVarValue(mod, "Named");
     REQUIRE(v != nullptr);
@@ -863,7 +863,7 @@ TEST_CASE("Interface.JitModuleLevel", "[interface]")
     // 模块级 interface 的变量在 init 返回后仍可读（模块 closure 保活）
     biu_object *mod = f.jitRun(
         "interface I:\n    const a: Int\n    def m() -> Int\n", "module");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr v = f.moduleVarValue(mod, "I");
     REQUIRE(v != nullptr);
     CHECK(((biu_object *)v)->extendType == BIU_INTERFACE_EXTEND_TYPE);
@@ -874,7 +874,7 @@ TEST_CASE("Interface.JitModuleLevel", "[interface]")
         "interface B:\n    let b: Any\n"
         "interface C:\n    def m() -> Any\n",
         "module3");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     REQUIRE(f.moduleVarValue(mod2, "A") != nullptr);
     REQUIRE(f.moduleVarValue(mod2, "B") != nullptr);
     REQUIRE(f.moduleVarValue(mod2, "C") != nullptr);
@@ -925,7 +925,7 @@ TEST_CASE("Interface.RuntimeDuckTyping", "[interface]")
         }
         biu_ptr itf = biu_interface_new(&ctx, (biu_ptr)mkBytes(f.state, "HasX"), (biu_ptr)desc, constMask);
         REQUIRE(itf != nullptr);
-        CHECK(ctx.error == nullptr);
+        CHECK(ctx.exception == nullptr);
         return (biu_object *)itf;
     };
 
@@ -984,34 +984,34 @@ TEST_CASE("Interface.RuntimeRejectsBadDesc", "[interface]")
     biu_tuple *odd = createGCTuple(f.state, /*pin=*/true, 1);
     odd->value[0] = (biu_ptr)mkBytes(f.state, "x");
     CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)odd, 0) == nullptr);
-    CHECK(ctx.error != nullptr);
-    ctx.error = nullptr;
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
 
     // 成员名必须是非空 biu_bytes
     biu_tuple *badName = createGCTuple(f.state, /*pin=*/true, 2);
     badName->value[0] = nullptr;
     badName->value[1] = nullptr;
     CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)badName, 0) == nullptr);
-    CHECK(ctx.error != nullptr);
-    ctx.error = nullptr;
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
 
     // 接口名不能为空
     biu_bytes *emptyName = createGCBytes(f.state, /*pin=*/true, 0);
     biu_tuple *empty = createGCTuple(f.state, /*pin=*/true, 0);
     CHECK(biu_interface_new(&ctx, (biu_ptr)emptyName, (biu_ptr)empty, 0) == nullptr);
-    CHECK(ctx.error != nullptr);
-    ctx.error = nullptr;
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
 
     // 非元组描述表 → NULL
     CHECK(biu_interface_new(&ctx, (biu_ptr)name, nullptr, 0) == nullptr);
-    CHECK(ctx.error != nullptr);
-    ctx.error = nullptr;
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
 
     // 合法：0 成员的接口可以构造（空接口）
-    ctx.error = nullptr;
+    ctx.exception = nullptr;
     biu_ptr ok = biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)empty, 0);
     REQUIRE(ok != nullptr);
-    CHECK(ctx.error == nullptr);
+    CHECK(ctx.exception == nullptr);
     CHECK(((biu_object *)ok)->extendType == BIU_INTERFACE_EXTEND_TYPE);
 }
 
@@ -1026,12 +1026,12 @@ TEST_CASE("Interface.JitNestedInDef", "[interface]")
         "        def run(x: Int) -> Bool\n"
         "    return Inner\n",
         "nested");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr hostFn = f.moduleVarValue(mod, "host");
     REQUIRE(hostFn != nullptr);
     biu_ptr returned = f.call(hostFn);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(returned != nullptr);
     biu_object *itf = (biu_object *)returned;
     CHECK(itf->extendType == BIU_INTERFACE_EXTEND_TYPE);

@@ -1,3 +1,4 @@
+#include "exception.h"
 // builtin.Dict —— 泛型键值容器（docs/runtime/dict.md）。
 
 #include "dict.h"
@@ -12,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static gc_head dict_error_sentinel = {0};
 
 // Dict 的 Key / Value 默认类型参数均为 Any（`Dict{}` ≡ `Dict{Any, Any}`）。
 static biu_ptr dict_default_any(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
@@ -24,8 +24,7 @@ static biu_ptr dict_default_any(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 
 static void dict_error(runtime_ctx *ctx)
 {
-    if (ctx != NULL)
-        ctx->error = (biu_ptr)&dict_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 
 // ---- 小工具（与 list.c 同款构造 helpers）----
@@ -204,9 +203,9 @@ static bool dict_hash_key(runtime_ctx *ctx, biu_ptr key, uint32_t *out)
         dict_error(ctx);
         return false;
     }
-    const biu_ptr prior = ctx->error;
+    const biu_ptr prior = ctx->exception;
     biu_ptr hash = biu_call_op_at(ctx, BIU_OP_IDX_HASH, key, NULL);
-    if (hash == NULL || ctx->error != prior)
+    if (hash == NULL || ctx->exception != prior)
     {
         dict_error(ctx);
         return false;
@@ -276,18 +275,18 @@ static bool dict_equal(runtime_ctx *ctx, biu_ptr a, biu_ptr b, bool *out)
         *out = false;
         return true;
     }
-    const biu_ptr prior = ctx->error;
+    const biu_ptr prior = ctx->exception;
     biu_ptr eqSymbol = biu_op_symbol_at(ctx, BIU_OP_POS_EQ);
     if (eqSymbol == NULL)
     {
-        ctx->error = prior;
+        ctx->exception = prior;
         *out = false;
         return true; // 无 Compare 协议 → identity
     }
     biu_ptr result = biu_compare(ctx, eqSymbol, a, b);
-    if (ctx->error != prior)
+    if (ctx->exception != prior)
     {
-        ctx->error = prior; // Compare 不可用/失败 → identity
+        ctx->exception = prior; // Compare 不可用/失败 → identity
         *out = false;
         return true;
     }
@@ -344,9 +343,9 @@ biu_ptr biu_dict_insert(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr val
     biu_object *impl = biu_dict_impl_of(ctx, dict);
     if (impl == NULL || !dict_key_hashable(ctx, key) || !dict_value_type_ok(ctx, dict, value))
         return NULL;
-    const biu_ptr prior = ctx->error;
+    const biu_ptr prior = ctx->exception;
     bool exists = biu_hash_map_contains(ctx, impl, key);
-    if (ctx->error != prior)
+    if (ctx->exception != prior)
     {
         dict_error(ctx);
         return NULL;
@@ -361,7 +360,7 @@ biu_ptr biu_dict_insert(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr val
         dict_error(ctx);
         return NULL;
     }
-    if (ctx->error != prior)
+    if (ctx->exception != prior)
         return NULL;
     return NULL;
 }
@@ -384,9 +383,9 @@ biu_ptr biu_dict_remove(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
     biu_object *impl = biu_dict_impl_of(ctx, dict);
     if (impl == NULL || !dict_key_hashable(ctx, key))
         return NULL;
-    const biu_ptr prior = ctx->error;
+    const biu_ptr prior = ctx->exception;
     bool exists = biu_hash_map_contains(ctx, impl, key);
-    if (ctx->error != prior)
+    if (ctx->exception != prior)
     {
         dict_error(ctx);
         return NULL;
@@ -394,7 +393,7 @@ biu_ptr biu_dict_remove(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
     if (!exists)
         return NULL; // 缺失 key：None，不置错
     biu_ptr value = biu_hash_map_get(ctx, impl, key);
-    if (ctx->error != prior)
+    if (ctx->exception != prior)
     {
         dict_error(ctx);
         return NULL;
@@ -404,7 +403,7 @@ biu_ptr biu_dict_remove(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
         dict_error(ctx);
         return NULL;
     }
-    if (ctx->error != prior)
+    if (ctx->exception != prior)
         return NULL;
     return value;
 }
@@ -422,9 +421,9 @@ biu_ptr biu_dict_has(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
     biu_object *impl = biu_dict_impl_of(ctx, dict);
     if (impl == NULL || !dict_key_hashable(ctx, key))
         return NULL;
-    const biu_ptr prior = ctx->error;
+    const biu_ptr prior = ctx->exception;
     bool exists = biu_hash_map_contains(ctx, impl, key);
-    if (ctx->error != prior)
+    if (ctx->exception != prior)
     {
         dict_error(ctx);
         return NULL;
@@ -746,7 +745,7 @@ static biu_ptr dict_iter_done_native(runtime_ctx *ctx, biu_ptr callee, biu_ptr a
     }
     if (biu_dict_iter_done(ctx, self))
         return biu_builtin_var_at(ctx, BIU_BUILTIN_TRUE);
-    if (ctx->error != NULL)
+    if (ctx->exception != NULL)
         return NULL;
     return biu_builtin_var_at(ctx, BIU_BUILTIN_FALSE);
 }

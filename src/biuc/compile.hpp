@@ -55,6 +55,7 @@
 #include "control.hpp"
 #include "def.hpp"
 #include "return.hpp"
+#include "exception.hpp"
 #include "enum.hpp"
 #include "interface.hpp" // interface 定义语句与 interfaceBlock（docs/grammar/interface.md）
 #include "class.hpp"      // 类定义语句与 classBlock（docs/grammar/class.md）
@@ -181,6 +182,7 @@ namespace biuc
                     //       规则**分派：$IR/def → 展平（def.md §2）、$IR/enum → 展平（enum.md §2））
                     //   2 → if-elif-else 链 → $IR/if（control.hpp）
                     //   3 → 循环/块区域（含可选标签）→ $IR/loop（loop.hpp）
+                    //   4 → try / except / finally → $IR/try（exception.hpp）
                     if (node.subId == 1)
                     {
                         // category 1 的组 = [N × $IR/decorator, 1 × 定义]（docs/grammar/decorator.md §2）：
@@ -224,11 +226,13 @@ namespace biuc
                         return {irMakeIfFromGroup(node)};
                     if (node.subId == 3)
                         return {irMakeLoopFromGroup(node)};
+                    if (node.subId == 4)
+                        return {irMakeTryFromGroup(node)};
                     if (node.subId != 0)
                         throw error(*node.filename, node.position,
                                     "未知的分组编号（category = " + std::to_string(node.subId) +
                                         "）：只有 1（函数定义 / enum 定义）、2（条件控制）与 "
-                                        "3（循环/块区域）有降级出口");
+                                        "3（循环/块区域）、4（异常处理）有降级出口");
                     if (node.parent == nullptr ||
                         node.parent->rule != RuleKey{BUILTIN_RULE_SET, u8"moduleRoot"})
                         return {std::move(node)}; // 非顶层 commonBlock：恒等返回
@@ -300,6 +304,7 @@ namespace biuc
             // 含「只能在 def 函数体内」+ → $IR/return）。注册在 initDefStmt 之后 →
             // SyntaxConvert 应用最早；首 token 是关键字，与既有规则不重叠。
             initReturnStmt(commonBlock, commonExp, keywords, transforms);
+            initExceptionStmt(commonBlock, commonExp, keywords, transforms);
             // enum 定义语句与 enum 专用 block（docs/grammar/enum.md）：`enumBlock` 只装配
             // enumItem（**没有** expression 规则）、`enumStmt` 属性 {1, true, true, true,
             // true} + 缩进子块 = enumBlock；三阶段回调（语义检查 / 变量名注册（const）/

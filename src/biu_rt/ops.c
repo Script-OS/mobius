@@ -1,3 +1,4 @@
+#include "exception.h"
 // runtime 通用操作实现（契约主文档 = ops.h 头注释；模块缓存见 docs/runtime/call.md
 // §3.1、成员索引表见 docs/type_sys.md §5.3、vTable 见 §9、类型检查见 §16.1）。
 // 内容：取成员（biu_get / biu_get_fast）、写成员（biu_set / biu_set_fast）、
@@ -19,10 +20,10 @@
 //     vTable 翻译到 data 实际成员槽后按 data 自身校验。
 //   - 内部类型对象（extendType != 0 且非 module）只读；hash map（type == NULL）不
 //     开放——by-name 元表定位失败（error）、写按内部类型只读拒绝（ops.h §0）。
-//   - 错误：ops 入口清 ctx->error（本次调用自洽）；失败置静态哨兵。GC：新建一律
+//   - 错误：ops 入口清 ctx->exception（本次调用自洽）；失败置静态哨兵。GC：新建一律
 //     pin=true、已挂接或已无用后 unpin，失败出口对未挂接 pin 对象逐一 unpin
 //     （防 pin 泄漏）。内部 helpers（module_cache / hash_map / biu_obj_is_type）
-//     不触碰 ctx->error。
+//     不触碰 ctx->exception。
 
 #include "ops.h"
 #include "layout.h" // BIU_FUNC_OBJ_SELF_FIELD / BIU_FUNC_OBJ_SELF_TYPE_FIELD（函数对象两槽，ops.h §13）
@@ -31,11 +32,10 @@
 #include <string.h>
 
 // 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
-static gc_head ops_error_sentinel = {0};
 
 static void ops_error(runtime_ctx *ctx)
 {
-    ctx->error = (biu_ptr)&ops_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 
 // ---- 通用辅助 ----
@@ -311,7 +311,6 @@ static biu_ptr biu_get_impl(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
 {
     if (ctx == NULL)
         return NULL;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (obj == NULL || name == NULL || name->head.type != GC_TYPE_BYTES || name->size == 0)
     {
         ops_error(ctx);
@@ -368,7 +367,6 @@ biu_ptr biu_get_fast(runtime_ctx *ctx, biu_ptr obj, size_t index)
 {
     if (ctx == NULL)
         return NULL;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (obj == NULL)
     {
         ops_error(ctx);
@@ -418,7 +416,6 @@ void biu_set(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name, biu_ptr value)
 {
     if (ctx == NULL)
         return;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (obj == NULL || name == NULL || name->head.type != GC_TYPE_BYTES || name->size == 0)
     {
         ops_error(ctx);
@@ -508,7 +505,6 @@ bool biu_member_def(runtime_ctx *ctx, biu_ptr obj, biu_ptr name, biu_ptr value, 
 {
     if (ctx == NULL)
         return false;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (obj == NULL || ((biu_object *)obj)->head.type != GC_TYPE_OBJECT)
     {
         ops_error(ctx);
@@ -557,7 +553,6 @@ void biu_func_obj_bind_self(runtime_ctx *ctx, biu_ptr fn, biu_ptr self)
 {
     if (ctx == NULL)
         return;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (ctx->state == NULL)
     {
         ops_error(ctx);
@@ -580,7 +575,6 @@ void biu_func_obj_bind_self_type(runtime_ctx *ctx, biu_ptr fn, biu_ptr self_sour
 {
     if (ctx == NULL)
         return;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (ctx->state == NULL)
     {
         ops_error(ctx);
@@ -601,7 +595,6 @@ biu_ptr biu_func_obj_derive(runtime_ctx *ctx, biu_ptr proto, biu_ptr self, bool 
 {
     if (ctx == NULL)
         return NULL;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (ctx->state == NULL)
     {
         ops_error(ctx);
@@ -668,7 +661,6 @@ biu_ptr biu_super(runtime_ctx *ctx, biu_ptr callee, biu_ptr cls, biu_ptr args)
 {
     if (ctx == NULL)
         return NULL;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (ctx->state == NULL)
     {
         ops_error(ctx);
@@ -722,7 +714,6 @@ biu_ptr biu_op_marker(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     (void)callee;
     if (ctx == NULL)
         return NULL;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (ctx->state == NULL || args == NULL ||
         ((biu_object *)args)->head.type != GC_TYPE_TUPLE)
     {
@@ -749,7 +740,6 @@ void biu_set_fast(runtime_ctx *ctx, biu_ptr obj, size_t index, biu_ptr value)
 {
     if (ctx == NULL)
         return;
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (obj == NULL)
     {
         ops_error(ctx);
@@ -830,7 +820,6 @@ biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN m
 {
     if (ctx == NULL)
         return NULL;
-    ctx->error = NULL; // ops 入口清错：mod_init 失败判定依赖入口清零（ops.h §4/§5）
     if (name == NULL || name->head.type != GC_TYPE_BYTES || name->size == 0 ||
         memchr(name->value, '.', name->size) != NULL)
     {
@@ -904,11 +893,15 @@ biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN m
 
     if (mod_init != NULL)
     {
-        // init 协议：callee = 不完全 module（body[0] 预填）、args = state->emptyTuple
+        // init 协议：callee = 不完全 module（body[0] 预填）、args = state->emptyTuple。
+        // entryDepth 保护：被 import 的 init 不执行入口兜底，异常留给导入方。
+        ctx->entryDepth++;
         biu_ptr r = mod_init(ctx, (biu_ptr)mod, (biu_ptr)ctx->state->emptyTuple);
-        if (r != (biu_ptr)mod || ctx->error != NULL)
+        if (ctx->entryDepth > 0)
+            ctx->entryDepth--;
+        if (r != (biu_ptr)mod || ctx->exception != NULL)
         {
-            if (ctx->error == NULL)
+            if (ctx->exception == NULL)
                 ops_error(ctx); // 非标准 init：返回异常且未置错
             unpinGCItem(mod);   // 失败出口：已创建未挂接 → 逐一 unpin
             unpinGCItem(full);
@@ -977,7 +970,7 @@ static bool ops_is_symbol(biu_ptr p)
 
 // builtin.Operator 的**符号表元组**（22 项按固定枚举顺序）。
 // 缓存于 ctx->operatorSymbols：builtin 模块 init 时填充；未命中（手工构造的上下文 /
-// 旧路径）则经 ctx->builtins 解析一次并回填——幂等，纯查询，**不改 ctx->error**。
+// 旧路径）则经 ctx->builtins 解析一次并回填——幂等，纯查询，**不改 ctx->exception**。
 static biu_ptr ops_operator_symbols(runtime_ctx *ctx)
 {
     if (ctx == NULL)
@@ -1047,7 +1040,6 @@ biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
 {
     if (ctx == NULL)
         return NULL; // 无法置错（ops.h §4）
-    ctx->error = NULL; // §4：ops 入口清 ctx->error（本次调用自洽）
 
     // ---- 1. 校验 ----
     if (ctx->state == NULL || ctx->callerFrame == NULL)
@@ -1079,7 +1071,7 @@ biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
     biu_ptr result = biu_call_op(ctx, compareSym, left, right);
     if (result == NULL)
     {
-        if (ctx->error == NULL)
+        if (ctx->exception == NULL)
             ops_error(ctx); // 下游只置不清；此处兜底
         return NULL;
     }
@@ -1095,7 +1087,7 @@ biu_ptr biu_compare(runtime_ctx *ctx, biu_ptr op, biu_ptr left, biu_ptr right)
     unpinGCItem(result);
     if (impl == NULL)
     {
-        if (ctx->error == NULL)
+        if (ctx->exception == NULL)
             ops_error(ctx); // 非 builtin.Int / 载荷非法（biu_int_impl_of 已置错）
         return NULL;
     }
@@ -1139,7 +1131,6 @@ biu_bytes *biu_bytes_new(runtime_ctx *ctx, const char *data, size_t len, bool pi
 {
     if (ctx == NULL)
         return NULL; // 无法置错（ops.h §4）
-    ctx->error = NULL;
     if (ctx->state == NULL || (data == NULL && len != 0))
     {
         ops_error(ctx);
@@ -1166,7 +1157,6 @@ static bool ops_scope_append(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu
 {
     if (ctx == NULL)
         return false;
-    ctx->error = NULL;
     if (ctx->state == NULL)
     {
         ops_error(ctx);
@@ -1390,7 +1380,7 @@ biu_ptr biu_closure_parent(runtime_ctx *ctx, biu_ptr closure)
 // ---- 8. 栈帧生命周期与求值栈（ops.h §8）----
 //
 // 求值栈 = 帧的临时槽（layout.md §2.5）：槽号是编译期常量（帧容量按语句内槽位峰值
-// 规划），运行期只做边界校验。错误纪律：本组函数只置不清 ctx->error（§8 说明）。
+// 规划），运行期只做边界校验。错误纪律：本组函数只置不清 ctx->exception（§8 说明）。
 
 // 帧内第 slot 个临时槽的位置；frame 非法 / 越界 → NULL（调用方置错）。
 static biu_ptr *ops_frame_slot(biu_ptr frame, size_t slot)
@@ -1925,7 +1915,6 @@ biu_ptr biu_ref_new(runtime_ctx *ctx, biu_ptr getter, biu_ptr setter)
 {
     if (ctx == NULL)
         return NULL; // 无法置错
-    ctx->error = NULL; // ops 入口清错（ops.h §4）
     if (ctx->state == NULL)
     {
         ops_error(ctx);
@@ -1945,7 +1934,6 @@ biu_ptr biu_ref_resolve(runtime_ctx *ctx, biu_ptr value)
 {
     if (ctx == NULL)
         return NULL; // 无法置错
-    ctx->error = NULL;
     if (ctx->state == NULL)
     {
         ops_error(ctx);
@@ -1964,7 +1952,7 @@ biu_ptr biu_ref_resolve(runtime_ctx *ctx, biu_ptr value)
     // **keep_ref 变体**调用 getter：这样「getter 返回 ref」能被下面的检查显式捕获，
     // 而不会被 biu_call 自己的解 ref 静默穿透（只解一层，不递归）。
     biu_ptr result = biu_call_keep_ref(ctx, ref->getter, (biu_ptr)ctx->state->emptyTuple, NULL);
-    if (ctx->error != NULL)
+    if (ctx->exception != NULL)
         return NULL; // 调用失败，错误已置
     // 不变量：getter 不允许返回 ref 对象（代理链必须有终点）。
     // NULL（builtin.None）是合法结果——None 不是 ref。
@@ -1980,7 +1968,6 @@ biu_ptr biu_ref_check(runtime_ctx *ctx, biu_ptr value)
 {
     if (ctx == NULL)
         return NULL; // 无法置错
-    ctx->error = NULL;
     if (ctx->state == NULL)
     {
         ops_error(ctx);
@@ -1998,14 +1985,14 @@ biu_ptr biu_ref_check(runtime_ctx *ctx, biu_ptr value)
 biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name)
 {
     biu_ptr value = biu_get_impl(ctx, obj, name);
-    if (ctx == NULL || ctx->error != NULL)
+    if (ctx == NULL || ctx->exception != NULL)
         return value; // 失败：错误已置，不覆盖
     return biu_ref_resolve(ctx, value);
 }
 
 // ---- 11. 赋值落地原语（ops.h §11，docs/grammar/assign.md）----
 //
-// 三条原语的共同纪律：**只置不清** ctx->error（参与线性生成代码，见 ops.h §8/§9）；
+// 三条原语的共同纪律：**只置不清** ctx->exception（参与线性生成代码，见 ops.h §8/§9）；
 // 写入前先做 const / 类型约束检查（失败即不写，槽保持原值）。
 
 // var_desc 写入的统一后半段：const 拒绝 → 类型约束校验 → 写值槽（裸指针 = COMMON tag）。
@@ -2094,7 +2081,7 @@ bool biu_ref_assign(runtime_ctx *ctx, biu_ptr target, biu_ptr value)
     // 不解 ref：setter 的返回值不参与赋值语义（若它恰是 ref，不该顺带调用其 getter）
     biu_call_keep_ref(ctx, ref->setter, (biu_ptr)args, NULL);
     unpinGCItem(args);
-    if (ctx->error != NULL)
+    if (ctx->exception != NULL)
         return false; // 装配/执行失败（错误由下游置，本函数不清除）
     return true;
 }
@@ -2106,7 +2093,7 @@ bool biu_ref_assign(runtime_ctx *ctx, biu_ptr target, biu_ptr value)
 //   Iterator.next() → Any。三者都是零参数方法调用，故实现只需「取成员 + 绑 self +
 //   空实参调用」这一条通路（ops.h §12）。
 //
-// 错误纪律：**只置不清** ctx->error（与 §8/§9/§11 一致）。注意 delegate 到
+// 错误纪律：**只置不清** ctx->exception（与 §8/§9/§11 一致）。注意 delegate 到
 // biu_get / biu_call 时，那两个入口会按 §4 清错——生成代码不在每步之间检查错误，
 // 故跨语句的错误可见性为「最后一次置错者」（ops.h §8 的同一说明）。
 

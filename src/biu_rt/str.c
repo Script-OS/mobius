@@ -1,3 +1,4 @@
+#include "exception.h"
 // builtin.Str —— UTF-8 字符串 class、方法、Add/Compare/Hash 与只读迭代器
 // （docs/runtime/string.md）。
 
@@ -14,12 +15,10 @@
 #include <string.h>
 
 // 错误哨兵：仅作非 NULL 标志（非 GC 对象）。
-static gc_head string_error_sentinel = {0};
 
 static void str_error(runtime_ctx *ctx)
 {
-    if (ctx != NULL)
-        ctx->error = (biu_ptr)&string_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 
 // ---- 小工具 ----
@@ -763,7 +762,7 @@ static biu_ptr str_iter_done_native(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     if (self == NULL)
         return NULL;
     const bool done = biu_str_iter_done(ctx, self);
-    if (ctx->error != NULL)
+    if (ctx->exception != NULL)
         return NULL;
     return biu_builtin_var_at(ctx, done ? BIU_BUILTIN_TRUE : BIU_BUILTIN_FALSE);
 }

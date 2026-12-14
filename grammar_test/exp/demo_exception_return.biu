@@ -1,0 +1,7 @@
+let log: Any = 0
+def f() -> Any:
+    try:
+        return 1
+    finally:
+        log = 7
+let result: Any = f()

@@ -1,0 +1,5 @@
+let log: Any = 0
+try:
+    raise 1
+finally:
+    log = 7

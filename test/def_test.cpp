@@ -210,7 +210,7 @@ namespace
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin"), FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
             REQUIRE(r == (biu_ptr)mod);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             builtinMod = mod;
         }
         ~DefFixture() { releaseGCState(state); }
@@ -625,7 +625,7 @@ TEST_CASE("Def.JitCallPositional", "[def]")
     DefFixture f;
     biu_object *mod = f.jitRun("def add(a: Int, b: Int) -> Int:\n    let s: Any = a + b\n    pass\n",
                                "callpos");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr fnObj = f.moduleVarValue(mod, "add");
     REQUIRE(fnObj != nullptr);
@@ -633,7 +633,7 @@ TEST_CASE("Def.JitCallPositional", "[def]")
     biu_ptr x = biu_int_from_i64(&f.ctx, 3);
     biu_ptr y = biu_int_from_i64(&f.ctx, 4);
     biu_ptr result = f.call(fnObj, {x, y});
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     // 本轮没有 return 语句 → 函数体返回 builtin.None
     CHECK(result == nullptr);
 }
@@ -643,43 +643,43 @@ TEST_CASE("Def.JitDefaultArgument", "[def]")
     DefFixture f;
     biu_object *mod = f.jitRun("def f(a: Int, b: Int = 9) -> Int:\n    let s: Any = a + b\n    pass\n",
                                "default");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
     // 省略 b → 用默认值，调用成功
     biu_ptr a = biu_int_from_i64(&f.ctx, 1);
     CHECK(f.call(fnObj, {a}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Def.JitConstraintRejectsWrongArgument", "[def]")
 {
     DefFixture f;
     biu_object *mod = f.jitRun("def f(a: Int) -> Int:\n    pass\n", "constraint");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
     // 传 Bool 给 Int 约束 → 调用失败并置错
     biu_ptr wrong = biu_builtin_var(&f.ctx, "True");
     REQUIRE(wrong != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {wrong}) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Def.JitMissingRequiredArgument", "[def]")
 {
     DefFixture f;
     biu_object *mod = f.jitRun("def f(a: Int) -> Int:\n    pass\n", "missing");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {}) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Def.JitNestedReadsOuterLocal", "[def]")
@@ -694,13 +694,13 @@ TEST_CASE("Def.JitNestedReadsOuterLocal", "[def]")
         "        pass\n"
         "    pass\n",
         "nestedread");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
 
     biu_ptr n = biu_int_from_i64(&f.ctx, 5);
     CHECK(f.call(outer, {n}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Def.JitNestedTwoLevels", "[def]")
@@ -717,12 +717,12 @@ TEST_CASE("Def.JitNestedTwoLevels", "[def]")
         "        pass\n"
         "    pass\n",
         "nested2");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
     biu_ptr n = biu_int_from_i64(&f.ctx, 7);
     CHECK(f.call(outer, {n}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Def.JitInnerReadsOuterLocalCaptured", "[def]")
@@ -738,11 +738,11 @@ TEST_CASE("Def.JitInnerReadsOuterLocalCaptured", "[def]")
         "    inner()\n"
         "    pass\n",
         "readouter");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
     CHECK(f.call(outer, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Def.JitInnerWritesOuterLocal", "[def]")
@@ -760,11 +760,11 @@ TEST_CASE("Def.JitInnerWritesOuterLocal", "[def]")
         "    seen = base\n"
         "    pass\n",
         "innerwrite");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
     CHECK(f.call(outer, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     // 内层写入必须真的落到外层 closure 槽：外层随后读到的是新值
     int64_t seen = -1;
     REQUIRE(f.moduleVarInt(mod, "seen", seen));
@@ -786,17 +786,17 @@ TEST_CASE("Def.JitClosureSurvivesFrame", "[def]")
         "    holder = inner\n"
         "    pass\n",
         "survive");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
     CHECK(f.call(outer, {}) == nullptr); // outer 返回后本帧已销毁
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     biu_ptr inner = f.moduleVarValue(mod, "holder");
     REQUIRE(inner != nullptr);
     CHECK(f.call(inner, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     // 捕获值随函数对象存活：outer 的栈帧已销毁，inner 仍读到 base = 7
     int64_t seen = -1;
     REQUIRE(f.moduleVarInt(mod, "seen", seen));
@@ -817,11 +817,11 @@ TEST_CASE("Def.JitInnerReadsModuleVar", "[def]")
         "    inner()\n"
         "    pass\n",
         "modvar");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
     CHECK(f.call(outer, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     // 内层函数读到的是模块级的 9（经模块 closure，不重复捕获）
     int64_t seen = -1;
     REQUIRE(f.moduleVarInt(mod, "seen", seen));
@@ -841,18 +841,18 @@ TEST_CASE("Def.JitDefaultThunkCapturesOuter", "[def]")
         "    holder = inner\n"
         "    pass\n",
         "thunkcap");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
     CHECK(f.call(outer, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 省略 b → 触发默认值 thunk，thunk 经 callee closure 读 base
     biu_ptr inner = f.moduleVarValue(mod, "holder");
     REQUIRE(inner != nullptr);
     CHECK(f.call(inner, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Def.CapturedConstWriteRejected", "[def]")
@@ -892,13 +892,13 @@ TEST_CASE("Return.JitWithValue", "[return]")
     // ① `-> Int` + `return 1` → 调用方拿到 1，且无错
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> Int:\n    return 1\n", "retvalue");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr result = f.call(fnObj, {});
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     int64_t value = -1;
     REQUIRE(f.intValueOf(result, value));
     CHECK(value == 1);
@@ -909,13 +909,13 @@ TEST_CASE("Return.JitBare", "[return]")
     // ② 裸 return（`-> Any`）→ None
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> Any:\n    return\n", "retbare");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {}) == nullptr); // builtin.None
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Return.JitFallthroughReturnsNone", "[return]")
@@ -923,13 +923,13 @@ TEST_CASE("Return.JitFallthroughReturnsNone", "[return]")
     // ③ 没有 return、执行到函数体结束 → 同样返回 None（回归）
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> Any:\n    let x: Any = 1\n", "retfall");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Return.JitInsideIf", "[return]")
@@ -942,7 +942,7 @@ TEST_CASE("Return.JitInsideIf", "[return]")
         "        return 1\n"
         "    return 2\n",
         "retif");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
     biu_ptr trueVal = biu_builtin_var(&f.ctx, "True");
@@ -950,17 +950,17 @@ TEST_CASE("Return.JitInsideIf", "[return]")
     REQUIRE(trueVal != nullptr);
     REQUIRE(falseVal != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     int64_t taken = -1;
     REQUIRE(f.intValueOf(f.call(fnObj, {trueVal}), taken));
     CHECK(taken == 1);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     int64_t fallback = -1;
     REQUIRE(f.intValueOf(f.call(fnObj, {falseVal}), fallback));
     CHECK(fallback == 2);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Return.JitInsideWhile", "[return]")
@@ -974,15 +974,15 @@ TEST_CASE("Return.JitInsideWhile", "[return]")
         "        return 3\n"
         "    after = 1\n",
         "retwhile");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     int64_t value = -1;
     REQUIRE(f.intValueOf(f.call(fnObj, {}), value));
     CHECK(value == 3);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     // return 之后的语句（循环后的 after = 1）不执行
     int64_t after = -1;
     REQUIRE(f.moduleVarInt(mod, "after", after));
@@ -1002,15 +1002,15 @@ TEST_CASE("Return.JitNestedReturnsInnerOnly", "[return]")
         "    seen = got\n"
         "    return 9\n",
         "retnested");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     int64_t value = -1;
     REQUIRE(f.intValueOf(f.call(outer, {}), value));
     CHECK(value == 9); // 外层返回自己的 9，不是内层的 7
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     // 外层在内层返回后**继续执行**：seen 拿到 inner() 的结果
     int64_t seen = -1;
     REQUIRE(f.moduleVarInt(mod, "seen", seen));
@@ -1030,15 +1030,15 @@ TEST_CASE("Return.JitRefValue", "[return]")
         "def maker() -> Any:\n"
         "    return ref(getter, setter)\n",
         "retref");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr maker = f.moduleVarValue(mod, "maker");
     REQUIRE(maker != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     int64_t value = -1;
     REQUIRE(f.intValueOf(f.call(maker, {}), value));
     CHECK(value == 42); // 解 ref 后的值
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Return.JitCapturedValue", "[return]")
@@ -1056,13 +1056,13 @@ TEST_CASE("Return.JitCapturedValue", "[return]")
         "    seen = got\n"
         "    pass\n",
         "retcaptured");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr outer = f.moduleVarValue(mod, "outer");
     REQUIRE(outer != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(outer, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     int64_t seen = -1;
     REQUIRE(f.moduleVarInt(mod, "seen", seen));
     CHECK(seen == 5);
@@ -1078,15 +1078,15 @@ TEST_CASE("Return.JitDeadCodeSkipped", "[return]")
         "    return 1\n"
         "    touched = 2\n",
         "retdead");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     int64_t value = -1;
     REQUIRE(f.intValueOf(f.call(fnObj, {}), value));
     CHECK(value == 1);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     int64_t touched = -1;
     REQUIRE(f.moduleVarInt(mod, "touched", touched));
     CHECK(touched == 0); // 死代码没有执行
@@ -1106,13 +1106,13 @@ TEST_CASE("Return.JitConstraintRejectsWrongValue", "[return]")
     //（用 Bool 符号当「非 Int 值」——Str 字面量的表达式求值尚未实现，见 exp.md §9 覆盖矩阵）
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> Int:\n    return True\n", "retbad");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {}) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Return.JitAnyAcceptsAnyValue", "[return]")
@@ -1120,13 +1120,13 @@ TEST_CASE("Return.JitAnyAcceptsAnyValue", "[return]")
     // ⑫ `-> Any` 接受任意值（用 Bool 符号作非 Int 值，理由同上）
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> Any:\n    return True\n", "retany");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr result = f.call(fnObj, {});
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(result != nullptr);
     // 原样透传：调用方拿到的就是 True 锚点对象本身
     CHECK(result == biu_builtin_var(&f.ctx, "True"));
@@ -1138,13 +1138,13 @@ TEST_CASE("Return.JitBareUnderConcreteConstraint", "[return]")
     // 既有规则决定（NULL 是所有类型的扩展），本实现不加任何特例
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> Int:\n    return\n", "retbareint");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Return.JitNoneConstraintStrictOnBare", "[return]")
@@ -1152,13 +1152,13 @@ TEST_CASE("Return.JitNoneConstraintStrictOnBare", "[return]")
     // ⑭ `-> None` + 空 return → 通过（严格 None 与 None 相容）
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> None:\n    return\n", "retnone");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Return.JitNoneConstraintRejectsValue", "[return]")
@@ -1166,13 +1166,13 @@ TEST_CASE("Return.JitNoneConstraintRejectsValue", "[return]")
     // ⑮ `-> None` + `return 1` → 报错（严格 None 只接受 NULL）
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> None:\n    return 1\n", "retnonestrict");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {}) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Return.JitFallthroughUnderConcreteConstraint", "[return]")
@@ -1180,13 +1180,13 @@ TEST_CASE("Return.JitFallthroughUnderConcreteConstraint", "[return]")
     // ⑯ `-> Int` + 无 return 的体 → 落空路径返回 None，同样经调用点校验并通过
     DefFixture f;
     biu_object *mod = f.jitRun("def f() -> Int:\n    pass\n", "retpassint");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(fnObj, {}) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Return.JitSpecCallReturnValue", "[return]")
@@ -1208,7 +1208,7 @@ TEST_CASE("Return.JitSpecCallReturnValue", "[return]")
         "def f{T: Any}(a: Any) -> Any:\n"
         "    return a\n",
         "retspec");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");
     REQUIRE(fnObj != nullptr);
 }

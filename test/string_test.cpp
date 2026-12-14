@@ -153,7 +153,7 @@ namespace
 TEST_CASE("Str.FromUtf8", "[Str]")
 {
     StrFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     // 空串 / ASCII / NUL / 多字节
     biu_ptr empty = f.makeStr(nullptr, 0);
@@ -180,19 +180,19 @@ TEST_CASE("Str.FromUtf8", "[Str]")
     const char eacute[] = "\xC3\xA9";
     biu_ptr e = f.makeStr(eacute, 2);
     REQUIRE(e != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 非法 UTF-8
     const char bad[] = "\xFF";
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_str_from_utf8(&f.ctx, bad, 1) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Builtin.StrClass", "[Str]")
 {
     StrFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_object *cls = f.strClass();
     REQUIRE(cls != nullptr);
     CHECK(biu_builtin_var(&f.ctx, "Str") == (biu_ptr)cls);
@@ -240,7 +240,7 @@ TEST_CASE("Builtin.StrClass", "[Str]")
     // Str() → 空串 + 四个方法对象
     biu_ptr inst = biu_new(&f.ctx, (biu_ptr)cls, (biu_ptr)f.state->emptyTuple, nullptr);
     REQUIRE(inst != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     const biu_bytes *impl = biu_str_impl_of(&f.ctx, inst);
     REQUIRE(impl != nullptr);
     CHECK(impl->size == 0);
@@ -282,7 +282,7 @@ namespace
 TEST_CASE("Str.CharOrder", "[Str]")
 {
     StrFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     auto makeInt = [&](int64_t v) {
         biu_ptr p = biu_int_from_i64(&f.ctx, v);
@@ -293,7 +293,7 @@ TEST_CASE("Str.CharOrder", "[Str]")
 
     biu_ptr a = biu_str_char(&f.ctx, makeInt(65));
     REQUIRE(a != nullptr);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     CHECK(strBytesEq(a, "A", 1));
     pinGCItem(f.state, a);
 
@@ -322,23 +322,23 @@ TEST_CASE("Str.CharOrder", "[Str]")
     // 非法码点 / 非 Int / 空串 order
     for (int64_t bad : {int64_t(-1), int64_t(0xD800), int64_t(0x110000)})
     {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_str_char(&f.ctx, makeInt(bad)) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     }
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_str_char(&f.ctx, biu_builtin_var(&f.ctx, "True")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     biu_ptr empty = f.makeStr(nullptr, 0);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_str_order(&f.ctx, empty) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Str.LengthSizeDup", "[Str]")
 {
     StrFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     const char ex[] = "\xC3\xA9"; // é
     biu_ptr s = f.makeStr(ex, sizeof(ex) - 1);
@@ -379,21 +379,21 @@ TEST_CASE("Str.LengthSizeDup", "[Str]")
     REQUIRE(emptyDup != nullptr);
     CHECK(strBytesEq(emptyDup, "", 0));
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_str_dup(&f.ctx, ab, biu_int_from_i64(&f.ctx, -1)) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Str.AddCompareHash", "[Str]")
 {
     StrFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_object *cls = f.strClass();
     REQUIRE(cls != nullptr);
     biu_ptr table = biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD]);
     REQUIRE(table != nullptr);
     CHECK(biu_op_table_check(&f.ctx, table));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 只有 Add / Compare / Hash 三个槽位
     biu_tuple *t = (biu_tuple *)table;
@@ -496,21 +496,21 @@ TEST_CASE("Str.AddCompareHash", "[Str]")
     // 非 Str / 未实现运算符
     biu_ptr oneInt = biu_int_from_i64(&f.ctx, 1);
     REQUIRE(oneInt != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_ADD, abc, oneInt) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_COMPARE, abc, oneInt) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_NEG, abc, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Str.Iterator", "[Str]")
 {
     StrFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     const char src[] = "a\xC3\xA9\xF0\x9F\x98\x80"; // a é 😀
     biu_ptr s = f.makeStr(src, sizeof(src) - 1);
     REQUIRE(s != nullptr);
@@ -560,9 +560,9 @@ TEST_CASE("Str.Iterator", "[Str]")
     CHECK(strBytesEq(c3, "\xF0\x9F\x98\x80", 4));
     pinGCItem(f.state, c3);
     CHECK(biu_str_iter_done(&f.ctx, it));
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_str_iter_next(&f.ctx, it) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 原 Str 不变
     biu_ptr lenAfter = biu_str_length(&f.ctx, s);
@@ -603,9 +603,9 @@ TEST_CASE("Str.Iterator", "[Str]")
     biu_ptr viaOps = biu_iter_new(&f.ctx, s);
     REQUIRE(viaOps != nullptr);
     pinGCItem(f.state, viaOps);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_iter_done(&f.ctx, viaOps));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_ptr viaNext = biu_iter_next(&f.ctx, viaOps);
     REQUIRE(viaNext != nullptr);
     CHECK(strBytesEq(viaNext, "a", 1));
@@ -614,7 +614,7 @@ TEST_CASE("Str.Iterator", "[Str]")
 TEST_CASE("Str.Errors", "[Str]")
 {
     StrFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_object *cls = f.strClass();
     biu_ptr s = f.makeStr("abc", 3);
     biu_ptr notStr = biu_int_from_i64(&f.ctx, 1);
@@ -622,13 +622,13 @@ TEST_CASE("Str.Errors", "[Str]")
 
     auto expectError = [&](biu_ptr result) {
         CHECK(result == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     };
 
     // 非 Str：所有需要 Str 的操作失败
     for (int op = 0; op < 3; ++op)
     {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         if (op == 0)
             expectError(biu_str_order(&f.ctx, notStr));
         else if (op == 1)
@@ -638,7 +638,7 @@ TEST_CASE("Str.Errors", "[Str]")
     }
     for (int op = 0; op < 6; ++op)
     {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         if (op == 0)
             expectError(biu_str_dup(&f.ctx, notStr, biu_int_from_i64(&f.ctx, 1)));
         else if (op == 1)
@@ -649,7 +649,7 @@ TEST_CASE("Str.Errors", "[Str]")
         {
             uint32_t h = 0;
             CHECK_FALSE(biu_str_hash32(&f.ctx, notStr, &h));
-            CHECK(f.ctx.error != nullptr);
+            CHECK(f.ctx.exception != nullptr);
         }
         else if (op == 4)
             expectError(biu_str_iter(&f.ctx, notStr));
@@ -659,27 +659,27 @@ TEST_CASE("Str.Errors", "[Str]")
 
     // 缺失 $impl / 非 bytes / 非法 UTF-8
     biu_object *missing = createGCObject(f.state, true, (biu_ptr)cls, nullptr, 5);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_str_impl_of(&f.ctx, (biu_ptr)missing) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     biu_object *nonBytes = createGCObject(f.state, true, (biu_ptr)cls, nullptr, 5);
     biu_ptr payloadInt = biu_int_from_i64(&f.ctx, 7);
     REQUIRE(payloadInt != nullptr);
     pinGCItem(f.state, payloadInt);
     object_set_field(nonBytes, BIU_STR_IMPL_SLOT, (biu_ptr)payloadInt, FIELD_TAG_COMMON);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     expectError(biu_str_size(&f.ctx, (biu_ptr)nonBytes));
 
     biu_bytes *badBytes = createGCBytes(f.state, true, 1);
     badBytes->value[0] = 0xFF;
     biu_object *badUtf8 = createGCObject(f.state, true, (biu_ptr)cls, nullptr, 5);
     object_set_field(badUtf8, BIU_STR_IMPL_SLOT, (biu_ptr)badBytes, FIELD_TAG_COMMON);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(intEqU64(&f.ctx, biu_str_size(&f.ctx, (biu_ptr)badUtf8), 1)); // size 不校验 UTF-8
     for (int op = 0; op < 4; ++op)
     {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         if (op == 0)
             expectError(biu_str_length(&f.ctx, (biu_ptr)badUtf8));
         else if (op == 1)
@@ -690,7 +690,7 @@ TEST_CASE("Str.Errors", "[Str]")
         {
             uint32_t h = 0;
             CHECK_FALSE(biu_str_hash32(&f.ctx, (biu_ptr)badUtf8, &h));
-            CHECK(f.ctx.error != nullptr);
+            CHECK(f.ctx.exception != nullptr);
         }
     }
 }
@@ -698,7 +698,7 @@ TEST_CASE("Str.Errors", "[Str]")
 TEST_CASE("Str.GC", "[Str]")
 {
     StrFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     biu_ptr s = f.makeStr("ab\xC3\xA9", 4); // abé
     REQUIRE(s != nullptr);
     biu_ptr ab = f.makeStr("ab", 2);
@@ -733,5 +733,5 @@ TEST_CASE("Str.GC", "[Str]")
     biu_ptr c = biu_str_iter_next(&f.ctx, it);
     REQUIRE(c != nullptr);
     CHECK(strBytesEq(c, "a", 1));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }

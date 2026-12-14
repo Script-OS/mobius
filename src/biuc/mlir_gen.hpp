@@ -386,7 +386,7 @@ namespace biuc
                 throw error(*node.filename, node.position,
                             "generateIR：模块级变量「" + std::string(name.begin(), name.end()) +
                                 "」未在预扫描（irBindModuleScope）中登记");
-            // 声明的返回类型是 bool（i1），用带类型的调用并丢弃结果；失败经 ctx->error 反映
+            // 声明的返回类型是 bool（i1），用带类型的调用并丢弃结果；失败经 ctx->exception 反映
             irCallTyped(state.builder, "biu_scope_var_def", i1,
                         mlir::ValueRange{state.ctxArg, state.calleeArg, nameValue, typeValue, valueValue,
                                          irBool(state.builder, isConst)},
@@ -559,7 +559,7 @@ namespace biuc
     // 统一走 CFG 后，区域嵌套不再限制跳转。
     //
     // 运行期判据：biu_bool_test 严格真值化 —— 恰为 builtin.Bool.True/False 取真值，
-    // 其它（含 NULL / 非符号量）**置 ctx->error 并给 false**（即「条件不是 Bool 类型时
+    // 其它（含 NULL / 非符号量）**置 ctx->exception 并给 false**（即「条件不是 Bool 类型时
     // 运行时报错」，且不进入任何分支）。
     //
     // 帧与作用域：条件结果占槽 0、读完立即弹出（与 $IR/exp 同纪律）；分支体内
@@ -798,7 +798,7 @@ namespace biuc
             }
         }
         state.loops.push_back(IrLoopContext{label, condBlock == nullptr ? exitBlock : condBlock,
-                                            exitBlock, !isBlock, &node});
+                                            exitBlock, !isBlock, &node, state.cleanups.size()});
         irSetBlock(state, bodyBlock);
         irDispatch(state, bodyNode);
         state.loops.pop_back();
@@ -849,6 +849,9 @@ namespace biuc
                         "」（只能跳转到本函数内的循环/块区域，docs/grammar/loop.md §5）");
     }
 
+    inline void irEmitCleanups(IrGenState &state, size_t targetDepth,
+                               const std::function<void()> &finish);
+
     inline void irGenerateBreak(IrGenState &state, const AST &node)
     {
         if (!state.ctxArg || !state.frame)
@@ -859,7 +862,11 @@ namespace biuc
         if (!mlir::isa<mlir::UnknownLoc>(stmtLoc))
             state.loc = stmtLoc;
         irEnsureOpenBlock(state);
-        state.builder.create<mlir::cf::BranchOp>(state.loc, target.breakTarget);
+        const mlir::Block *breakTarget = target.breakTarget;
+        const size_t cleanupDepth = target.cleanupDepth;
+        irEmitCleanups(state, cleanupDepth, [&]() {
+            state.builder.create<mlir::cf::BranchOp>(state.loc, const_cast<mlir::Block *>(breakTarget));
+        });
         state.loc = saved;
     }
 
@@ -873,7 +880,11 @@ namespace biuc
         if (!mlir::isa<mlir::UnknownLoc>(stmtLoc))
             state.loc = stmtLoc;
         irEnsureOpenBlock(state);
-        state.builder.create<mlir::cf::BranchOp>(state.loc, target.continueTarget);
+        const mlir::Block *continueTarget = target.continueTarget;
+        const size_t cleanupDepth = target.cleanupDepth;
+        irEmitCleanups(state, cleanupDepth, [&]() {
+            state.builder.create<mlir::cf::BranchOp>(state.loc, const_cast<mlir::Block *>(continueTarget));
+        });
         state.loc = saved;
     }
 
@@ -898,6 +909,34 @@ namespace biuc
     //
     // 为什么不需要 CFG 出口块：%caller 在函数入口取得（块支配的 SSA 值），任何块都能
     // 直接用于 frame_leave，因此不需要把返回值经块参数汇合到统一出口。
+    // 生成 finally cleanup 链：从当前块出发，依次内联 cleanups[targetDepth..] 的 finally 体，
+    // 最后在终结块调用 finish()。cleanup 体内的 return/break/continue 会递归生成外层链，
+    // 因此本函数在体内已终结时直接停止。
+    inline void irEmitCleanups(IrGenState &state, size_t targetDepth,
+                               const std::function<void()> &finish)
+    {
+        for (size_t i = state.cleanups.size(); i-- > targetDepth;)
+        {
+            const IrGenState::IrCleanup entry = state.cleanups[i];
+            if (entry.body == nullptr)
+                continue;
+            mlir::Region *region = state.block->getParent();
+            if (region == nullptr)
+                throw std::runtime_error("generateIR：cleanup 需要 region");
+            mlir::Block *cur = state.block;
+            mlir::Block *cleanupBlock = state.builder.createBlock(region);
+            state.builder.setInsertionPointToEnd(cur);
+            state.builder.create<mlir::cf::BranchOp>(state.loc, cleanupBlock);
+            irSetBlock(state, cleanupBlock);
+            state.cleanups.resize(i);
+            state.tryDispatch.resize(entry.tryDepth);
+            irDispatch(state, *entry.body);
+            if (irTerminated(state.block))
+                return; // finally 内的 return / raise / break 已接管
+        }
+        finish();
+    }
+
     inline void irGenerateReturn(IrGenState &state, const AST &node)
     {
         if (!state.inDefBody || !state.ctxArg || !state.frame || !state.callerFrame)
@@ -925,10 +964,242 @@ namespace biuc
             value = irFrameRead(state, slot);
         }
 
-        irCall(state.builder, "biu_frame_leave", /*hasResult=*/false,
-               mlir::ValueRange{state.ctxArg, state.callerFrame}, state.loc);
-        state.builder.create<mlir::LLVM::ReturnOp>(state.loc, mlir::ValueRange{value});
+        irEmitCleanups(state, 0, [&]() {
+            irCall(state.builder, "biu_frame_leave", /*hasResult=*/false,
+                   mlir::ValueRange{state.ctxArg, state.callerFrame}, state.loc);
+            state.builder.create<mlir::LLVM::ReturnOp>(state.loc, mlir::ValueRange{value});
+        });
         state.loc = saved;
+    }
+
+    // ---- 异常语句（docs/grammar/exception.md）----
+    inline void irGenerateRaise(IrGenState &state, const AST &node)
+    {
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position, "generateIR：$IR/raise 必须位于 $IR/func 的函数体内");
+        const std::vector<const AST *> kids = irAstChildren(node);
+        if (kids.empty())
+            throw error(*node.filename, node.position, "generateIR：$IR/raise 缺少表达式");
+        irEnsureOpenBlock(state);
+        IrExpStack stack;
+        const size_t slot = irLowerExp(state, stack, *kids.front());
+        mlir::Value value = irFrameRead(state, slot);
+        irFramePop(state, slot);
+        std::u8string fileText;
+        if (node.filename != nullptr)
+            fileText.assign(reinterpret_cast<const char8_t *>(node.filename->data()), node.filename->size());
+        mlir::Value file = irStringPtr(state.builder, state.block, fileText);
+        irCall(state, "biu_exception_raise", /*hasResult=*/false,
+               mlir::ValueRange{state.ctxArg, value, file,
+                                irI64(state.builder, node.position.row),
+                                irI64(state.builder, node.position.col)});
+        mlir::Value pending = irCallTyped(state, "biu_exception_pending",
+                                     mlir::IntegerType::get(&state.ctx, 1),
+                                     mlir::ValueRange{state.ctxArg});
+        mlir::Block *target = nullptr;
+        if (!state.tryDispatch.empty())
+            target = state.tryDispatch.back();
+        else
+            target = state.exceptionExit;
+        if (target == nullptr)
+            throw error(*node.filename, node.position, "generateIR：raise 没有异常处理目标");
+        mlir::Block *cur = state.block;
+        mlir::Block *cont = irNewBlock(state);
+        state.builder.setInsertionPointToEnd(cur);
+        state.builder.create<mlir::cf::CondBranchOp>(state.loc, pending, target,
+                                                      mlir::ValueRange{}, cont, mlir::ValueRange{});
+        irSetBlock(state, cont);
+    }
+
+    inline void irGenerateTry(IrGenState &state, const AST &node)
+    {
+        if (!state.ctxArg || !state.frame)
+            throw error(*node.filename, node.position, "generateIR：$IR/try 必须位于 $IR/func 的函数体内");
+        mlir::Region *region = state.block->getParent();
+        if (region == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/try 需要 region");
+        const AST *tryBody = irTryBodyOf(node);
+        if (tryBody == nullptr)
+            throw error(*node.filename, node.position, "generateIR：$IR/try 缺少 try_body");
+        const std::vector<const AST *> excepts = irTryExcepts(node);
+        const AST *finallyNode = irTryFinally(node);
+        const AST *finallyBody = nullptr;
+        if (finallyNode != nullptr)
+        {
+            finallyBody = irFinallyBody(*finallyNode);
+            if (finallyBody == nullptr)
+                throw error(*node.filename, node.position, "generateIR：$IR/finally 缺少 try_body");
+        }
+
+        auto newBlock = [&]() { return state.builder.createBlock(region); };
+        auto switchBlock = [&](mlir::Block *b) { irSetBlock(state, b); };
+
+        mlir::Block *dispatchBlock = newBlock();
+        mlir::Block *afterBlock = newBlock();
+        mlir::Block *finallyBlock = finallyBody != nullptr ? newBlock() : nullptr;
+        mlir::Block *propagateBlock = newBlock();
+        mlir::Block *outerTarget = nullptr;
+        if (!state.tryDispatch.empty())
+            outerTarget = state.tryDispatch.back();
+        else
+            outerTarget = state.exceptionExit;
+        if (outerTarget == nullptr)
+            throw error(*node.filename, node.position, "generateIR：try 没有外层异常目标");
+
+        // 每个 except 一个匹配入口；最后一个的 next 为 noMatch。
+        std::vector<mlir::Block *> handlerBlocks;
+        std::vector<mlir::Block *> matchBlocks;
+        for (size_t i = 0; i < excepts.size(); ++i)
+        {
+            handlerBlocks.push_back(newBlock());
+            matchBlocks.push_back(newBlock());
+        }
+        mlir::Block *noMatch = finallyBody != nullptr ? newBlock() : propagateBlock;
+
+        // 语句序列 + 每条语句后的异常检查。
+        auto emitBody = [&](const AST &body, mlir::Block *dispatch, mlir::Block *end,
+                            bool branchEnd = true) {
+            switchBlock(state.block); // caller passes current via state.block
+            for (const AST *child : irAstChildren(body))
+            {
+                irEnsureOpenBlock(state);
+                irDispatchNode(state, *child);
+                if (irTerminated(state.block))
+                {
+                    irNewBlock(state);
+                    continue;
+                }
+                mlir::Block *cur = state.block;
+                mlir::Value pending = irCallTyped(state, "biu_exception_pending",
+                                             mlir::IntegerType::get(&state.ctx, 1),
+                                             mlir::ValueRange{state.ctxArg});
+                mlir::Block *next = newBlock();
+                state.builder.setInsertionPointToEnd(cur);
+                state.builder.create<mlir::cf::CondBranchOp>(state.loc, pending, dispatch,
+                                                              mlir::ValueRange{}, next,
+                                                              mlir::ValueRange{});
+                switchBlock(next);
+            }
+            if (branchEnd && !irTerminated(state.block))
+                state.builder.create<mlir::cf::BranchOp>(state.loc, end);
+        };
+
+        // try 体
+        const size_t outerTryDepth = state.tryDispatch.size();
+        const size_t outerCleanupDepth = state.cleanups.size();
+        state.tryDispatch.push_back(dispatchBlock);
+        if (finallyBody != nullptr)
+            state.cleanups.push_back(IrGenState::IrCleanup{finallyBody, outerTryDepth});
+        emitBody(*tryBody, dispatchBlock, finallyBlock != nullptr ? finallyBlock : afterBlock);
+        state.cleanups.resize(outerCleanupDepth);
+        state.tryDispatch.resize(outerTryDepth);
+
+        // dispatch：第一个 handler 入口；无 except 直接 noMatch。
+        switchBlock(dispatchBlock);
+        state.builder.create<mlir::cf::BranchOp>(state.loc,
+                                                 handlerBlocks.empty() ? noMatch : handlerBlocks[0]);
+
+        // 每个 handler：取当前异常、求值类型、匹配，再进入 match 块。
+        for (size_t i = 0; i < excepts.size(); ++i)
+        {
+            mlir::Block *nextHandler = i + 1 < handlerBlocks.size() ? handlerBlocks[i + 1] : noMatch;
+            switchBlock(handlerBlocks[i]);
+            mlir::Value ex = irCall(state, "biu_exception_current", /*hasResult=*/true,
+                                    mlir::ValueRange{state.ctxArg});
+            mlir::Value type;
+            if (const AST *typeExpr = irExceptType(*excepts[i]))
+            {
+                IrExpStack stack;
+                const size_t ts = irLowerExp(state, stack, *typeExpr);
+                type = irFrameRead(state, ts);
+                irFramePop(state, ts);
+            }
+            else
+            {
+                type = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                              mlir::ValueRange{state.ctxArg,
+                                               irI64(state.builder, BIU_BUILTIN_ANY)});
+            }
+            mlir::Value match = irCallTyped(state, "biu_obj_is_type",
+                                            mlir::IntegerType::get(&state.ctx, 1),
+                                            mlir::ValueRange{state.ctxArg, ex, type});
+            state.builder.create<mlir::cf::CondBranchOp>(state.loc, match, matchBlocks[i],
+                                                          mlir::ValueRange{}, nextHandler,
+                                                          mlir::ValueRange{});
+
+            // 匹配分支：取走异常（清空），绑定别名，执行分支体。
+            switchBlock(matchBlocks[i]);
+            mlir::Value taken = irCall(state, "biu_exception_take", /*hasResult=*/true,
+                                       mlir::ValueRange{state.ctxArg});
+            const AST *nameNode = irExceptName(*excepts[i]);
+            if (nameNode != nullptr)
+            {
+                const std::u8string name = irTokenText(*nameNode, 0);
+                const size_t aliasSlot = state.frameVarBase + state.nextVarSlot++;
+                if (state.scope != nullptr)
+                {
+                    state.scope->pushBlockScope();
+                    state.scope->bindFrameVar(name, state.nextVarSlot - 1);
+                }
+                mlir::Value nameBytes = irBytesLiteral(state.builder, state.block, state.ctxArg, name,
+                                                       state.loc);
+                mlir::Value any = irCall(state, "biu_builtin_var_at", /*hasResult=*/true,
+                                         mlir::ValueRange{state.ctxArg,
+                                                          irI64(state.builder, BIU_BUILTIN_ANY)});
+                irCallTyped(state, "biu_var_def", mlir::IntegerType::get(&state.ctx, 1),
+                       mlir::ValueRange{state.ctxArg, state.frame,
+                                        irI64(state.builder, (int64_t)aliasSlot), nameBytes, any,
+                                        taken, irBool(state.builder, false)});
+            }
+            const size_t bodyOuterTryDepth = state.tryDispatch.size();
+            const size_t bodyOuterCleanupDepth = state.cleanups.size();
+            state.tryDispatch.push_back(nextHandler);
+            if (finallyBody != nullptr)
+                state.cleanups.push_back(IrGenState::IrCleanup{finallyBody, bodyOuterTryDepth});
+            emitBody(*irExceptBody(*excepts[i]), nextHandler,
+                     finallyBlock != nullptr ? finallyBlock : afterBlock);
+            state.cleanups.resize(bodyOuterCleanupDepth);
+            state.tryDispatch.resize(bodyOuterTryDepth);
+            if (state.scope != nullptr && nameNode != nullptr)
+                state.scope->popBlockScope();
+        }
+
+        // 无匹配 / 分支体异常：若有 finally 先执行，再重抛。
+        if (finallyBody != nullptr)
+        {
+            switchBlock(noMatch);
+            state.builder.create<mlir::cf::BranchOp>(state.loc, finallyBlock);
+        }
+
+        // finally：无论正常/异常都执行；之后按 pending 决定重抛或继续。
+        if (finallyBlock != nullptr)
+        {
+            switchBlock(finallyBlock);
+            // finally 的 raise 应直接传到外层：当前 tryDispatch 在此时是外层栈。
+            emitBody(*finallyBody, propagateBlock, afterBlock, /*branchEnd=*/false);
+            if (!irTerminated(state.block))
+            {
+                mlir::Value pending = irCallTyped(state, "biu_exception_pending",
+                                             mlir::IntegerType::get(&state.ctx, 1),
+                                             mlir::ValueRange{state.ctxArg});
+                mlir::Block *cur = state.block;
+                mlir::Block *next = newBlock();
+                state.builder.setInsertionPointToEnd(cur);
+                state.builder.create<mlir::cf::CondBranchOp>(state.loc, pending, propagateBlock,
+                                                              mlir::ValueRange{}, next,
+                                                              mlir::ValueRange{});
+                switchBlock(next);
+                state.builder.create<mlir::cf::BranchOp>(state.loc, afterBlock);
+            }
+        }
+
+        // 重抛：把异常重新置为 error，跳到外层 dispatch/异常出口。
+        switchBlock(propagateBlock);
+        irCall(state, "biu_exception_rethrow", /*hasResult=*/false,
+               mlir::ValueRange{state.ctxArg});
+        state.builder.create<mlir::cf::BranchOp>(state.loc, outerTarget);
+
+        switchBlock(afterBlock);
     }
 
     // $IR/func → func.func：sym_name 按 subId 区分入口，function_type 符合 BIU_FN。
@@ -947,16 +1218,23 @@ namespace biuc
     inline void irFinishFunctionBody(mlir::Region *region, mlir::Block *entryBlock,
                                      mlir::OpBuilder &builder, mlir::Location loc)
     {
-        llvm::SmallVector<mlir::Block *, 8> deadBlocks;
-        for (mlir::Block &block : *region)
+        // 迭代剪除不可达块：删掉一批无前驱块后，原先仅由这些块到达的后继也可能
+        // 变成无前驱（异常/清理链会制造这种多层死块），必须继续剪到不动点。
+        for (;;)
         {
-            if (&block == entryBlock)
-                continue; // 入口块：函数体从它开始执行，天然无前驱
-            if (block.hasNoPredecessors())
-                deadBlocks.push_back(&block);
+            llvm::SmallVector<mlir::Block *, 8> deadBlocks;
+            for (mlir::Block &block : *region)
+            {
+                if (&block == entryBlock)
+                    continue; // 入口块：函数体从它开始执行，天然无前驱
+                if (block.hasNoPredecessors())
+                    deadBlocks.push_back(&block);
+            }
+            if (deadBlocks.empty())
+                break;
+            for (mlir::Block *block : deadBlocks)
+                block->erase();
         }
-        for (mlir::Block *block : deadBlocks)
-            block->erase();
         for (mlir::Block &block : *region)
         {
             if (irTerminated(&block))
@@ -1105,6 +1383,11 @@ namespace biuc
         bodyState.setFuncArgs(body->getArgument(0), body->getArgument(1), frame);
         bodyState.loops.clear(); // 循环栈每函数独立（break / continue 不可跨函数）
 
+        // 异常出口块：raise 在无 try 时跳到这里；由入口最终报告/传播。
+        mlir::Block *exceptionBlock = bodyState.builder.createBlock(body->getParent());
+        bodyState.exceptionExit = exceptionBlock;
+        bodyState.builder.setInsertionPointToEnd(body);
+
         // 函数级词法作用域下的第一个控制流级作用域 = 函数体块；变量定义在降级过程中按
         // 源码顺序绑定名字（docs/grammar/var.md §4）。
         irSetBlock(bodyState, body);
@@ -1129,11 +1412,25 @@ namespace biuc
         // 之类终结（函数末尾的不可达代码），另起一块承载出口。
         irEnsureOpenBlock(bodyState);
         mlir::OpBuilder &exitBuilder = bodyState.builder;
+        if (node.subId == 0)
+            irCall(exitBuilder, "biu_exception_entry_boundary", /*hasResult=*/false,
+                   mlir::ValueRange{body->getArgument(0)});
         irCall(exitBuilder, "biu_frame_leave", /*hasResult=*/false,
                mlir::ValueRange{body->getArgument(0), callerFrame}, nodeLoc);
         exitBuilder.create<mlir::func::ReturnOp>(nodeLoc, mlir::ValueRange{body->getArgument(1)});
-        mlir::Block *exitBlock = bodyState.block;
-        (void)exitBlock;
+        // 异常出口：rethrow（保证 error 置位）→ 入口边界 → 断链 → 返回。
+        // 导入的 module 由 biu_import 维护 entryDepth；depth > 0 时 boundary 只保留异常，
+        // 由导入方继续处理；depth == 0 时报告并清空。
+        irSetBlock(bodyState, exceptionBlock);
+        irCall(bodyState.builder, "biu_exception_rethrow", /*hasResult=*/false,
+               mlir::ValueRange{body->getArgument(0)});
+        if (node.subId == 0)
+            irCall(bodyState.builder, "biu_exception_entry_boundary", /*hasResult=*/false,
+                   mlir::ValueRange{body->getArgument(0)});
+        irCall(bodyState.builder, "biu_frame_leave", /*hasResult=*/false,
+               mlir::ValueRange{body->getArgument(0), callerFrame}, nodeLoc);
+        bodyState.builder.create<mlir::func::ReturnOp>(nodeLoc,
+                                                      mlir::ValueRange{body->getArgument(1)});
         // ---- 终结符兜底 + 死块剪除（与 $IR/def 共用的收尾工具）----
         irFinishFunctionBody(body->getParent(), body, exitBuilder, nodeLoc);
     }
@@ -1230,6 +1527,9 @@ namespace biuc
         // 表达式，语法上不含语句，`return` 不可能出现在其中。
         bodyState.callerFrame = callerFrame;
         bodyState.inDefBody = true;
+        mlir::Block *exceptionBlock = bodyState.builder.createBlock(body->getParent());
+        bodyState.exceptionExit = exceptionBlock;
+        bodyState.builder.setInsertionPointToEnd(body);
 
         // 按需创建本函数自己的 closure（有被内层函数捕获的变量时）
         mlir::Value ownClosure;
@@ -1300,6 +1600,23 @@ namespace biuc
 
         // 出口：断链 + 返回 builtin.None（本轮没有 return 语句，docs/grammar/def.md §6）
         irEnsureOpenBlock(bodyState);
+        if (state.cleanups.empty())
+            irEmitCleanups(bodyState, 0, [&]() {
+                irCall(bodyState.builder, "biu_frame_leave", /*hasResult=*/false,
+                       mlir::ValueRange{body->getArgument(0), callerFrame}, nodeLoc);
+                bodyState.builder.create<mlir::LLVM::ReturnOp>(nodeLoc,
+                                                              mlir::ValueRange{irNull(bodyState.builder)});
+            });
+        else
+            irEmitCleanups(bodyState, 0, [&]() {
+                irCall(bodyState.builder, "biu_frame_leave", /*hasResult=*/false,
+                       mlir::ValueRange{body->getArgument(0), callerFrame}, nodeLoc);
+                bodyState.builder.create<mlir::LLVM::ReturnOp>(nodeLoc,
+                                                              mlir::ValueRange{irNull(bodyState.builder)});
+            });
+        irSetBlock(bodyState, exceptionBlock);
+        irCall(bodyState.builder, "biu_exception_rethrow", /*hasResult=*/false,
+               mlir::ValueRange{body->getArgument(0)});
         irCall(bodyState.builder, "biu_frame_leave", /*hasResult=*/false,
                mlir::ValueRange{body->getArgument(0), callerFrame}, nodeLoc);
         bodyState.builder.create<mlir::LLVM::ReturnOp>(nodeLoc,
@@ -2458,7 +2775,7 @@ namespace biuc
     // 定义；$IR/exp 由 docs/grammar/exp.md §9 定义；$IR/pass 与 $IR/macro_* 无生成代码）。
     // 规则少故线性查找；后续规则增多可换 std::unordered_map<RuleKey, IrGenHandler>
     //（C++20 提供 std::hash<tuple<u8string, u8string>>）。
-    inline const std::array<IrRuleEntry, 52> irGenTable = {{
+    inline const std::array<IrRuleEntry, 59> irGenTable = {{
         {RuleKey{IR_RULE_SET, u8"func"}, &irGenerateFunc},
         {RuleKey{IR_RULE_SET, u8"import"}, &irGenerateImport},
         {RuleKey{IR_RULE_SET, u8"import_pkg"}, &irGenerateNoop},   // 仅作 $IR/import 的载荷
@@ -2479,6 +2796,13 @@ namespace biuc
         {RuleKey{IR_RULE_SET, u8"break"}, &irGenerateBreak},       // break（docs/grammar/loop.md §5）
         {RuleKey{IR_RULE_SET, u8"continue"}, &irGenerateContinue}, // continue（同上）
         {RuleKey{IR_RULE_SET, u8"return"}, &irGenerateReturn},     // 返回语句（docs/grammar/return.md §4）
+        {RuleKey{IR_RULE_SET, u8"raise"}, &irGenerateRaise},       // raise（docs/grammar/exception.md）
+        {RuleKey{IR_RULE_SET, u8"try"}, &irGenerateTry},           // try/except/finally（同上）
+        {RuleKey{IR_RULE_SET, u8"try_body"}, &irGenerateNoop},     // 仅作 $IR/try 的载荷
+        {RuleKey{IR_RULE_SET, u8"except"}, &irGenerateNoop},       // 同上
+        {RuleKey{IR_RULE_SET, u8"except_type"}, &irGenerateNoop},  // 同上
+        {RuleKey{IR_RULE_SET, u8"except_name"}, &irGenerateNoop},  // 同上
+        {RuleKey{IR_RULE_SET, u8"finally"}, &irGenerateNoop},      // 同上
         {RuleKey{IR_RULE_SET, u8"var_name"}, &irGenerateNoop},     // 仅作 $IR/var_def 的载荷
         {RuleKey{IR_RULE_SET, u8"var_type"}, &irGenerateNoop},     // 同上
         {RuleKey{IR_RULE_SET, u8"var_init"}, &irGenerateNoop},     // 同上

@@ -258,7 +258,7 @@ TEST_CASE("Call.CtxInit", "[call]")
     CHECK(ctx.state == state);
     CHECK(ctx.callerFrame == nullptr);
     CHECK(ctx.builtins == nullptr);
-    CHECK(ctx.error == nullptr);
+    CHECK(ctx.exception == nullptr);
     REQUIRE(ctx.vtableCache != nullptr);
     CHECK(((biu_object *)ctx.vtableCache)->extendType == BIU_HASH_MAP_EXTEND_TYPE);
     CHECK(biu_hash_map_size(ctx.vtableCache) == 0);
@@ -270,7 +270,7 @@ TEST_CASE("Call.CtxInit", "[call]")
     CHECK(ctx2.state == nullptr);
     CHECK(ctx2.callerFrame == nullptr);
     CHECK(ctx2.builtins == nullptr);
-    CHECK(ctx2.error == nullptr);
+    CHECK(ctx2.exception == nullptr);
     CHECK(ctx2.vtableCache == nullptr);
 }
 
@@ -338,7 +338,7 @@ TEST_CASE("Call.PositionalFill", "[call]")
 
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(result->type == GC_TYPE_NATIVE);
     CHECK(((biu_native *)result)->value == 42); // 返回被调用函数的返回值
     CHECK(f.record.calls == 1);
@@ -367,7 +367,7 @@ TEST_CASE("Call.OutOfRangeError", "[call]")
     args->value[2] = (biu_ptr)createGCNative(f.state, true, 3);
 
     CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 0); // 被调用函数未被调用
     CHECK(f.frame->value[BIU_FRAME_ARGS] == nullptr); // 装配失败后挂载复位（不悬挂遗弃 final）
 }
@@ -393,7 +393,7 @@ TEST_CASE("Call.NamedFill", "[call]")
 
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, (biu_ptr)kw);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     CHECK(f.record.args != (biu_ptr)args); // kwargs 非 NULL → 新 tuple（N=3）
     CHECK(((biu_tuple *)f.record.args)->size == 3);
@@ -418,7 +418,7 @@ TEST_CASE("Call.UnknownNamedError", "[call]")
     kw->value[1] = (biu_ptr)createGCNative(f.state, true, 9);
 
     CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, (biu_ptr)kw) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 0);
 }
 
@@ -439,7 +439,7 @@ TEST_CASE("Call.NamedOverwriteError", "[call]")
     kw->value[1] = (biu_ptr)createGCNative(f.state, true, 9);
 
     CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, (biu_ptr)kw) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 0);
 }
 
@@ -460,7 +460,7 @@ TEST_CASE("Call.Defaults", "[call]")
 
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     CHECK(f.record.args != (biu_ptr)args); // size 1 < N=2 → 新 tuple
     CHECK(((biu_tuple *)f.record.args)->size == 2);
@@ -494,7 +494,7 @@ TEST_CASE("Call.FactoryRunsGCWithUnfilledSlots", "[call]")
 
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     // 装配期间两次 GC 未破坏 final：a 原值 / b（gcingFactory 产物 7）/ c（defaultFactory 产物 4242）完整
     CHECK(f.record.args != (biu_ptr)args); // size 1 < N=3 → 新建 tuple（哨兵初始化路径）
@@ -528,7 +528,7 @@ TEST_CASE("Call.FactoryValuesSurviveLaterGC", "[call]")
 
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     // 步骤 7 顺序：j=1 先写 b=4242（未 pin），随后 j=2 的 gcingFactory 执行两次 GC。
     // final 挂载于帧 → b 与 final 全程可达、不被回收；未挂载则第二次回收（UB）。
@@ -558,7 +558,7 @@ TEST_CASE("Call.ExplicitNullSkipsDefault", "[call]")
 
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     CHECK(f.record.args != (biu_ptr)args); // size 1 < N=2 → 新建 tuple（哨兵初始化路径）
     CHECK(((biu_tuple *)f.record.args)->size == 2);
@@ -580,7 +580,7 @@ TEST_CASE("Call.MissingRequiredError", "[call]")
     args->value[0] = (biu_ptr)createGCNative(f.state, true, 1);
 
     CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 0);
 }
 
@@ -598,7 +598,7 @@ TEST_CASE("Call.TypeCheckUnconstrained", "[call]")
 
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
 }
 
@@ -628,16 +628,16 @@ TEST_CASE("Call.TypeCheckEnforced", "[call]")
     argsOK->value[0] = (biu_ptr)instC;
     biu_ptr r = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)argsOK, nullptr);
     REQUIRE(r != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
 
     // 值类型不匹配（D 的实例）→ 装配失败
     f.record.calls = 0;
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple *argsBad = createGCTuple(f.state, true, 1);
     argsBad->value[0] = (biu_ptr)instD;
     CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)argsBad, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 0);
 }
 
@@ -676,49 +676,49 @@ TEST_CASE("Call.TypeSpecializedSupported", "[call]")
     biu_object *calleePlain = makeFunction(f.state, descPlain, nullptr);
     biu_ptr r0 = biu_call(&f.ctx, (biu_ptr)calleePlain, (biu_ptr)args, nullptr);
     REQUIRE(r0 != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
 
     // 泛型未特化（extendType = FUNC 且 spec_desc 非空）→ 报错，须先经 biu_type_spec
     f.record.calls = 0;
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_object *calleeGen = makeFunction(f.state, gen, nullptr);
     CHECK(biu_call(&f.ctx, (biu_ptr)calleeGen, (biu_ptr)args, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 0);
 
     // 健全性：fnObj->type 不是函数描述对象（extendType = CLASS）→ 报错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_object *descClass = createGCObject(f.state, true, (biu_ptr)classMarker, nullptr, 0);
     descClass->extendType = BIU_CLASS_EXTEND_TYPE;
     biu_object *calleeBad = makeFunction(f.state, descClass, nullptr);
     CHECK(biu_call(&f.ctx, (biu_ptr)calleeBad, (biu_ptr)args, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 0);
 
     // 主路径：G<T=X> 经 biu_type_spec 特化 → 特化描述对象可调用；约束消解为 classX
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple *argX = createGCTuple(f.state, true, 1);
     argX->value[0] = (biu_ptr)classX;
     biu_ptr specPtr = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)argX);
     REQUIRE(specPtr != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_object *calleeSpec = makeFunction(f.state, (biu_object *)specPtr, nullptr);
 
     // X 实例 → 通过（约束 type_var T 惰性消解为 classX）
     biu_ptr r1 = biu_call(&f.ctx, (biu_ptr)calleeSpec, (biu_ptr)args, nullptr);
     REQUIRE(r1 != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     CHECK(((biu_tuple *)f.record.args)->value[0] == (biu_ptr)instX);
 
     // Y 实例 → 消解后的约束（classX）不满足 → 装配失败
     f.record.calls = 0;
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple *argsY = createGCTuple(f.state, true, 1);
     argsY->value[0] = (biu_ptr)instY;
     CHECK(biu_call(&f.ctx, (biu_ptr)calleeSpec, (biu_ptr)argsY, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 0);
 }
 
@@ -756,8 +756,8 @@ TEST_CASE("Call.ArgsRootedDuringCall", "[call]")
 
     // gcingFn 调用期间执行两次 GCCollect：挂载对象必须存活
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr);
-    CHECK(result == nullptr); // gcingFn 返回 NULL（合法返回值；错误与否看 ctx->error）
-    CHECK(f.ctx.error == nullptr);
+    CHECK(result == nullptr); // gcingFn 返回 NULL（合法返回值；错误与否看 ctx->exception）
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     CHECK(f.record.args == (biu_ptr)args);
     CHECK(f.record.mounted == (biu_ptr)args); // 调用期间 value[2] 持有 args
@@ -797,7 +797,7 @@ TEST_CASE("Call.FrameLinkage", "[call]")
     CHECK(f.frame->value[BIU_FRAME_NEXT] == nullptr); // 调用前无链接
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)args, nullptr);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     // 被调用方入口创建并挂链：调用期间 value[0] 指向其新帧（record.linked）
     REQUIRE(f.record.linked != nullptr);
@@ -823,25 +823,25 @@ TEST_CASE("Call.NullCalleeOrArgs", "[call]")
 
     // callee 为 NULL
     CHECK(biu_call(&f.ctx, nullptr, (biu_ptr)args, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
 
     // args 为 NULL
     CHECK(biu_call(&f.ctx, (biu_ptr)callee, nullptr, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
 
     // ctx 为 NULL：直接返回 NULL（无法置错误标志）
     CHECK(biu_call(nullptr, (biu_ptr)callee, (biu_ptr)args, nullptr) == nullptr);
 
     // callee 非函数对象（native）
     CHECK(biu_call(&f.ctx, (biu_ptr)n, (biu_ptr)args, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
 
     // args 非 biu_tuple（native）
     CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)n, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -887,39 +887,39 @@ TEST_CASE("Call.SelfConstraint", "[call]")
     biu_object *desc = makeDescriptor(f.state, testFn, (biu_ptr)builtinFunc, paramDesc, nullptr, (biu_ptr)f.any);
 
     // 1. 同 class 实参 → 约束 Self 解析为 classX → 通过并调用实现
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_object *method = makeFunction(f.state, desc, (biu_ptr)instX);
     biu_tuple *argsX = createGCTuple(f.state, true, 1);
     argsX->value[0] = (biu_ptr)instX;
     biu_ptr r1 = biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)argsX, nullptr);
     CHECK(r1 != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
     CHECK(f.record.callee == (biu_ptr)method);
 
     // 2. 异 class 实参 → 装配失败（类型不匹配）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple *argsY = createGCTuple(f.state, true, 1);
     argsY->value[0] = (biu_ptr)instY;
     CHECK(biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)argsY, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 1); // 未进入实现
 
     // 3. 命名填充路径同样按 Self 解析（位置实参为空 tuple——biu_call 要求 args 非 NULL）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple *noArgs = createGCTuple(f.state, true, 0);
     biu_tuple *kw = createGCTuple(f.state, true, 2);
     kw->value[0] = (biu_ptr)makeBytes(f.state, "a");
     kw->value[1] = (biu_ptr)instX;
     CHECK(biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)noArgs, (biu_ptr)kw) != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 2);
 
     // 4. self 缺失（函数对象 self 槽为 NULL）→ 无法求当前类型，约束原样 → 仍失败
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_object *plainFn = makeFunction(f.state, desc, nullptr);
     CHECK(biu_call(&f.ctx, (biu_ptr)plainFn, (biu_ptr)argsX, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 2);
 }
 
@@ -951,32 +951,32 @@ TEST_CASE("Call.SelfContextSlot", "[call]")
     argsY->value[0] = (biu_ptr)instY;
 
     // 1. 类方法形态：self = NULL、Self 上下文 = classX → Self 解析为 classX
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_object *method = makeFunction(f.state, desc, nullptr, (biu_ptr)classX);
     CHECK(biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)argsX, nullptr) != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 1);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_call(&f.ctx, (biu_ptr)method, (biu_ptr)argsY, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 1); // 未进入实现
 
     // 2. 显式 Self 上下文优先：self = instY、Self 上下文 = classX → Self 解析为 classX
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_object *explicitCtx = makeFunction(f.state, desc, (biu_ptr)instY, (biu_ptr)classX);
     CHECK(biu_call(&f.ctx, (biu_ptr)explicitCtx, (biu_ptr)argsX, nullptr) != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(f.record.calls == 2);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_call(&f.ctx, (biu_ptr)explicitCtx, (biu_ptr)argsY, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 2);
 
     // 3. 两槽均空 → 无当前类型，Self 约束原样 → 失败（维持既有路径）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_object *emptyCtx = makeFunction(f.state, desc, nullptr);
     CHECK(biu_call(&f.ctx, (biu_ptr)emptyCtx, (biu_ptr)argsX, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(f.record.calls == 2);
 }
 
@@ -1040,10 +1040,10 @@ TEST_CASE("Call.ReturnConstraintPasses", "[call]")
     biu_object *callee = makeFunction(f.state, desc, nullptr);
 
     g_returnValue = (biu_ptr)t.intInst;
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr);
     g_returnValue = nullptr;
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(result == (biu_ptr)t.intInst); // 透传的就是原对象本身
 }
 
@@ -1058,10 +1058,10 @@ TEST_CASE("Call.ReturnConstraintRejects", "[call]")
     biu_object *callee = makeFunction(f.state, desc, nullptr);
 
     g_returnValue = (biu_ptr)t.strInst; // Str 实例 vs Int 约束
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
     g_returnValue = nullptr;
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Call.ReturnConstraintNoneSemantics", "[call]")
@@ -1076,9 +1076,9 @@ TEST_CASE("Call.ReturnConstraintNoneSemantics", "[call]")
         biu_object *desc = makeDescriptor(f.state, returningNull, nullptr, createGCTuple(f.state, true, 0),
                                           nullptr, (biu_ptr)t.intClass);
         biu_object *callee = makeFunction(f.state, desc, nullptr);
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
     }
 
     SECTION("None 结果 + None 约束 → 通过")
@@ -1086,9 +1086,9 @@ TEST_CASE("Call.ReturnConstraintNoneSemantics", "[call]")
         biu_object *desc = makeDescriptor(f.state, returningNull, nullptr, createGCTuple(f.state, true, 0),
                                           nullptr, nullptr);
         biu_object *callee = makeFunction(f.state, desc, nullptr);
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
     }
 
     SECTION("非 None 结果 + None 约束 → 报错")
@@ -1097,10 +1097,10 @@ TEST_CASE("Call.ReturnConstraintNoneSemantics", "[call]")
                                           nullptr, nullptr);
         biu_object *callee = makeFunction(f.state, desc, nullptr);
         g_returnValue = (biu_ptr)t.intInst; // 非 None 结果
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
         g_returnValue = nullptr;
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     }
 }
 
@@ -1117,11 +1117,11 @@ TEST_CASE("Call.ReturnCheckRespectsEarlierError", "[call]")
     biu_ptr sentinel = (biu_ptr)f.any; // 任意非 NULL 对象充当错误标志
     REQUIRE(sentinel != nullptr);
     g_returnValue = (biu_ptr)t.intInst;
-    f.ctx.error = sentinel;
+    f.ctx.exception = sentinel;
     biu_ptr result = biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr);
     g_returnValue = nullptr;
     CHECK(result != nullptr);       // 结果未被校验改成 None
-    CHECK(f.ctx.error == sentinel); // 已有错误未被清除、也未被改写
+    CHECK(f.ctx.exception == sentinel); // 已有错误未被清除、也未被改写
 }
 
 TEST_CASE("Call.ReturnConstraintResolvedByTypeSpec", "[call]")
@@ -1149,17 +1149,17 @@ TEST_CASE("Call.ReturnConstraintResolvedByTypeSpec", "[call]")
         biu_object *gen = makeGeneric(returningStored, (biu_ptr)tvT);
         biu_tuple *typeArgs = createGCTuple(f.state, true, 1);
         typeArgs->value[0] = (biu_ptr)t.intClass;
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr spec = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)typeArgs);
         REQUIRE(spec != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *callee = makeFunction(f.state, (biu_object *)spec, nullptr);
 
         g_returnValue = (biu_ptr)t.intInst;
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) != nullptr);
         g_returnValue = nullptr;
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
     }
 
     SECTION("T 消解为 intClass，返回 Str 实例 → 报错")
@@ -1168,16 +1168,16 @@ TEST_CASE("Call.ReturnConstraintResolvedByTypeSpec", "[call]")
         biu_object *gen = makeGeneric(returningStored, (biu_ptr)tvT);
         biu_tuple *typeArgs = createGCTuple(f.state, true, 1);
         typeArgs->value[0] = (biu_ptr)t.intClass;
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         biu_ptr spec = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)typeArgs);
         REQUIRE(spec != nullptr);
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
         biu_object *callee = makeFunction(f.state, (biu_object *)spec, nullptr);
 
         g_returnValue = (biu_ptr)t.strInst;
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_call(&f.ctx, (biu_ptr)callee, (biu_ptr)f.state->emptyTuple, nullptr) == nullptr);
         g_returnValue = nullptr;
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     }
 }

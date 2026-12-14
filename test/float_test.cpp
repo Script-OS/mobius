@@ -113,7 +113,7 @@ namespace
 TEST_CASE("Float.ClassObject", "[Float]")
 {
     FloatFixture f;
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_object *cls = f.floatClass();
     REQUIRE(cls != nullptr);
@@ -230,10 +230,10 @@ TEST_CASE("Float.Arithmetic", "[Float]")
     biu_ptr one = f.make(1.0);
     biu_ptr zero = f.make(0.0);
     biu_ptr nzero = f.make(-0.0);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr posInf = f.keep(biu_call_op_at(&f.ctx, BIU_OP_IDX_DIV, one, zero));
     REQUIRE(posInf != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(biu_float_to_double(&f.ctx, posInf, &d));
     CHECK(std::isinf(d));
     CHECK(d > 0);
@@ -251,12 +251,12 @@ TEST_CASE("Float.Arithmetic", "[Float]")
 
     // 非 Float / 未实现运算符
     biu_ptr i = f.makeInt(1);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_ADD, a, i) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_MOD, a, b) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Float.Compare", "[Float]")
@@ -296,14 +296,14 @@ TEST_CASE("Float.Compare", "[Float]")
 
     biu_ptr nan = f.make(NAN);
     REQUIRE(nan != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_compare(&f.ctx, biu_op_symbol_at(&f.ctx, BIU_OP_POS_LT), nan, one) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     biu_ptr i = f.makeInt(1);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_compare(&f.ctx, biu_op_symbol_at(&f.ctx, BIU_OP_POS_EQ), one, i) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Float.ToInt", "[Float]")
@@ -313,7 +313,7 @@ TEST_CASE("Float.ToInt", "[Float]")
     REQUIRE(intCls != nullptr);
 
     auto conv = [&](biu_ptr v) {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         return f.keep(biu_call_convert(&f.ctx, v, (biu_ptr)intCls));
     };
     biu_ptr p29 = f.make(2.9);
@@ -326,7 +326,7 @@ TEST_CASE("Float.ToInt", "[Float]")
     CHECK(intEquals(f, conv(n29), -2));
     CHECK(intEquals(f, conv(zero), 0));
     CHECK(conv(p29) != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 大数：1e20 必须走任意精度 Int，而不是 int64
     biu_ptr big = f.make(1e20);
@@ -346,9 +346,9 @@ TEST_CASE("Float.ToInt", "[Float]")
     REQUIRE(nint != nullptr);
     for (biu_ptr bad : {nan, inf, nint})
     {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         CHECK(biu_float_to_int(&f.ctx, bad) == nullptr);
-        CHECK(f.ctx.error != nullptr);
+        CHECK(f.ctx.exception != nullptr);
     }
 }
 
@@ -359,7 +359,7 @@ TEST_CASE("Int.ToFloat", "[Float]")
     REQUIRE(floatCls != nullptr);
 
     auto conv = [&](biu_ptr v) {
-        f.ctx.error = nullptr;
+        f.ctx.exception = nullptr;
         return f.keep(biu_call_convert(&f.ctx, v, (biu_ptr)floatCls));
     };
     biu_ptr two = f.makeInt(2);
@@ -396,15 +396,15 @@ TEST_CASE("Int.ToFloat", "[Float]")
     std::string huge = "1" + std::string(400, '0');
     biu_ptr big = f.keep(biu_int_from_decimal(&f.ctx, huge.c_str(), huge.size()));
     REQUIRE(big != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_float_from_int(&f.ctx, big) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 非 Int
     biu_ptr flt = f.make(1.0);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_float_from_int(&f.ctx, flt) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Float.Errors", "[Float]")
@@ -421,29 +421,29 @@ TEST_CASE("Float.Errors", "[Float]")
     biu_ptr intPayload = f.makeInt(7);
     REQUIRE(intPayload != nullptr);
     object_set_field((biu_object *)inst, BIU_FLOAT_IMPL_SLOT, intPayload, FIELD_TAG_COMMON);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_float_to_double(&f.ctx, inst, &d));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 长度错误
     biu_ptr bad = f.keep((biu_ptr)createGCBytes(f.state, false, 7));
     REQUIRE(bad != nullptr);
     object_set_field((biu_object *)inst, BIU_FLOAT_IMPL_SLOT, bad, FIELD_TAG_COMMON);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_float_to_double(&f.ctx, inst, &d));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 缺失
     object_set_field((biu_object *)inst, BIU_FLOAT_IMPL_SLOT, nullptr, FIELD_TAG_COMMON);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK_FALSE(biu_float_to_double(&f.ctx, inst, &d));
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 非 Float 源
     biu_ptr i = f.makeInt(1);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_float_neg(&f.ctx, i) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 函数描述名纪律（Float 全部名称）
     biu_ptr tablePtr = biu_slot_ptr(cls->body[BIU_CLASS_OP_TABLE_FIELD]);
@@ -477,13 +477,13 @@ TEST_CASE("Float.GC", "[Float]")
     REQUIRE(biu_float_to_double(&f.ctx, sum, &d));
     CHECK(d == 4.0);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr bint = f.keep(biu_call_convert(&f.ctx, b, (biu_ptr)intCls));
     REQUIRE(bint != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(intEquals(f, bint, 2));
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr bfloat = f.keep(biu_call_convert(&f.ctx, bint, (biu_ptr)f.floatClass()));
     REQUIRE(bfloat != nullptr);
     CHECK(biu_float_to_double(&f.ctx, bfloat, &d));

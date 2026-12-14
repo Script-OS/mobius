@@ -5,11 +5,8 @@
 #include "call.h"
 #include "hash_map.h"
 #include "ops.h" // biu_ref_resolve（默认解 ref，ops.h §10 / docs/grammar/ref.md §6）
+#include "exception.h"
 #include <string.h>
-
-// 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
-// 现阶段 ctx->error 只表示「是否出错」，未来替换为真实异常对象。
-static gc_head biu_call_error_sentinel = {0};
 
 // 运行时上下文初始化（docs/runtime/call.md §3）：清零全部字段并设置 state；
 // state 非 NULL 时立即分配全局 vTable 缓存（pin=true 的 biu_hash_map，key =
@@ -26,6 +23,8 @@ void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)
     ctx->state = state;
     if (state != NULL)
     {
+        // 异常/trace/通用模板的 GC 根（pin tuple；异常挂起期间不依赖栈上局部）。
+        ctx->exceptionRoot = (biu_ptr)createGCTuple(state, /*pin=*/true, 3);
         ctx->vtableCache = (biu_object *)biu_hash_map_create(
             ctx, /*pin=*/true, 0, biu_hash_map_hash_bytes, biu_hash_map_eq_bytes);
         ctx->moduleCache = (biu_object *)biu_hash_map_create(
@@ -35,7 +34,7 @@ void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)
 
 static void biu_call_error(runtime_ctx *ctx)
 {
-    ctx->error = (biu_ptr)&biu_call_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 
 // 装配失败统一出口（函数式宏，替代标签跳转）：复位帧挂载（遗弃的 final 交 GC 回收，
@@ -230,7 +229,7 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
             biu_ptr typeDesc = biu_slot_ptr(paramDesc->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
             if (env != NULL || selfType != NULL)
                 typeDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfSource);
-            if (typeDesc == NULL && ctx->error != NULL)
+            if (typeDesc == NULL && ctx->exception != NULL)
                 BIU_CALL_ASSEMBLY_FAIL(ctx); // 约束消解失败
             if (!biu_obj_is_type(ctx, final->value[i], typeDesc))
                 BIU_CALL_ASSEMBLY_FAIL(ctx); // 类型不匹配
@@ -268,7 +267,7 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
                 biu_ptr typeDesc = biu_slot_ptr(paramDesc->value[j * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF]);
                 if (env != NULL || selfType != NULL)
                     typeDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, typeDesc, selfSource);
-                if (typeDesc == NULL && ctx->error != NULL)
+                if (typeDesc == NULL && ctx->exception != NULL)
                     BIU_CALL_ASSEMBLY_FAIL(ctx); // 约束消解失败
                 if (!biu_obj_is_type(ctx, final->value[j], typeDesc))
                     BIU_CALL_ASSEMBLY_FAIL(ctx); // 类型不匹配
@@ -307,14 +306,14 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
     //
     // 只置不清：函数体内已置错（fn 失败）时不校验，避免掩盖上游错误。校验与消解
     // 期间可能分配 → 先把 result 挂到既有 GC 根槽（步骤 4 起该槽承载 final，用完复位）。
-    if (ctx->error == NULL)
+    if (ctx->exception == NULL)
     {
         ctx->callerFrame->value[BIU_FRAME_ARGS] = result;
         biu_ptr retDesc = (rawDesc->size > BIU_FUNC_RET_FIELD)
                               ? biu_slot_ptr(rawDesc->body[BIU_FUNC_RET_FIELD])
                               : NULL;
         retDesc = biu_resolve_param_constraint_self(ctx, env, rawDesc, retDesc, selfSource);
-        if (retDesc == NULL && ctx->error != NULL)
+        if (retDesc == NULL && ctx->exception != NULL)
             result = NULL; // 约束消解失败（与参数路径同款判定）
         else if (!biu_obj_is_type(ctx, result, retDesc))
         {
@@ -328,11 +327,11 @@ static biu_ptr biu_call_impl(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu
 }
 
 // 常规调用入口：返回值若是 ref → **默认解 ref**（ops.h §10 / ref.md §6）。
-// ctx->error 已置（调用失败）时原样返回，不掩盖下游错误。
+// ctx->exception 已置（调用失败）时原样返回，不掩盖下游错误。
 biu_ptr biu_call(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs)
 {
     biu_ptr result = biu_call_impl(ctx, callee, args, kwargs);
-    if (ctx == NULL || ctx->error != NULL)
+    if (ctx == NULL || ctx->exception != NULL)
         return result;
     return biu_ref_resolve(ctx, result);
 }

@@ -8,7 +8,7 @@
 // 入口（符号经 layout.h 宏 + asm 标签绑定，见 layout.h §6）：
 //   biu_module$init$builtin  —— 初始化入口：构造 builtin module 对象
 //                                （body[0] = biu_bytes 完整 module 名「builtin」、
-//                                 body[1] = closure 变量环境（25 个模块变量，
+//                                 body[1] = closure 变量环境（26 个模块变量，
 //                                 builtin 内容对象见 docs/builtin.md §3）、
 //                                 type = builtin.Module 类型对象）
 //   biu_module$macro$builtin —— 宏入口：无操作（builtin 由 runtime 实现，
@@ -27,7 +27,8 @@
 #include "str.h" // builtin.Str（class / 方法 / 只读迭代器，docs/runtime/string.md）
 #include "flt.h" // builtin.Float（class / 算术 / 比较 / 转换，docs/runtime/float.md）
 #include "list.h" // builtin.List（泛型容器 / 方法 / Index ref / 迭代器，docs/runtime/list.md）
-#include "dict.h" // builtin.Dict（泛型键值容器 / 方法 / Index ref / 迭代器，docs/runtime/dict.md）
+#include "dict.h" // builtin.Dict
+#include "exception.h" // builtin.Exception（泛型键值容器 / 方法 / Index ref / 迭代器，docs/runtime/dict.md）
 #include "ops.h"    // biu_op_marker（运算符实现装饰器 op 的运行期躯干，ops.h §6）
 #include "layout.h"
 #include "runtime.h"
@@ -38,12 +39,10 @@
 // （layout.md §6.3；本文件为 C 翻译单元，无 C++ 名称修饰）。
 
 // 错误哨兵：仅作非 NULL 标志（绝非 GC 对象，不会被追踪）。
-static gc_head biu_builtin_error_sentinel = {0};
 
 static void biu_builtin_error(runtime_ctx *ctx)
 {
-    if (ctx != NULL)
-        ctx->error = (biu_ptr)&biu_builtin_error_sentinel;
+    biu_exception_set_legacy(ctx);
 }
 biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     asm(BIU_MODULE_INIT_SYMBOL(builtin));
@@ -197,7 +196,7 @@ static biu_object *mkOpDecorator(GCState *state, biu_ptr funcMetatype, biu_ptr o
 
 // builtin.convert(obj, type) 的原生躯干（docs/grammar/exp.md §5.3）：
 // 校验 2 槽实参元组，type 必须是具体类型对象（非 None / 非实例 / 非 type_var），
-// 然后委托 biu_call_convert 按目标类型分派。错误由本函数或下游置 ctx->error。
+// 然后委托 biu_call_convert 按目标类型分派。错误由本函数或下游置 ctx->exception。
 static biu_ptr biu_builtin_convert(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
 {
     (void)callee;
@@ -448,8 +447,10 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // builtin.Dict：泛型键值容器（docs/runtime/dict.md）。
     biu_object *dictType = biu_dict_create_class(state, classObj, funcType, intType, anyObj,
                                                  boolObj, iteratorObj, typeVarType);
+    // builtin.Exception：内部异常基类（message / trace；docs/runtime/exception.md）。
+    biu_object *exceptionType = biu_exception_create_class(state, classObj, funcType, strType, anyObj);
 
-    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 25 个 var_desc ---
+    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 26 个 var_desc ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
     // closure 布局（layout.h）：[0] = 父 closure（builtin 是模块作用域之外的全局
     // 作用域 → 链根，父 = NULL）、[BIU_CLOSURE_VAR_BASE + i] = 第 i 个导出变量。
@@ -528,6 +529,9 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_LIST] =
         (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_LIST), (biu_ptr)anyObj,
                            (biu_ptr)listType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_EXCEPTION] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_EXCEPTION), (biu_ptr)anyObj,
+                           (biu_ptr)exceptionType);
     vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_DICT] =
         (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_DICT), (biu_ptr)anyObj,
                            (biu_ptr)dictType);
@@ -553,6 +557,9 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     // Interface / Union / Intersection）；本模块当前未定义 Union / Intersection 变量 →
     // 对应 type_exp 分支保守降级。runtime_ctx 构造时清零（默认 NULL），由本入口填充。
     ctx->builtins = (biu_ptr)mod;
+
+    // 通用异常模板在 closure / 锚点装配完成后再创建（prefill 需要 builtin.Str）。
+    biu_exception_init_runtime(ctx, (biu_ptr)exceptionType);
 
     return callee;
 }

@@ -324,7 +324,7 @@ namespace
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin"), FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
             REQUIRE(r == (biu_ptr)mod);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             builtinMod = mod;
         }
 
@@ -369,7 +369,7 @@ TEST_CASE("ExpLowering.FrameLifecycle", "[ExpLowering]")
     // enter：容量 = BIU_FRAME_VAR_BASE + extraSlots；挂链 F0 → F1；切换 ctx.callerFrame
     biu_ptr frame1 = biu_frame_enter(&f.ctx, 2);
     REQUIRE(frame1 != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(((biu_tuple *)frame1)->size == BIU_FRAME_VAR_BASE + 2);
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == frame1);
     CHECK(biu_frame_current(&f.ctx) == frame1);
@@ -394,11 +394,11 @@ TEST_CASE("ExpLowering.FrameLifecycle", "[ExpLowering]")
     // 非法入参：无调用方帧 → 无法挂链；容量溢出 → 拒绝
     f.ctx.callerFrame = nullptr;
     CHECK(biu_frame_enter(&f.ctx, 1) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     f.ctx.callerFrame = f.bottom;
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_frame_enter(&f.ctx, SIZE_MAX) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(biu_frame_current(nullptr) == nullptr);
 }
 
@@ -413,36 +413,36 @@ TEST_CASE("ExpLowering.SlotStack", "[ExpLowering]")
 
     // push → read（非破坏）→ pop（读 + 清槽）
     biu_frame_push(&f.ctx, frame, 0, (biu_ptr)value);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_frame_read(&f.ctx, frame, 0) == (biu_ptr)value);
     CHECK(biu_frame_read(&f.ctx, frame, 0) == (biu_ptr)value); // read 不清槽
     CHECK(biu_frame_pop(&f.ctx, frame, 0) == (biu_ptr)value);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_frame_read(&f.ctx, frame, 0) == nullptr); // 已清槽（NULL = None，不置错）
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 槽内为 NULL 合法（builtin.None），不置错
     biu_frame_push(&f.ctx, frame, 1, nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_frame_read(&f.ctx, frame, 1) == nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 越界：帧容量 = VAR_BASE + 2 → slot 2 拒绝
     biu_frame_push(&f.ctx, frame, 2, (biu_ptr)value);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_frame_read(&f.ctx, frame, 2) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_frame_pop(&f.ctx, frame, 2) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     // 非帧对象 / NULL 帧同样拒绝
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_frame_push(&f.ctx, (biu_ptr)mkBytes(f.state, "x"), 0, (biu_ptr)value);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     biu_frame_push(&f.ctx, nullptr, 0, (biu_ptr)value);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     biu_frame_leave(&f.ctx, (biu_ptr)f.bottom);
 }
@@ -494,7 +494,7 @@ TEST_CASE("ExpLowering.OpSymbolAt", "[ExpLowering]")
         INFO("enumPos: " << i << " (" << expected[i] << ")");
         biu_ptr symbol = biu_op_symbol_at(&f.ctx, (biu_op_pos)i);
         REQUIRE(symbol != nullptr);
-        CHECK(f.ctx.error == nullptr);
+        CHECK(f.ctx.exception == nullptr);
         CHECK(fullName(symbol) == std::string("builtin.Operator.") + expected[i]);
         CHECK(((biu_object *)symbol)->extendType == BIU_SYMBOL_EXTEND_TYPE);
     }
@@ -506,19 +506,19 @@ TEST_CASE("ExpLowering.OpSymbolAt", "[ExpLowering]")
     CHECK(fullName(biu_op_symbol_at(&f.ctx, BIU_OP_POS_ADD)) == "builtin.Operator.Add");
 
     // 越界 → NULL + 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_op_symbol_at(&f.ctx, BIU_OP_POS_COUNT) == nullptr); // 上界哨兵即越界
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_op_symbol_at(&f.ctx, (biu_op_pos)1000) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // builtin 未注册：缓存与解析路径都失效 → NULL + 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     f.ctx.builtins = nullptr;
     f.ctx.operatorSymbols = nullptr;
     CHECK(biu_op_symbol_at(&f.ctx, BIU_OP_POS_ADD) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -903,7 +903,7 @@ namespace
     }
 
     // 编译示例 → JIT → 调用 init 入口；返回 (返回值, 入口函数是否找到)
-    biu_object *jitRunExample(ExpFixture &fixture, const std::string &name)
+    biu_object *jitRunExample(ExpFixture &fixture, const std::string &name, bool asEntry = false)
     {
         AST finalAst = compileExample(name);
         auto module = generateModule(finalAst, "exp_demo." + name);
@@ -916,7 +916,11 @@ namespace
         auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
 
         biu_object *mod = fixture.makeModuleShell("exp_demo." + name);
+        // 默认按「被导入模块」调用（entryDepth=1），保留 ctx->exception 供既有错误测试断言；
+        // asEntry=true 时走程序入口兜底（报告 + 清空）。
+        fixture.ctx.entryDepth = asEntry ? 0 : 1;
         biu_ptr returned = fn(&fixture.ctx, (biu_ptr)mod, (biu_ptr)fixture.state->emptyTuple);
+        fixture.ctx.entryDepth = 0;
         CHECK(returned == (biu_ptr)mod);
         return mod;
     }
@@ -990,7 +994,7 @@ TEST_CASE("ExpLowering.JitLiteralAndMember", "[ExpLowering]")
 
     // `1`：字面量求值成功、帧复原、无错误
     biu_object *mod = jitRunExample(f, "demo_int");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr); // 出口断链
     CHECK(biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]) == nullptr); // 未定义任何模块变量
@@ -1003,7 +1007,7 @@ TEST_CASE("ExpLowering.JitVarAndMember", "[ExpLowering]")
 
     // `import builtin` + `builtin.Int`：Var（模块变量取值）+ Member（类成员读取）真的执行
     biu_object *mod = jitRunExample(f, "demo_var_member");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
     // import 绑定仍写入模块变量环境（表达式语句不改动它）：[0] 父 closure + 1 个变量
     biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
@@ -1023,7 +1027,7 @@ TEST_CASE("ExpLowering.JitOperatorDispatch", "[ExpLowering]")
     biu_object *x = createGCObject(f.state, /*pin=*/true, (biu_ptr)cls, nullptr, 0);
     biu_object *mod = f.makeModuleShell("exp_demo.op");
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "x"), (biu_ptr)x, /*isConst=*/false));
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     AST finalAst = compileSource("x + x\n");
     auto module = generateModule(finalAst, "exp_demo.op", moduleVarNames(mod));
@@ -1032,10 +1036,12 @@ TEST_CASE("ExpLowering.JitOperatorDispatch", "[ExpLowering]")
     auto addr = engine->lookup("biu_module$init$exp_demo.op");
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    f.ctx.entryDepth = 1;
     biu_ptr returned = fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    f.ctx.entryDepth = 0;
 
     CHECK(returned == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_add.calls == 1);                 // 一次 Add 分派
     CHECK(g_add.arg0 == (biu_ptr)x);         // 左操作数取自帧槽
     CHECK(g_add.arg1 == (biu_ptr)x);         // 右操作数取自帧槽
@@ -1057,10 +1063,12 @@ TEST_CASE("ExpLowering.JitOperatorWithoutImpl", "[ExpLowering]")
     auto addr = engine->lookup("biu_module$init$exp_demo.noimpl");
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    f.ctx.entryDepth = 1;
     biu_ptr returned = fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    f.ctx.entryDepth = 0;
 
     CHECK(returned == (biu_ptr)mod); // init 仍返回 callee
-    CHECK(f.ctx.error != nullptr);   // LogicNot 未重载 → 分派失败
+    CHECK(f.ctx.exception != nullptr);   // LogicNot 未重载 → 分派失败
     CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
 }
@@ -1073,7 +1081,7 @@ namespace
 {
     // ---- 捕获函数 cap(x)：把实参对象记下来，供测试断言子表达式的求值结果 ----
     // 语言还没有变量定义/赋值语句，表达式的结果只能经「作为实参传给一个 mock 函数」
-    // 或 ctx->error 观察——cap 就是这条观察通道。
+    // 或 ctx->exception 观察——cap 就是这条观察通道。
     biu_ptr g_captured = nullptr;
     int g_captureCalls = 0;
 
@@ -1190,7 +1198,11 @@ namespace
         auto addr = engine->lookup(symbol);
         REQUIRE(static_cast<bool>(addr));
         auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
-        return fn(&fixture.ctx, (biu_ptr)mod, (biu_ptr)fixture.state->emptyTuple);
+        // 既有错误断言把这次直接调用视为「被导入模块」入口，保留 ctx->exception。
+        fixture.ctx.entryDepth = 1;
+        biu_ptr result = fn(&fixture.ctx, (biu_ptr)mod, (biu_ptr)fixture.state->emptyTuple);
+        fixture.ctx.entryDepth = 0;
+        return result;
     }
 
     bool isBytesWithText(biu_ptr p, const char *text)
@@ -1211,7 +1223,7 @@ TEST_CASE("ExpLowering.PrimitiveTuple", "[ExpLowering]")
     // new：size 槽、槽位全 NULL（pin=false）
     biu_tuple *t = biu_tuple_new(&f.ctx, 3);
     REQUIRE(t != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(t->size == 3);
     CHECK(t->value[0] == nullptr);
     CHECK(t->value[2] == nullptr);
@@ -1221,33 +1233,33 @@ TEST_CASE("ExpLowering.PrimitiveTuple", "[ExpLowering]")
     biu_object *b = createGCObject(f.state, /*pin=*/false, nullptr, nullptr, 0);
     biu_tuple_set(&f.ctx, (biu_ptr)t, 0, (biu_ptr)a);
     biu_tuple_set(&f.ctx, (biu_ptr)t, 2, (biu_ptr)b);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK((biu_ptr)t->value[0] == (biu_ptr)a);
     CHECK(t->value[1] == nullptr);
     CHECK((biu_ptr)t->value[2] == (biu_ptr)b);
 
     // 越界 / 非元组 → 置错且不写
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple_set(&f.ctx, (biu_ptr)t, 3, (biu_ptr)a);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     biu_tuple_set(&f.ctx, (biu_ptr)mkBytes(f.state, "x"), 0, (biu_ptr)a);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     biu_tuple_set(&f.ctx, nullptr, 0, (biu_ptr)a);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // 空元组合法（f() 的位置实参元组）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_tuple *empty = biu_tuple_new(&f.ctx, 0);
     REQUIRE(empty != nullptr);
     CHECK(empty->size == 0);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // state 缺失 → 置错
     runtime_ctx noState{};
     CHECK(biu_tuple_new(&noState, 1) == nullptr);
-    CHECK(noState.error != nullptr);
+    CHECK(noState.exception != nullptr);
 
     // 放进帧槽 → GC×2 存活（元素同样保活）
     biu_ptr frame = biu_frame_enter(&f.ctx, 1);
@@ -1267,7 +1279,7 @@ TEST_CASE("ExpLowering.PrimitiveSelf", "[ExpLowering]")
     // Self = 不带名字的 type_var：type → builtin.TypeVar、extendType = TYPE_VAR、名字槽 NULL
     biu_ptr selfVar = biu_self_type_var(&f.ctx);
     REQUIRE(selfVar != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_object *o = (biu_object *)selfVar;
     CHECK(o->extendType == BIU_TYPE_VAR_EXTEND_TYPE);
     CHECK((biu_ptr)o->type == f.builtinVar("TypeVar"));
@@ -1284,7 +1296,7 @@ TEST_CASE("ExpLowering.PrimitiveSelf", "[ExpLowering]")
     // builtin 未注册 → NULL + 置错
     f.ctx.builtins = nullptr;
     CHECK(biu_self_type_var(&f.ctx) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("ExpLowering.PrimitiveFuncType", "[ExpLowering]")
@@ -1297,7 +1309,7 @@ TEST_CASE("ExpLowering.PrimitiveFuncType", "[ExpLowering]")
     biu_tuple_set(&f.ctx, (biu_ptr)params, 0, f.builtinVar("Int"));
     biu_ptr funcType = biu_func_type_new(&f.ctx, (biu_ptr)params, f.builtinVar("Int"));
     REQUIRE(funcType != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     biu_object *desc = (biu_object *)funcType;
     CHECK(desc->extendType == BIU_FUNC_EXTEND_TYPE);
@@ -1328,17 +1340,17 @@ TEST_CASE("ExpLowering.PrimitiveFuncType", "[ExpLowering]")
     CHECK(((biu_tuple *)thunkArgDesc)->size == 0);
 
     // 非法入参：参数表非元组 / 元素不是类型对象 / 返回类型不是类型对象
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_func_type_new(&f.ctx, f.builtinVar("Int"), f.builtinVar("Int")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     biu_tuple *bogus = biu_tuple_new(&f.ctx, 1);
     biu_tuple_set(&f.ctx, (biu_ptr)bogus, 0, (biu_ptr)mkBytes(f.state, "not-a-type"));
     CHECK(biu_func_type_new(&f.ctx, (biu_ptr)bogus, f.builtinVar("Int")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_func_type_new(&f.ctx, (biu_ptr)none, (biu_ptr)mkBytes(f.state, "nope")) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("ExpLowering.PrimitiveInvoke", "[ExpLowering]")
@@ -1351,7 +1363,7 @@ TEST_CASE("ExpLowering.PrimitiveInvoke", "[ExpLowering]")
     REQUIRE(noArgs != nullptr);
     biu_ptr instance = biu_invoke(&f.ctx, f.builtinVar("Int"), (biu_ptr)noArgs, nullptr);
     REQUIRE(instance != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_int_is(&f.ctx, instance));
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, instance);
     REQUIRE(impl != nullptr);
@@ -1367,7 +1379,7 @@ TEST_CASE("ExpLowering.PrimitiveInvoke", "[ExpLowering]")
     biu_tuple_set(&f.ctx, (biu_ptr)args, 1, two);
     biu_ptr result = biu_invoke(&f.ctx, (biu_ptr)fn, (biu_ptr)args, nullptr);
     REQUIRE(result != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_twoArg.calls == 1);
     CHECK(g_twoArg.argCount == 2);
     CHECK(g_twoArg.arg0 == one);
@@ -1378,9 +1390,9 @@ TEST_CASE("ExpLowering.PrimitiveInvoke", "[ExpLowering]")
     CHECK(resultImpl->limbs[0] == 42);
 
     // ③ 非法 callee（非对象）→ 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_invoke(&f.ctx, (biu_ptr)mkBytes(f.state, "x"), (biu_ptr)noArgs, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("ExpLowering.PrimitiveBool", "[ExpLowering]")
@@ -1396,7 +1408,7 @@ TEST_CASE("ExpLowering.PrimitiveBool", "[ExpLowering]")
     biu_ptr instance = biu_invoke(&f.ctx, f.builtinVar("Int"), (biu_ptr)noArgs, nullptr);
     REQUIRE(instance != nullptr);
     CHECK(biu_bool_is_type(&f.ctx, instance, f.builtinVar("Int")) == trueSym);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_ptr bytes = (biu_ptr)mkBytes(f.state, "not-an-Int");
     CHECK(biu_bool_is_type(&f.ctx, bytes, f.builtinVar("Int")) == falseSym);
     // 元类型：class 对象 is builtin.Class → True
@@ -1411,24 +1423,24 @@ TEST_CASE("ExpLowering.PrimitiveBool", "[ExpLowering]")
     CHECK(biu_bool_xor(&f.ctx, trueSym, falseSym) == trueSym);
     CHECK(biu_bool_xor(&f.ctx, trueSym, trueSym) == falseSym);
     CHECK(biu_bool_xor(&f.ctx, falseSym, falseSym) == falseSym);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 严格真值化：非 builtin.Bool 值（Int 实例 / NULL）→ 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_bool_and(&f.ctx, instance, trueSym) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_bool_or(&f.ctx, trueSym, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_bool_xor(&f.ctx, nullptr, nullptr) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // builtin 未注册 → 置错（找不到 True / False 锚点）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     f.ctx.builtins = nullptr;
     CHECK(biu_bool_and(&f.ctx, trueSym, trueSym) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 // ---- 5.2 MLIR 结构 ----
@@ -1528,7 +1540,7 @@ TEST_CASE("ExpLowering.JitSelf", "[ExpLowering]")
 
     biu_ptr returned = jitRunSource(f, "cap(Self)\n", "exp_demo.self", mod);
     CHECK(returned == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 1);
     REQUIRE(g_captured != nullptr);
     CHECK(biu_is_self_type(g_captured)); // 不带名字的 type_var
@@ -1548,7 +1560,7 @@ TEST_CASE("ExpLowering.JitFuncType", "[ExpLowering]")
     // `Int` 是 builtin 的导出变量，默认可见（§9.8）——不需要 import，也不需要 mock 变量
     biu_ptr returned = jitRunSource(f, "cap({Int -> Int})\n", "exp_demo.ftype", mod);
     CHECK(returned == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(g_captured != nullptr);
     biu_object *desc = (biu_object *)g_captured;
     CHECK(desc->extendType == BIU_FUNC_EXTEND_TYPE);
@@ -1573,7 +1585,7 @@ TEST_CASE("ExpLowering.JitFuncCallClass", "[ExpLowering]")
     // `Int()` → biu_invoke 走实例化分支：结果是 builtin.Int 实例、$impl 零值
     biu_ptr returned = jitRunSource(f, "cap(Int())\n", "exp_demo.new", mod);
     CHECK(returned == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(g_captured != nullptr);
     CHECK(biu_int_is(&f.ctx, g_captured));
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
@@ -1598,7 +1610,7 @@ TEST_CASE("ExpLowering.JitFuncCallNative", "[ExpLowering]")
     // `cap(f(1, 2))`：两层调用；f 的返回值（builtin.Int 42）成为 cap 的实参
     biu_ptr returned = jitRunSource(f, "cap(f(1, 2))\n", "exp_demo.call", mod);
     CHECK(returned == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_twoArg.calls == 1);
     CHECK(g_twoArg.argCount == 2);
     const biu_int_impl *arg0Impl = biu_int_impl_of(&f.ctx, g_twoArg.arg0);
@@ -1631,7 +1643,7 @@ TEST_CASE("ExpLowering.JitFuncCallNamed", "[ExpLowering]")
     // `cap(f(1, y = 2))`：命名实参经 kwargs 装配进最终参数对象
     biu_ptr returned = jitRunSource(f, "cap(f(1, y = 2))\n", "exp_demo.named", mod);
     CHECK(returned == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_twoArg.calls == 1);
     CHECK(g_twoArg.argCount == 2);
     const biu_int_impl *arg0Impl = biu_int_impl_of(&f.ctx, g_twoArg.arg0);
@@ -1657,7 +1669,7 @@ TEST_CASE("ExpLowering.JitTypeSpecGeneric", "[ExpLowering]")
     // `cap(G{Int})`：泛型类 + 类型实参 → type_spec（层 0 实参 = Int，builtin 默认可见）
     biu_ptr returned = jitRunSource(f, "cap(G{Int})\n", "exp_demo.spec", mod);
     CHECK(returned == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(g_captured != nullptr);
     biu_object *spec = (biu_object *)g_captured;
     CHECK(spec->extendType == BIU_TYPE_SPEC_EXTEND_TYPE);
@@ -1686,36 +1698,36 @@ TEST_CASE("ExpLowering.JitIsAndLogic", "[ExpLowering]")
 
     // `is`：实例 is 其 class → builtin.Bool.True 符号量
     REQUIRE(jitRunSource(f, "cap(Int() is Int)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captured == f.builtinVar("True"));
 
     // `is` 假：class 对象不是它自己实例的实例（右操作数是实例，不是类型）
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(Int is Int())\n", "exp_demo.bool", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captured == f.builtinVar("False"));
 
     // and / or / xor 真值（每条语句独立编译执行）
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(True and False)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captured == f.builtinVar("False"));
 
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(True xor True)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captured == f.builtinVar("False"));
 
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(False or True)\n", "exp_demo.bool", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captured == f.builtinVar("True"));
 
     // 严格真值化：`1 and 2` 运行期置错（不做隐式真值化）。不带 cap——错误不阻断
     // 后续原语执行，故 cap 仍会被调用到（实参为 NULL），此处只观察错误标志。
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     REQUIRE(jitRunSource(f, "1 and 2\n", "exp_demo.bool", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr); // 帧仍已断链
 }
 
@@ -1741,28 +1753,28 @@ TEST_CASE("ExpLowering.JitShortCircuit", "[ExpLowering]")
     // `F and truthy()` → 短路：右操作数不求值，结果就是 F
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(F and truthy())\n", "exp_demo.short", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_truthyCalls == 0);
     CHECK(g_captured == f.builtinVar("False"));
 
     // `T and truthy()` → 不求值不行：右操作数被求值，结果取右（True）
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(T and truthy())\n", "exp_demo.short", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_truthyCalls == 1);
     CHECK(g_captured == f.builtinVar("True"));
 
     // `T or truthy()` → 短路：右操作数不求值，结果就是 T
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(T or truthy())\n", "exp_demo.short", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_truthyCalls == 1); // 未增加
     CHECK(g_captured == f.builtinVar("True"));
 
     // `F or truthy()` → 右操作数被求值，结果取右（True）
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(F or truthy())\n", "exp_demo.short", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_truthyCalls == 2);
     CHECK(g_captured == f.builtinVar("True"));
 
@@ -1786,7 +1798,7 @@ TEST_CASE("ExpLowering.PrimitiveIntDecimal", "[ExpLowering]")
     // 零（含前导零）：规范零（size == 0）
     CHECK(limbsOf(biu_int_from_decimal(&f.ctx, "0", 1)).empty());
     CHECK(limbsOf(biu_int_from_decimal(&f.ctx, "0000", 4)).empty());
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 单 limb
     CHECK(limbsOf(biu_int_from_decimal(&f.ctx, "12345", 5)) == std::vector<uint64_t>{12345});
@@ -1797,21 +1809,21 @@ TEST_CASE("ExpLowering.PrimitiveIntDecimal", "[ExpLowering]")
           std::vector<uint64_t>{0, 1});
     // 30 位十进制（超出 i64）：与 i64 快路径在共同可表示处一致
     CHECK(limbsOf(biu_int_from_decimal(&f.ctx, "123456789012345678901234567890", 30)).size() == 2);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 非法入参：空串 / 非数字 / NULL
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_int_from_decimal(&f.ctx, "", 0) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_from_decimal(&f.ctx, "12a4", 4) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_from_decimal(&f.ctx, "-1", 2) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_int_from_decimal(&f.ctx, nullptr, 3) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("ExpLowering.JitBigIntLiteral", "[ExpLowering]")
@@ -1826,7 +1838,7 @@ TEST_CASE("ExpLowering.JitBigIntLiteral", "[ExpLowering]")
 
     // `18446744073709551616`（= 2^64，超出 i64）→ limbs {0, 1}
     REQUIRE(jitRunSource(f, "cap(18446744073709551616)\n", "exp_demo.big", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(g_captured != nullptr);
     CHECK(biu_int_is(&f.ctx, g_captured));
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
@@ -1838,7 +1850,7 @@ TEST_CASE("ExpLowering.JitBigIntLiteral", "[ExpLowering]")
     // 小字面量仍走 i64 快路径，语义一致
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(42)\n", "exp_demo.big", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     const biu_int_impl *small = biu_int_impl_of(&f.ctx, g_captured);
     REQUIRE(small != nullptr);
     REQUIRE(small->size == 1);
@@ -1847,7 +1859,7 @@ TEST_CASE("ExpLowering.JitBigIntLiteral", "[ExpLowering]")
     // 零
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "cap(0)\n", "exp_demo.big", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     const biu_int_impl *zero = biu_int_impl_of(&f.ctx, g_captured);
     REQUIRE(zero != nullptr);
     CHECK(zero->size == 0);
@@ -2090,7 +2102,7 @@ TEST_CASE("ExpLowering.MlirBuiltinDefault", "[ExpLowering]")
 
 TEST_CASE("ExpLowering.VarUndefined", "[ExpLowering]")
 {
-    // 三级查找全部未命中 → 编译期报错（不再拖到运行期置 ctx->error）
+    // 三级查找全部未命中 → 编译期报错（不再拖到运行期置 ctx->exception）
     const AST tree = compileSource("undefined_name\n");
     CHECK_THROWS_WITH(generateText(tree, "test.undef"),
                       Catch::Matchers::ContainsSubstring("未定义的标识符「undefined_name」"));
@@ -2110,7 +2122,7 @@ TEST_CASE("ExpLowering.JitIntArithmetic", "[ExpLowering]")
     // 执行后从 module closure 读取并与手算 / mpz oracle 对照（docs/runtime/bigint.md §10）。
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_int_ops");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     auto checkDecimal = [&](const char *name, const char *expectedDecimal) {
         biu_ptr value = moduleVarRaw(mod, name);
@@ -2150,13 +2162,13 @@ TEST_CASE("ExpLowering.JitIntArithmetic", "[ExpLowering]")
     CHECK(eq == f.builtinVar("True"));
 
     // 既有示例的真实 Int 分派路径同样不应再报错（`1 + 2 * 3` / `1 < 2`）
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     ExpFixture f2;
     (void)jitRunExample(f2, "demo_nested");
-    CHECK(f2.ctx.error == nullptr);
+    CHECK(f2.ctx.exception == nullptr);
     ExpFixture f3;
     (void)jitRunExample(f3, "demo_compare");
-    CHECK(f3.ctx.error == nullptr);
+    CHECK(f3.ctx.exception == nullptr);
 }
 
 TEST_CASE("ExpLowering.JitBuiltinDefault", "[ExpLowering]")
@@ -2181,7 +2193,7 @@ TEST_CASE("ExpLowering.JitBuiltinDefault", "[ExpLowering]")
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
     REQUIRE(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
 
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 1);
     CHECK(g_captured == f.builtinVar("True")); // 未 import，直接是 builtin 的符号量
 }
@@ -2229,7 +2241,7 @@ TEST_CASE("ExpLowering.JitModuleVarIndex", "[ExpLowering]")
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
     REQUIRE(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captured == f.builtinVar("Int")); // 第二个绑定的成员，不是第一个
 }
 
@@ -2376,9 +2388,9 @@ TEST_CASE("ExpLowering.MlirVarExamples", "[ExpLowering][var]")
     // JIT 真实执行：三条 let + 一条 const 全部定义成功、无运行期错误
     ExpFixture f;
     (void)jitRunExample(f, "demo_let");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     (void)jitRunExample(f, "demo_const");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
@@ -2395,7 +2407,7 @@ TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
     g_captured = nullptr;
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "let a: Any = 1\ncap(a)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(g_captureCalls == 1);
     const biu_int_impl *aImpl = biu_int_impl_of(&f.ctx, g_captured);
     REQUIRE(aImpl != nullptr);
@@ -2405,7 +2417,7 @@ TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
     g_captured = f.builtinVar("Int"); // 先置非 NULL，确认真的被改写成 NULL
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "let b: Any\ncap(b)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(g_captureCalls == 1);
     CHECK(g_captured == nullptr);
 
@@ -2413,7 +2425,7 @@ TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
     g_captured = nullptr;
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "const k: Int = 42\ncap(k)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(g_captureCalls == 1);
     const biu_int_impl *kImpl = biu_int_impl_of(&f.ctx, g_captured);
     REQUIRE(kImpl != nullptr);
@@ -2423,25 +2435,25 @@ TEST_CASE("ExpLowering.JitVarDef", "[ExpLowering][var]")
     g_captured = nullptr;
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "let c: Any = True\ncap(c)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captured == f.builtinVar("True"));
 
     // 约束不满足 → 运行期置错（biu_var_def 内部的 biu_obj_is_type 判定）
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     REQUIRE(jitRunSource(f, "let d: Int = True\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 
     // **NULL 在类型槽里是 builtin.None，不是 Any**：
     //   `let e: None = 1` → 类型槽 NULL 且值非 NULL → 置错
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     REQUIRE(jitRunSource(f, "let e: None = 1\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     //   `let e: None`（值为 None）→ 通过
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     g_captured = f.builtinVar("Int");
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "let e: None\ncap(e)\n", "exp_demo.vardef", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captured == nullptr);
 
     // 帧仍已断链（栈帧纪律与其它语句一致）
@@ -2492,7 +2504,7 @@ TEST_CASE("ExpLowering.JitModuleScopeVars", "[ExpLowering][var]")
     biu_object *mod = f.makeModuleShell("exp_demo.modscope");
     REQUIRE(jitRunSource(f, "let a: Any = 1\nconst k: Int = 42\nlet _p: Any = 7\n", "exp_demo.modscope", mod) ==
             (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 闭包变量序 = 源码顺序，且**非导出**（下划线）变量同样分配
     const std::vector<std::u8string> names = moduleVarNames(mod);
@@ -2521,12 +2533,12 @@ TEST_CASE("ExpLowering.JitModuleScopeVars", "[ExpLowering][var]")
     CHECK(pImpl->limbs[0] == 7);
 
     // const 的值槽带 FIELD_TAG_CONST → biu_set 拒绝覆盖；let 仍可写
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_set(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "k"), f.builtinVar("Int"));
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     biu_set(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "a"), f.builtinVar("Int"));
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "a")) == f.builtinVar("Int"));
 }
 
@@ -2630,14 +2642,14 @@ TEST_CASE("ExpLowering.JitRef", "[ExpLowering][ref]")
 
     REQUIRE(jitRunSource(f, "let r: Any = ref(getter, setter)\nconst c: Any = ref(r)\n", "exp_demo.ref", mod) ==
             (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // 存储形态：r / c 都是 ref 对象，且**同一个**（ref(r) 保持结构，不新建）。
     // 裸读走测试侧 moduleVarRaw（var_desc 第 3 槽）——运行期没有"不解 ref 的读取"API，
     // 因为成员读默认解 ref 且不可撤销（ops.h §10）。
     biu_ptr rawR = moduleVarRaw(mod, "r");
     REQUIRE(rawR != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     REQUIRE(((biu_object *)rawR)->head.type == GC_TYPE_REF);
     CHECK(moduleVarRaw(mod, "c") == rawR);
     CHECK(((biu_ref *)rawR)->setter == moduleVarRaw(mod, "setter"));
@@ -2645,7 +2657,7 @@ TEST_CASE("ExpLowering.JitRef", "[ExpLowering][ref]")
     // 读取路径默认解 ref：biu_get 拿到 42（= getter 的返回值），不是 ref
     biu_ptr value = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "r"));
     REQUIRE(value != nullptr);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(((biu_object *)value)->head.type != GC_TYPE_REF);
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, value);
     REQUIRE(impl != nullptr);
@@ -2658,8 +2670,8 @@ TEST_CASE("ExpLowering.JitRefCheckFails", "[ExpLowering][ref]")
     // 编译期仍合法（Var 属于「可能产出 ref」的形态），拒绝发生在运行期：n 是 builtin.Int
     // （非 ref）→ biu_ref_check 置错并返回 NULL → 落入变量槽的是 builtin.None。
     // 注：错误置位遵循 runtime 既有纪律（ops 入口清错，见 ops.h §9）——`let` 随后的
-    // biu_scope_var_def 会清掉 ctx->error，故此处以**可观察的拒绝效果**为准；
-    // 「biu_ref_check 置位 ctx->error」的契约由 [ops][ref] 的 Ref.Check 直接断言。
+    // biu_scope_var_def 会清掉 ctx->exception，故此处以**可观察的拒绝效果**为准；
+    // 「biu_ref_check 置位 ctx->exception」的契约由 [ops][ref] 的 Ref.Check 直接断言。
     ExpFixture f;
     biu_object *mod = f.makeModuleShell("exp_demo.refbad");
     REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "n"),
@@ -2706,7 +2718,7 @@ TEST_CASE("ExpLowering.MlirRefExamples", "[ExpLowering][ref]")
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
     CHECK(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // r 与 c 是同一个 ref 对象；读 r 解 ref → 42（getter 的结果）
     biu_ptr rawR = moduleVarRaw(mod, "r");
@@ -2843,7 +2855,7 @@ TEST_CASE("ExpLowering.JitAssignVar", "[ExpLowering][assign]")
                              /*isConst=*/false));
     g_captured = nullptr;
     REQUIRE(jitRunSource(f, "let x: Any = 1\nx = 2\ncap(x)\n", "exp_demo.assign_jit", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     // cap(x) 收到的是赋值后的 2（变量槽确实被改写，不是新建变量）
     REQUIRE(g_captured != nullptr);
@@ -2887,7 +2899,7 @@ TEST_CASE("ExpLowering.JitAssignRefSetter", "[ExpLowering][assign]")
                              /*isConst=*/false));
 
     REQUIRE(jitRunSource(f, "keeper() = 5\n", "exp_demo.assign_ref", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_refSetterCalls == 1);
     REQUIRE(g_refSetterArg != nullptr);
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_refSetterArg);
@@ -2898,7 +2910,7 @@ TEST_CASE("ExpLowering.JitAssignRefSetter", "[ExpLowering][assign]")
     //（Var 通路，assign.md §3.1），setter 不应再被调用。
     g_refSetterCalls = 0;
     REQUIRE(jitRunSource(f, "let v: Any = keeper()\nv = 7\n", "exp_demo.assign_ref", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_refSetterCalls == 0);
     const biu_int_impl *vImpl = biu_int_impl_of(&f.ctx, moduleVarRaw(mod, "v"));
     REQUIRE(vImpl != nullptr);
@@ -2949,7 +2961,7 @@ TEST_CASE("ExpLowering.MlirAssignExamples", "[ExpLowering][assign]")
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
     CHECK(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     biu_ptr x = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "x"));
     REQUIRE(x != nullptr);
@@ -3007,7 +3019,7 @@ TEST_CASE("ExpLowering.JitIfTrue", "[ExpLowering][if]")
     g_captured = nullptr;
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "if True:\n    cap(1)\n", "exp_demo.if_true", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 1);
     REQUIRE(g_captured != nullptr);
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
@@ -3026,7 +3038,7 @@ TEST_CASE("ExpLowering.JitIfFalse", "[ExpLowering][if]")
     g_captured = nullptr;
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "if False:\n    cap(1)\n", "exp_demo.if_false", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 0);
     CHECK(g_captured == nullptr);
 }
@@ -3042,7 +3054,7 @@ TEST_CASE("ExpLowering.JitIfNonBoolError", "[ExpLowering][if]")
     g_captured = nullptr;
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "if 1:\n    cap(1)\n", "exp_demo.if_nonbool", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
     CHECK(g_captureCalls == 0);
 }
 
@@ -3058,7 +3070,7 @@ TEST_CASE("ExpLowering.JitIfElifPicks", "[ExpLowering][if]")
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "if False:\n    cap(1)\nelif True:\n    cap(2)\nelse:\n    cap(3)\n",
                          "exp_demo.if_chain", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 1);
     REQUIRE(g_captured != nullptr);
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
@@ -3078,7 +3090,7 @@ TEST_CASE("ExpLowering.JitIfNested", "[ExpLowering][if]")
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "if True:\n    cap(1)\n    if False:\n        cap(2)\n",
                          "exp_demo.if_nested", mod) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 1);
     REQUIRE(g_captured != nullptr);
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
@@ -3098,7 +3110,7 @@ TEST_CASE("ExpLowering.JitIfBodyVar", "[ExpLowering][if]")
     g_captureCalls = 0;
     REQUIRE(jitRunSource(f, "if True:\n    let y: Any = 2\n    cap(y)\n", "exp_demo.if_bodyvar", mod) ==
             (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 1);
     REQUIRE(g_captured != nullptr);
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
@@ -3135,7 +3147,7 @@ TEST_CASE("ExpLowering.MlirIfExamples", "[ExpLowering][if]")
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
     CHECK(fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple) == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     biu_ptr x = biu_get(&f.ctx, (biu_ptr)mod, mkBytes(f.state, "x"));
     REQUIRE(x != nullptr);
@@ -3249,7 +3261,7 @@ namespace
     void defineAmbient(ExpFixture &f, biu_object *mod, const char *name, biu_ptr value)
     {
         REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, name), value, /*isConst=*/false));
-        REQUIRE(f.ctx.error == nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
     }
 
     // 源码 + 场景装配 → JIT 执行 init 入口
@@ -3302,7 +3314,7 @@ TEST_CASE("LoopLowering.JitWhileFalse", "[ExpLowering][loop]")
     g_captureCalls = 0;
     jitRunLoop(f, "while False:\n    cap(1)\n", "exp_demo.while_false",
                [&](biu_object *m) { defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture)); });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 0);
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr); // 帧已断链
 }
@@ -3319,7 +3331,7 @@ TEST_CASE("LoopLowering.JitWhileCounted", "[ExpLowering][loop]")
                    defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
                    defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));
                });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 3); // 体执行 3 次
     CHECK(g_stepCalls == 4);    // 条件求值 4 次（第 4 次为假）
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
@@ -3332,7 +3344,7 @@ TEST_CASE("LoopLowering.JitBreak", "[ExpLowering][loop]")
     g_captureCalls = 0;
     jitRunLoop(f, "while True:\n    cap(1)\n    break\n    cap(2)\n", "exp_demo.break",
                [&](biu_object *m) { defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture)); });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 1);
 }
 
@@ -3348,7 +3360,7 @@ TEST_CASE("LoopLowering.JitContinue", "[ExpLowering][loop]")
                    defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
                    defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));
                });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 3); // 只跑到 cap(1)，cap(2) 永不执行
     CHECK(g_stepCalls == 4);
 }
@@ -3368,7 +3380,7 @@ TEST_CASE("LoopLowering.JitNestedNamedBreak", "[ExpLowering][loop]")
                    defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
                    defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));
                });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     // cap(1) 一次（内层体）、cap(2) 永不执行（已被 break OUT 跳出）、cap(3) 一次
     CHECK(g_captureCalls == 2);
 }
@@ -3380,7 +3392,7 @@ TEST_CASE("LoopLowering.JitBlock", "[ExpLowering][loop]")
     g_captureCalls = 0;
     jitRunLoop(f, "~> L\nblock:\n    cap(1)\n    break L\n    cap(2)\n", "exp_demo.block",
                [&](biu_object *m) { defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture)); });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 1);
 }
 
@@ -3391,7 +3403,7 @@ TEST_CASE("LoopLowering.JitBlockFallsThrough", "[ExpLowering][loop]")
     g_captureCalls = 0;
     jitRunLoop(f, "block:\n    cap(1)\ncap(2)\n", "exp_demo.block_ft",
                [&](biu_object *m) { defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture)); });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 2);
 }
 
@@ -3411,7 +3423,7 @@ TEST_CASE("LoopLowering.JitForIterable", "[ExpLowering][loop]")
                    defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockRecord));
                    defineAmbient(f, m, "items", (biu_ptr)iterable);
                });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_iterCalls == 1);        // iter() 只调一次
     CHECK(g_capArgs.size() == 3);   // 体执行 3 次
     // 迭代变量每次拿到下一个元素（0 / 1 / 2）——断言取到的对象是 Int 且序列递增
@@ -3439,7 +3451,7 @@ TEST_CASE("LoopLowering.JitForIteratorDirect", "[ExpLowering][loop]")
                    defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockRecord));
                    defineAmbient(f, m, "items", (biu_ptr)iterator);
                });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_iterCalls == 0); // 未经过 Iterable 分支
     CHECK(g_capArgs.size() == 2);
 }
@@ -3458,8 +3470,10 @@ TEST_CASE("LoopLowering.JitForRejectsNonIterable", "[ExpLowering][loop]")
     auto addr = engine->lookup("biu_module$init$exp_demo.for_bad");
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    f.ctx.entryDepth = 1;
     fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
-    CHECK(f.ctx.error != nullptr); // 迭代对象类型不满足约束
+    f.ctx.entryDepth = 0;
+    CHECK(f.ctx.exception != nullptr); // 迭代对象类型不满足约束
     CHECK(g_captureCalls == 0);    // 体未执行
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
 }
@@ -3478,8 +3492,10 @@ TEST_CASE("LoopLowering.JitWhileNonBoolCondition", "[ExpLowering][loop]")
     auto addr = engine->lookup("biu_module$init$exp_demo.while_bad");
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
+    f.ctx.entryDepth = 1;
     fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
-    CHECK(f.ctx.error != nullptr);
+    f.ctx.entryDepth = 0;
+    CHECK(f.ctx.exception != nullptr);
     CHECK(g_captureCalls == 0);
 }
 
@@ -3518,7 +3534,7 @@ TEST_CASE("LoopLowering.ForVarNotModuleClosure", "[ExpLowering][loop]")
     REQUIRE(static_cast<bool>(addr));
     auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
     fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(moduleVarNames(mod).size() == varsBefore); // 没有新增模块变量
     CHECK(moduleVarRaw(mod, "v") == nullptr);
 }
@@ -3552,7 +3568,7 @@ TEST_CASE("LoopLowering.JitDemoWhile", "[ExpLowering][loop]")
     biu_ptr returned = fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
     CHECK(returned == (biu_ptr)mod);   // init 契约
-    CHECK(f.ctx.error == nullptr);     // break 正常跳出，无运行期错误
+    CHECK(f.ctx.exception == nullptr);     // break 正常跳出，无运行期错误
     CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr); // 帧已断链
 }
@@ -3575,7 +3591,7 @@ TEST_CASE("LoopLowering.JitDemoBlock", "[ExpLowering][loop]")
     biu_ptr returned = fn(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
 
     CHECK(returned == (biu_ptr)mod);
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(biu_frame_current(&f.ctx) == callerFrameBefore);
     CHECK(biu_slot_ptr(f.bottom->value[BIU_FRAME_NEXT]) == nullptr);
 }
@@ -3592,7 +3608,7 @@ TEST_CASE("LoopLowering.JitLoopBodyVar", "[ExpLowering][loop]")
                    defineAmbient(f, m, "cap", (biu_ptr)makeFuncObject(f, "cap", {std::nullopt}, &mockCapture));
                    defineAmbient(f, m, "step", (biu_ptr)makeFuncObject(f, "step", {}, &mockStep));
                });
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     CHECK(g_captureCalls == 2); // 两轮各定义一次
     REQUIRE(g_captured != nullptr);
     CHECK(biu_int_impl_of(&f.ctx, g_captured)->limbs[0] == 7);
@@ -3604,7 +3620,7 @@ TEST_CASE("ExpLowering.JitConvert", "[ExpLowering]")
     // 源类 A 的 -> B / -> C 两条实现按目标类型精确分派。
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_convert");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     biu_ptr clsA = moduleVarRaw(mod, "A");
     biu_ptr clsB = moduleVarRaw(mod, "B");
@@ -3632,14 +3648,14 @@ TEST_CASE("ExpLowering.JitConvert", "[ExpLowering]")
                                     "convert(d, Int)\n",
                                     "exp_demo.convert_missing", mod2);
     CHECK(returned == (biu_ptr)mod2);
-    CHECK(f2.ctx.error != nullptr);
+    CHECK(f2.ctx.exception != nullptr);
 }
 
 TEST_CASE("ExpLowering.JitStrLiteral", "[ExpLowering]")
 {
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_str");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     auto intValue = [&](biu_ptr v) {
         const biu_int_impl *impl = biu_int_impl_of(&f.ctx, v);
@@ -3707,7 +3723,7 @@ TEST_CASE("ExpLowering.JitFloat", "[ExpLowering]")
 {
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_float");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
 
     biu_ptr sum = moduleVarRaw(mod, "sum");
     biu_ptr lt = moduleVarRaw(mod, "lt");
@@ -3732,7 +3748,7 @@ TEST_CASE("ExpLowering.JitList", "[ExpLowering]")
 {
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_list");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_ptr list = moduleVarRaw(mod, "l");
     REQUIRE(list != nullptr);
     CHECK(biu_list_is(&f.ctx, list));
@@ -3769,7 +3785,7 @@ TEST_CASE("ExpLowering.JitListRef", "[ExpLowering]")
 {
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_list_ref");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_ptr list = moduleVarRaw(mod, "l");
     biu_ptr v = moduleVarRaw(mod, "v");
     REQUIRE(list != nullptr);
@@ -3791,7 +3807,7 @@ TEST_CASE("ExpLowering.JitFloatLiteral", "[ExpLowering]")
 {
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_float_literal");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     auto asDouble = [&](const char *name) {
         biu_ptr p = moduleVarRaw(mod, name);
         REQUIRE(p != nullptr);
@@ -3820,7 +3836,7 @@ TEST_CASE("ExpLowering.JitTypeSpecializationDefaults", "[ExpLowering]")
 {
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_type_specialization_defaults");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     auto asInt = [&](const char *name) {
         biu_ptr p = moduleVarRaw(mod, name);
         REQUIRE(p != nullptr);
@@ -3909,7 +3925,7 @@ TEST_CASE("ExpLowering.JitDict", "[ExpLowering]")
 {
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_dict");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     auto asInt = [&](const char *name) {
         biu_ptr p = moduleVarRaw(mod, name);
         REQUIRE(p != nullptr);
@@ -3951,7 +3967,7 @@ TEST_CASE("ExpLowering.JitListDictLiterals", "[ExpLowering]")
 {
     ExpFixture f;
     biu_object *mod = jitRunExample(f, "demo_list_dict_literals");
-    CHECK(f.ctx.error == nullptr);
+    CHECK(f.ctx.exception == nullptr);
     biu_ptr a = moduleVarRaw(mod, "a");
     REQUIRE(a != nullptr);
     size_t an = 99;
@@ -3965,7 +3981,7 @@ TEST_CASE("ExpLowering.JitListDictLiterals", "[ExpLowering]")
     biu_ptr d = moduleVarRaw(mod, "d");
     REQUIRE(d != nullptr);
     CHECK(biu_dict_size(&f.ctx, d) != nullptr);
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     biu_ptr ds = biu_dict_size(&f.ctx, d);
     REQUIRE(ds != nullptr);
     pinGCItem(f.state, ds);
@@ -4007,5 +4023,106 @@ TEST_CASE("ExpLowering.JitListDictLiteralsError", "[ExpLowering]")
 {
     ExpFixture f;
     (void)jitRunExample(f, "demo_list_dict_literals_error");
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
+}
+
+
+TEST_CASE("ExpLowering.JitExceptionBasic", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_basic");
+    CHECK(f.ctx.exception == nullptr);
+    biu_ptr result = moduleVarRaw(mod, "result");
+    REQUIRE(result != nullptr);
+    const biu_int_impl *ri = biu_int_impl_of(&f.ctx, result);
+    REQUIRE(ri != nullptr);
+    REQUIRE(ri->size == 1);
+    CHECK(ri->limbs[0] == 1);
+}
+
+
+static int64_t intValueOf(ExpFixture &f, biu_ptr p)
+{
+    const biu_int_impl *i = biu_int_impl_of(&f.ctx, p);
+    REQUIRE(i != nullptr);
+    REQUIRE(i->size <= 1);
+    return i->size == 0 ? 0 : static_cast<int64_t>(i->limbs[0]);
+}
+
+TEST_CASE("ExpLowering.JitExceptionFinally", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_finally", true);
+    // 未捕获异常由入口边界报告并清空
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "log")) == 7);
+}
+
+TEST_CASE("ExpLowering.JitExceptionNone", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_none");
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "result")) == 3);
+}
+
+TEST_CASE("ExpLowering.JitExceptionLegacy", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_legacy");
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "result")) == 5);
+}
+
+
+TEST_CASE("ExpLowering.JitExceptionReturn", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_return");
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "log")) == 7);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "result")) == 1);
+}
+
+TEST_CASE("ExpLowering.JitExceptionBreak", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_break");
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "log")) == 7);
+}
+
+TEST_CASE("ExpLowering.JitExceptionContinue", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_continue");
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "log")) == 7);
+}
+
+
+TEST_CASE("ExpLowering.JitExceptionChain", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_chain");
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "result")) == 2);
+}
+
+
+TEST_CASE("ExpLowering.JitExceptionFinallyNormal", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_finally_normal");
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "log")) == 7);
+}
+
+
+TEST_CASE("ExpLowering.JitExceptionNested", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_exception_nested");
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(intValueOf(f, moduleVarRaw(mod, "result")) == 2);
 }

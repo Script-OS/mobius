@@ -246,7 +246,7 @@ namespace
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)mkBytes(state, "builtin"), FIELD_TAG_COMMON);
             biu_ptr r = BIU_MODULE_INIT_FN(builtin)(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
             REQUIRE(r == (biu_ptr)mod);
-            REQUIRE(ctx.error == nullptr);
+            REQUIRE(ctx.exception == nullptr);
             builtinMod = mod;
         }
         ~EnumFixture() { releaseGCState(state); }
@@ -613,7 +613,7 @@ TEST_CASE("Enum.JitModuleLevel", "[enum]")
 {
     EnumFixture f;
     biu_object *mod = f.jitRun("enum Color:\n    Red\n    Green\n", "modulelevel");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr value = f.moduleVarValue(mod, "Color");
     REQUIRE(value != nullptr);
@@ -664,7 +664,7 @@ TEST_CASE("Enum.TypeRelations", "[enum]")
     // docs/grammar/enum.md §5 的推论表：全部沿用既有类型规则，零特例
     EnumFixture f;
     biu_object *mod = f.jitRun("enum Color:\n    Red\n    Green\nenum Size:\n    Small\n", "relations");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_object *color = (biu_object *)f.moduleVarValue(mod, "Color");
     biu_object *size = (biu_object *)f.moduleVarValue(mod, "Size");
@@ -708,7 +708,7 @@ TEST_CASE("Enum.RuntimeEmptySymbolTable", "[enum]")
     EnumFixture f;
     biu_bytes *name = mkBytes(f.state, "Empty");
     biu_ptr enumPtr = biu_enum_new(&f.ctx, (biu_ptr)name, (biu_ptr)f.state->emptyTuple);
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
     REQUIRE(enumPtr != nullptr);
     biu_object *enumObj = (biu_object *)enumPtr;
     CHECK(enumObj->extendType == BIU_ENUM_EXTEND_TYPE);
@@ -716,12 +716,12 @@ TEST_CASE("Enum.RuntimeEmptySymbolTable", "[enum]")
     REQUIRE(symsPtr != nullptr);
     CHECK(((biu_tuple *)symsPtr)->size == 0);
     // 非法入参被拒：NULL 名 / 非元组的符号表 / 锚点缺失之外的错误路径
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(biu_enum_new(&f.ctx, NULL, (biu_ptr)f.state->emptyTuple) == nullptr);
-    CHECK(f.ctx.error != nullptr);
-    f.ctx.error = nullptr;
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
     CHECK(biu_enum_new(&f.ctx, (biu_ptr)name, NULL) == nullptr);
-    CHECK(f.ctx.error != nullptr);
+    CHECK(f.ctx.exception != nullptr);
 }
 
 TEST_CASE("Enum.JitNestedInDef", "[enum]")
@@ -735,14 +735,14 @@ TEST_CASE("Enum.JitNestedInDef", "[enum]")
         "        B\n"
         "    pass\n",
         "nested");
-    REQUIRE(f.ctx.error == nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr host = f.moduleVarValue(mod, "host");
     REQUIRE(host != nullptr);
 
-    f.ctx.error = nullptr;
+    f.ctx.exception = nullptr;
     CHECK(f.call(host) == nullptr); // 返回 None
-    CHECK(f.ctx.error == nullptr);  // 帧槽规划正确（否则 biu_var_def 会因越界置错）
+    CHECK(f.ctx.exception == nullptr);  // 帧槽规划正确（否则 biu_var_def 会因越界置错）
 }
 
 TEST_CASE("Enum.ConstWriteRejected", "[enum]")

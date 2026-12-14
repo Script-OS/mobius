@@ -1,0 +1,6 @@
+let result: Any = 0
+try:
+    raise None
+    result = 3
+except Any:
+    result = 9
