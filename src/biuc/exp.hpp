@@ -118,6 +118,7 @@ namespace biuc
         // 层 0 字面量原子（尾追加保持既有 id 稳定）。
         ListLiteral,
         DictLiteral,
+        SetLiteral,
     };
 
     // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字与 Self 关键字，
@@ -223,10 +224,20 @@ namespace biuc
                         0, std::string::npos},
             RepeatNode{TokenNode{Tokenizer::TokenType::Symbol, 0, u8","}, 0, 1},
         }};
-        auto dictList = SelectNode{{
-            dictItems,
-            SeqNode{{}},
+        auto dictList = dictItems;
+
+        // Set 字面量：非空 condExp 列表；不带顶层 Range/冒号（`:` 只走 Dict）。
+        auto setItem = dictCondExp;
+        auto setItems = SeqNode{{
+            setItem,
+            RepeatNode{SeqNode{{
+                            TokenNode{Tokenizer::TokenType::Symbol, 0, u8","},
+                            setItem,
+                        }},
+                        0, std::string::npos},
+            RepeatNode{TokenNode{Tokenizer::TokenType::Symbol, 0, u8","}, 0, 1},
         }};
+        auto setList = setItems;
 
         // 14 层优先级表（docs/grammar/exp.md；层内顺序无关——同一 token 至多命中一层，
         // 运算符以 token.data 区分）
@@ -257,6 +268,15 @@ namespace biuc
                     .subRule = SeqNode{{
                         TokenNode{Tokenizer::TokenType::Symbol, 0, u8"{"},
                         dictList,
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"}"},
+                    }},
+                },
+                Expression::OpDesc{
+                    .type = Expression::OpType::VarLike,
+                    .subId = static_cast<size_t>(CommonExpId::SetLiteral),
+                    .subRule = SeqNode{{
+                        TokenNode{Tokenizer::TokenType::Symbol, 0, u8"{"},
+                        setList,
                         TokenNode{Tokenizer::TokenType::Symbol, 0, u8"}"},
                     }},
                 },
@@ -514,12 +534,27 @@ namespace biuc
         {
             // FuncType 的 `->` 是 VarLike 结果的直接 token；嵌套 Dict 值里的函数类型
             // 位于子 AST 中，不能递归扫描，否则外层 Dict 会被误判为 FuncType。
+            // FuncType / Dict / Set 的 `->` / `:` 是 VarLike 结果的直接 token；嵌套
+            // 子表达式中的符号位于子 AST，不能递归扫描。`{}` 已无产生式。
             bool arrow = false;
             for (const auto &sub : node.subNodes)
                 if (std::holds_alternative<TokenStream::Token>(sub) &&
                     std::get<TokenStream::Token>(sub).data == u8"->")
                     arrow = true;
-            id = arrow ? CommonExpId::FuncType : CommonExpId::DictLiteral;
+            // Dict 的顶层 `:` 位于 `{` 后的 list → item 节点内（depth 2），不是
+            // 根节点的直接 token；Set 的元素全部是 condExp，顶层 `:` 只可能更深地
+            // 出现在括号 / 嵌套字面量里。因此只检查 depth 2 的直接 token。
+            bool colon = false;
+            for (const auto &list : node.subNodes)
+                if (std::holds_alternative<AST>(list))
+                    for (const auto &item : std::get<AST>(list).subNodes)
+                        if (std::holds_alternative<AST>(item))
+                            for (const auto &tok : std::get<AST>(item).subNodes)
+                                if (std::holds_alternative<TokenStream::Token>(tok) &&
+                                    std::get<TokenStream::Token>(tok).data == u8":")
+                                    colon = true;
+            id = arrow ? CommonExpId::FuncType
+                       : (colon ? CommonExpId::DictLiteral : CommonExpId::SetLiteral);
         }
         else
             return;

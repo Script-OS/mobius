@@ -12,7 +12,7 @@
 
 `builtin.Dict` 是默认可见的泛型 class：
 
-- 导出下标 **24**，`BIU_BUILTIN_COUNT` **25**。
+- 导出下标 **24**，`BIU_BUILTIN_COUNT` **27**（`Set` 追加在 26）。
 - 两个类型参数 `Key` / `Value`（`spec_desc` 各一项、约束 `Any`、默认值均为 `Any`）。
 - `Dict{Key, Value}()` 与 `Dict{}()`（等价 `Dict{Any, Any}()`）合法；`Dict()`（裸泛型 class）失败。普通非泛型 class 的 `C()` 不受影响。
 - class 容量 15：`body[8..13]` 为 6 个方法原型，`body[14]` 为隐藏迭代器 class。
@@ -53,7 +53,7 @@
 
 ## 2.1 字面量
 
-`{k: v, k2: v2}` 是 `Dict{Any, Any}` 字面量（空 `{}` 合法，尾逗号合法）；每项先求值 key 再求值 value，最后 upsert。重复 key 的后值覆盖前值并保持首次插入位置。key 仍须通过 Hashable 校验。
+`{k: v, k2: v2}` 是 `Dict{Any, Any}` 字面量（**空 `{}` 不合法**，尾逗号合法）；每项先求值 key 再求值 value，再经 insert 处理。重复 key 在字面量构造时置错，不覆盖；空字典只能经 `Dict{}()` 构造器创建。key 仍须通过 Hashable 校验。
 
 ## 3. Index ref
 

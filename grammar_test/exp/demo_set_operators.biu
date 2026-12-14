@@ -1,0 +1,9 @@
+let a: Any = {3, 1, 2}
+let b: Any = {2, 3}
+let inter: Any = a & b
+let diff: Any = a - b
+let x: Any = {1, 2}
+let y: Any = {2, 3}
+let uni: Any = x | y
+let sym: Any = x ^ y
+let empty: Any = x ^ x

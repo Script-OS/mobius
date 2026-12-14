@@ -8,7 +8,7 @@
 // 入口（符号经 layout.h 宏 + asm 标签绑定，见 layout.h §6）：
 //   biu_module$init$builtin  —— 初始化入口：构造 builtin module 对象
 //                                （body[0] = biu_bytes 完整 module 名「builtin」、
-//                                 body[1] = closure 变量环境（26 个模块变量，
+//                                 body[1] = closure 变量环境（27 个模块变量，
 //                                 builtin 内容对象见 docs/builtin.md §3）、
 //                                 type = builtin.Module 类型对象）
 //   biu_module$macro$builtin —— 宏入口：无操作（builtin 由 runtime 实现，
@@ -28,7 +28,8 @@
 #include "flt.h" // builtin.Float（class / 算术 / 比较 / 转换，docs/runtime/float.md）
 #include "list.h" // builtin.List（泛型容器 / 方法 / Index ref / 迭代器，docs/runtime/list.md）
 #include "dict.h" // builtin.Dict
-#include "exception.h" // builtin.Exception（泛型键值容器 / 方法 / Index ref / 迭代器，docs/runtime/dict.md）
+#include "exception.h" // builtin.Exception
+#include "set.h" // builtin.Set
 #include "ops.h"    // biu_op_marker（运算符实现装饰器 op 的运行期躯干，ops.h §6）
 #include "layout.h"
 #include "runtime.h"
@@ -449,8 +450,11 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
                                                  boolObj, iteratorObj, typeVarType);
     // builtin.Exception：内部异常基类（message / trace；docs/runtime/exception.md）。
     biu_object *exceptionType = biu_exception_create_class(state, classObj, funcType, strType, anyObj);
+    // builtin.Set：泛型唯一元素容器（docs/runtime/set.md），尾部追加导出。
+    biu_object *setType = biu_set_create_class(state, classObj, funcType, intType, anyObj,
+                                               boolObj, iteratorObj, typeVarType);
 
-    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 26 个 var_desc ---
+    // --- closure 变量环境（layout.md §3/§4）：[0] = 父 closure + 27 个 var_desc ---
     // （None 无实体对象 → 变量值为 NULL = 语言层 builtin.None，builtin.md §3）
     // closure 布局（layout.h）：[0] = 父 closure（builtin 是模块作用域之外的全局
     // 作用域 → 链根，父 = NULL）、[BIU_CLOSURE_VAR_BASE + i] = 第 i 个导出变量。
@@ -535,11 +539,15 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_DICT] =
         (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_DICT), (biu_ptr)anyObj,
                            (biu_ptr)dictType);
+    vars->value[BIU_CLOSURE_VAR_BASE + BIU_BUILTIN_SET] =
+        (biu_ptr)mkVarDesc(state, biu_builtin_var_name(BIU_BUILTIN_SET), (biu_ptr)anyObj,
+                           (biu_ptr)setType);
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
     // Float / List / Dict class 在 closure 中已可达；解除构造期的 pin。
     unpinGCItem(floatType);
     unpinGCItem(listType);
     unpinGCItem(dictType);
+    unpinGCItem(setType);
 
     // builtin.Int 的 __op_table（docs/runtime/bigint.md §9）：closure 已挂接，intType
     // 经 module closure 可达；装配 14 个原生运算符实现（Index / LogicNot 保持 NULL）。

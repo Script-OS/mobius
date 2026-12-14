@@ -941,7 +941,7 @@ TEST_CASE("Import.BuiltinRoot", "[ops]")
 
     // module 布局：body[0] = 名、16 个变量、type = builtin.Module
     CHECK(bytesEqCStr(biu_slot_ptr(m1->body[BIU_MODULE_NAME_FIELD]), "builtin"));
-    CHECK(f.moduleVarCount(m1) == 26); // 26 个 builtin 导出变量（builtin_var_enum.h）
+    CHECK(f.moduleVarCount(m1) == 27); // 27 个 builtin 导出变量（builtin_var_enum.h）
     biu_ptr moduleType = f.closureVar(m1, "Module");
     CHECK(m1->type == moduleType);
     CHECK(((biu_ptr)m1)->gcInfo.unpin == true); // 缓存可用 → 静止 unpin（经根表可达）

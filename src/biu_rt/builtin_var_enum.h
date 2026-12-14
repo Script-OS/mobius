@@ -4,11 +4,11 @@
 // builtin 模块导出变量（closure 变量环境）的**顺序契约**（docs/builtin.md §3、
 // docs/runtime/layout.md §4）。
 //
-// `builtin` 的 26 个导出变量顺序固定，编译期据此把标识符解析成「builtin 导出下标」，
+// `builtin` 的 27 个导出变量顺序固定，编译期据此把标识符解析成「builtin 导出下标」，
 // 运行期用 `biu_builtin_var_at(ctx, index)` 直取（O(1)，无名字比较）。因此本文件是
 // 名字与顺序的**唯一定义**——builtin.c 建 closure 时按这里的名字填表，前端
 // （`src/biuc/scope.hpp`）按这里的名字建编译期名字表。两边任何一方漏改都会先在
-// `static_assert(BIU_BUILTIN_COUNT == 26)` 或 `[builtin]` 用例上暴露。
+// `static_assert(BIU_BUILTIN_COUNT == 27)` 或 `[builtin]` 用例上暴露。
 //
 // 这些变量**默认可见**：源码里无需 `import builtin` 即可直接引用（docs/grammar/exp.md
 // §9.8）；模块作用域的同名绑定会遮蔽它们。
@@ -64,7 +64,9 @@ typedef enum biu_builtin_var_index
     // 泛型键值容器（docs/runtime/dict.md）：**尾部追加**——既有 0..24 下标不变。
     BIU_BUILTIN_DICT,       // class：Dict{Key, Value}
     BIU_BUILTIN_EXCEPTION,  // class：Exception（message / trace）
-    BIU_BUILTIN_COUNT      // 26：上界 / 越界哨兵
+    // 泛型唯一元素容器（docs/runtime/set.md）：尾部追加；Exception 保持 25。
+    BIU_BUILTIN_SET,        // class：Set{Elem}
+    BIU_BUILTIN_COUNT      // 27：上界 / 越界哨兵
 } biu_builtin_var_index;
 
 // 导出下标 → 变量名（越界 → NULL）。builtin.c 建 closure 与前端建编译期名字表共用。
@@ -125,6 +127,8 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
         return "Dict";
     case BIU_BUILTIN_EXCEPTION:
         return "Exception";
+    case BIU_BUILTIN_SET:
+        return "Set";
     default:
         return NULL;
     }
@@ -133,9 +137,9 @@ static inline const char *biu_builtin_var_name(biu_builtin_var_index index)
 // 契约自检：导出变量个数被冻结。增删 builtin 导出变量必须同步本文件（以及
 // builtin.c 的 closure 填充与 docs/builtin.md §3 的表格）。
 #ifdef __cplusplus
-static_assert(BIU_BUILTIN_COUNT == 26, "builtin 必须有 26 个导出变量（docs/builtin.md §3）");
+static_assert(BIU_BUILTIN_COUNT == 27, "builtin 必须有 27 个导出变量（docs/builtin.md §3）");
 #else
-_Static_assert(BIU_BUILTIN_COUNT == 26, "builtin 必须有 26 个导出变量（docs/builtin.md §3）");
+_Static_assert(BIU_BUILTIN_COUNT == 27, "builtin 必须有 27 个导出变量（docs/builtin.md §3）");
 #endif
 
 #ifdef __cplusplus

@@ -433,6 +433,9 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_list_push", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_dict_new", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_dict_put", ptr, {ptr, ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_dict_insert", ptr, {ptr, ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_set_new", ptr, {ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_set_insert", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_exception_raise", voidTy, {ptr, ptr, ptr, i64, i64});
         irEnsureDecl(moduleBody, "biu_exception_pending", i1, {ptr});
         irEnsureDecl(moduleBody, "biu_exception_current", ptr, {ptr});

@@ -1,0 +1,10 @@
+let s: Any = Set{Any}()
+let a: Any = s.insert(1)
+let b: Any = s.insert(2)
+let n: Any = s.size()
+let h: Any = s.has(2)
+let f: Any = s.find(2)
+let r: Any = s.remove(1)
+let total: Any = 0
+for x in s:
+    total = total + x

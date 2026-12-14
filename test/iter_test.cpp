@@ -262,7 +262,7 @@ TEST_CASE("Iter.InterfaceObjects", "[iter]")
     // 导出下标：Iterable / Iterator 是**尾部追加**的第 16 / 17 个（既有 0..15 不变）
     CHECK((size_t)BIU_BUILTIN_ITERABLE == 16);
     CHECK((size_t)BIU_BUILTIN_ITERATOR == 17);
-    CHECK((size_t)BIU_BUILTIN_COUNT == 26); // 18..22 = classmethod/op/convert/Str/Float，23 = List，24 = Dict，25 = Exception（尾部追加）
+    CHECK((size_t)BIU_BUILTIN_COUNT == 27); // 18..22 = classmethod/op/convert/Str/Float，23 = List，24 = Dict，25 = Exception，26 = Set（尾部追加）
 
     biu_ptr iterable = f.iterableType();
     biu_ptr iterator = f.iteratorType();

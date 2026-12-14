@@ -36,6 +36,7 @@
 #include "../src/biu_rt/flt.h"
 #include "../src/biu_rt/list.h"  // biu_int_from_i64（mock Add 实现返回 builtin.Int）
 #include "../src/biu_rt/dict.h"
+#include "../src/biu_rt/set.h"
 
 // MLIR：$IR → MLIR 生成、convert-to-llvm、JIT
 #include "../src/biuc/mlir_gen.hpp"
@@ -3978,16 +3979,6 @@ TEST_CASE("ExpLowering.JitListDictLiterals", "[ExpLowering]")
     size_t n = 0;
     CHECK(biu_list_size_of(&f.ctx, b, &n));
     CHECK(n == 3);
-    biu_ptr d = moduleVarRaw(mod, "d");
-    REQUIRE(d != nullptr);
-    CHECK(biu_dict_size(&f.ctx, d) != nullptr);
-    f.ctx.exception = nullptr;
-    biu_ptr ds = biu_dict_size(&f.ctx, d);
-    REQUIRE(ds != nullptr);
-    pinGCItem(f.state, ds);
-    const biu_int_impl *di = biu_int_impl_of(&f.ctx, ds);
-    REQUIRE(di != nullptr);
-    REQUIRE(di->size == 0);
     biu_ptr e = moduleVarRaw(mod, "e");
     REQUIRE(e != nullptr);
     biu_ptr es = biu_dict_size(&f.ctx, e);
@@ -4002,20 +3993,6 @@ TEST_CASE("ExpLowering.JitListDictLiterals", "[ExpLowering]")
     size_t nn = 0;
     CHECK(biu_list_size_of(&f.ctx, nest, &nn));
     CHECK(nn == 2);
-    biu_ptr dup = moduleVarRaw(mod, "dup");
-    REQUIRE(dup != nullptr);
-    biu_ptr key1 = biu_int_from_i64(&f.ctx, 1);
-    REQUIRE(key1 != nullptr);
-    pinGCItem(f.state, key1);
-    biu_ptr dupv = biu_dict_index(&f.ctx, dup, key1);
-    REQUIRE(dupv != nullptr);
-    pinGCItem(f.state, dupv);
-    biu_ptr dupval = biu_ref_resolve(&f.ctx, dupv);
-    REQUIRE(dupval != nullptr);
-    const biu_bytes *db = biu_str_impl_of(&f.ctx, dupval);
-    REQUIRE(db != nullptr);
-    CHECK(db->size == 1);
-    CHECK(db->value[0] == 'b');
 }
 
 
@@ -4125,4 +4102,96 @@ TEST_CASE("ExpLowering.JitExceptionNested", "[ExpLowering]")
     biu_object *mod = jitRunExample(f, "demo_exception_nested");
     CHECK(f.ctx.exception == nullptr);
     CHECK(intValueOf(f, moduleVarRaw(mod, "result")) == 2);
+}
+
+TEST_CASE("ExpLowering.JitSetLiterals", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_set_literals");
+    CHECK(f.ctx.exception == nullptr);
+    biu_ptr s = moduleVarRaw(mod, "s");
+    REQUIRE(s != nullptr);
+    CHECK(biu_set_is(&f.ctx, s));
+    CHECK(intValueOf(f, biu_set_size(&f.ctx, s)) == 3);
+    CHECK(biu_set_has(&f.ctx, s, biu_int_from_i64(&f.ctx, 2)) ==
+          biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(biu_set_has(&f.ctx, s, biu_int_from_i64(&f.ctx, 9)) ==
+          biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+
+    biu_ptr s1 = moduleVarRaw(mod, "s1");
+    REQUIRE(s1 != nullptr);
+    CHECK(intValueOf(f, biu_set_size(&f.ctx, s1)) == 1);
+    biu_ptr sTrail = moduleVarRaw(mod, "sTrail");
+    REQUIRE(sTrail != nullptr);
+    CHECK(intValueOf(f, biu_set_size(&f.ctx, sTrail)) == 2);
+
+    biu_ptr iter = biu_set_iter(&f.ctx, s);
+    if (iter != nullptr)
+        pinGCItem(f.state, iter);
+    REQUIRE(iter != nullptr);
+    CHECK(intValueOf(f, biu_set_iter_next(&f.ctx, iter)) == 3);
+    CHECK(intValueOf(f, biu_set_iter_next(&f.ctx, iter)) == 1);
+    CHECK(intValueOf(f, biu_set_iter_next(&f.ctx, iter)) == 2);
+    CHECK(biu_set_iter_done(&f.ctx, iter));
+}
+
+TEST_CASE("ExpLowering.JitSetLiteralsError", "[ExpLowering]")
+{
+    ExpFixture f;
+    (void)jitRunExample(f, "demo_set_literals_error");
+    CHECK(f.ctx.exception != nullptr);
+}
+
+TEST_CASE("ExpLowering.JitDictDuplicateKey", "[ExpLowering]")
+{
+    ExpFixture f;
+    (void)jitRunExample(f, "demo_dict_duplicate");
+    CHECK(f.ctx.exception != nullptr);
+}
+
+
+TEST_CASE("ExpLowering.JitSet", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_set");
+    CHECK(f.ctx.exception == nullptr);
+    auto asInt = [&](const char *name) {
+        biu_ptr p = moduleVarRaw(mod, name);
+        REQUIRE(p != nullptr);
+        const biu_int_impl *i = biu_int_impl_of(&f.ctx, p);
+        REQUIRE(i != nullptr);
+        REQUIRE(i->size <= 1);
+        return i->size == 0 ? 0 : static_cast<int64_t>(i->limbs[0]);
+    };
+    CHECK(moduleVarRaw(mod, "h") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(asInt("n") == 2);
+    CHECK(asInt("f") == 2);
+    CHECK(asInt("r") == 1);
+    CHECK(asInt("total") == 2);
+    biu_ptr s = moduleVarRaw(mod, "s");
+    REQUIRE(s != nullptr);
+    CHECK(asInt("n") == 2);
+}
+
+TEST_CASE("ExpLowering.JitSetOperators", "[ExpLowering]")
+{
+    ExpFixture f;
+    biu_object *mod = jitRunExample(f, "demo_set_operators");
+    CHECK(f.ctx.exception == nullptr);
+    auto collect = [&](const char *name) {
+        biu_ptr s = moduleVarRaw(mod, name);
+        REQUIRE(s != nullptr);
+        CHECK(biu_set_is(&f.ctx, s));
+        std::vector<int64_t> out;
+        biu_ptr iter = biu_set_iter(&f.ctx, s);
+        REQUIRE(iter != nullptr);
+        while (!biu_set_iter_done(&f.ctx, iter))
+            out.push_back(intValueOf(f, biu_set_iter_next(&f.ctx, iter)));
+        return out;
+    };
+    CHECK(collect("inter") == std::vector<int64_t>{3, 2});
+    CHECK(collect("diff") == std::vector<int64_t>{1});
+    CHECK(collect("uni") == std::vector<int64_t>{1, 2, 3});
+    CHECK(collect("sym") == std::vector<int64_t>{1, 3});
+    CHECK(collect("empty").empty());
 }

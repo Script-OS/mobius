@@ -602,14 +602,17 @@ TEST_CASE("CommonExp_ListDictLiterals", "[CommonExp]")
     REQUIRE(subToken(list2, 0) != nullptr);
     CHECK(subToken(list2, 0)->data == u8"[");
 
-    auto dict0 = expAstOf("{}");
-    CHECK(dict0.subId == 0);
-    REQUIRE(subToken(dict0, 0) != nullptr);
-    CHECK(subToken(dict0, 0)->data == u8"{");
     auto dict2 = expAstOf("{1: 'a', 2: 'b',}");
     CHECK(dict2.subId == 0);
     REQUIRE(subToken(dict2, 0) != nullptr);
     CHECK(subToken(dict2, 0)->data == u8"{");
+
+    auto set1 = expAstOf("{1}");
+    CHECK(set1.subId == 0);
+    REQUIRE(subToken(set1, 0) != nullptr);
+    CHECK(subToken(set1, 0)->data == u8"{");
+    auto set2 = expAstOf("{1, 2,}");
+    CHECK(set2.subId == 0);
 
     auto dict1 = expAstOf("{1: 2}");
     CHECK(dict1.subId == 0);
@@ -631,7 +634,35 @@ TEST_CASE("CommonExp_ListDictLiterals", "[CommonExp]")
     CHECK(parseError("[,]\n") == "test.biu:1:1: block parse failed.");
     CHECK(parseError("[1,,2]\n") == "test.biu:1:1: block parse failed.");
     CHECK(parseError("[1 2]\n") == "test.biu:1:1: block parse failed.");
-    CHECK(parseError("{1}\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("{}\n") == "test.biu:1:1: block parse failed.");
     CHECK(parseError("{1:}\n") == "test.biu:1:1: block parse failed.");
     CHECK(parseError("{1:2,,3:4}\n") == "test.biu:1:1: block parse failed.");
+}
+
+
+
+TEST_CASE("CommonExp_SetLiteralNormalization", "[CommonExp]")
+{
+    auto set1 = expAstOf("{1}");
+    normalizeCommonExpVarLike(set1);
+    CHECK(isExp(set1, CommonExpId::SetLiteral));
+
+    auto set2 = expAstOf("{1, 2,}");
+    normalizeCommonExpVarLike(set2);
+    CHECK(isExp(set2, CommonExpId::SetLiteral));
+
+    auto dict = expAstOf("{1: 2}");
+    normalizeCommonExpVarLike(dict);
+    CHECK(isExp(dict, CommonExpId::DictLiteral));
+
+    auto func = expAstOf("{1 -> 2}");
+    normalizeCommonExpVarLike(func);
+    CHECK(isExp(func, CommonExpId::FuncType));
+
+    auto nested = expAstOf("{{1}, {2: 3}, [{4}]}");
+    normalizeCommonExpVarLike(nested);
+    CHECK(isExp(nested, CommonExpId::SetLiteral));
+
+    CHECK(parseError("{}\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("{a:b,c}\n") == "test.biu:1:1: block parse failed.");
 }

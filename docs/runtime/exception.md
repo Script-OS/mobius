@@ -37,7 +37,7 @@
 
 ## 3. builtin.Exception
 
-默认可见 class，导出下标 25、`BIU_BUILTIN_COUNT` 26。实例成员：
+默认可见 class，导出下标 25、`BIU_BUILTIN_COUNT` 27。实例成员：
 
 | 成员 | 类型 | 默认 |
 |---|---|---|
