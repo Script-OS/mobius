@@ -148,8 +148,8 @@ namespace biuc
         // 同步场景调用 .wait()；目标编译失败 → 抛 runtime_error（错误文本与原异常一致）。
         CompileEmit emit(const package::ModulePath &mp);
 
-        // 链接：校验目标 module 已编译（Done），output 为输出可执行文件路径。
-        // 本轮为校验 stub：不写入文件（docs/roadmap.md §1）。
+        // 链接：收集目标 module 及其 import/macro 依赖的编译结果，生成原生对象并
+        // 链接为 output 可执行文件（docs/compile.md §7/§8）。
         void link(const package::ModulePath &mp, const std::filesystem::path &output);
 
         // 读取已完成 module 的编译结果（docs/compile.md §9）：Done → 结果（ast / mlir 文本 /
@@ -170,6 +170,7 @@ namespace biuc
         {
             State state = State::Compiling;
             std::set<package::ModulePath, ModulePathLess> dependents; // 被依赖项（传递闭包，环检测用）
+            std::set<package::ModulePath, ModulePathLess> dependencies; // 本 module 直接依赖（link 收集）
             std::optional<CompileResult> result;                      // Done/Error 时的结果
             CompileTaskHandle handle;                                 // 协程句柄（挂起于 final_suspend 时非空；销毁后置空）
             std::vector<CompileTaskHandle> waiters;                   // 等待本 module 完成的协程（完成后重新入队）

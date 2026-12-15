@@ -146,9 +146,10 @@ namespace
     // biu build <module> [-o <file>]（docs/cli.md §3）
     int cmdBuild(const std::string &module, const std::string &output, const std::filesystem::path &cwd)
     {
+        const std::filesystem::path cwdAbs = std::filesystem::absolute(cwd);
         std::filesystem::path entry = module;
         if (entry.is_relative())
-            entry = cwd / entry;
+            entry = cwdAbs / entry;
 
         // ① 入口路径解析：实现文件 + 形态（.biu 文件 / 目录 module）
         std::string err;
@@ -159,9 +160,67 @@ namespace
             return 1;
         }
 
-        // ② 包路径与目标 ModulePath：包根 = 最近的 package.yaml 目录（无则入口所在目录）；
-        //    parts = 入口相对包根的分量（文件形态去掉 .biu，目录形态保留目录名）
-        auto resolver = std::make_shared<package::ModuleResolver>(cwd);
+        // ② 输出路径：默认 cwd/<入口名>（文件取 stem；普通目录取目录名；目录自身
+        //    含 package.yaml 时取 package 的合法 name）；-o 精确覆盖。
+        std::filesystem::path outPath;
+        if (output.empty())
+        {
+            std::filesystem::path name;
+            if (be->isDir)
+            {
+                const std::filesystem::path packageDir = be->implPath.parent_path();
+                name = packageDir.filename();
+                if (std::filesystem::is_regular_file(packageDir / "package.yaml"))
+                {
+                    auto packageName = package::ModuleResolver::readPackageName(packageDir);
+                    if (!packageName)
+                    {
+                        std::cerr << "biu: package 名无效：" << (packageDir / "package.yaml").string() << "\n";
+                        return 1;
+                    }
+                    const std::u8string segment(packageName->begin(), packageName->end());
+                    if (!package::ModuleResolver::isValidSegment(segment))
+                    {
+                        std::cerr << "biu: package 名不合法：" << *packageName << "\n";
+                        return 1;
+                    }
+                    name = *packageName;
+                }
+            }
+            else
+            {
+                name = be->implPath.stem();
+            }
+            outPath = cwdAbs / name;
+        }
+        else
+        {
+            outPath = output;
+            if (outPath.is_relative())
+                outPath = cwdAbs / outPath;
+        }
+        outPath = std::filesystem::absolute(outPath).lexically_normal();
+        const std::filesystem::path entryAbs = std::filesystem::absolute(entry).lexically_normal();
+        std::error_code ec;
+        if (outPath == entryAbs)
+        {
+            std::cerr << "biu: 输出路径不能是入口 module：\n" << outPath.string() << "\n";
+            return 1;
+        }
+        if (std::filesystem::is_directory(outPath, ec))
+        {
+            std::cerr << "biu: 输出路径是目录：" << outPath.string() << "\n";
+            return 1;
+        }
+        if (outPath.parent_path().empty() || !std::filesystem::is_directory(outPath.parent_path(), ec))
+        {
+            std::cerr << "biu: 输出目录不存在：" << outPath.parent_path().string() << "\n";
+            return 1;
+        }
+
+        // ③ 包路径与目标 ModulePath：包根 = 最近的 package.yaml 目录（无则入口所在目录）；
+        //    parts = 入口相对包根的分量（文件形态去掉 .biu 扩展名，目录形态保留目录名）
+        auto resolver = std::make_shared<package::ModuleResolver>(cwdAbs);
         auto mp = resolveEntryModulePath(entry, be->isDir, resolver, err);
         if (!mp)
         {
@@ -169,15 +228,15 @@ namespace
             return 1;
         }
 
-        // ③ CompileManager：缓存目录 .biu_cache（当前工作目录下）→ clean 清理缓存 →
-        //    emit 提交编译（返回可等待完成对象，.wait() 同步等待完成）→ link 完成链接输出可执行文件
+        // ④ CompileManager：缓存目录 .biu_cache（当前工作目录下）→ clean 清理缓存 →
+        //    emit 提交编译（返回可等待完成对象，.wait() 同步等待完成）→ link 生成并链接可执行文件
         try
         {
-            CompileManager manager(cwd / ".biu_cache", resolver);
+            CompileManager manager(cwdAbs / ".biu_cache", resolver);
             manager.clean();
             auto done = manager.emit(*mp);
             done.wait();
-            manager.link(*mp, output);
+            manager.link(*mp, outPath);
         }
         catch (const std::runtime_error &e)
         {
@@ -185,10 +244,7 @@ namespace
             return 1;
         }
 
-        std::cout << "解析通过：" << module;
-        if (!output.empty())
-            std::cout << "（-o " << output << " 已接收）";
-        std::cout << "；可执行文件生成未实现（见 docs/roadmap.md）\n";
+        std::cout << "已生成：" << outPath.string() << "\n";
         return 0;
     }
 
@@ -217,9 +273,9 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
     pkg.add_subparser(init);
 
     argparse::ArgumentParser build("build");
-    build.add_description("编译：入口解析（包路径 + ModulePath）→ CompileManager（clean/emit/link；当前生成到解析通过，可执行文件生成未实现）");
+    build.add_description("编译：入口解析（包路径 + ModulePath）→ CompileManager（clean/emit/link）→ 当前目录生成可执行文件");
     build.add_argument("module").help("入口模块文件路径：.biu 文件，或带有实现的目录 module");
-    build.add_argument("-o", "--output").help("输出文件名（代码生成未实现，当前预留）").default_value(std::string{});
+    build.add_argument("-o", "--output").help("输出可执行文件路径（默认当前目录下入口 module stem）").default_value(std::string{});
 
     biu.add_subparser(pkg);
     biu.add_subparser(build);

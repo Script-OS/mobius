@@ -82,7 +82,7 @@ namespace biuc::package
     }
 
     // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）
-    bool ModuleResolver::isValidSegment(const std::u8string &segment) const
+    bool ModuleResolver::isValidSegment(const std::u8string &segment)
     {
         if (segment.empty())
             return false;

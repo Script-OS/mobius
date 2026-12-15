@@ -216,6 +216,8 @@ public:
     // 读取 dir/package.yaml 的 name 字段（libyaml-cpp）；根须为映射、name 须为非空标量，
     // 缺失 / 解析失败 / 类型不符 → nullopt（§4）
     static std::optional<std::string> readPackageName(const std::filesystem::path &dir);
+    // 段校验：IdentifierRE 全匹配；package 名与 module 段共用（§1/§5/§6）
+    static bool isValidSegment(const std::u8string &segment);
 };
 ```
 

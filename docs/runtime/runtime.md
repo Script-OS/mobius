@@ -1,7 +1,7 @@
 # Mobius 运行时（biu_rt）参考
 
 > 状态：反映当前实现（Mobius v0.1.0，`biu_rt`）。以源码为准。
-> 实现位置：`src/biu_rt/runtime.c`、`src/biu_rt/runtime.h`（纯 C 实现；运行时动态库目标 `biu_rt`，见 `CMakeLists.txt`）。
+> 实现位置：`src/biu_rt/runtime.c`、`src/biu_rt/runtime.h`、`src/biu_rt/startup.c`、`src/biu_rt/startup.h`（纯 C 实现；运行时动态库目标 `biu_rt`，见 `CMakeLists.txt`）。
 > GC 组件（对象底层结构、三色标记算法、pin/unpin 协议、队列与 mm 封装）见 [gc.md](gc.md)——**GC 底层类型结构只在 gc.md 解释**。
 > 语言前端（tokenizer / parser / macro / module·package）见 [tokenizer.md](../grammar/tokenizer.md)、[parser.md](../grammar/parser.md)、[macro.md](../grammar/macro.md)、[module.md](../module.md)。
 
@@ -58,6 +58,12 @@
 - builtin 是 mobius 语言的内置模块（所有其他模块都会引入；实际实现是 runtime 的一部分，非 `.biu` 源码编译）；
 - 提供两个标准模块入口：init 入口 `biu_module$init$builtin`（构造 module 对象：`body[0]` = 「builtin」名称 bytes、**全部 builtin 内容对象**（元类型实体 + Bool 与 Operator 枚举 + False/True 符号 + `builtin.Int` / `builtin.Str` / `builtin.Float` / `builtin.List` / `builtin.Dict` / `builtin.Set` / `builtin.Exception` class，None 为 C NULL，见 [builtin.md](../builtin.md) §3；Operator 的 23 个成员符号仅存于枚举符号表（含仅重载用的 `Hash` / `Convert`），见 [grammar/exp.md](../grammar/exp.md) §5）、`body[1]` = closure 变量环境（**27 个 var_desc 模块变量**（含 `convert` / `Str` / `Float` / `List` / `Dict` / `Exception` / `Set`），按 [builtin.md](../builtin.md) §3 变量表）、`type` = **builtin.Module**）与宏入口 `biu_module$macro$builtin`（无操作，builtin 由 runtime 实现、无编译期宏机制需要）；init 入口同时填充 `ctx->builtins` = module 对象（锚点默认 NULL，见 [builtin.md](../builtin.md) §4/§5.1）；
 - 一般对象布局（`biu_object`：`type` 指向具体类型、`extendType == 0`、`body` 按顺序存储成员）与 builtin 中的对象细节见 [builtin.md](../builtin.md)；入口标准见 [layout.md](layout.md) §6.2/§6.3。
+
+**可执行文件启动（startup）组件已实现**（`src/biu_rt/startup.h` / `startup.c`）：
+
+- `runtime.h` 声明、`startup.c` 实现 `biu_runtime_run_module(BIU_FN entry, const char *module_name)`：创建 `GCState`、pin 底部栈帧与 `runtime_ctx`；构造并初始化 `builtin` module；构造入口 module shell；调用入口 module init；不依赖编译环境/JIT。
+- 入口 init 以 `entryDepth=1` 调用；返回后若 `ctx.exception != NULL`，置 `entryDepth=0` 调用 `biu_exception_entry_boundary` 报告并清理，返回 1；正常返回 0；最后 `releaseGCState`。
+- 由 `biuc` 原生构建生成的可执行文件启动文件调用；生成的 `main` 不含语言层参数语义。
 
 **大整数（bigint）组件已实现（表示 + 构造 + 全部数值运算符）**（`src/biu_rt/bigint.h` / `bigint.c`；规格见 [bigint.md](bigint.md)）：
 
@@ -192,7 +198,6 @@ ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / gmp（libgmp.so.10）
 
 以下为面向 `.biu` 语言的运行时候选能力清单，**均未实现**，不构成承诺；实施时以源码为准并同步本文档：
 
-- 程序入口与启动初始化（运行时启动例程）；
 - 内建函数与内置库（语言级内建操作的运行时实现；**builtin 模块的两个标准入口已实现**（`biu_module$init$builtin` / `biu_module$macro$builtin`，见 [builtin.md](../builtin.md) §5），**builtin 内容对象已构造并填充 closure**（元类型实体 + Bool 枚举 + False/True 符号，见 [builtin.md](../builtin.md) §3），`ctx->builtins` 锚点迁移已完成（init 填充 module 对象）；**函数调用协议与类型系统已落地**——函数对象布局见 [layout.md](layout.md) §5.1、函数描述对象 / 参数描述对象见 [type_sys.md](../type_sys.md) §2/§4、`biu_call` 装配见 [call.md](call.md) 已实现，内建函数实现可基于此展开）；
 - 运算符重载的**代码生成侧**（`__op_table` / `op_impl_list` 的构造与写入，属 `src/biuc` 阶段；runtime 侧的分派链路 `biu_call_op` 已实现，见 [type_sys.md](../type_sys.md) §5.2.2）；**比较协议求值已实现**——六个比较运算符经 ops 的 `biu_compare` 分派 `Compare` 并推导 True/False（§2 ops 组件、[type_sys.md](../type_sys.md) §5.2、[bigint.md](bigint.md) §3）；仍留空的是 `builtin.Int` 自身的 `Compare` 实现（`__op_table` 填充）与其算术（[exp.md](../grammar/exp.md) §6.4）；
 - 模块加载与 package 资源访问（与 [module.md](../module.md) §6 的 `ModuleResolver` / `Package` 对接方向；**运行时 import 原语已实现**——`biu_import`（模块对象构造 / `biu_module$init` 入口执行 / moduleCache 缓存优先 / 目录型空白 module）+ `biu_get` 子模块探测，契约与语义见 §2 ops 组件（`src/biu_rt/ops.h`）；package 资源访问（`ModuleResolver` / `Package` 解析）在编译期完成，语言层 import 语句已接线——`biu_import` 逐段构造 + `biu_scope_define` 绑进模块 scope，见 [grammar/import.md](../grammar/import.md) §5）；

@@ -23,6 +23,7 @@
 
 #include "compile.hpp"
 #include "mlir_gen.hpp" // generateIR（$IR AST → MLIR；biuc_core 链接 libMLIR）
+#include "native_backend.hpp" // 原生对象 + 可执行文件链接
 #include "tokenizer.hpp"
 #include "transform.hpp"
 
@@ -165,13 +166,40 @@ CompileManager::CompileEmit CompileManager::emit(const package::ModulePath &mp)
 
 void CompileManager::link(const package::ModulePath &mp, const std::filesystem::path &output)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = records_.find(mp);
-    if (it == records_.end() || it->second.state != State::Done)
-        throw std::runtime_error("模块尚未编译：" + describeModule(mp));
-    // 链接流程 stub：编译结果已在 records_[mp].result（ast / mlir），可执行文件写入
-    // 未实现（docs/roadmap.md §1）——output 只接收不写入。
-    (void)output;
+    std::vector<NativeModule> modules;
+    std::u8string entryName;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto entryIt = records_.find(mp);
+        if (entryIt == records_.end() || entryIt->second.state != State::Done)
+            throw std::runtime_error("模块尚未编译：" + describeModule(mp));
+
+        // 从入口沿直接依赖收集全部 module；复制结果后释放锁，后续 MLIR/链接
+        // 不在 mutex_ 下运行（docs/compile.md §8/§9）。
+        entryName = moduleFullName(mp);
+        std::set<package::ModulePath, ModulePathLess> seen;
+        std::vector<package::ModulePath> stack;
+        stack.push_back(mp);
+        while (!stack.empty())
+        {
+            package::ModulePath cur = stack.back();
+            stack.pop_back();
+            if (!seen.insert(cur).second)
+                continue;
+            auto it = records_.find(cur);
+            if (it == records_.end())
+                throw std::runtime_error("模块尚未编译：" + describeModule(cur));
+            if (it->second.state == State::Error)
+                throw std::runtime_error(it->second.result ? it->second.result->error
+                                                           : "模块编译失败：" + describeModule(cur));
+            if (it->second.state != State::Done || !it->second.result || !it->second.result->mlir)
+                throw std::runtime_error("模块尚未编译：" + describeModule(cur));
+            modules.push_back(NativeModule{moduleFullName(cur), *it->second.result->mlir});
+            for (const auto &dep : it->second.dependencies)
+                stack.push_back(dep);
+        }
+    }
+    linkNativeExecutable(modules, entryName, cacheDir_, output);
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +237,7 @@ CompileTask CompileManager::compile(package::ModulePath mp)
             if (modulePathEq(target, mp) || cur->second.dependents.count(target))
                 throw std::runtime_error("import 循环依赖：" + describeModule(mp) + " -> " + describeModule(target));
             registerAndEnqueueLocked(target);
+            cur->second.dependencies.insert(target);
             auto &rec = records_.at(target);
             auto deps = cur->second.dependents;
             rec.dependents.insert(mp); // 边 M→T：{M}

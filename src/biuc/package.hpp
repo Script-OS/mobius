@@ -46,9 +46,11 @@ namespace biuc::package
         // 文件缺失 / YAML 解析失败 / 类型不符 → nullopt。
         static std::optional<std::string> readPackageName(const std::filesystem::path &dir);
 
+        // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）；package 名与
+        // module 段共用此规则（package.yaml 的 name 本身不校验，消费层使用前须校验）。
+        static bool isValidSegment(const std::u8string &segment);
+
     private:
-        // 段校验：IdentifierRE 全匹配（非锚定，需校验跨度覆盖整段）
-        bool isValidSegment(const std::u8string &segment) const;
 
         // LIBS 分支：parts[0] 视为 package 名，在 libraryPath 直接子目录中按 package.yaml 的 name 查找
         std::optional<ModulePath> resolveFromLibs(const ModulePath &query) const;

@@ -14,7 +14,7 @@
 
 ```
 biu pkg init <name>                 # 在当前目录初始化 package（创建 package.yaml）
-biu build <module> [-o <file>]      # 编译入口 module（默认生成可执行文件；当前生成到解析通过，可执行文件生成未实现）
+biu build <module> [-o <file>]      # 编译入口 module，在当前目录/指定路径输出可执行文件
 ```
 
 版本号 **0.1.0**：`biu --version` / `-v` 输出 `0.1.0`。`biu --help` 与 `biu <子命令> --help` 打印用法并以退出码 0 结束。
@@ -44,19 +44,22 @@ name: <name>
 - **`.biu` 文件**：扩展名为 `.biu` 的普通文件；
 - **目录 module**：目录，且存在实现文件 `<dir>/<dir名>.biu`；仅有 `package.yaml` 的包根 module 无实现文件，**不能作为编译入口**（报错）。
 
-`-o <file>` / `--output <file>` 可选：指定输出文件名（当前**接收并预留**；默认输出名规则随代码生成阶段定义，见 §6）。
+`-o <file>` / `--output <file>` 可选：指定输出可执行文件路径。未给时输出到**当前工作目录**：`.biu` 入口取文件名去掉 `.biu` 的 stem；目录入口若自身包含 `package.yaml`，取该 package 的合法 `name`；其他目录入口取目录名（例如 `demo.biu` → `./demo`，`lib/vec` → `./vec`，含 `package.yaml`（`name: mypkg`）的 `pkgdir` → `./mypkg`）。package 目录的 `package.yaml` 无法读取、缺少 `name` 或名字不合法时构建失败。目录入口仍必须存在 `<dir>/<dir名>.biu` 实现文件。相对 `-o` 按当前工作目录解析，绝对路径原样使用；不自动添加扩展名；父目录必须已存在。目标路径是目录、入口 `.biu` 文件或入口目录 module 时拒绝；已存在的普通文件在成功时被原子替换。**本次不实现 / 不添加 `--lib` 参数**（动态库输出留待后续，`--lib` 仍为未知参数错误；未来命名约定 `lib<entry-stem>.so`）。
 
 **当前行为（build 流程）**：
 
 1. **入口路径解析**：`resolveBuildEntry` 确认入口形态——`.biu` 文件，或带实现的目录 module（`<dir>/<dir名>.biu`）；包根 module（仅有 `package.yaml`）无实现文件，**不能作为编译入口**（报错）。错误消息：非 `.biu` 文件「入口模块必须是 .biu 文件或带有实现的目录 module：<path>」；目录缺实现「目录 module 缺少实现文件（<impl>），不能作为编译入口」；不存在「找不到入口模块：<path>」。
-2. **包路径与目标 ModulePath**：从入口所在目录**逐级向上**找最近的含 `package.yaml` 的目录为包根（找不到则以入口所在目录为包根）；`parts` = 入口相对包根的分量（文件形态去掉 `.biu` 扩展名；目录形态保留目录名分量，且包根查找从入口的父目录起——避免「目录自身是包根 → parts 为空 → 包根 module 无实现」边界）；`Package.name` 经 `ModuleResolver::readPackageName` 读取（[module.md](module.md) §4/§6）。解析失败（非法段——如 `my-file` 的 `-` 非标识符；或 file-wins 严格失败）→ 「biu: 入口模块解析失败：<module>」。
-3. **CompileManager 编译**：缓存目录 = 当前工作目录下 `.biu_cache`；构造 `ModuleResolver`（**单参** `libraryPath` = 当前工作目录，**无关键字列表**——段校验仅 `IdentifierRE` 全匹配，见 [module.md](module.md) §6）；基于二者构造 `CompileManager`，依次调用：
+2. **输出路径**：按上节规则计算并校验输出路径；校验先于编译，输出目录不存在/目标非法时直接失败。
+3. **包路径与目标 ModulePath**：从入口所在目录**逐级向上**找最近的含 `package.yaml` 的目录为包根（找不到则以入口所在目录为包根）；注意：入口目录自身的 `package.yaml` 只在默认输出命名阶段读取 package 名，包根查找仍从入口父目录开始（本次不改变 module/package 解析与规范符号名）；`parts` = 入口相对包根的分量（文件形态去掉 `.biu` 扩展名；目录形态保留目录名分量，且包根查找从入口的父目录起——避免「目录自身是包根 → parts 为空 → 包根 module 无实现」边界）；`Package.name` 经 `ModuleResolver::readPackageName` 读取（[module.md](module.md) §4/§6）。解析失败（非法段——如 `my-file` 的 `-` 非标识符；或 file-wins 严格失败）→ 「biu: 入口模块解析失败：<module>」。
+4. **CompileManager 编译**：缓存目录 = 当前工作目录下 `.biu_cache`；构造 `ModuleResolver`（**单参** `libraryPath` = 当前工作目录，**无关键字列表**——段校验仅 `IdentifierRE` 全匹配，见 [module.md](module.md) §6）；基于二者构造 `CompileManager`，依次调用：
    - `clean()`——清理缓存（清空编译记录与队列、重建 `.biu_cache` 目录）；
-   - `emit(ModulePath)`——注册入口 module 并启动编译，返回**可等待完成的对象**，随后 `.wait()` 同步等待编译完成（多 module 编译管理、`import` 语句与 macro-import 依赖处理、环检测见 [compile.md](compile.md) §6/§8/§9；import 语义见 [grammar/import.md](grammar/import.md)）。编译产物含 **MLIR 文本**（`CompileResult::mlir`，`generateIR` 生成）——目前只在内存中，尚未落盘；
-   - `link(ModulePath, output)`——链接输出可执行文件（当前为**校验 stub**：仅确认入口已编译，不写入文件）。
-4. **编译错误传播**：词法/语法解析失败、编译器注释格式错误（「编译器注释格式错误：…」，见 [compile.md](compile.md) §6.4）、语义检查失败（如「macro 语句必须在文件根 block 下」「import 模块解析失败：…」「import 变量不存在：…」）、macro-import 依赖成环（「import 循环依赖：<a> -> <b>」）等均经 `CompileManager` 抛 `runtime_error`（错误文本与原异常一致），统一输出 `biu: <what>` 到 stderr、退出码 1。
+   - `emit(ModulePath)`——注册入口 module 并启动编译，返回**可等待完成的对象**，随后 `.wait()` 同步等待编译完成（多 module 编译管理、`import` 语句与 macro-import 依赖处理、环检测见 [compile.md](compile.md) §6/§8/§9；import 语义见 [grammar/import.md](grammar/import.md)）。编译产物含 **MLIR 文本**（`CompileResult::mlir`，`generateIR` 生成）；
+   - `link(ModulePath, output)`——收集入口及其全部 `import` / `#biu:macro` 依赖，将各 module 的 MLIR 降为原生 PIC 对象（`.biu_cache/objects/*.o`），生成并编译入口 `main` 启动文件，最后用 `cc` 链接为可执行文件；可执行文件动态链接 `libbiu_rt.so`，链接时写入运行时库目录的 rpath（[compile.md](compile.md) §7/§8）。
+5. **生成程序的启动**：可执行文件包含原生 `main`，启动时初始化 GCState、`runtime_ctx`、底部帧与 `builtin` module，构造入口 module shell 并调用入口 init 入口 `biu_module$init$*`；不创建编译环境 / 不执行 JIT。入口 init 正常完成后退出 0；未捕获异常经入口边界输出 stderr 并退出 1；运行期初始化失败退出 1。命令行参数当前被忽略（语言没有参数读取语义），用户不需要编写 `main`。
+6. **错误传播**：词法/语法解析失败、编译器注释格式错误（「编译器注释格式错误：…」，见 [compile.md](compile.md) §6.4）、语义检查失败（如「macro 语句必须在文件根 block 下」「import 模块解析失败：…」「import 变量不存在：…」）、macro-import 依赖成环（「import 循环依赖：<a> -> <b>」）、原生代码生成 / 启动文件编译 / 系统链接器失败等均经 `CompileManager` 抛 `runtime_error`（错误文本与原异常一致），统一输出 `biu: <what>` 到 stderr、退出码 1。
+7. **成功输出**：stdout 输出 `已生成：<最终输出路径>`。`.biu_cache` 保存原生对象和启动文件；编译结果本身尚未落盘复用（增量编译见 [roadmap.md](roadmap.md) §1）。
 
-**可执行文件生成未实现**（[roadmap.md](roadmap.md) §1「build 产物生成（可执行文件、默认输出名）」）。
+**本次范围**：可执行文件输出、默认输出名、`-o`、原生链接、运行期启动与动态运行时链接；**`--lib` / 动态库输出明确延期**。构建环境需有可用的 `cc` 与 `libbiu_rt.so` 及其系统依赖；可执行文件的 rpath 指向编译器构建配置的运行时库目录。
 
 ---
 
@@ -64,10 +67,10 @@ name: <name>
 
 | 退出码 | 含义 |
 |---|---|
-| 0 | 成功（`pkg init` 创建 `package.yaml`；`build` 解析通过；`--help` / `--version`） |
-| 1 | 错误：参数错误（未知参数 / 缺必选参数 / 未知子命令）、`package.yaml` 已存在、找不到入口 module、目录 module 缺实现文件、入口 module 解析失败（非法段 / file-wins 严格失败）、词法 / 语法解析失败、编译器注释格式错误（`#biu:macro` 指令格式非法）、语义检查失败（macro 语句不在文件根 block 下）、macro-import 依赖成环 |
+| 0 | 成功（`pkg init` 创建 `package.yaml`；`build` 生成可执行文件并正常完成；`--help` / `--version`） |
+| 1 | 错误：参数错误（未知参数 / 缺必选参数 / 未知子命令，含 `--lib`）、`package.yaml` 已存在、找不到入口 module、目录 module 缺实现文件、入口 module 解析失败（非法段 / file-wins 严格失败）、package 目录的 `package.yaml` 无法读取/缺少合法 `name`、输出路径非法/父目录不存在、词法 / 语法解析失败、编译器注释格式错误（`#biu:macro` 指令格式非法）、语义检查失败、macro-import 依赖成环、原生代码生成 / 启动文件编译 / 链接器失败 |
 
-错误统一输出到 **stderr**，格式 `biu: <原因>`（子命令上下文内为 `biu pkg: <原因>`；解析错误带 `文件:行:列` 定位）。参数错误附 `（--help 查看用法）`。
+构建失败不修改入口源码，不把最终输出替换为半成品。错误统一输出到 **stderr**，格式 `biu: <原因>`（子命令上下文内为 `biu pkg: <原因>`；解析错误带 `文件:行:列` 定位）。参数错误附 `（--help 查看用法）`。
 
 ---
 
@@ -83,10 +86,14 @@ $ cat package.yaml
 name: vec
 
 $ biu build demo.biu
-解析通过：demo.biu；可执行文件生成未实现（见 docs/roadmap.md）
+已生成：/path/to/cwd/demo
+$ ./demo
 
-$ biu build lib/vec -o vec
-解析通过：lib/vec（-o vec 已接收）；可执行文件生成未实现（见 docs/roadmap.md）
+$ biu build lib/vec -o build/vec-app
+已生成：/path/to/cwd/build/vec-app
+
+$ biu build demo.biu -o out.bin
+已生成：/path/to/cwd/out.bin
 
 $ biu pkg init bad-name            # 名字原样写入，不做校验；非法名由消费层 resolve 期拒绝
 已初始化 package 'bad-name'（package.yaml）
@@ -97,7 +104,7 @@ $ biu pkg init import              # 关键字名同样原样写入（关键字�
 已初始化 package 'import'（package.yaml）
 
 $ biu build imp.biu                    # imp.biu 内容：#biu:macro lib.vec（resolve 失败静默跳过）
-解析通过：imp.biu；可执行文件生成未实现（见 docs/roadmap.md）
+已生成：/path/to/cwd/imp
 
 $ biu build lib/empty
 biu: 目录 module 缺少实现文件（lib/empty/empty.biu），不能作为编译入口
@@ -106,8 +113,15 @@ $ cat package.yaml                     # 包内构建：包根 = package.yaml �
 name: pkg
 $ cat foo.biu
 pass
-$ biu build foo.biu                    # 编译后在工作目录生成 .biu_cache 缓存目录
-解析通过：foo.biu；可执行文件生成未实现（见 docs/roadmap.md）
+$ biu build foo.biu                    # 编译后在工作目录生成 foo 与 .biu_cache/
+已生成：/path/to/cwd/foo
+
+$ cat pkgdir/package.yaml               # 目录自身是 package：默认输出使用 package 名
+name: mypkg
+$ cat pkgdir/pkgdir.biu
+pass
+$ biu build pkgdir
+已生成：/path/to/cwd/mypkg
 
 $ cat a.biu                            # macro-import 依赖成环：a -> b -> a（编译器注释）
 #biu:macro b
@@ -120,6 +134,15 @@ biu: import 循环依赖：b -> a
 
 $ biu build my-file.biu                # 入口名含非法段（'-' 非标识符）→ 入口解析失败
 biu: 入口模块解析失败：my-file.biu
+
+$ biu build demo.biu --lib             # 动态库输出延期；未知参数
+biu: ...（--help 查看用法）
+
+$ biu build demo.biu -o missing/app     # 输出父目录不存在
+biu: 输出目录不存在：missing
+
+$ biu build demo.biu -o demo.biu       # 不得覆盖入口源
+biu: 输出路径不能是入口 module：/path/to/cwd/demo.biu
 ```
 
 ---
@@ -130,8 +153,7 @@ biu: 入口模块解析失败：my-file.biu
 
 | 事项 | 本文件位置 | roadmap 登记 |
 |---|---|---|
-| build 产物生成（可执行文件；默认输出名规则） | §3 | roadmap §1「build 产物生成（可执行文件、默认输出名）」 |
-| link 可执行文件写入 | §3（link 校验 stub） | roadmap §1「build 产物生成（可执行文件、默认输出名）」 |
-| `.biu_cache` 中间结果落盘 | §3（目录已创建，内容未落盘） | roadmap §1「.biu_cache 落盘」 |
+| `--lib` 动态库输出（未来 `lib<entry-stem>.so`，导出 module init） | §3（本次延期，不新增参数） | roadmap §1「build 产物生成（动态库 / --lib）」 |
+| `.biu_cache` 编译结果增量复用（原生对象/启动文件已落盘） | §3（对象与启动文件写入，编译结果缓存复用未实现） | roadmap §1「.biu_cache 缓存落盘」 |
 | 宏入口注入（macro-import 依赖流程已实现，宏规则注入未实现） | §3（依赖流程已实现，宏入口注入未实现） | roadmap §1「macro-import 语句格式」 |
 | CLI 其他功能（后续子命令 / 选项） | §1 | roadmap §1「CLI 其他功能（后续子命令）」 |

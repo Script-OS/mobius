@@ -78,6 +78,10 @@ extern "C"
     // args 为 GCState 持有的固定空 biu_tuple）。
     typedef biu_ptr (*BIU_FN)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args);
 
+    // 可执行文件启动（docs/compile.md §7）：初始化无编译环境的 runtime / builtin，
+    // 调用入口 module init；正常返回 0，入口初始化或未捕获异常返回非 0。实现见 startup.c。
+    int biu_runtime_run_module(BIU_FN entry, const char *module_name);
+
     typedef uintptr_t biu_field;
 #define BIU_FIELD_TAG_MASK ((uintptr_t)0b11)
 #define BIU_FILED_PTR_MASK ~BIU_FIELD_TAG_MASK

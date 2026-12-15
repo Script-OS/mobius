@@ -63,11 +63,18 @@ set_target_properties(compiler PROPERTIES OUTPUT_NAME "biu")  # 程序名 biu（
 # 保序 hash 表工具类见 docs/runtime/hash_map.md；murmur 为开源代码，原样编入不改动——
 # 其 rotl32/rotl64 为 C99 语义的 inline（非 static），无优化编译下 GCC 不内联也不导出符号，
 # 故对该文件单独加 -O2（仅编译选项，源码零改动）
-add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c src/biu_rt/builtin.c src/biu_rt/bigint.c src/biu_rt/str.c src/biu_rt/flt.c src/biu_rt/list.c src/biu_rt/dict.c src/biu_rt/set.c src/biu_rt/exception.c src/biu_rt/hash_map.c src/biu_rt/module_cache.c src/biu_rt/ops.c src/biu_rt/murmur/MurmurHash3.c)
+add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c src/biu_rt/builtin.c src/biu_rt/bigint.c src/biu_rt/str.c src/biu_rt/flt.c src/biu_rt/list.c src/biu_rt/dict.c src/biu_rt/set.c src/biu_rt/exception.c src/biu_rt/startup.c src/biu_rt/hash_map.c src/biu_rt/module_cache.c src/biu_rt/ops.c src/biu_rt/murmur/MurmurHash3.c)
 set_source_files_properties(src/biu_rt/murmur/MurmurHash3.c PROPERTIES COMPILE_OPTIONS "-O2")
 target_include_directories(biu_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})
 target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
 set_target_properties(biu_rt PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
+
+# 编译器生成可执行文件时的运行时路径（docs/compile.md §7）：启动 C 的
+# runtime.h / startup.h include 目录，以及 libbiu_rt.so 的链接/rpath 目录。
+target_compile_definitions(biuc_core PRIVATE
+  BIU_RT_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt"
+  BIU_RT_LIBRARY_DIR="$<TARGET_FILE_DIR:biu_rt>")
+add_dependencies(compiler biu_rt)
 
 # --- tests ---
 # 测试默认并行：CMAKE_CTEST_ARGUMENTS（CMake ≥ 3.17）会附加到生成的 test / RUN_TESTS 目标，

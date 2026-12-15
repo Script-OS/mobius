@@ -19,10 +19,13 @@
 #include "temp_dir_util.hpp"  // 并行安全的临时目录命名（pid + 序号，见 CMakeLists.txt 的 CMAKE_CTEST_ARGUMENTS）
 
 #include <filesystem>
+#include <cerrno>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../src/biuc/cli.hpp"
 
@@ -55,6 +58,49 @@ namespace
         std::ofstream out(file);
         REQUIRE(out.good());
         out << content;
+    }
+
+    // 运行已构建程序，返回退出码与 stdout/stderr 输出（测试用）。
+    struct RunResult
+    {
+        int code = -1;
+        std::string output;
+    };
+
+    RunResult runProgram(const std::filesystem::path &program)
+    {
+        int pipefd[2];
+        REQUIRE(pipe(pipefd) == 0);
+        const pid_t pid = fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0)
+        {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+            close(pipefd[1]);
+            execl(program.c_str(), program.c_str(), static_cast<char *>(nullptr));
+            _exit(127);
+        }
+        close(pipefd[1]);
+        std::string output;
+        char buffer[1024];
+        while (true)
+        {
+            const ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
+            if (n > 0)
+                output.append(buffer, static_cast<size_t>(n));
+            else if (n == 0)
+                break;
+            else if (errno != EINTR)
+                break;
+        }
+        close(pipefd[0]);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+        REQUIRE(WIFEXITED(status));
+        return RunResult{WEXITSTATUS(status), output};
     }
 
     // 读文件全文
@@ -133,6 +179,8 @@ TEST_CASE("Cli.BuildFileModule", "[cli]")
     writeFile(dir.path / "demo.biu", "pass\n");
     int rc = biuc::cli::runArgs({"build", "demo.biu"}, dir.path);
     CHECK(rc == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "demo"));
+    CHECK(runProgram(dir.path / "demo").code == 0);
 }
 
 TEST_CASE("Cli.BuildDirModule", "[cli]")
@@ -141,6 +189,8 @@ TEST_CASE("Cli.BuildDirModule", "[cli]")
     writeFile(dir.path / "lib/vec/vec.biu", "pass\n");
     int rc = biuc::cli::runArgs({"build", "lib/vec"}, dir.path);
     CHECK(rc == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "vec"));
+    CHECK(runProgram(dir.path / "vec").code == 0);
 }
 
 TEST_CASE("Cli.BuildDirWithoutImpl", "[cli]")
@@ -172,6 +222,7 @@ TEST_CASE("Cli.BuildParseError", "[cli]")
     writeFile(dir.path / "bad.biu", "@\n"); // @ 不在符号表，tokenizer 必错
     int rc = biuc::cli::runArgs({"build", "bad.biu"}, dir.path);
     CHECK(rc == 1);
+    CHECK(!std::filesystem::exists(dir.path / "bad"));
 }
 
 TEST_CASE("Cli.BuildWithOutput", "[cli]")
@@ -180,6 +231,9 @@ TEST_CASE("Cli.BuildWithOutput", "[cli]")
     writeFile(dir.path / "demo.biu", "pass\n");
     int rc = biuc::cli::runArgs({"build", "demo.biu", "-o", "out.bin"}, dir.path);
     CHECK(rc == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "out.bin"));
+    CHECK(!std::filesystem::exists(dir.path / "demo"));
+    CHECK(runProgram(dir.path / "out.bin").code == 0);
 }
 
 TEST_CASE("Cli.BuildMissingModule", "[cli]")
@@ -211,6 +265,8 @@ TEST_CASE("Cli.BuildWithMacroImport", "[cli]")
     writeFile(dir.path / "imp.biu", "#biu:macro lib.vec\npass\n");
     int rc = biuc::cli::runArgs({"build", "imp.biu"}, dir.path);
     CHECK(rc == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "imp"));
+    CHECK(runProgram(dir.path / "imp").code == 0);
 }
 
 TEST_CASE("Cli.BuildMacroImportInvalidPackage", "[cli]")
@@ -233,6 +289,8 @@ TEST_CASE("Cli.BuildWithPackage", "[cli]")
     int rc = biuc::cli::runArgs({"build", "foo.biu"}, dir.path);
     CHECK(rc == 0);
     CHECK(std::filesystem::is_directory(dir.path / ".biu_cache"));
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "foo"));
+    CHECK(runProgram(dir.path / "foo").code == 0);
 }
 
 TEST_CASE("Cli.BuildInvalidEntryName", "[cli]")
@@ -265,6 +323,117 @@ TEST_CASE("Cli.BuildMacroImportResolvable", "[cli]")
     writeFile(dir.path / "b.biu", "pass\n");
     int rc = biuc::cli::runArgs({"build", "a.biu"}, dir.path);
     CHECK(rc == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "a"));
+    CHECK(runProgram(dir.path / "a").code == 0);
+}
+
+TEST_CASE("Cli.BuildImportDependency", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "package.yaml", "name: pkg\n");
+    writeFile(dir.path / "sub.biu", "pass\n");
+    writeFile(dir.path / "main.biu", "import ROOT.sub\npass\n");
+    int rc = biuc::cli::runArgs({"build", "main.biu"}, dir.path);
+    CHECK(rc == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "main"));
+    CHECK(runProgram(dir.path / "main").code == 0);
+}
+
+TEST_CASE("Cli.BuildUncaughtException", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "boom.biu", "raise 1\n");
+    int rc = biuc::cli::runArgs({"build", "boom.biu"}, dir.path);
+    CHECK(rc == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "boom"));
+    const RunResult run = runProgram(dir.path / "boom");
+    CHECK(run.code == 1);
+    CHECK(run.output.find("uncaught") != std::string::npos);
+}
+
+TEST_CASE("Cli.BuildOutputSameAsSource", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "pass\n");
+    int rc = biuc::cli::runArgs({"build", "demo.biu", "-o", "demo.biu"}, dir.path);
+    CHECK(rc == 1);
+    CHECK(readFile(dir.path / "demo.biu") == "pass\n");
+}
+
+TEST_CASE("Cli.BuildOutputDirectoryAndParent", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "pass\n");
+    std::filesystem::create_directories(dir.path / "demo");
+    CHECK(biuc::cli::runArgs({"build", "demo.biu"}, dir.path) == 1);
+
+    TempDir other;
+    writeFile(other.path / "demo.biu", "pass\n");
+    CHECK(biuc::cli::runArgs({"build", "demo.biu", "-o", "missing/demo"}, other.path) == 1);
+    CHECK(!std::filesystem::exists(other.path / "missing"));
+}
+
+TEST_CASE("Cli.BuildLinkFailureNoPartialOutput", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "pass\n");
+    // 目标文件名合法（250 字节），加上链接临时后缀超过 Linux 文件名上限，
+    // 使系统链接器在写临时产物时失败；最终输出路径不应出现。
+    const std::string tooLongForTemp(250, 'a');
+    int rc = biuc::cli::runArgs({"build", "demo.biu", "-o", tooLongForTemp}, dir.path);
+    CHECK(rc == 1);
+    CHECK(!std::filesystem::exists(dir.path / tooLongForTemp));
+    CHECK(readFile(dir.path / "demo.biu") == "pass\n");
+}
+
+TEST_CASE("Cli.BuildPackageDirectoryUsesPackageName", "[cli]")
+{
+    // docs/cli.md §3 —— 入口目录自身是 package：默认输出取 package.yaml 的 name，
+    // 而不是目录名；仍以 <dir>/<dir>.biu 作为目录 module 实现。
+    TempDir dir;
+    writeFile(dir.path / "pkgdir/package.yaml", "name: mypkg\n");
+    writeFile(dir.path / "pkgdir/pkgdir.biu", "pass\n");
+    int rc = biuc::cli::runArgs({"build", "pkgdir"}, dir.path);
+    CHECK(rc == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "mypkg"));
+    CHECK(!std::filesystem::exists(dir.path / "pkgdir.biu"));
+    CHECK(runProgram(dir.path / "mypkg").code == 0);
+    CHECK(readFile(dir.path / "pkgdir/pkgdir.biu") == "pass\n");
+}
+
+TEST_CASE("Cli.BuildPackageDirectoryInvalidName", "[cli]")
+{
+    // package.yaml 存在但 name 缺失/不合法 → 构建失败，不生成默认输出。
+    TempDir invalid;
+    writeFile(invalid.path / "pkgdir/package.yaml", "name: bad-name\n");
+    writeFile(invalid.path / "pkgdir/pkgdir.biu", "pass\n");
+    CHECK(biuc::cli::runArgs({"build", "pkgdir"}, invalid.path) == 1);
+    CHECK(!std::filesystem::exists(invalid.path / "bad-name"));
+    CHECK(readFile(invalid.path / "pkgdir/pkgdir.biu") == "pass\n");
+
+    TempDir missing;
+    writeFile(missing.path / "pkgdir/package.yaml", "other: value\n");
+    writeFile(missing.path / "pkgdir/pkgdir.biu", "pass\n");
+    CHECK(biuc::cli::runArgs({"build", "pkgdir"}, missing.path) == 1);
+    CHECK(!std::filesystem::exists(missing.path / "pkgdir.biu"));
+    CHECK(readFile(missing.path / "pkgdir/pkgdir.biu") == "pass\n");
+}
+
+TEST_CASE("Cli.BuildPackageDirectoryMissingImpl", "[cli]")
+{
+    // package 目录缺少 <dir>/<dir>.biu 时仍不能作为入口。
+    TempDir dir;
+    writeFile(dir.path / "pkgdir/package.yaml", "name: mypkg\n");
+    CHECK(biuc::cli::runArgs({"build", "pkgdir"}, dir.path) == 1);
+    CHECK(!std::filesystem::exists(dir.path / "mypkg"));
+}
+
+TEST_CASE("Cli.BuildLibOptionDeferred", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "pass\n");
+    CHECK(biuc::cli::runArgs({"build", "demo.biu", "--lib"}, dir.path) == 1);
+    CHECK(!std::filesystem::exists(dir.path / "demo"));
 }
 
 TEST_CASE("Cli.PkgInitAcceptsKeywordNameImport", "[cli]")
