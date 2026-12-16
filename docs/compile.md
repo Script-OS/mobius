@@ -331,7 +331,7 @@
 
 ## 8. CLI 接口
 
-CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `run` / `fmt`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 按 **CompileManager 流程**执行：
+CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `run` / `ls` / `fmt`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 按 **CompileManager 流程**执行：
 
 1. **入口解析**：`resolveBuildEntry` 将输入路径解析为入口实现文件（文件 `.biu` / 带实现的目录 module）；`resolveEntryModulePath` 从入口向上逐级寻找含 `package.yaml` 的最近目录作为**包路径**，据此构造目标 module 的 **ModulePath**（文件形态 parts = 去 `.biu` 后相对包根的分量；目录形态 parts = 相对包根的分量），经 `ModuleResolver::resolveModule`（`Prefix::ROOT`）校验（失败 → 「biu: 入口模块解析失败：<module>」）。
 2. **输出路径**：未给 `-o` 时当前工作目录下入口 stem（`.biu` 去扩展名）；目录入口自身含 `package.yaml` 时取该 package 的合法 `name`，其他目录取目录名；`-o` 精确覆盖（相对当前工作目录）；父目录必须存在，不能是目录或入口源。package 名读取/校验失败则构建失败；该规则只影响默认输出命名，不改变本文件 §1 的 module/package 解析。输出先链接到临时文件，成功后原子替换。
@@ -340,6 +340,8 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `run` / `f
 5. **成功**：stdout 输出 `已生成：<output>`，退出码 0。
 
 `biu run <module> [-- <other-args>]` 复用第 1/3 步的入口解析与编译，之后调用 `collectReachableModules` 并进入 §7.2 的 JIT 后端；`--` 后参数只交给运行期启动上下文，不生成输出产物（不创建 `.biu_cache`），见 [cli.md](cli.md) §8。
+
+`biu ls`（language server，见 [cli.md](cli.md) §9）复用同一入口解析辅助（`src/biuc/entry_resolution.*` 的 `resolveBuildEntry` / `resolveEntryModulePath`）和 `CompileManager`，但诊断编译通过 `CompileContext(filename, source_text)` 与 `CompileManager` 的可选内存源码覆盖快照读取未保存文本：覆盖表以规范化绝对路径为键，入口及 `import` / `#biu:macro` 依赖均可命中，未覆盖路径仍读磁盘。覆盖只替换源码输入流，不改变 parse、语义检查、transform 或 MLIR 生成语义；诊断编译不调用 link/JIT，每次使用独立临时目录，因此不产生工作区 `.biu_cache` 或构建产物。
 
 **`--lib` / 动态库输出未实现**（不新增参数，登记 roadmap §1「build 产物生成（动态库 / --lib）」）。`.biu_cache` 写入原生对象与启动文件；编译结果增量复用仍未实现（[roadmap.md](roadmap.md) §1）。
 

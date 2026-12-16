@@ -49,6 +49,19 @@ namespace
         CompileTaskHandle await_resume() const noexcept { return handle; }
     };
 
+    // 覆盖表路径规范化：与 LSP 文档表共享同一规则（绝对化、解符号链接，失败时 lexical）。
+    std::filesystem::path normalizeSourcePath(const std::filesystem::path &p)
+    {
+        std::error_code ec;
+        const auto absolute = std::filesystem::absolute(p, ec);
+        if (ec)
+            return p.lexically_normal();
+        const auto canonical = std::filesystem::weakly_canonical(absolute, ec);
+        if (ec)
+            return absolute.lexically_normal();
+        return canonical;
+    }
+
     // module 名描述：各段以 '.' 连接；空段 = 包根 module。
     std::string describeModule(const package::ModulePath &mp)
     {
@@ -105,8 +118,9 @@ namespace
     }
 } // namespace
 
-CompileManager::CompileManager(const std::filesystem::path &cacheDir, std::shared_ptr<package::ModuleResolver> resolver)
-    : cacheDir_(cacheDir), resolver_(std::move(resolver))
+CompileManager::CompileManager(const std::filesystem::path &cacheDir, std::shared_ptr<package::ModuleResolver> resolver,
+                               std::shared_ptr<const SourceOverlay> sourceOverlay)
+    : cacheDir_(cacheDir), resolver_(std::move(resolver)), sourceOverlay_(std::move(sourceOverlay))
 {
     // 全部成员已初始化后再启动 worker（stop_ 在 worker_ 之前声明并带类内初始值）。
     worker_ = std::thread(&CompileManager::workerLoop, this);
@@ -216,9 +230,20 @@ CompileTask CompileManager::compile(package::ModulePath mp)
     if (!mp.sourceFile)
         throw std::runtime_error("模块没有源文件：" + describeModule(mp));
 
+    // 内存源码覆盖优先于磁盘；覆盖表是构造后不可变快照，worker 线程只读。
+    std::optional<std::string> overlaySource;
+    if (sourceOverlay_)
+    {
+        const auto key = normalizeSourcePath(*mp.sourceFile);
+        if (auto it = sourceOverlay_->find(key); it != sourceOverlay_->end())
+            overlaySource = it->second;
+    }
+
     // 创建编译上下文（docs/compile.md §2/§6）：词法读取器就绪，供编译器注释解析使用；
     // 同时设置 import 语义所需的 module 解析器与当前 module（docs/grammar/import.md §3）。
-    CompileContext ctx(mp.sourceFile->string());
+    CompileContext ctx = overlaySource
+                             ? CompileContext(mp.sourceFile->string(), *overlaySource)
+                             : CompileContext(mp.sourceFile->string());
     ctx.importState.resolver = resolver_.get();
     ctx.importState.currentModule = mp;
 

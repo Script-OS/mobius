@@ -182,6 +182,31 @@ TEST_CASE("Compile.LexerComponent", "[Compile]")
                    });
 }
 
+TEST_CASE("Compile.InMemorySourceConstructor", "[Compile]")
+{
+    // 内存源码路径与磁盘路径共用同一套 Tokenizer/解析/语义检查，仅输入流不同。
+    CompileContext ctx("memory.biu", "pass\n");
+    auto ast = ctx.parseTopLevel();
+    REQUIRE(ast.has_value());
+    CHECK_NOTHROW(ctx.semanticCheck(*ast));
+
+    CompileContext bad("memory.biu", "@\n");
+    REQUIRE_THROWS_WITH(bad.parseTopLevel(), Catch::Matchers::ContainsSubstring("memory.biu:1:1"));
+
+    CompileContext sem("memory.biu", "return\n");
+    auto semAst = sem.parseTopLevel();
+    REQUIRE(semAst.has_value());
+    REQUIRE_THROWS_WITH(sem.semanticCheck(*semAst),
+                        Catch::Matchers::ContainsSubstring("return 语句只能出现在 def 函数体内"));
+
+    CommentEnv env;
+    writeFile(env.appDir / "vec.biu", "pass\n");
+    CompileContext comments("memory.biu", "#biu:macro ROOT.vec\npass\n");
+    auto targets = comments.parseCompilerComments(env.current(), env.resolver);
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0].parts == std::vector<std::u8string>{u8"vec"});
+}
+
 TEST_CASE("Compile.SyntaxEnvironmentTopLevel", "[Compile]")
 {
     // oracle: docs/compile.md §2 —— 语法解释环境（②）与顶层解析；

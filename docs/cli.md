@@ -1,6 +1,6 @@
 # Mobius 命令行接口（CLI）参考
 
-> 状态：反映当前实现（Mobius v0.1.0，程序 `biu`）。**本文件为编译器命令行接口规格：程序名、子命令结构（`pkg init` / `build` / `run` / `fmt`）、参数规则、退出码与错误格式、示例**。
+> 状态：反映当前实现（Mobius v0.1.0，程序 `biu`）。**本文件为编译器命令行接口规格：程序名、子命令结构（`pkg init` / `build` / `run` / `ls` / `fmt`）、参数规则、退出码与错误格式、示例**。
 > 实现位置：`src/biuc/cli.hpp` / `cli.cpp`（argparse 解析，经 `main.cpp` 薄入口调用）；oracle：`test/cli_test.cpp`。
 > 所有尚未实现 / 留空事项统一收录于 [roadmap.md](roadmap.md)（总表）并交叉引用本文件（见 §6）。
 
@@ -16,6 +16,7 @@
 biu pkg init <name>                 # 在当前目录初始化 package（创建 package.yaml）
 biu build <module> [-o <file>]      # 编译入口 module，在当前目录/指定路径输出可执行文件
 biu run <module> [-- <other-args>]  # 即时解析并 JIT 执行入口 module
+biu ls                              # 启动 stdio language server（LSP）
 biu fmt <path> [--check] [--stdout] # 格式化单个 .biu 文件或目录内全部 .biu 文件
 ```
 
@@ -218,4 +219,26 @@ $ biu run demo.biu
 $ biu run lib/vec
 $ biu run demo.biu -- --help --check value
 $ biu run demo.biu --                # 空参数列表
+```
+
+
+---
+
+## 9. `ls`：stdio language server（LSP）
+
+`biu ls` 启动一个通过标准输入/输出通信的 language server，供编辑器获得 `.biu` 文档的编译诊断和格式化。它不接受模块路径、输出路径或其他位置参数；`biu ls <module>` 与未知选项按 CLI 参数错误退出 1。成功启动后进程不自行退出，直到 LSP 客户端发送 `exit` 或连接关闭。
+
+- **协议与通道**：使用带 `Content-Length` 头的 LSP/JSON-RPC 消息；**stdout 仅供协议消息**，运行日志、启动错误和其他诊断写 stderr。LSP 生命周期为 `initialize` / `initialized` → `shutdown` → `exit`；初始化前与 `shutdown` 后的普通请求由服务拒绝。正常 `shutdown` + `exit` 退出 0，未先 `shutdown` 的 `exit` 退出 1。
+- **能力**：`initialize` 声明 `positionEncoding = utf-16`、全文文档同步（`openClose=true`、`change=Full`）和 `documentFormattingProvider=true`。不声明或提供补全、悬停、跳转/定义、语义高亮、代码操作等能力。
+- **文档状态**：只跟踪 `.biu` 文件；`textDocument/didOpen` 记录客户端文本，`textDocument/didChange` 以全文更新，`textDocument/didClose` 移除并清除诊断。诊断与格式化使用浏览器中未保存的当前内存文本；被打开的 `.biu` 文档作为 `import` 依赖时也使用其未保存文本。`initialize` 记录第一个 workspace folder / `rootUri` 作为 library root；未提供时使用触发文档所在目录。首版只支持一个根。
+- **诊断**：打开/修改 `.biu` 文档后编译该文档并发布 `textDocument/publishDiagnostics`，编译失败发布 Error 诊断，消息保留完整编译器错误文本。与触发文档相同文件的 `file:row:col` 位置转换为 LSP 0-based 行/UTF-16 列，范围从错误位置到该行末尾；错误属于其他文件或无法解析位置时，向触发文档的 `(0,0)` 发布，并在消息中保留原始文件位置。编译成功发布空诊断清除旧错误。诊断编译不运行入口 init，不生成可执行文件。
+- **位置编码**：LSP 诊断与全文编辑的字符偏移按 UTF-16 code unit 计算；编译器源码位置为 1-based 行/列。首版不协商其他 position encoding。
+- **格式化**：`textDocument/formatting` 对已打开 `.biu` 文档的当前内存文本应用项目既有格式规则，不写磁盘；内容变化时返回覆盖全文的 `TextEdit`，无变化时返回空编辑列表。解析/格式化失败返回 LSP 请求错误，服务保持运行。
+- **临时编译与错误**：每次诊断编译使用独立系统临时目录并在成功/失败后清理；不在工作区生成 `.biu_cache`、ELF、对象或启动文件。编译/格式化处理错误不终止服务；CLI 参数错误、初始化失败或不可恢复 I/O 错误写 stderr 并以非零退出码结束。
+- **依赖**：服务依赖通过 CMake FetchContent 固定引入的 `lsp-framework` 2.0.0；框架自带 JSON 与生成的 LSP 类型，不加入 `nlohmann_json`。首次 CMake 配置需要获取依赖源码，锁定的版本/许可证与供应要求见 [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §2。
+
+示例（编辑器配置中的命令）：
+
+```
+biu ls
 ```

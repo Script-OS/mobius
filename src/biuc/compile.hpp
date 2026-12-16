@@ -38,6 +38,7 @@
 
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <optional>
 #include <set>
 #include <string>
@@ -105,6 +106,13 @@ namespace biuc
         // 从文件路径构造（文件词法读取器；docs/compile.md §2 组件①）。
         explicit CompileContext(const std::string &filename)
             : CompileContext(TokenStream(Tokenizer(filename, std::make_unique<std::ifstream>(filename), false)))
+        {
+        }
+
+        // 从文件名与内存源码构造（LSP 未保存文档 / 测试用）：语义与构造 TokenStream
+        // 的路径完全相同，仅将磁盘 ifstream 换成 istringstream。
+        explicit CompileContext(const std::string &filename, const std::string &source)
+            : CompileContext(TokenStream(Tokenizer(filename, std::make_unique<std::istringstream>(source), false)))
         {
         }
 

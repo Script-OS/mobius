@@ -16,6 +16,17 @@ list(REMOVE_ITEM biuc_src "${CMAKE_CURRENT_SOURCE_DIR}/src/biuc/main.cpp")
 find_package(yaml-cpp 0.7 REQUIRED)
 find_package(argparse CONFIG REQUIRED)  # CLI 接口解析（docs/cli.md §1；argparse v3.1，header-only，C++17）
 
+# --- LSP（biu ls language server）---
+# 固定 2.0.0 release commit，内置 JSON/LSP 类型与标准 IO；不额外引入 nlohmann_json。
+include(FetchContent)
+set(LSP_BUILD_EXAMPLES OFF CACHE BOOL "Build the lsp-framework examples" FORCE)
+set(LSP_BUILD_TESTS OFF CACHE BOOL "Build the lsp-framework tests" FORCE)
+set(LSP_INSTALL OFF CACHE BOOL "Configure lsp-framework install rules" FORCE)
+FetchContent_Declare(lsp_framework
+  GIT_REPOSITORY https://github.com/leon-bckl/lsp-framework.git
+  GIT_TAG 2f7224dfa99f0afe23220a80dd327d3cfe2944b4)
+FetchContent_MakeAvailable(lsp_framework)
+
 # --- GMP（builtin.Int 大整数底层；docs/runtime/bigint.md）---
 # 载荷 limb 直接使用 GMP 的 mp_limb_t，后续算术经 mpn（low-level）实现。
 # Debian/Ubuntu 的 gmp.h 位于 /usr/include/<arch>（多架构 include 目录），故显式给出提示路径。
@@ -52,7 +63,7 @@ add_library(biuc_core STATIC ${biuc_src})
 # 数字（docs/grammar/exp.md §9.4）。
 target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src ${MLIR_INCLUDE_DIR})
 target_include_directories(biuc_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
-target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp argparse::argparse ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})  # argparse：CLI 接口解析（docs/cli.md §1），PUBLIC 供 unit_test 传递
+target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp argparse::argparse lsp ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})  # argparse：CLI 接口解析（docs/cli.md §1），PUBLIC 供 unit_test 传递；lsp：biu ls
 
 add_executable(compiler src/biuc/main.cpp)
 target_link_libraries(compiler PRIVATE biuc_core)  # 编译器前端依赖 biuc_core；MLIR 接线见 mlir_smoke_test 与 docs/compile.md §1
@@ -97,8 +108,9 @@ list(REMOVE_ITEM biuc_test_src "${CMAKE_CURRENT_SOURCE_DIR}/test/mlir_gen_test.c
 add_executable(unit_test ${biuc_test_src})
 target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})
 # 示例程序目录（grammar_test/<类别>/*.biu）在测试运行时按源码树路径读取（docs/grammar/import.md §7）
-target_compile_definitions(unit_test PRIVATE MOBIUS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(unit_test PRIVATE biuc_core Catch2::Catch2WithMain biu_rt atomic ${GMP_LIBRARY})  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）；GMP：测试用 mpz_t 作 builtin.Int 算术 oracle
+target_compile_definitions(unit_test PRIVATE MOBIUS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}" BIU_COMPILER_PATH="$<TARGET_FILE:compiler>")
+target_link_libraries(unit_test PRIVATE biuc_core lsp Catch2::Catch2WithMain biu_rt atomic ${GMP_LIBRARY})  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）；GMP：测试用 mpz_t 作 builtin.Int 算术 oracle；lsp：LSP 协议测试
+add_dependencies(unit_test compiler)
 catch_discover_tests(unit_test)
 
 # --- MLIR 冒烟测试（docs/compile.md §1/§9）---

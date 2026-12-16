@@ -727,3 +727,11 @@ TEST_CASE("Cli.RunArgvShape", "[cli]")
         biuc::cli::makeRunArgv("lib/vec", {"--help", "--check", "value"});
     CHECK(withArgs == std::vector<std::string>{"lib/vec", "--help", "--check", "value"});
 }
+
+TEST_CASE("Cli.LsInvalidArguments", "[cli]")
+{
+    TempDir dir;
+    CHECK(runArgsCapture({"ls", "demo.biu"}, dir.path).code == 1);
+    CHECK(runArgsCapture({"ls", "--bad"}, dir.path).code == 1);
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+}

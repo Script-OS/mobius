@@ -124,9 +124,15 @@ namespace biuc
     class CompileManager
     {
     public:
+        // 内存源码覆盖：键为规范化绝对路径（LSP 文档表使用同一规范化结果）；值替换该
+        // module 的磁盘源码。覆盖表在构造时固定（shared_ptr<const>），worker 只读。
+        using SourceOverlay = std::map<std::filesystem::path, std::string>;
+
         // cacheDir：编译中间结果缓存目录（.biu_cache）；resolver：module 引用解析器
-        //（构造即启动 worker 线程，析构停止并 join）。
-        CompileManager(const std::filesystem::path &cacheDir, std::shared_ptr<package::ModuleResolver> resolver);
+        //（构造即启动 worker 线程，析构停止并 join）。sourceOverlay 可选：入口及
+        // import/macro 依赖编译优先使用覆盖内容，未覆盖时从磁盘读取。
+        CompileManager(const std::filesystem::path &cacheDir, std::shared_ptr<package::ModuleResolver> resolver,
+                       std::shared_ptr<const SourceOverlay> sourceOverlay = nullptr);
         ~CompileManager();
 
         CompileManager(const CompileManager &) = delete;
@@ -209,6 +215,7 @@ namespace biuc
 
         std::filesystem::path cacheDir_;
         std::shared_ptr<package::ModuleResolver> resolver_;
+        std::shared_ptr<const SourceOverlay> sourceOverlay_;
         std::mutex mutex_;
         std::condition_variable cv_;
         std::queue<std::variant<package::ModulePath, CompileTaskHandle>> queue_;

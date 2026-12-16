@@ -63,6 +63,18 @@ namespace
         out << content;
     }
 
+    std::string readFile(const std::filesystem::path &file)
+    {
+        std::ifstream in(file);
+        REQUIRE(in.good());
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+
+    std::filesystem::path overlayKey(const std::filesystem::path &file)
+    {
+        return std::filesystem::weakly_canonical(file);
+    }
+
     // 文件形态 module：<dir>/<name>.biu
     ModulePath fileModule(const std::filesystem::path &dir, const std::u8string &name)
     {
@@ -106,6 +118,35 @@ TEST_CASE("CompileManager.EmitTwiceCacheHit", "[CompileManager]")
     REQUIRE_NOTHROW(mgr.emit(a).wait());
     REQUIRE_NOTHROW(mgr.emit(a).wait()); // 缓存命中
     REQUIRE_NOTHROW(mgr.link(a, dir.path / "out.bin"));
+}
+
+TEST_CASE("CompileManager.SourceOverlayEntry", "[CompileManager]")
+{
+    // 入口源码由内存覆盖提供：磁盘内容不可编译，但覆盖内容正常；不修改磁盘文件。
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "@\n");
+    auto overlay = std::make_shared<const CompileManager::SourceOverlay>(
+        CompileManager::SourceOverlay{{overlayKey(dir.path / "a.biu"), "pass\n"}});
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path), overlay);
+    mgr.clean();
+
+    REQUIRE_NOTHROW(mgr.emit(fileModule(dir.path, u8"a")).wait());
+    CHECK(readFile(dir.path / "a.biu") == "@\n");
+}
+
+TEST_CASE("CompileManager.SourceOverlayDependency", "[CompileManager]")
+{
+    // 依赖 module 的覆盖内容优先于磁盘旧内容：a 引入 b，b 磁盘非法但覆盖合法。
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro b\npass\n");
+    writeFile(dir.path / "b.biu", "@\n");
+    auto overlay = std::make_shared<const CompileManager::SourceOverlay>(
+        CompileManager::SourceOverlay{{overlayKey(dir.path / "b.biu"), "pass\n"}});
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path), overlay);
+    mgr.clean();
+
+    REQUIRE_NOTHROW(mgr.emit(fileModule(dir.path, u8"a")).wait());
+    CHECK(readFile(dir.path / "b.biu") == "@\n");
 }
 
 TEST_CASE("CompileManager.EmitParseError", "[CompileManager]")

@@ -6,6 +6,7 @@
 //   biu pkg init <name>        在当前目录初始化 package（创建 package.yaml）
 //   biu build <module> [-o <file>]  编译入口 module（默认生成可执行文件）
 //   biu run <module> [-- <other-args>]  即时 JIT 执行入口 module
+//   biu ls                    启动 stdio language server
 //   biu fmt <path> [--check] [--stdout]  格式化单个 .biu 文件或目录内全部 .biu
 //
 // build 流程（docs/cli.md §3）：入口路径 →（包路径, 目标 ModulePath）→ .biu_cache →
