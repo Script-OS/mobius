@@ -131,6 +131,7 @@ __foo
 - `#` 到行尾为注释；**注释以 `EOL` token 返回**，`data` 为注释原文（实测：`macro block demo # trailing comment` 产出 `<EOL,0@1:18> \`# trailing comment\``）。
 - 行内注释（token 之后的 `#…`）与整行注释均可：每次取 token 前会先 trim 行首空白，故行内注释可被 `CommentRE` 命中。
 - 空行（仅空白）直接跳过，不产生 token。
+- TokenStream 缓存保留每个 `EOL` token 的 `position` 与 `data`；原始解析的可选注释保留模式扫描解析区间的缓存 token，按源码位置收集注释并用同源码行是否已有代码 token 计算 `trailing`（详见 [parser.md](parser.md) §3.3）。tokenizer 的输出语义与默认编译路径不变。
 - **`#biu:` 前缀行的编译期语义**：文件开头的 `#biu:macro <qualified_name>` 等编译器指令由**编译器注释解析器**消费（`CompileContext::parseCompilerComments(current, resolver)`，返回目标 ModulePath 列表，见 [compile.md](../compile.md) §6.4；解析后 tokenizer 重置到文件开始）——tokenizer 本身不变，`#biu:` 行仍按注释规则作为单个 `EOL` token 返回。
 
 ---

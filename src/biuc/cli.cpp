@@ -2,7 +2,8 @@
 //
 // 程序名 `biu`，子命令：
 //   pkg init <name>     在当前目录初始化 package（创建 package.yaml）
-//   build <module> [-o <file>]  编译入口 module（默认生成可执行文件，当前未实现）
+//   build <module> [-o <file>]  编译入口 module（默认生成可执行文件）
+//   fmt <path> [--check] [--stdout]  格式化单个 .biu 文件或目录内全部 .biu
 //
 // 行为约定（docs/cli.md）：
 //   - 退出码：0 成功；1 参数 / 输入 / 解析错误；--help / --version 退出 0。
@@ -15,18 +16,22 @@
 //   - `build` 流程（docs/cli.md §3）：入口路径 →（包路径, 目标 ModulePath）
 //     → 缓存目录 .biu_cache → ModuleResolver → CompileManager（clean 清理缓存 →
 //     emit 编译 → link 链接）；解析/编译错误经 CompileManager 抛 runtime_error，
-//     统一输出 `biu: <what>`；可执行文件生成未实现（docs/roadmap.md §1）。
+//     统一输出 `biu: <what>`。
+//   - `fmt`（docs/cli.md §7、formatting.md）：只做语法解析与格式化；默认原地写回，
+//     支持 --check / --stdout、目录递归与逐文件失败继续。
 
 #include "cli.hpp"
 
 #include "config.h"
 #include "compile_manager.hpp"
+#include "format.hpp"
 #include "package.hpp"
 #include "tokenizer.hpp"
 
 #include <argparse/argparse.hpp>
 
 #include <fstream>
+#include <algorithm>
 #include <format>
 #include <iostream>
 #include <memory>
@@ -34,6 +39,7 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include <unistd.h>
 
 namespace biuc::cli
 {
@@ -248,6 +254,164 @@ namespace
         return 0;
     }
 
+    std::string readFmtFile(const std::filesystem::path &path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+            throw std::runtime_error("无法读取文件：" + path.string());
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (in.bad())
+            throw std::runtime_error("读取文件失败：" + path.string());
+        return content;
+    }
+
+    void writeFmtFileAtomic(const std::filesystem::path &path, const std::string &content)
+    {
+        const std::filesystem::path temp = path.string() + ".biu_fmt_tmp_" + std::to_string(static_cast<long long>(getpid()));
+        std::error_code ec;
+        std::filesystem::remove(temp, ec);
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            if (!out)
+                throw std::runtime_error("无法写入临时文件：" + temp.string());
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+            out.flush();
+            if (!out)
+            {
+                std::filesystem::remove(temp, ec);
+                throw std::runtime_error("写入临时文件失败：" + temp.string());
+            }
+        }
+        const auto targetStatus = std::filesystem::status(path, ec);
+        if (!ec)
+            std::filesystem::permissions(temp, targetStatus.permissions(), ec);
+        std::filesystem::rename(temp, path, ec);
+        if (ec)
+        {
+            std::filesystem::remove(temp, ec);
+            throw std::runtime_error("无法替换文件 " + path.string() + "：" + ec.message());
+        }
+    }
+
+    std::vector<std::filesystem::path> collectBiuFiles(const std::filesystem::path &dir)
+    {
+        std::vector<std::filesystem::path> files;
+        std::error_code ec;
+        std::filesystem::directory_iterator it(dir, ec);
+        if (ec)
+            throw std::runtime_error("无法读取目录 " + dir.string() + "：" + ec.message());
+        std::vector<std::filesystem::directory_entry> entries;
+        for (const auto &entry : it)
+            entries.push_back(entry);
+        std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) { return a.path() < b.path(); });
+        for (const auto &entry : entries)
+        {
+            const std::filesystem::path path = entry.path();
+            if (entry.is_directory(ec))
+            {
+                if (ec)
+                    throw std::runtime_error("无法读取路径 " + path.string() + "：" + ec.message());
+                const std::string name = path.filename().string();
+                if (name == ".biu_cache" || (!name.empty() && name.front() == '.') || entry.is_symlink(ec))
+                    continue;
+                auto nested = collectBiuFiles(path);
+                files.insert(files.end(), nested.begin(), nested.end());
+            }
+            else if (entry.is_regular_file(ec))
+            {
+                if (path.extension() == ".biu")
+                    files.push_back(path);
+            }
+            else if (ec)
+                throw std::runtime_error("无法读取路径 " + path.string() + "：" + ec.message());
+        }
+        return files;
+    }
+
+    int cmdFmt(const std::string &input, bool check, bool toStdout, const std::filesystem::path &cwd)
+    {
+        if (check && toStdout)
+        {
+            std::cerr << "biu: --check 与 --stdout 不能同时使用\n";
+            return 1;
+        }
+        const std::filesystem::path cwdAbs = std::filesystem::absolute(cwd);
+        std::filesystem::path target = input;
+        if (target.is_relative())
+            target = cwdAbs / target;
+        target = std::filesystem::absolute(target).lexically_normal();
+        std::error_code ec;
+        const bool isFile = std::filesystem::is_regular_file(target, ec);
+        if (ec)
+        {
+            std::cerr << "biu: 无法读取目标 " << target.string() << "：" << ec.message() << "\n";
+            return 1;
+        }
+        const bool isDir = !isFile && std::filesystem::is_directory(target, ec);
+        if (!isFile && !isDir)
+        {
+            std::cerr << "biu: 目标不是 .biu 文件或目录：" << target.string() << "\n";
+            return 1;
+        }
+        if (isFile && target.extension() != ".biu")
+        {
+            std::cerr << "biu: fmt 只接受 .biu 文件或目录：" << target.string() << "\n";
+            return 1;
+        }
+        if (isDir && toStdout)
+        {
+            std::cerr << "biu: --stdout 只接受单个 .biu 文件\n";
+            return 1;
+        }
+
+        std::vector<std::filesystem::path> files;
+        try
+        {
+            if (isFile)
+                files.push_back(target);
+            else
+                files = collectBiuFiles(target);
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << "biu: " << e.what() << "\n";
+            return 1;
+        }
+
+        bool failed = false;
+        bool changed = false;
+        for (const auto &file : files)
+        {
+            try
+            {
+                const std::string source = readFmtFile(file);
+                const std::string formatted = formatSource(file.string(), source);
+                if (toStdout)
+                {
+                    std::cout << formatted;
+                    continue;
+                }
+                if (formatted == source)
+                    continue;
+                changed = true;
+                if (check)
+                {
+                    std::cout << file.string() << "\n";
+                    continue;
+                }
+                writeFmtFileAtomic(file, formatted);
+            }
+            catch (const std::exception &e)
+            {
+                std::cerr << "biu: " << e.what() << "\n";
+                failed = true;
+            }
+        }
+        if (failed || (check && changed))
+            return 1;
+        return 0;
+    }
+
     std::vector<std::string> toArgs(int argc, char *argv[])
     {
         std::vector<std::string> args;
@@ -277,8 +441,15 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
     build.add_argument("module").help("入口模块文件路径：.biu 文件，或带有实现的目录 module");
     build.add_argument("-o", "--output").help("输出可执行文件路径（默认当前目录下入口 module stem）").default_value(std::string{});
 
+    argparse::ArgumentParser fmt("fmt");
+    fmt.add_description("格式化单个 .biu 文件或目录内全部 .biu 文件（默认原地写回）");
+    fmt.add_argument("path").help(".biu 文件或目录路径");
+    fmt.add_argument("--check").help("只检查不写文件；有差异或错误时退出 1").flag();
+    fmt.add_argument("--stdout").help("只格式化单个 .biu 文件并输出到 stdout；不写文件").flag();
+
     biu.add_subparser(pkg);
     biu.add_subparser(build);
+    biu.add_subparser(fmt);
 
     try
     {
@@ -306,8 +477,10 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
     }
     if (biu.is_subcommand_used(build))
         return cmdBuild(build.get<std::string>("module"), build.get<std::string>("output"), cwd);
+    if (biu.is_subcommand_used(fmt))
+        return cmdFmt(fmt.get<std::string>("path"), fmt.get<bool>("--check"), fmt.get<bool>("--stdout"), cwd);
 
-    std::cerr << "biu: 缺少子命令（可用：pkg、build；--help 查看用法）\n";
+    std::cerr << "biu: 缺少子命令（可用：pkg、build、fmt；--help 查看用法）\n";
     return 1;
 }
 

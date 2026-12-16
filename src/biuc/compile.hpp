@@ -352,9 +352,13 @@ namespace biuc
 
         // 顶层解析：commonBlock->parse(lexer, 0)（多行模式：跳过 EOL、
         // 逆序匹配子规则、EOF 结束；失败抛异常，docs/compile.md §2）。
-        std::optional<AST> parseTopLevel()
+        std::optional<AST> parseTopLevel(bool preserveComments = false)
         {
+            const int commentStart = lexer.getPos();
             AST fileRoot = commonBlock->parse(lexer, 0);
+            std::vector<CommentTrivia> comments;
+            if (preserveComments)
+                comments = lexer.commentsInRange(commentStart, lexer.getPos());
             // 文件名与位置先取副本：subNodes 初始化式里 std::move(fileRoot) 会搬走
             // fileRoot.filename，若第二个元素再读 fileRoot.filename 就得到 NULL
             //（聚合初始化的求值顺序；NULL 文件名会让后续错误消息 / debug() 崩溃）。
@@ -377,7 +381,8 @@ namespace biuc
                         .position = position,
                         .subNodes = {},
                     }, // 增补一个节点，用于承载biu_module$macro入口
-                }
+                },
+                .comments = std::move(comments),
             };
         }
 

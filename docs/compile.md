@@ -39,7 +39,7 @@
    ⑥ 按编译目标将 MLIR 编译为原生对象并链接（当前：host 可执行文件，见 §7）
 ```
 
-多 module 的关联（`import` / `macro-import` / 任务队列 / JIT）见 §6；可执行文件的入口点构造见 §7（已实现）；CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 §8 与 [cli.md](cli.md)）。
+多 module 的关联（`import` / `macro-import` / 任务队列 / JIT）见 §6；可执行文件的入口点构造见 §7（已实现）；CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `fmt`，见 §8 与 [cli.md](cli.md)）。
 
 ---
 
@@ -57,8 +57,8 @@
 
 - **关键字词表**（`keywords`）：`shared_ptr<set<u8string>>`，供 tokenizer 子类型判定（`KeywordTokenId`）使用，与语法解释环境共享；macro 注入的新关键字也写入该词表。
 - **公开内容登记表**（`publics`）：`vector<PublicEntry>`，transform 过程中登记的跨 module 可见名称（见 §4）。
-- **顶层语法**（`commonBlock`）：当前唯一的顶层块规则。`parseTopLevel()`（`compile.hpp`）先以 `commonBlock->parse(lexer, 0)`（多行模式，跳过 EOL、逆序匹配子规则、EOF 结束）解析出**文件根 block**，再将其包装进 `builtin/moduleRoot` 节点返回——`parseTopLevel` 返回的最终树根即 `moduleRoot`：**子0 = 文件根 block**（承载 `biu_module$init` 入口，见 §7），**子1 = 增补的空 `commonBlock` 节点**（承载 `biu_module$macro` 入口，见 §6.2）。
-- **编译器注释解析**（`parseCompilerComments(current, resolver)`，`compile.hpp`）：文件开头的编译器注释段（见 §6.4）由编译流程在 `parseTopLevel()` **之前**调用本方法消费（§6.2）；每条 `#biu:macro` 指令的模块名就地经 `resolver.resolveModule` 解析（支持首段 `ROOT`/`LIBS` 头，见 §6.4），返回**目标 ModulePath 列表**（解析失败静默跳过）；解析完成后**将 tokenizer 重置到文件开始**（`lexer.reset(0)`，由解析函数完成），随后 `parseTopLevel()` 从头解析全部源码——`commonBlock->parse` 多行模式跳过 EOL，故注释行在正常解析中天然被忽略。
+- **顶层语法**（`commonBlock`）：当前唯一的顶层块规则。`parseTopLevel(bool preserveComments = false)`（`compile.hpp`）先以 `commonBlock->parse(lexer, 0)`（多行模式，跳过 EOL、逆序匹配子规则、EOF 结束）解析出**文件根 block**，再将其包装进 `builtin/moduleRoot` 节点返回——`parseTopLevel` 返回的最终树根即 `moduleRoot`：**子0 = 文件根 block**（承载 `biu_module$init` 入口，见 §7），**子1 = 增补的空 `commonBlock` 节点**（承载 `biu_module$macro` 入口，见 §6.2）。
+- **编译器注释解析**（`parseCompilerComments(current, resolver)`，`compile.hpp`）：文件开头的编译器注释段（见 §6.4）由编译流程在 `parseTopLevel()` **之前**调用本方法消费（§6.2）；每条 `#biu:macro` 指令的模块名就地经 `resolver.resolveModule` 解析（支持首段 `ROOT`/`LIBS` 头，见 §6.4），返回**目标 ModulePath 列表**（解析失败静默跳过）；解析完成后**将 tokenizer 重置到文件开始**（`lexer.reset(0)`，由解析函数完成），随后 `parseTopLevel()` 从头解析全部源码——`commonBlock->parse` 多行模式跳过 EOL，故注释行在正常解析中天然被忽略。原始解析可通过 `parseTopLevel(true)` 可选保留全部注释到原始 AST 根节点（[grammar/parser.md](grammar/parser.md) §3.3）；默认关闭，不影响编译路径。
 
 `CompileContext` 构造时装配**内置环境**，装配逻辑即本构造函数所执行（`test/grammar_test_util.hpp` 的 `makeStandardBlock` 为其复刻，[grammar/parser.md](grammar/parser.md) §8、[grammar/macro.md](grammar/macro.md) §3.3）：
 
@@ -323,7 +323,7 @@
 
 ## 8. CLI 接口
 
-CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 按 **CompileManager 流程**执行：
+CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `fmt`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 按 **CompileManager 流程**执行：
 
 1. **入口解析**：`resolveBuildEntry` 将输入路径解析为入口实现文件（文件 `.biu` / 带实现的目录 module）；`resolveEntryModulePath` 从入口向上逐级寻找含 `package.yaml` 的最近目录作为**包路径**，据此构造目标 module 的 **ModulePath**（文件形态 parts = 去 `.biu` 后相对包根的分量；目录形态 parts = 相对包根的分量），经 `ModuleResolver::resolveModule`（`Prefix::ROOT`）校验（失败 → 「biu: 入口模块解析失败：<module>」）。
 2. **输出路径**：未给 `-o` 时当前工作目录下入口 stem（`.biu` 去扩展名）；目录入口自身含 `package.yaml` 时取该 package 的合法 `name`，其他目录取目录名；`-o` 精确覆盖（相对当前工作目录）；父目录必须存在，不能是目录或入口源。package 名读取/校验失败则构建失败；该规则只影响默认输出命名，不改变本文件 §1 的 module/package 解析。输出先链接到临时文件，成功后原子替换。
@@ -345,6 +345,7 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 | 公开内容判定与登记条目 | `compile.hpp`（`isPublicName` / `PublicEntry`）、§4 | 骨架 |
 | transform 管线（五阶段） | `compile.hpp`（`TransformStage` / `TransformRule` / `semanticCheck` / `runTransforms`）、§5 | **骨架**（阶段定义已定；语义检查阶段已实现并**拆分为独立方法 `semanticCheck(AST&)`**——返回 import 目标列表（经 `ctx.imports` 收集；`builtin/import*` 四条规则登记目标），见 §5；`runTransforms` 不再含语义检查阶段，驱动节点驱动三阶段（block-category / 变量名注册 / 变量分析）+ SyntaxConvert 按注册逆序逐条规则整树后序递归转换——token 保留、按 rule 匹配才回调、根须恰 1 节点、每轮应用前重链 parent；已注册 SyntaxConvert 的规则：`builtin/moduleRoot` 转换规则（ctor，最先注册 → 应用逆序最后执行，把根 rule 改为 `$IR/module`）+ `builtin/commonBlock` 转换规则（ctor，把 moduleRoot 子0/子1 两个顶层 commonBlock 包装为 `$IR/func`）+ 三条内置 macro 规则（→ `$IR/macro_*` 追加到 moduleRoot 子1 并返回空数组，见 §3/§5/§6.2）；其余阶段行为留空） |
 | macro 语句语义检查注册 | `transform.hpp` / `macro.hpp`（`initMacrosStmt` 注册）、§5 | 已实现（三条 macro 规则注册于 `transforms` 表：语义检查回调仅校验 macro 语句位于文件根 block 下（祖父 rule 须为 `builtin/moduleRoot`，`semanticCheck(AST&)` 驱动：linkParents + 节点驱动语义检查阶段）；SyntaxConvert 回调把语句转换为对应 `$IR/macro_*` 追加到 moduleRoot 子1 并返回空数组，见 §3/§6.2；宏注册运行期经模块 macro 入口进行，见 §6.2） |
+| 原始 AST 可选注释保留 | §2、[grammar/parser.md](grammar/parser.md) §3.3 | **已实现**（`parseTopLevel(bool preserveComments=false)`；根节点 `CommentTrivia{text,position,trailing}`，token 缓存区间收集/回溯去重，文件头 `#biu:`/`#!` 包含；默认关闭不变） |
 | AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 流程⑤、`mlir_gen.hpp` | **已实现并接入 compile()**（`$IR/import` / `$IR/var_def` / `$IR/exp` / `$IR/pass` / func body 降级（含帧生命周期）均已落地；`$IR/macro_*` 的运行期注册语义仍为 no-op）（`generateIR(mlir::MLIRContext&, const AST&, moduleName)` 已实现并**接入 compile()**——header-only，**MLIR C++ API**（`mlir::ModuleOp::create` / `mlir::func::FuncOp::create` / `mlir::LLVM::LLVMPointerType::get`，返回 `mlir::OwningOpRef<mlir::ModuleOp>`，实现位于 `libMLIR.so`）；**表驱动**：`$IR` 规则 → 生成回调表 `irGenTable`（`RuleKey` → `IrGenHandler`，当前 59 项：`$IR/func` / `$IR/import` / `$IR/import_pkg` / `$IR/import_seg` / `$IR/import_bind` / **`$IR/var_def`** / `$IR/var_name` / `$IR/var_type` / `$IR/var_init`（后三者仅作 `$IR/var_def` 的载荷，no-op）/ **`$IR/assign`**（赋值语句，三条通路见 [grammar/assign.md](grammar/assign.md) §3/§4）/ **`$IR/if`**（if-elif-else 链，[grammar/if.md](grammar/if.md) §4）/ `$IR/if_branch` / `$IR/if_cond` / `$IR/if_body`（后三者仅作载荷，no-op）/ **`$IR/loop`**（while / for / block，[grammar/loop.md](grammar/loop.md) §4）/ **`$IR/break`** / **`$IR/continue`** / `$IR/loop_label` / `$IR/loop_cond` / `$IR/loop_var` / `$IR/loop_iterable` / `$IR/loop_body`（后五者仅作载荷，no-op）/ **`$IR/exp`** / `$IR/pass` / 三条 `$IR/macro_*`（no-op）/ **`$IR/def`**（函数定义，[grammar/def.md](grammar/def.md) §4） / `$IR/def_name` / `$IR/def_spec` / `$IR/def_param` / `$IR/def_param_type` / `$IR/def_param_default` / `$IR/def_ret` / `$IR/def_body`（后七者仅作载荷，no-op）/ **`$IR/enum`**（enum 定义，[grammar/enum.md](grammar/enum.md) §4）+ `$IR/enum_name` / `$IR/enum_item`（后两者仅作载荷，no-op）/ **`$IR/interface`**（interface 定义，[grammar/interface.md](grammar/interface.md) §4）+ `$IR/interface_name` / `$IR/interface_member` / `$IR/interface_member_name` / `$IR/interface_member_tag` / `$IR/interface_member_type` / `$IR/interface_member_ret`（后六者仅作载荷，no-op）/ **`$IR/class`**（类定义，[grammar/class.md](grammar/class.md) §2/§5）+ `$IR/class_name` / `$IR/class_spec` / `$IR/class_mixin`（后三者仅作载荷，no-op）） + 通用分派 `irDispatch`（子节点按表查回调生成并追加到目标 block；未注册规则抛「未实现的 $IR 节点（set/name）」、非 AST 子节点抛「子节点必须为 AST 节点」）——新增规则只需表加一行 + 实现 handler，`generateIR`/`irDispatch` 不再改动；`$IR/module` 子节点生成的 MLIR 节点全部追加进 module body、`$IR/func` 生成 `func.func`（sym_name = `biu_module$init$`/`biu_module$macro$` + **规范模块全名**（含 package 首段）逐段 mangle（段内字符全属 `[A-Za-z0-9_$]` 原样保留点号、否则整段 base64（b64$ 前缀、'+'→'_'、'/'→'$'）、段间 '.' 保留）、function_type = `(ptr,ptr,ptr)->ptr`（BIU_FN）、body 含 3 个 `!llvm.ptr` 块参数 + 降级后的语句 + 末尾 `func.return %callee`；`$IR/import` 生成逐段 `biu_import` + `biu_scope_define`（见 [grammar/import.md](grammar/import.md) §5）；**`$IR/func` 的函数体带帧生命周期**——入口 `biu_frame_current` + `biu_frame_enter`（容量 = `BIU_FRAME_VAR_BASE` + 表达式槽位峰值 + 帧变量数，编译期规划）、出口 `biu_frame_leave` 断链并还原 `ctx->callerFrame`（[runtime/layout.md](runtime/layout.md) §2.5）；**`$IR/exp`** 生成栈式求值序列（push / read / pop + 按常量索引分派的 `biu_call_op_at` / 取符号量的 `biu_op_symbol_at` + `biu_compare` / `biu_invoke` / `biu_type_spec` / `biu_func_type_new` / `biu_self_type_var` / `biu_bool_*` / `biu_int_from_decimal`，`and`/`or` 另生成 `scf.if` 短路分支，见 [grammar/exp.md](grammar/exp.md) §9）；语句 handler 的签名已状态化（`IrGenHandler(IrGenState&, const AST&)`；`generateIR` 追加尾随默认参数 `emitDebugInfo = true`，既有 3 参调用不变）；**每条指令带源码位置、每个函数挂 `!DISubprogram`**——MLIR 可翻译出带行号的 DWARF，见 §11） |
 | import 语句格式与语义 | §6.1、[grammar/import.md](grammar/import.md) | **已实现**（四种语句形式 + 名字约束 + 语义检查 / 变量名注册 / SyntaxConvert 三阶段 + `$IR/import` + MLIR 生成 + JIT 执行验证；`publics` 仅由 import 绑定贡献，变量定义语句仍留空） |
 | macro-import 触发格式（编译器注释 `#biu:macro`） | §6.2/§6.4 | 已实现（注释段构成与指令解析：`CompileContext::parseCompilerComments(current, resolver)` 返回目标 `ModulePath` 列表——支持 `ROOT`/`LIBS` 头、段校验仅 `IdentifierRE` 全匹配（关键字不构成限制）、解析失败静默跳过、格式错误抛「编译器注释格式错误」；依赖编译流程已实现（§6.1 机制复用，见下），宏入口注入未实现） |
@@ -352,7 +353,7 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build`，见 [cli.m
 | 多 module 编译序列与并发（任务队列 / 入口点指定 / 禁循环引用） | §6.1 | **骨架已实现**（单 worker + 协程 `compile`：`co_await` 挂起释放 worker，多个依赖目标可交错编译；线程级并行接线未实现，见 §10） |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | §6.3 | 未实现 |
 | 可执行文件入口点构造 | §7 | **已实现**（原生后端 + 启动 API + `cc` 链接 + rpath；见 §7） |
-| CLI 接口 | [cli.md](cli.md) | 已实现（`pkg init` / `build`；build 生成可执行文件，`--lib` 延期） |
+| CLI 接口 | [cli.md](cli.md) | 已实现（`pkg init` / `build` / `fmt`；build 生成可执行文件，`fmt` 格式化，`--lib` 延期） |
 | 编译目标配置（MLIR → 二进制） | §1 流程⑥ | **已实现**（原生后端 MLIR→LLVM→对象，`cc` 链接，见 §7） |
 
 **MLIR 冒烟测试**：`test/mlir_smoke_test.cpp`（独立 ctest 用例 `mlir_smoke_test`）验证 `mlir-c/IR.h` 可用、`libMLIR.so` 可链接可加载；构建接线见 `CMakeLists.txt`（`MLIR_ROOT` 直接定位，原因见 §1）。

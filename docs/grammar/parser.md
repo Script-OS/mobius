@@ -42,7 +42,7 @@ AST（RuleKey + subId + 位置 + 子节点，debug() 树状打印）
 ## 3. AST
 
 - **`RuleKey`** = `{module, rule}`（`std::tuple<u8string, u8string>`），如 `builtin/macro_stmt`。
-- **`AST`**：`rule`（规则键）、`subId`（规则内节点序号）、`filename`、`position`（`CodePosition`）、`subNodes`（`std::variant<monostate, Token, AST>`）、`parent`（父节点指针，默认 `nullptr`）。
+- **`AST`**：`rule`（规则键）、`subId`（规则内节点序号）、`filename`、`position`（`CodePosition`）、`subNodes`（`std::variant<monostate, Token, AST>`）、`comments`（原始 AST 根节点可选注释集合）、`parent`（父节点指针，默认 `nullptr`）。
 - 组合子包装节点（`SeqNode` / `RepeatNode`）产生**空规则键** `/<0>` 的中间节点；`Expression` 产出的节点带自身规则键（如 `builtin/macro_exp<subId>`）。
 - `debug()` 生成缩进树状文本：每行 `rule/subId` + `at 文件名:行:列`，缩进表示嵌套。
 - **文件根包装（moduleRoot）**：`CompileContext::parseTopLevel`（[compile.md](../compile.md) §2）返回的最终树根为 `builtin/moduleRoot` 节点——**子0 = 文件根 block**（`builtin/commonBlock`，承载 `biu_module$init` 入口）、**子1 = 增补的空 `commonBlock` 节点**（承载 `biu_module$macro` 入口）。直接块解析路径（如测试的 `parseAll` = `block->parse(stream, 0)`）不经过该包装，树根即 `commonBlock`。
@@ -62,6 +62,17 @@ AST（RuleKey + subId + 位置 + 子节点，debug() 树状打印）
 - **`parseTopLevel` 继承**：包装出的 `moduleRoot` 与增补的 macro-carrier `commonBlock` 自身没有源位置，继承文件根 block 的位置（与继承 `filename` 同一手法——先取副本再 `std::move`）。
 - **`fillMissingPositions(AST&)`（`src/biuc/parser.hpp`）**：后序遍历，位置缺失（`row`/`col` 非正）或 `filename` 缺失的节点**继承父节点**的值；根仍缺失 → `{1,1}`。由 `CompileContext::runTransforms` 在**全部 SyntaxConvert 之后**调用一次（见 [compile.md](../compile.md) §5），因此不影响转换回调内部按位置做的比较（macro 语句按位置插入、import 别名按位置匹配）；幂等。
 - 补齐后的树满足「每个 AST 节点都有非空 `filename` 且 `row/col >= 1`」，`$IR` 树里不存在 `{0,0}` 节点。
+
+### 3.3 注释保留（可选）
+
+- `CompileContext::parseTopLevel(bool preserveComments = false)` 支持**可选**的原始 AST 注释保留；默认关闭，既有解析结果/编译路径不变。
+- 开启时，`parseTopLevel` 返回的原始 `moduleRoot` 根节点的 `comments` 按源码顺序包含本次解析范围内全部 `#` 注释，每条为 `CommentTrivia{text, position, trailing}`：
+  - `text` 为从 `#` 到行尾的完整原文；
+  - `position` 为注释起始 `row:col`；
+  - `trailing` 为 true 表示同一源码行在注释前已有代码 token（行尾注释），false 表示独立注释行。
+- 注释来自 token 流缓存区间扫描（每个缓存 token 只检查一次），因此解析器回溯、重读不会产生重复；文件头 `#biu:` / `#!`、独立注释、行尾注释、块头冒号后注释与文件尾注释均收集。
+- 注释集合只附在**原始 AST** 根节点；不改变语法树规则、`subId`、位置或 token 子节点。解析失败仍抛原错误、不返回部分结果。transform 之后的 `$IR` 树不承诺维护 `comments`。
+- 编译器注释预解析会消费文件头注释并在 `parseCompilerComments` 末尾执行 `lexer.reset(0)`；因此先预解析再 `parseTopLevel(true)` 仍可从文件头重新收集注释。
 
 ---
 

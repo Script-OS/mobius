@@ -17,6 +17,7 @@ namespace biuc
         std::shared_ptr<std::string> filename;
         Tokenizer::CodePosition position;
         std::vector<ASTSub> subNodes;
+        std::vector<CommentTrivia> comments; // 原始 AST 根节点在 preserveComments 模式下的注释集合
         AST *parent = nullptr; // 父节点指针（默认 nullptr；由 linkParents 在最终树上建立，docs/grammar/parser.md §3）
         std::string debug(size_t indent = 0, std::shared_ptr<std::stringstream> stream = nullptr) const
         {

@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <cerrno>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -58,6 +59,31 @@ namespace
         std::ofstream out(file);
         REQUIRE(out.good());
         out << content;
+    }
+
+    // 捕获 runArgs 的 stdout（check/stdout 模式测试用）；不捕获 stderr。
+    struct StdoutResult
+    {
+        int code = -1;
+        std::string output;
+    };
+
+    StdoutResult runArgsCapture(const std::vector<std::string> &args, const std::filesystem::path &cwd)
+    {
+        std::ostringstream buffer;
+        std::streambuf *old = std::cout.rdbuf(buffer.rdbuf());
+        int rc = 0;
+        try
+        {
+            rc = biuc::cli::runArgs(args, cwd);
+        }
+        catch (...)
+        {
+            std::cout.rdbuf(old);
+            throw;
+        }
+        std::cout.rdbuf(old);
+        return StdoutResult{rc, buffer.str()};
     }
 
     // 运行已构建程序，返回退出码与 stdout/stderr 输出（测试用）。
@@ -434,6 +460,106 @@ TEST_CASE("Cli.BuildLibOptionDeferred", "[cli]")
     writeFile(dir.path / "demo.biu", "pass\n");
     CHECK(biuc::cli::runArgs({"build", "demo.biu", "--lib"}, dir.path) == 1);
     CHECK(!std::filesystem::exists(dir.path / "demo"));
+}
+
+TEST_CASE("Cli.FmtSingleFileInPlace", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "\nlet x:Any=1\n\n\nif True:\n    pass\n\n");
+    StdoutResult run = runArgsCapture({"fmt", "demo.biu"}, dir.path);
+    CHECK(run.code == 0);
+    CHECK(run.output.empty());
+    CHECK(readFile(dir.path / "demo.biu") == "let x: Any = 1\n\nif True:\n    pass\n");
+}
+
+TEST_CASE("Cli.FmtCheckAndStdout", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "let x:Any=1\n");
+    StdoutResult check = runArgsCapture({"fmt", "demo.biu", "--check"}, dir.path);
+    CHECK(check.code == 1);
+    CHECK(check.output.find("demo.biu") != std::string::npos);
+    CHECK(readFile(dir.path / "demo.biu") == "let x:Any=1\n");
+
+    StdoutResult out = runArgsCapture({"fmt", "demo.biu", "--stdout"}, dir.path);
+    CHECK(out.code == 0);
+    CHECK(out.output == "let x: Any = 1\n");
+    CHECK(readFile(dir.path / "demo.biu") == "let x:Any=1\n");
+
+    writeFile(dir.path / "clean.biu", "let x: Any = 1\n");
+    StdoutResult clean = runArgsCapture({"fmt", "clean.biu", "--check"}, dir.path);
+    CHECK(clean.code == 0);
+    CHECK(clean.output.empty());
+    CHECK(readFile(dir.path / "clean.biu") == "let x: Any = 1\n");
+}
+
+TEST_CASE("Cli.FmtDirectoryRecursion", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "let x:Any=1\n");
+    writeFile(dir.path / "sub/b.biu", "let y:Any=2\n");
+    writeFile(dir.path / ".hidden/c.biu", "let z:Any=3\n");
+    writeFile(dir.path / ".biu_cache/d.biu", "let w:Any=4\n");
+    writeFile(dir.path / "note.txt", "let x:Any=1\n");
+    StdoutResult run = runArgsCapture({"fmt", "."}, dir.path);
+    CHECK(run.code == 0);
+    CHECK(readFile(dir.path / "a.biu") == "let x: Any = 1\n");
+    CHECK(readFile(dir.path / "sub/b.biu") == "let y: Any = 2\n");
+    CHECK(readFile(dir.path / ".hidden/c.biu") == "let z:Any=3\n");
+    CHECK(readFile(dir.path / ".biu_cache/d.biu") == "let w:Any=4\n");
+    CHECK(readFile(dir.path / "note.txt") == "let x:Any=1\n");
+}
+
+TEST_CASE("Cli.FmtDirectoryPartialFailure", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "good.biu", "let x:Any=1\n");
+    writeFile(dir.path / "bad.biu", "@\n");
+    StdoutResult run = runArgsCapture({"fmt", "."}, dir.path);
+    CHECK(run.code == 1);
+    CHECK(readFile(dir.path / "good.biu") == "let x: Any = 1\n");
+    CHECK(readFile(dir.path / "bad.biu") == "@\n");
+}
+
+TEST_CASE("Cli.FmtModeAndTargetErrors", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "let x:Any=1\n");
+    writeFile(dir.path / "note.txt", "let x:Any=1\n");
+    CHECK(biuc::cli::runArgs({"fmt", "demo.biu", "--check", "--stdout"}, dir.path) == 1);
+    CHECK(biuc::cli::runArgs({"fmt", ".", "--stdout"}, dir.path) == 1);
+    CHECK(biuc::cli::runArgs({"fmt", "note.txt"}, dir.path) == 1);
+    CHECK(biuc::cli::runArgs({"fmt", "missing.biu"}, dir.path) == 1);
+    CHECK(readFile(dir.path / "demo.biu") == "let x:Any=1\n");
+}
+
+TEST_CASE("Cli.FmtPreservesPermissionsAndFailure", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "let x:Any=1\n");
+    std::filesystem::permissions(dir.path / "demo.biu",
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_read,
+                                 std::filesystem::perm_options::replace);
+    const auto before = std::filesystem::status(dir.path / "demo.biu").permissions();
+    CHECK(biuc::cli::runArgs({"fmt", "demo.biu"}, dir.path) == 0);
+    CHECK(readFile(dir.path / "demo.biu") == "let x: Any = 1\n");
+    CHECK(std::filesystem::status(dir.path / "demo.biu").permissions() == before);
+
+    if (::geteuid() == 0)
+    {
+        SKIP("需要非 root 权限才能验证只读目录下的写入失败");
+    }
+    writeFile(dir.path / "locked/demo.biu", "let x:Any=1\n");
+    std::filesystem::permissions(dir.path / "locked",
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::replace);
+    int rc = biuc::cli::runArgs({"fmt", "locked/demo.biu"}, dir.path);
+    std::filesystem::permissions(dir.path / "locked", std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace);
+    CHECK(rc == 1);
+    CHECK(readFile(dir.path / "locked/demo.biu") == "let x:Any=1\n");
 }
 
 TEST_CASE("Cli.PkgInitAcceptsKeywordNameImport", "[cli]")

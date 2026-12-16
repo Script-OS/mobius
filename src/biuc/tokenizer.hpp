@@ -319,6 +319,15 @@ namespace biuc
         }
     };
 
+    // 一条源码注释（docs/grammar/tokenizer.md §6）：tokenizer 将注释作为 EOL token 返回，
+    // 这里保存原文、起始位置和它是否与代码同行（行尾注释）。
+    struct CommentTrivia
+    {
+        std::u8string text; // 从 '#' 到行尾的原文
+        Tokenizer::CodePosition position;
+        bool trailing = false; // true = 同行代码之后的注释；false = 独立注释行
+    };
+
     class TokenStream
     {
     public:
@@ -397,6 +406,46 @@ namespace biuc
         int getPos() { return pos; }
 
         void reset(int aim) { pos = aim; }
+
+        // 收集 [begin, end) token 区间内的全部注释（按源码顺序，每个 token 只检查一次，
+        // 因此解析器回溯重读不会造成重复）。trailing 根据同一源码行是否已有代码 token
+        // 计算；Indent/Dedent 属于结构 token，不算代码。
+        std::vector<CommentTrivia> commentsInRange(int begin, int end) const
+        {
+            std::vector<CommentTrivia> comments;
+            if (cache.empty())
+                return comments;
+            const int from = std::max(0, std::min(begin, static_cast<int>(cache.size())));
+            const int to = std::max(from, std::min(end, static_cast<int>(cache.size())));
+            int currentRow = -1;
+            bool lineHasCode = false;
+            for (int i = from; i < to; ++i)
+            {
+                const Token &token = cache[i];
+                if (token.position.row != currentRow)
+                {
+                    currentRow = token.position.row;
+                    lineHasCode = false;
+                }
+                switch (token.type)
+                {
+                case Tokenizer::TokenType::EndOfFile:
+                    break;
+                case Tokenizer::TokenType::Indent:
+                case Tokenizer::TokenType::Dedent:
+                    break;
+                case Tokenizer::TokenType::EOL:
+                    if (!token.data.empty() && token.data.front() == u8'#')
+                        comments.push_back(CommentTrivia{token.data, token.position, lineHasCode});
+                    lineHasCode = false;
+                    break;
+                default:
+                    lineHasCode = true;
+                    break;
+                }
+            }
+            return comments;
+        }
 
         std::shared_ptr<std::string> filename;
 

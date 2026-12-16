@@ -1,6 +1,6 @@
 # Mobius 命令行接口（CLI）参考
 
-> 状态：反映当前实现（Mobius v0.1.0，程序 `biu`）。**本文件为编译器命令行接口规格：程序名、子命令结构（`pkg init` / `build`）、参数规则、退出码与错误格式、示例**。
+> 状态：反映当前实现（Mobius v0.1.0，程序 `biu`）。**本文件为编译器命令行接口规格：程序名、子命令结构（`pkg init` / `build` / `fmt`）、参数规则、退出码与错误格式、示例**。
 > 实现位置：`src/biuc/cli.hpp` / `cli.cpp`（argparse 解析，经 `main.cpp` 薄入口调用）；oracle：`test/cli_test.cpp`。
 > 所有尚未实现 / 留空事项统一收录于 [roadmap.md](roadmap.md)（总表）并交叉引用本文件（见 §6）。
 
@@ -15,6 +15,7 @@
 ```
 biu pkg init <name>                 # 在当前目录初始化 package（创建 package.yaml）
 biu build <module> [-o <file>]      # 编译入口 module，在当前目录/指定路径输出可执行文件
+biu fmt <path> [--check] [--stdout] # 格式化单个 .biu 文件或目录内全部 .biu 文件
 ```
 
 版本号 **0.1.0**：`biu --version` / `-v` 输出 `0.1.0`。`biu --help` 与 `biu <子命令> --help` 打印用法并以退出码 0 结束。
@@ -67,8 +68,8 @@ name: <name>
 
 | 退出码 | 含义 |
 |---|---|
-| 0 | 成功（`pkg init` 创建 `package.yaml`；`build` 生成可执行文件并正常完成；`--help` / `--version`） |
-| 1 | 错误：参数错误（未知参数 / 缺必选参数 / 未知子命令，含 `--lib`）、`package.yaml` 已存在、找不到入口 module、目录 module 缺实现文件、入口 module 解析失败（非法段 / file-wins 严格失败）、package 目录的 `package.yaml` 无法读取/缺少合法 `name`、输出路径非法/父目录不存在、词法 / 语法解析失败、编译器注释格式错误（`#biu:macro` 指令格式非法）、语义检查失败、macro-import 依赖成环、原生代码生成 / 启动文件编译 / 链接器失败 |
+| 0 | 成功（`pkg init` 创建 `package.yaml`；`build` 生成可执行文件并正常完成；`fmt` 完成格式化或 `--check` 无差异；`--help` / `--version`） |
+| 1 | 错误：参数错误（未知参数 / 缺必选参数 / 未知子命令，含 `--lib`）、`package.yaml` 已存在、找不到入口 module、目录 module 缺实现文件、入口 module 解析失败（非法段 / file-wins 严格失败）、package 目录的 `package.yaml` 无法读取/缺少合法 `name`、输出路径非法/父目录不存在、词法 / 语法解析失败、编译器注释格式错误（`#biu:macro` 指令格式非法）、语义检查失败、macro-import 依赖成环、原生代码生成 / 启动文件编译 / 链接器失败、`fmt` 读取/解析/写入失败或 `--check` 发现差异 |
 
 构建失败不修改入口源码，不把最终输出替换为半成品。错误统一输出到 **stderr**，格式 `biu: <原因>`（子命令上下文内为 `biu pkg: <原因>`；解析错误带 `文件:行:列` 定位）。参数错误附 `（--help 查看用法）`。
 
@@ -143,6 +144,14 @@ biu: 输出目录不存在：missing
 
 $ biu build demo.biu -o demo.biu       # 不得覆盖入口源
 biu: 输出路径不能是入口 module：/path/to/cwd/demo.biu
+
+$ biu fmt demo.biu                     # 原地规范化格式；无输出表示成功
+$ biu fmt demo.biu --check             # 只检查；有差异则输出路径并退出 1
+/path/to/cwd/demo.biu
+$ biu fmt demo.biu --stdout            # 只输出格式化结果，不写文件
+let x: Any = 1
+$ biu fmt src/                         # 递归格式化 src/ 下全部 .biu
+$ biu fmt . --check                     # 检查目录，任一差异/错误退出 1
 ```
 
 ---
@@ -156,4 +165,28 @@ biu: 输出路径不能是入口 module：/path/to/cwd/demo.biu
 | `--lib` 动态库输出（未来 `lib<entry-stem>.so`，导出 module init） | §3（本次延期，不新增参数） | roadmap §1「build 产物生成（动态库 / --lib）」 |
 | `.biu_cache` 编译结果增量复用（原生对象/启动文件已落盘） | §3（对象与启动文件写入，编译结果缓存复用未实现） | roadmap §1「.biu_cache 缓存落盘」 |
 | 宏入口注入（macro-import 依赖流程已实现，宏规则注入未实现） | §3（依赖流程已实现，宏入口注入未实现） | roadmap §1「macro-import 语句格式」 |
+| 更完备的格式化空行规范（当前不自动插入；保留/压缩内部空行、删除首尾） | §7 / [formatting.md](formatting.md) §2.3 | roadmap §1「fmt 空行规范完善」 |
 | CLI 其他功能（后续子命令 / 选项） | §1 | roadmap §1「CLI 其他功能（后续子命令）」 |
+
+---
+
+## 7. `fmt <path> [--check] [--stdout]`：格式化
+
+`<path>` 为单个 `.biu` 文件或目录。格式化只做语法解析，不解析 import / `#biu:macro`、不做语义检查、不触发编译或执行。
+
+- **默认**：原地写回；内容未变化时不改写。写回使用同目录临时文件 + 原子替换，保留文件权限。
+- **目录**：递归处理全部 `.biu`；跳过名称以 `.` 开头的目录（含 `.biu_cache`），不跟随目录符号链接；按稳定路径顺序处理。
+- **`--check`**：不写文件；输出会变化的文件路径到 stdout；存在差异或任一读取/解析/写入错误时退出 1；全部已规范退出 0。
+- **`--stdout`**：只接受单个 `.biu` 文件；格式化内容输出到 stdout，不写文件；遇目录或非 `.biu` 文件退出 1；与 `--check` 互斥。
+- **错误处理**：目录中单个文件失败时报告错误、保持该文件不变并继续处理其他文件，最终退出 1；单文件失败保持源文件不变并退出 1。
+- **格式规则**：4 空格缩进、项目风格的 token 间空白、不自动插入空行、保留/压缩内部原有空行、删除文件首尾空行、完整保留注释。完整规则见 [formatting.md](formatting.md)；更完备的空行规范留待后续 change。
+- **`--lib` 无关**：`fmt` 不接受构建选项，也不读写 `.biu_cache` 作为编译缓存。
+
+示例：
+
+```
+$ biu fmt demo.biu
+$ biu fmt demo.biu --check
+$ biu fmt demo.biu --stdout
+$ biu fmt src/ --check
+```
