@@ -4,6 +4,7 @@
 //   pkg init <name>     在当前目录初始化 package（创建 package.yaml）
 //   build <module> [-o <file>]  编译入口 module（默认生成可执行文件）
 //   fmt <path> [--check] [--stdout]  格式化单个 .biu 文件或目录内全部 .biu
+//   run <module> [-- <other-args>]  即时 JIT 执行入口 module
 //
 // 行为约定（docs/cli.md）：
 //   - 退出码：0 成功；1 参数 / 输入 / 解析错误；--help / --version 退出 0。
@@ -19,12 +20,15 @@
 //     统一输出 `biu: <what>`。
 //   - `fmt`（docs/cli.md §7、formatting.md）：只做语法解析与格式化；默认原地写回，
 //     支持 --check / --stdout、目录递归与逐文件失败继续。
+//   - `run`（docs/cli.md §8）：复用 build 入口解析，进程内 JIT 执行入口 init；
+//     `--` 后参数只交给运行期上下文；临时目录运行且成功静默。
 
 #include "cli.hpp"
 
 #include "config.h"
 #include "compile_manager.hpp"
 #include "format.hpp"
+#include "jit_backend.hpp"
 #include "package.hpp"
 #include "tokenizer.hpp"
 
@@ -32,6 +36,7 @@
 
 #include <fstream>
 #include <algorithm>
+#include <atomic>
 #include <format>
 #include <iostream>
 #include <memory>
@@ -254,6 +259,109 @@ namespace
         return 0;
     }
 
+    // run 的临时运行目录：位于系统临时目录，不写 cwd 的 .biu_cache；析构兜底清理，
+    // 显式 cleanup 用于把清理失败报告给 CLI。
+    struct RunTempDir
+    {
+        std::filesystem::path path;
+
+        RunTempDir()
+        {
+            std::error_code ec;
+            const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+            if (ec)
+                throw std::runtime_error("无法确定系统临时目录：" + ec.message());
+            static std::atomic<unsigned long> sequence{0};
+            path = base / ("biu-run-" + std::to_string(static_cast<long long>(getpid())) + "-" +
+                           std::to_string(sequence.fetch_add(1)));
+            std::filesystem::create_directories(path, ec);
+            if (ec)
+                throw std::runtime_error("无法创建临时运行目录 " + path.string() + "：" + ec.message());
+        }
+
+        ~RunTempDir()
+        {
+            if (!path.empty())
+            {
+                std::error_code ec;
+                std::filesystem::remove_all(path, ec);
+            }
+        }
+
+        bool cleanup(std::error_code &ec)
+        {
+            ec.clear();
+            std::filesystem::remove_all(path, ec);
+            if (!ec)
+                path.clear();
+            return !ec;
+        }
+
+        RunTempDir(const RunTempDir &) = delete;
+        RunTempDir &operator=(const RunTempDir &) = delete;
+    };
+
+    // biu run <module> [-- <other-args>]（docs/cli.md §8）
+    int cmdRun(const std::string &module, const std::vector<std::string> &programArgs,
+               const std::filesystem::path &cwd)
+    {
+        const std::filesystem::path cwdAbs = std::filesystem::absolute(cwd);
+        std::filesystem::path entry = module;
+        if (entry.is_relative())
+            entry = cwdAbs / entry;
+
+        std::string err;
+        auto be = resolveBuildEntry(entry, err);
+        if (!be)
+        {
+            std::cerr << "biu: " << err << "\n";
+            return 1;
+        }
+        auto resolver = std::make_shared<package::ModuleResolver>(cwdAbs);
+        auto mp = resolveEntryModulePath(entry, be->isDir, resolver, err);
+        if (!mp)
+        {
+            std::cerr << "biu: 入口模块解析失败：" << module << "\n";
+            return 1;
+        }
+
+        try
+        {
+            RunTempDir temp;
+            const std::filesystem::path tempPath = temp.path;
+            int runtimeCode = 1;
+            try
+            {
+                CompileManager manager(temp.path, resolver);
+                manager.clean();
+                auto done = manager.emit(*mp);
+                done.wait();
+                const ReachableModuleSet reachable = manager.collectReachableModules(*mp);
+                runtimeCode = runJitModules(reachable.modules, reachable.entryName,
+                                            makeRunArgv(module, programArgs));
+            }
+            catch (const std::exception &e)
+            {
+                std::cerr << "biu: " << e.what() << "\n";
+                runtimeCode = 1;
+            }
+
+            std::error_code cleanupEc;
+            if (!temp.cleanup(cleanupEc))
+            {
+                std::cerr << "biu: 无法清理临时运行目录 " << tempPath.string() << "："
+                          << cleanupEc.message() << "\n";
+                return 1;
+            }
+            return runtimeCode;
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << "biu: " << e.what() << "\n";
+            return 1;
+        }
+    }
+
     std::string readFmtFile(const std::filesystem::path &path)
     {
         std::ifstream in(path, std::ios::binary);
@@ -421,6 +529,16 @@ namespace
     }
 } // namespace
 
+std::vector<std::string> makeRunArgv(const std::string &module,
+                                     const std::vector<std::string> &programArgs)
+{
+    std::vector<std::string> argv;
+    argv.reserve(programArgs.size() + 1);
+    argv.push_back(module);
+    argv.insert(argv.end(), programArgs.begin(), programArgs.end());
+    return argv;
+}
+
 int runArgs(const std::vector<std::string> &args, const std::filesystem::path &cwd)
 {
     // 解析器构造（docs/cli.md §1；argparse v3.1，嵌套子命令 add_subparser）。
@@ -447,8 +565,20 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
     fmt.add_argument("--check").help("只检查不写文件；有差异或错误时退出 1").flag();
     fmt.add_argument("--stdout").help("只格式化单个 .biu 文件并输出到 stdout；不写文件").flag();
 
+    argparse::ArgumentParser run("run");
+    run.add_description("即时解析并 JIT 执行入口 module；`--` 后的参数交给程序运行期上下文");
+    run.add_argument("module").help("入口模块文件路径：.biu 文件，或带有实现的目录 module");
+    // argparse v3.1 不把裸 `--` 当自动终止符：显式声明字面量 `--` 选项并启用 remaining()，
+    // 由 parser 原样捕获其后参数（含 --help / --check 等选项样式 token）。空默认值使
+    // 未提供 `--` 时也能取得空向量。
+    run.add_argument("--")
+        .remaining()
+        .default_value(std::vector<std::string>{})
+        .help("`--` 后的程序运行期参数（原样传递，不解析为编译器选项）");
+
     biu.add_subparser(pkg);
     biu.add_subparser(build);
+    biu.add_subparser(run);
     biu.add_subparser(fmt);
 
     try
@@ -477,10 +607,13 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
     }
     if (biu.is_subcommand_used(build))
         return cmdBuild(build.get<std::string>("module"), build.get<std::string>("output"), cwd);
+    if (biu.is_subcommand_used(run))
+        return cmdRun(run.get<std::string>("module"),
+                      run.get<std::vector<std::string>>("--"), cwd);
     if (biu.is_subcommand_used(fmt))
         return cmdFmt(fmt.get<std::string>("path"), fmt.get<bool>("--check"), fmt.get<bool>("--stdout"), cwd);
 
-    std::cerr << "biu: 缺少子命令（可用：pkg、build、fmt；--help 查看用法）\n";
+    std::cerr << "biu: 缺少子命令（可用：pkg、build、run、fmt；--help 查看用法）\n";
     return 1;
 }
 

@@ -254,3 +254,25 @@ TEST_CASE("CompileManager.EmitReturnsAwaitable", "[CompileManager]")
     auto done = mgr.emit(a); // 不等待：enqueue 后立即返回
     REQUIRE_THROWS_WITH(done.wait(), Catch::Matchers::ContainsSubstring("a.biu"));
 }
+
+TEST_CASE("CompileManager.ReachableModulesDependencyFirst", "[CompileManager]")
+{
+    // 可达 module 快照：依赖优先、每个 module 只返回一次（菱形依赖 c 被 b 与 a 共同依赖）
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "#biu:macro b\n#biu:macro c\npass\n");
+    writeFile(dir.path / "b.biu", "#biu:macro c\npass\n");
+    writeFile(dir.path / "c.biu", "pass\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_NOTHROW(mgr.emit(a).wait());
+    const biuc::ReachableModuleSet reachable = mgr.collectReachableModules(a);
+    CHECK(reachable.entryName == u8"test.a");
+    REQUIRE(reachable.modules.size() == 3);
+    CHECK(reachable.modules[0].fullName == u8"test.c");
+    CHECK(reachable.modules[1].fullName == u8"test.b");
+    CHECK(reachable.modules[2].fullName == u8"test.a");
+    for (const auto &module : reachable.modules)
+        CHECK_FALSE(module.mlir.empty());
+}

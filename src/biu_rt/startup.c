@@ -32,11 +32,17 @@ static biu_object *startup_module_shell(GCState *state, const char *name)
     return mod;
 }
 
-int biu_runtime_run_module(BIU_FN entry, const char *module_name)
+static int run_module_impl(BIU_FN entry, const char *module_name,
+                           int argc, const char *const *argv)
 {
     if (entry == NULL || module_name == NULL)
     {
         fprintf(stderr, "biu: 无效的入口 module\n");
+        return 1;
+    }
+    if (argc < 0 || (argc > 0 && argv == NULL))
+    {
+        fprintf(stderr, "biu: 无效的程序参数\n");
         return 1;
     }
 
@@ -58,6 +64,8 @@ int biu_runtime_run_module(BIU_FN entry, const char *module_name)
     biu_runtime_ctx_init(&ctx, state);
     ctx.callerFrame = frame;
     ctx.entryDepth = 0;
+    ctx.programArgc = (size_t)(argc > 0 ? argc : 0);
+    ctx.programArgv = argv;
 
     biu_object *builtin = startup_module_shell(state, "builtin");
     if (builtin == NULL)
@@ -94,4 +102,15 @@ int biu_runtime_run_module(BIU_FN entry, const char *module_name)
 
     releaseGCState(state);
     return failed ? 1 : 0;
+}
+
+int biu_runtime_run_module_with_args(BIU_FN entry, const char *module_name,
+                                     int argc, const char *const *argv)
+{
+    return run_module_impl(entry, module_name, argc, argv);
+}
+
+int biu_runtime_run_module(BIU_FN entry, const char *module_name)
+{
+    return run_module_impl(entry, module_name, 0, NULL);
 }

@@ -218,8 +218,9 @@ namespace
         out << "#include \"startup.h\"\n"
             << "extern biu_ptr module_entry(runtime_ctx *, biu_ptr, biu_ptr) __asm__(\""
             << cEscape(symbol) << "\");\n"
-            << "int main(void) { return biu_runtime_run_module(module_entry, \""
-            << cEscape(moduleName) << "\"); }\n";
+            << "int main(int argc, char **argv) { return biu_runtime_run_module_with_args("
+            << "module_entry, \"" << cEscape(moduleName)
+            << "\", argc, (const char *const *)argv); }\n";
         if (!out.good())
             throw std::runtime_error("写入启动文件失败：" + source.string());
     }

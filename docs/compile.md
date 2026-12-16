@@ -39,7 +39,7 @@
    ⑥ 按编译目标将 MLIR 编译为原生对象并链接（当前：host 可执行文件，见 §7）
 ```
 
-多 module 的关联（`import` / `macro-import` / 任务队列 / JIT）见 §6；可执行文件的入口点构造见 §7（已实现）；CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `fmt`，见 §8 与 [cli.md](cli.md)）。
+多 module 的关联（`import` / `macro-import` / 任务队列 / JIT）见 §6；可执行文件的入口点构造见 §7（已实现）；CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `run` / `fmt`，见 §8 与 [cli.md](cli.md)）。
 
 ---
 
@@ -281,7 +281,7 @@
 
 - 为了在编译过程中执行刚编译好的另一个 module，编译器应支持通过 **JIT 方式执行 MLIR 代码**（MLIR `ExecutionEngine` / `mlir-runner` 路径）。
 - 应用场景：macro-import 的 module 以编译产物形式经 JIT 执行其 macro 入口，向当前编译上下文注入语法 / transform 规则。
-- 当前未实现（登记 roadmap，见 §10）。
+- 当前未实现（登记 roadmap，见 §10）。`biu run` 是**运行期**执行入口 module 的 JIT 路径（§7.2），不实现本节的编译期 macro JIT。
 
 ### 6.4 编译器注释
 
@@ -313,23 +313,33 @@
 
 ### 7.1 原生代码生成与链接
 
-- `CompileManager::link(entry, output)` 从入口沿直接依赖收集全部可达 module（`import` 与 `#biu:macro` 目标）的 `CompileResult::mlir`，在释放 `mutex_` 后交给原生后端。
+- `CompileManager::collectReachableModules(entry)` 从入口沿直接依赖做后序 DFS，收集全部可达 module（`import` 与 `#biu:macro` 目标）的 `CompileResult::mlir`，返回 `ReachableModuleSet{entryName, modules}`；`modules` 为**依赖优先**顺序且每 module 只出现一次。`CompileManager::link(entry, output)` 复用该快照并交给原生后端，JIT 运行同样使用它；MLIR 文本在释放 `mutex_` 前复制。
 - 原生后端对每个 module 的 MLIR 文本执行 `SCF→CF`、`ControlFlow→LLVM`、`Func→LLVM`、`ConvertToLLVM` 降级并校验，经 `mlir::translateModuleToLLVMIR` 与 host `TargetMachine`（PIC）在 `.biu_cache/objects/` 生成 `.o`。
 - 生成器为入口 module 生成极小 C 启动文件：以 `asm` 标签声明 `biu_module$init$<mangle(entry)>`，其 `main` 调用运行期 API `biu_runtime_run_module(entry, entryFullName)`。启动文件编译为对象后，与全部 module 对象、`libbiu_rt.so` 一起由 `cc` 链接；链接参数包含运行时库目录的 `-L` 与 `-Wl,-rpath,<runtime-dir>`。
 - 启动 API（`src/biu_rt/startup.c`）初始化 GC/runtime/builtin，构造入口 module shell，以 `entryDepth=1` 调用入口 init；返回后若仍有未捕获异常，置 `entryDepth=0` 走 `biu_exception_entry_boundary` 报告并返回 1，否则返回 0；最后释放 GCState。因此生成程序不依赖编译环境/JIT，异常退出码为非零。
-- 生成程序不新增用户可见 `main` 语法；命令行参数被忽略；入口 init 仍是原 `.biu` 模块的初始化入口。
+- 生成程序不新增用户可见 `main` 语法；生成的 `main(int argc, char **argv)` 把 OS `argc/argv`（`argv[0]` 为调用时的可执行文件路径）原样交给运行期启动 API 写入 `runtime_ctx`；入口 init 仍是原 `.biu` 模块的初始化入口。
+
+### 7.2 即时 JIT 运行（`biu run`）
+
+- `biu run <module> [-- <other-args>]` 复用 §8 的入口解析与 `CompileManager` 的 `clean` / `emit` / `.wait()` 编译流程；编译完成后用 `collectReachableModules` 取得依赖优先的 module 快照，不调用 `link`、不生成 ELF/对象/启动文件。
+- 生产 JIT 后端对每个 module 的 MLIR 执行与原生后端一致的降级（`SCF→CF`、`ControlFlow→LLVM`、`Func→LLVM`、`ConvertToLLVM`），逐个建立 MLIR `ExecutionEngine`；运行时 C 符号通过 `libbiu_rt.so` 解析，已解析的 `biu_module$init$*` 函数指针跨引擎注册。入口 init 用运行期启动 API 执行，所有引擎保持存活到入口与嵌套 import 返回。
+- 运行期启动使用带参数的 `biu_runtime_run_module_with_args(entry, name, argc, argv)`：参数数组含程序名槽位，存入 `runtime_ctx.programArgc/programArgv`。build 产物传 OS `argc/argv`（`argv[0]` 为调用时的可执行文件路径）；`run` 传 `[<module>原文, -- 后参数]`；本次不提供 Mobius 语言级读取 API。
+- `run` 使用系统临时目录作为编译管理 cacheDir 并在成功/失败路径清理；不写当前目录 `.biu_cache`。成功静默，编译/JIT/临时目录错误以 `biu: ...` 报出并退出 1；入口 init 未捕获异常沿用运行期入口边界。
+- 编译期 macro-import 依赖解析仍按 §6.2/§6.4 执行；`run` 不实现编译期 macro 入口注入。
 
 输出命名与 `-o` 规则见 [cli.md](cli.md) §3；`--lib` 动态库输出本次延期。
 
 ## 8. CLI 接口
 
-CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `fmt`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 按 **CompileManager 流程**执行：
+CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `run` / `fmt`，见 [cli.md](cli.md)）：`biu build <module> [-o <file>]` 按 **CompileManager 流程**执行：
 
 1. **入口解析**：`resolveBuildEntry` 将输入路径解析为入口实现文件（文件 `.biu` / 带实现的目录 module）；`resolveEntryModulePath` 从入口向上逐级寻找含 `package.yaml` 的最近目录作为**包路径**，据此构造目标 module 的 **ModulePath**（文件形态 parts = 去 `.biu` 后相对包根的分量；目录形态 parts = 相对包根的分量），经 `ModuleResolver::resolveModule`（`Prefix::ROOT`）校验（失败 → 「biu: 入口模块解析失败：<module>」）。
 2. **输出路径**：未给 `-o` 时当前工作目录下入口 stem（`.biu` 去扩展名）；目录入口自身含 `package.yaml` 时取该 package 的合法 `name`，其他目录取目录名；`-o` 精确覆盖（相对当前工作目录）；父目录必须存在，不能是目录或入口源。package 名读取/校验失败则构建失败；该规则只影响默认输出命名，不改变本文件 §1 的 module/package 解析。输出先链接到临时文件，成功后原子替换。
 3. **CompileManager**：缓存目录 = 当前工作目录下 `.biu_cache` 子目录；构造 `ModuleResolver(libraryPath = cwd)`（**单参**——无关键字列表，段校验仅 `IdentifierRE` 全匹配，见 [module.md](module.md) §6）与 `CompileManager(cacheDir, resolver)`；依次调用 `clean()`（清理缓存）、`emit(mp)`（启动编译，返回**可等待完成的对象**，随后 `.wait()` 同步等待编译完成，§6.1/§6.2 机制）、`link(mp, output)`（收集依赖、原生对象生成与可执行文件链接）。
 4. **错误传播**：`emit` / `link` 抛出的 `runtime_error`（含「import 循环依赖：<M> -> <T>」、模块未编译、目标编译失败的原错误文本、MLIR/LLVM 降级错误、启动文件编译错误、`cc` 链接错误）以 `biu: <what>` 输出到 stderr、rc 1。
 5. **成功**：stdout 输出 `已生成：<output>`，退出码 0。
+
+`biu run <module> [-- <other-args>]` 复用第 1/3 步的入口解析与编译，之后调用 `collectReachableModules` 并进入 §7.2 的 JIT 后端；`--` 后参数只交给运行期启动上下文，不生成输出产物（不创建 `.biu_cache`），见 [cli.md](cli.md) §8。
 
 **`--lib` / 动态库输出未实现**（不新增参数，登记 roadmap §1「build 产物生成（动态库 / --lib）」）。`.biu_cache` 写入原生对象与启动文件；编译结果增量复用仍未实现（[roadmap.md](roadmap.md) §1）。
 
@@ -349,11 +359,12 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `fmt`，�
 | AST→MLIR 降级（纯 `$IR` AST → MLIR） | §1 流程⑤、`mlir_gen.hpp` | **已实现并接入 compile()**（`$IR/import` / `$IR/var_def` / `$IR/exp` / `$IR/pass` / func body 降级（含帧生命周期）均已落地；`$IR/macro_*` 的运行期注册语义仍为 no-op）（`generateIR(mlir::MLIRContext&, const AST&, moduleName)` 已实现并**接入 compile()**——header-only，**MLIR C++ API**（`mlir::ModuleOp::create` / `mlir::func::FuncOp::create` / `mlir::LLVM::LLVMPointerType::get`，返回 `mlir::OwningOpRef<mlir::ModuleOp>`，实现位于 `libMLIR.so`）；**表驱动**：`$IR` 规则 → 生成回调表 `irGenTable`（`RuleKey` → `IrGenHandler`，当前 59 项：`$IR/func` / `$IR/import` / `$IR/import_pkg` / `$IR/import_seg` / `$IR/import_bind` / **`$IR/var_def`** / `$IR/var_name` / `$IR/var_type` / `$IR/var_init`（后三者仅作 `$IR/var_def` 的载荷，no-op）/ **`$IR/assign`**（赋值语句，三条通路见 [grammar/assign.md](grammar/assign.md) §3/§4）/ **`$IR/if`**（if-elif-else 链，[grammar/if.md](grammar/if.md) §4）/ `$IR/if_branch` / `$IR/if_cond` / `$IR/if_body`（后三者仅作载荷，no-op）/ **`$IR/loop`**（while / for / block，[grammar/loop.md](grammar/loop.md) §4）/ **`$IR/break`** / **`$IR/continue`** / `$IR/loop_label` / `$IR/loop_cond` / `$IR/loop_var` / `$IR/loop_iterable` / `$IR/loop_body`（后五者仅作载荷，no-op）/ **`$IR/exp`** / `$IR/pass` / 三条 `$IR/macro_*`（no-op）/ **`$IR/def`**（函数定义，[grammar/def.md](grammar/def.md) §4） / `$IR/def_name` / `$IR/def_spec` / `$IR/def_param` / `$IR/def_param_type` / `$IR/def_param_default` / `$IR/def_ret` / `$IR/def_body`（后七者仅作载荷，no-op）/ **`$IR/enum`**（enum 定义，[grammar/enum.md](grammar/enum.md) §4）+ `$IR/enum_name` / `$IR/enum_item`（后两者仅作载荷，no-op）/ **`$IR/interface`**（interface 定义，[grammar/interface.md](grammar/interface.md) §4）+ `$IR/interface_name` / `$IR/interface_member` / `$IR/interface_member_name` / `$IR/interface_member_tag` / `$IR/interface_member_type` / `$IR/interface_member_ret`（后六者仅作载荷，no-op）/ **`$IR/class`**（类定义，[grammar/class.md](grammar/class.md) §2/§5）+ `$IR/class_name` / `$IR/class_spec` / `$IR/class_mixin`（后三者仅作载荷，no-op）） + 通用分派 `irDispatch`（子节点按表查回调生成并追加到目标 block；未注册规则抛「未实现的 $IR 节点（set/name）」、非 AST 子节点抛「子节点必须为 AST 节点」）——新增规则只需表加一行 + 实现 handler，`generateIR`/`irDispatch` 不再改动；`$IR/module` 子节点生成的 MLIR 节点全部追加进 module body、`$IR/func` 生成 `func.func`（sym_name = `biu_module$init$`/`biu_module$macro$` + **规范模块全名**（含 package 首段）逐段 mangle（段内字符全属 `[A-Za-z0-9_$]` 原样保留点号、否则整段 base64（b64$ 前缀、'+'→'_'、'/'→'$'）、段间 '.' 保留）、function_type = `(ptr,ptr,ptr)->ptr`（BIU_FN）、body 含 3 个 `!llvm.ptr` 块参数 + 降级后的语句 + 末尾 `func.return %callee`；`$IR/import` 生成逐段 `biu_import` + `biu_scope_define`（见 [grammar/import.md](grammar/import.md) §5）；**`$IR/func` 的函数体带帧生命周期**——入口 `biu_frame_current` + `biu_frame_enter`（容量 = `BIU_FRAME_VAR_BASE` + 表达式槽位峰值 + 帧变量数，编译期规划）、出口 `biu_frame_leave` 断链并还原 `ctx->callerFrame`（[runtime/layout.md](runtime/layout.md) §2.5）；**`$IR/exp`** 生成栈式求值序列（push / read / pop + 按常量索引分派的 `biu_call_op_at` / 取符号量的 `biu_op_symbol_at` + `biu_compare` / `biu_invoke` / `biu_type_spec` / `biu_func_type_new` / `biu_self_type_var` / `biu_bool_*` / `biu_int_from_decimal`，`and`/`or` 另生成 `scf.if` 短路分支，见 [grammar/exp.md](grammar/exp.md) §9）；语句 handler 的签名已状态化（`IrGenHandler(IrGenState&, const AST&)`；`generateIR` 追加尾随默认参数 `emitDebugInfo = true`，既有 3 参调用不变）；**每条指令带源码位置、每个函数挂 `!DISubprogram`**——MLIR 可翻译出带行号的 DWARF，见 §11） |
 | import 语句格式与语义 | §6.1、[grammar/import.md](grammar/import.md) | **已实现**（四种语句形式 + 名字约束 + 语义检查 / 变量名注册 / SyntaxConvert 三阶段 + `$IR/import` + MLIR 生成 + JIT 执行验证；`publics` 仅由 import 绑定贡献，变量定义语句仍留空） |
 | macro-import 触发格式（编译器注释 `#biu:macro`） | §6.2/§6.4 | 已实现（注释段构成与指令解析：`CompileContext::parseCompilerComments(current, resolver)` 返回目标 `ModulePath` 列表——支持 `ROOT`/`LIBS` 头、段校验仅 `IdentifierRE` 全匹配（关键字不构成限制）、解析失败静默跳过、格式错误抛「编译器注释格式错误」；依赖编译流程已实现（§6.1 机制复用，见下），宏入口注入未实现） |
-| CompileManager（结果缓存 / 编译队列 / 单 worker / `emit` 返回可等待对象 / 环检测） | §6.1、`compile_manager.hpp/.cpp` | **骨架已实现**（协程 `compile`：上下文 → 编译器注释解析（§6.4，返回 macro-import 目标 ModulePath 列表）→ 目标 emit（环检测「import 循环依赖」，dependents 传递闭包）→ `co_await` 等待完成（挂起释放 worker 线程）→ parse → `semanticCheck`（返回 import 目标列表）→ import 目标 emit + `co_await` → `resolveImportBindings`（目标 publics 校验）→ 完整 transform → `generateIR` 生成 MLIR 文本存入 `CompileResult::mlir` + `publics` 随结果返回） |
+| CompileManager（结果缓存 / 编译队列 / 单 worker / `emit` 返回可等待对象 / 环检测） | §6.1、`compile_manager.hpp/.cpp` | **骨架已实现**（协程 `compile`：上下文 → 编译器注释解析（§6.4，返回 macro-import 目标 ModulePath 列表）→ 目标 emit（环检测「import 循环依赖」，dependents 传递闭包）→ `co_await` 等待完成（挂起释放 worker 线程）→ parse → `semanticCheck`（返回 import 目标列表）→ import 目标 emit + `co_await` → `resolveImportBindings`（目标 publics 校验）→ 完整 transform → `generateIR` 生成 MLIR 文本存入 `CompileResult::mlir` + `publics` 随结果返回；可达 module 快照 `collectReachableModules` 依赖优先、去重，供 link/JIT 共用） |
 | 多 module 编译序列与并发（任务队列 / 入口点指定 / 禁循环引用） | §6.1 | **骨架已实现**（单 worker + 协程 `compile`：`co_await` 挂起释放 worker，多个依赖目标可交错编译；线程级并行接线未实现，见 §10） |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | §6.3 | 未实现 |
+| 即时 JIT 运行（`biu run`） | §7.2、[cli.md](cli.md) §8 | **已实现**（依赖优先逐 module JIT、运行时库符号、跨 module init 注册、临时目录、argv 以 module 原文为 argv[0]；无语言级参数 API） |
 | 可执行文件入口点构造 | §7 | **已实现**（原生后端 + 启动 API + `cc` 链接 + rpath；见 §7） |
-| CLI 接口 | [cli.md](cli.md) | 已实现（`pkg init` / `build` / `fmt`；build 生成可执行文件，`fmt` 格式化，`--lib` 延期） |
+| CLI 接口 | [cli.md](cli.md) | 已实现（`pkg init` / `build` / `run` / `fmt`；build 生成可执行文件，run 即时 JIT，fmt 格式化，`--lib` 延期） |
 | 编译目标配置（MLIR → 二进制） | §1 流程⑥ | **已实现**（原生后端 MLIR→LLVM→对象，`cc` 链接，见 §7） |
 
 **MLIR 冒烟测试**：`test/mlir_smoke_test.cpp`（独立 ctest 用例 `mlir_smoke_test`）验证 `mlir-c/IR.h` 可用、`libMLIR.so` 可链接可加载；构建接线见 `CMakeLists.txt`（`MLIR_ROOT` 直接定位，原因见 §1）。

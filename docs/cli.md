@@ -1,6 +1,6 @@
 # Mobius 命令行接口（CLI）参考
 
-> 状态：反映当前实现（Mobius v0.1.0，程序 `biu`）。**本文件为编译器命令行接口规格：程序名、子命令结构（`pkg init` / `build` / `fmt`）、参数规则、退出码与错误格式、示例**。
+> 状态：反映当前实现（Mobius v0.1.0，程序 `biu`）。**本文件为编译器命令行接口规格：程序名、子命令结构（`pkg init` / `build` / `run` / `fmt`）、参数规则、退出码与错误格式、示例**。
 > 实现位置：`src/biuc/cli.hpp` / `cli.cpp`（argparse 解析，经 `main.cpp` 薄入口调用）；oracle：`test/cli_test.cpp`。
 > 所有尚未实现 / 留空事项统一收录于 [roadmap.md](roadmap.md)（总表）并交叉引用本文件（见 §6）。
 
@@ -15,6 +15,7 @@
 ```
 biu pkg init <name>                 # 在当前目录初始化 package（创建 package.yaml）
 biu build <module> [-o <file>]      # 编译入口 module，在当前目录/指定路径输出可执行文件
+biu run <module> [-- <other-args>]  # 即时解析并 JIT 执行入口 module
 biu fmt <path> [--check] [--stdout] # 格式化单个 .biu 文件或目录内全部 .biu 文件
 ```
 
@@ -56,7 +57,7 @@ name: <name>
    - `clean()`——清理缓存（清空编译记录与队列、重建 `.biu_cache` 目录）；
    - `emit(ModulePath)`——注册入口 module 并启动编译，返回**可等待完成的对象**，随后 `.wait()` 同步等待编译完成（多 module 编译管理、`import` 语句与 macro-import 依赖处理、环检测见 [compile.md](compile.md) §6/§8/§9；import 语义见 [grammar/import.md](grammar/import.md)）。编译产物含 **MLIR 文本**（`CompileResult::mlir`，`generateIR` 生成）；
    - `link(ModulePath, output)`——收集入口及其全部 `import` / `#biu:macro` 依赖，将各 module 的 MLIR 降为原生 PIC 对象（`.biu_cache/objects/*.o`），生成并编译入口 `main` 启动文件，最后用 `cc` 链接为可执行文件；可执行文件动态链接 `libbiu_rt.so`，链接时写入运行时库目录的 rpath（[compile.md](compile.md) §7/§8）。
-5. **生成程序的启动**：可执行文件包含原生 `main`，启动时初始化 GCState、`runtime_ctx`、底部帧与 `builtin` module，构造入口 module shell 并调用入口 init 入口 `biu_module$init$*`；不创建编译环境 / 不执行 JIT。入口 init 正常完成后退出 0；未捕获异常经入口边界输出 stderr 并退出 1；运行期初始化失败退出 1。命令行参数当前被忽略（语言没有参数读取语义），用户不需要编写 `main`。
+5. **生成程序的启动**：可执行文件包含原生 `main(int argc, char **argv)`，启动时初始化 GCState、`runtime_ctx`、底部帧与 `builtin` module，构造入口 module shell，并把 OS `argc/argv`（`argv[0]` 为调用时的可执行文件路径）原样写入运行期上下文后调用入口 init `biu_module$init$*`；不创建编译环境 / 不执行 JIT。入口 init 正常完成后退出 0；未捕获异常经入口边界输出 stderr 并退出 1；运行期初始化失败退出 1。用户不需要编写 `main`；本次不增加语言级参数读取 API。
 6. **错误传播**：词法/语法解析失败、编译器注释格式错误（「编译器注释格式错误：…」，见 [compile.md](compile.md) §6.4）、语义检查失败（如「macro 语句必须在文件根 block 下」「import 模块解析失败：…」「import 变量不存在：…」）、macro-import 依赖成环（「import 循环依赖：<a> -> <b>」）、原生代码生成 / 启动文件编译 / 系统链接器失败等均经 `CompileManager` 抛 `runtime_error`（错误文本与原异常一致），统一输出 `biu: <what>` 到 stderr、退出码 1。
 7. **成功输出**：stdout 输出 `已生成：<最终输出路径>`。`.biu_cache` 保存原生对象和启动文件；编译结果本身尚未落盘复用（增量编译见 [roadmap.md](roadmap.md) §1）。
 
@@ -68,8 +69,8 @@ name: <name>
 
 | 退出码 | 含义 |
 |---|---|
-| 0 | 成功（`pkg init` 创建 `package.yaml`；`build` 生成可执行文件并正常完成；`fmt` 完成格式化或 `--check` 无差异；`--help` / `--version`） |
-| 1 | 错误：参数错误（未知参数 / 缺必选参数 / 未知子命令，含 `--lib`）、`package.yaml` 已存在、找不到入口 module、目录 module 缺实现文件、入口 module 解析失败（非法段 / file-wins 严格失败）、package 目录的 `package.yaml` 无法读取/缺少合法 `name`、输出路径非法/父目录不存在、词法 / 语法解析失败、编译器注释格式错误（`#biu:macro` 指令格式非法）、语义检查失败、macro-import 依赖成环、原生代码生成 / 启动文件编译 / 链接器失败、`fmt` 读取/解析/写入失败或 `--check` 发现差异 |
+| 0 | 成功（`pkg init` 创建 `package.yaml`；`build` 生成可执行文件并正常完成；`run` 入口 init 正常完成；`fmt` 完成格式化或 `--check` 无差异；`--help` / `--version`） |
+| 1 | 错误：参数错误（未知参数 / 缺必选参数 / 未知子命令，含 `--lib`）、`package.yaml` 已存在、找不到入口 module、目录 module 缺实现文件、入口 module 解析失败（非法段 / file-wins 严格失败）、package 目录的 `package.yaml` 无法读取/缺少合法 `name`、输出路径非法/父目录不存在、词法 / 语法解析失败、编译器注释格式错误（`#biu:macro` 指令格式非法）、语义检查失败、macro-import 依赖成环、原生代码生成 / 启动文件编译 / 链接器失败、`fmt` 读取/解析/写入失败或 `--check` 发现差异、`run` 的入口/JIT/运行期/临时目录失败 |
 
 构建失败不修改入口源码，不把最终输出替换为半成品。错误统一输出到 **stderr**，格式 `biu: <原因>`（子命令上下文内为 `biu pkg: <原因>`；解析错误带 `文件:行:列` 定位）。参数错误附 `（--help 查看用法）`。
 
@@ -152,6 +153,10 @@ $ biu fmt demo.biu --stdout            # 只输出格式化结果，不写文件
 let x: Any = 1
 $ biu fmt src/                         # 递归格式化 src/ 下全部 .biu
 $ biu fmt . --check                     # 检查目录，任一差异/错误退出 1
+
+$ biu run demo.biu                     # JIT 执行入口 init；成功时不输出编译器消息
+$ biu run demo.biu -- --help value     # -- 后的参数交给程序运行期上下文
+$ biu run lib/vec                     # 目录 module
 ```
 
 ---
@@ -166,6 +171,7 @@ $ biu fmt . --check                     # 检查目录，任一差异/错误退�
 | `.biu_cache` 编译结果增量复用（原生对象/启动文件已落盘） | §3（对象与启动文件写入，编译结果缓存复用未实现） | roadmap §1「.biu_cache 缓存落盘」 |
 | 宏入口注入（macro-import 依赖流程已实现，宏规则注入未实现） | §3（依赖流程已实现，宏入口注入未实现） | roadmap §1「macro-import 语句格式」 |
 | 更完备的格式化空行规范（当前不自动插入；保留/压缩内部空行、删除首尾） | §7 / [formatting.md](formatting.md) §2.3 | roadmap §1「fmt 空行规范完善」 |
+| Mobius 语言级命令行参数读取 API（build/run 仅写入运行期上下文） | §3 / §8 | roadmap §1「程序参数语言 API」 |
 | CLI 其他功能（后续子命令 / 选项） | §1 | roadmap §1「CLI 其他功能（后续子命令）」 |
 
 ---
@@ -189,4 +195,27 @@ $ biu fmt demo.biu
 $ biu fmt demo.biu --check
 $ biu fmt demo.biu --stdout
 $ biu fmt src/ --check
+```
+
+
+---
+
+## 8. `run <module> [-- <other-args>]`：即时 JIT 执行
+
+`<module>` 沿用 `build` 的入口规则：`.biu` 文件，或带实现的目录 module。`run` 不提供 `-o` 或其他构建选项；成功时不生成可执行文件、对象文件，不调用 `cc`，也不创建当前目录的 `.biu_cache`。
+
+- **执行**：使用现有解析、语义检查、transform、import 依赖解析与 MLIR 生成流程；入口及其可达 `import` module 在进程内逐个建立 MLIR JIT 引擎。运行时 C 符号来自 `libbiu_rt.so`，JIT 产物的 module init 入口按依赖关系注册。入口 init 的语义与 `biu build` 产物启动时相同，不要求用户编写 `main`。
+- **程序参数**：`<module>` 后第一个 `--` 分隔出的 token 原样交给运行期启动上下文（`runtime_ctx.programArgc` / `programArgv`），数组为 `[调用时的 <module> 原文, -- 后的参数...]`；没有 `--` 时只含 `argv[0]`（`argc = 1`）。program args 不由 `biu` 解析，`--` 之前的额外位置参数报错。本次不增加 Mobius 语言级参数读取 API；`build` 产物同样把 OS `argc/argv`（含可执行文件路径为 `argv[0]`）写入运行期上下文，见 §3。
+- **临时目录**：编译管理使用系统临时目录下的独立目录，正常与失败结束都清理；不修改当前目录和入口源码。
+- **输出与退出码**：成功静默，stdout/stderr 只来自程序与运行期错误；参数、入口、编译、依赖、JIT 与临时目录错误写 stderr 并退出 1。入口 init 的未捕获异常沿用运行期入口边界（`uncaught ...`）并非零退出。
+- **宏语义**：编译期 `#biu:macro` 依赖解析保持与 `build` 相同；`run` 不实现编译期 macro 入口的 JIT 注入。
+- **代码位置**：`src/biuc/jit_backend.*`（生产 JIT 后端）、`src/biuc/cli.cpp`（参数分隔/临时目录/子命令）、`src/biu_rt/startup.c`（带参数启动 API）。
+
+示例：
+
+```
+$ biu run demo.biu
+$ biu run lib/vec
+$ biu run demo.biu -- --help --check value
+$ biu run demo.biu --                # 空参数列表
 ```

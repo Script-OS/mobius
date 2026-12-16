@@ -20,6 +20,7 @@
 
 #include <filesystem>
 #include <cerrno>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -61,17 +62,25 @@ namespace
         out << content;
     }
 
-    // 捕获 runArgs 的 stdout（check/stdout 模式测试用）；不捕获 stderr。
+    // 捕获 runArgs 的 stdout / stderr（check/stdout 与 run 错误模式测试用）。
     struct StdoutResult
     {
         int code = -1;
         std::string output;
+        std::string error;
     };
 
     StdoutResult runArgsCapture(const std::vector<std::string> &args, const std::filesystem::path &cwd)
     {
-        std::ostringstream buffer;
-        std::streambuf *old = std::cout.rdbuf(buffer.rdbuf());
+        std::ostringstream outBuffer;
+        FILE *errFile = std::tmpfile();
+        REQUIRE(errFile != nullptr);
+        std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+        std::fflush(stderr);
+        const int savedErrFd = dup(STDERR_FILENO);
+        REQUIRE(savedErrFd >= 0);
+        REQUIRE(dup2(fileno(errFile), STDERR_FILENO) >= 0);
+
         int rc = 0;
         try
         {
@@ -79,11 +88,33 @@ namespace
         }
         catch (...)
         {
-            std::cout.rdbuf(old);
+            std::cout.rdbuf(oldOut);
+            std::cerr.flush();
+            std::fflush(stderr);
+            dup2(savedErrFd, STDERR_FILENO);
+            close(savedErrFd);
+            fclose(errFile);
             throw;
         }
-        std::cout.rdbuf(old);
-        return StdoutResult{rc, buffer.str()};
+        std::cout.rdbuf(oldOut);
+        std::cerr.flush();
+        std::fflush(stderr);
+        dup2(savedErrFd, STDERR_FILENO);
+        close(savedErrFd);
+
+        std::string error;
+        std::fseek(errFile, 0, SEEK_SET);
+        char chunk[1024];
+        while (true)
+        {
+            const size_t n = std::fread(chunk, 1, sizeof(chunk), errFile);
+            if (n > 0)
+                error.append(chunk, n);
+            else
+                break;
+        }
+        std::fclose(errFile);
+        return StdoutResult{rc, outBuffer.str(), error};
     }
 
     // 运行已构建程序，返回退出码与 stdout/stderr 输出（测试用）。
@@ -93,7 +124,8 @@ namespace
         std::string output;
     };
 
-    RunResult runProgram(const std::filesystem::path &program)
+    RunResult runProgram(const std::filesystem::path &program,
+                         const std::vector<std::string> &args = {})
     {
         int pipefd[2];
         REQUIRE(pipe(pipefd) == 0);
@@ -105,7 +137,14 @@ namespace
             dup2(pipefd[1], STDOUT_FILENO);
             dup2(pipefd[1], STDERR_FILENO);
             close(pipefd[1]);
-            execl(program.c_str(), program.c_str(), static_cast<char *>(nullptr));
+            std::string programText = program.string();
+            std::vector<char *> argv;
+            argv.reserve(args.size() + 2);
+            argv.push_back(programText.data());
+            for (const auto &arg : args)
+                argv.push_back(const_cast<char *>(arg.c_str()));
+            argv.push_back(nullptr);
+            execv(program.c_str(), argv.data());
             _exit(127);
         }
         close(pipefd[1]);
@@ -377,6 +416,18 @@ TEST_CASE("Cli.BuildUncaughtException", "[cli]")
     CHECK(run.output.find("uncaught") != std::string::npos);
 }
 
+TEST_CASE("Cli.BuildStartupPassesRuntimeArgs", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "pass\n");
+    CHECK(biuc::cli::runArgs({"build", "demo.biu"}, dir.path) == 0);
+    const std::string startup = readFile(dir.path / ".biu_cache" / "startup.c");
+    CHECK(startup.find("int main(int argc, char **argv)") != std::string::npos);
+    CHECK(startup.find("biu_runtime_run_module_with_args") != std::string::npos);
+    CHECK(runProgram(dir.path / "demo").code == 0);
+    CHECK(runProgram(dir.path / "demo", {"alpha", "--beta"}).code == 0);
+}
+
 TEST_CASE("Cli.BuildOutputSameAsSource", "[cli]")
 {
     TempDir dir;
@@ -572,4 +623,107 @@ TEST_CASE("Cli.PkgInitAcceptsKeywordNameImport", "[cli]")
     auto yaml = dir.path / "package.yaml";
     REQUIRE(std::filesystem::is_regular_file(yaml));
     CHECK(readFile(yaml) == "name: import\n");
+}
+
+
+TEST_CASE("Cli.RunSingleFile", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "let x: Any = 1\npass\n");
+    StdoutResult run = runArgsCapture({"run", "a.biu"}, dir.path);
+    CHECK(run.code == 0);
+    CHECK(run.output.empty());
+    CHECK(run.error.empty());
+    CHECK_FALSE(std::filesystem::exists(dir.path / "a"));
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+    CHECK(readFile(dir.path / "a.biu") == "let x: Any = 1\npass\n");
+}
+
+TEST_CASE("Cli.RunDirectoryModule", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "sub/sub.biu", "pass\n");
+    StdoutResult run = runArgsCapture({"run", "sub"}, dir.path);
+    CHECK(run.code == 0);
+    CHECK(run.output.empty());
+    CHECK(run.error.empty());
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+}
+
+TEST_CASE("Cli.RunArgsSplitting", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "pass\n");
+    StdoutResult run = runArgsCapture({"run", "a.biu", "--", "--help", "--check", "value", "--"}, dir.path);
+    CHECK(run.code == 0);
+    CHECK(run.output.empty());
+    CHECK(run.error.empty());
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+
+    StdoutResult noArgs = runArgsCapture({"run", "a.biu", "--"}, dir.path);
+    CHECK(noArgs.code == 0);
+    CHECK(noArgs.output.empty());
+    CHECK(noArgs.error.empty());
+}
+
+TEST_CASE("Cli.RunExtraArgBeforeSeparator", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "pass\n");
+    StdoutResult run = runArgsCapture({"run", "a.biu", "extra", "--", "x"}, dir.path);
+    CHECK(run.code == 1);
+    CHECK(run.error.find("biu:") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+}
+
+TEST_CASE("Cli.RunCompileAndRuntimeErrors", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "bad.biu", "@\n");
+    StdoutResult bad = runArgsCapture({"run", "bad.biu"}, dir.path);
+    CHECK(bad.code == 1);
+    CHECK(bad.error.find("biu:") != std::string::npos);
+    CHECK(bad.error.find("bad.biu") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+
+    writeFile(dir.path / "boom.biu", "raise 1\n");
+    StdoutResult boom = runArgsCapture({"run", "boom.biu"}, dir.path);
+    CHECK(boom.code == 1);
+    CHECK(boom.error.find("uncaught") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+}
+
+TEST_CASE("Cli.RunInvalidTargetsAndOptions", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "pass\n");
+    CHECK(runArgsCapture({"run", "missing.biu"}, dir.path).code == 1);
+    CHECK(runArgsCapture({"run", "a.biu", "-o", "out"}, dir.path).code == 1);
+    CHECK(runArgsCapture({"run", "a.biu", "--check"}, dir.path).code == 1);
+    CHECK(runArgsCapture({"run"}, dir.path).code == 1);
+    CHECK_FALSE(std::filesystem::exists(dir.path / "out"));
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+}
+
+TEST_CASE("Cli.RunImportDependency", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "package.yaml", "name: pkg\n");
+    writeFile(dir.path / "b.biu", "from builtin import Int\n");
+    writeFile(dir.path / "a.biu", "from b import Int\npass\n");
+    StdoutResult run = runArgsCapture({"run", "a.biu"}, dir.path);
+    CHECK(run.code == 0);
+    CHECK(run.output.empty());
+    CHECK(run.error.empty());
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+}
+
+
+TEST_CASE("Cli.RunArgvShape", "[cli]")
+{
+    const std::vector<std::string> noArgs = biuc::cli::makeRunArgv("demo.biu", {});
+    CHECK(noArgs == std::vector<std::string>{"demo.biu"});
+    const std::vector<std::string> withArgs =
+        biuc::cli::makeRunArgv("lib/vec", {"--help", "--check", "value"});
+    CHECK(withArgs == std::vector<std::string>{"lib/vec", "--help", "--check", "value"});
 }

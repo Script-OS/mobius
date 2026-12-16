@@ -82,6 +82,11 @@ extern "C"
     // 调用入口 module init；正常返回 0，入口初始化或未捕获异常返回非 0。实现见 startup.c。
     int biu_runtime_run_module(BIU_FN entry, const char *module_name);
 
+    // 带程序启动参数的运行期启动（biu run 使用）：参数不含程序名，只保存到 runtime_ctx
+    // 供后续语言能力使用；argc 必须非负，argc > 0 时 argv 必须非 NULL。实现见 startup.c。
+    int biu_runtime_run_module_with_args(BIU_FN entry, const char *module_name,
+                                         int argc, const char *const *argv);
+
     typedef uintptr_t biu_field;
 #define BIU_FIELD_TAG_MASK ((uintptr_t)0b11)
 #define BIU_FILED_PTR_MASK ~BIU_FIELD_TAG_MASK

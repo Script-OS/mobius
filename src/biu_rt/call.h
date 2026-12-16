@@ -48,6 +48,11 @@ extern "C"
         uint32_t entryDepth;    // import 嵌套深度；0 = 程序入口边界
         biu_object *vtableCache;
         biu_object *moduleCache;
+        // 程序启动参数（biu run ... -- ...；不含程序名）。本变更只把参数保存在运行期
+        // 上下文中，不新增语言级读取 API；argv 指向调用方内存，生命周期至少覆盖入口
+        // init 返回。biu_runtime_ctx_init 将两者清零。
+        size_t programArgc;
+        const char *const *programArgv;
     };
 
     // 运行时上下文初始化（docs/runtime/call.md §3）：清零全部字段、设置 state；

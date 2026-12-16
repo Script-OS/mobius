@@ -51,6 +51,7 @@ add_library(biuc_core STATIC ${biuc_src})
 # 运算符编号契约）——biuc_core 不链接 biu_rt，只包含这一份零依赖定义，避免两边各写一套
 # 数字（docs/grammar/exp.md §9.4）。
 target_include_directories(biuc_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src ${MLIR_INCLUDE_DIR})
+target_include_directories(biuc_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt)
 target_link_libraries(biuc_core PUBLIC pcre2-8 yaml-cpp argparse::argparse ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})  # argparse：CLI 接口解析（docs/cli.md §1），PUBLIC 供 unit_test 传递
 
 add_executable(compiler src/biuc/main.cpp)
@@ -75,6 +76,7 @@ target_compile_definitions(biuc_core PRIVATE
   BIU_RT_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt"
   BIU_RT_LIBRARY_DIR="$<TARGET_FILE_DIR:biu_rt>")
 add_dependencies(compiler biu_rt)
+target_link_libraries(compiler PRIVATE biu_rt)  # JIT 运行后端直接调用 libbiu_rt 的启动/运行时 API
 
 # --- tests ---
 # 测试默认并行：CMAKE_CTEST_ARGUMENTS（CMake ≥ 3.17）会附加到生成的 test / RUN_TESTS 目标，

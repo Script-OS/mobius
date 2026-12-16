@@ -42,6 +42,7 @@
 #include "package.hpp"
 #include "parser.hpp"
 #include "compile.hpp" // PublicEntry（公开内容登记条目，docs/compile.md §4）
+#include "native_backend.hpp" // NativeModule（可达 module 快照 / 原生链接共用）
 
 namespace biuc
 {
@@ -55,6 +56,15 @@ namespace biuc
         std::optional<std::string> mlir;
         std::string error;
         std::vector<PublicEntry> publics;
+    };
+
+    // 入口可达 module 快照：modules 按**依赖优先**顺序（先被依赖项，后依赖方），
+    // 每个 module 只出现一次；entryName 为入口规范 module 全名。供原生 link 与 JIT
+    // 运行共用（docs/compile.md §8/§9）。
+    struct ReachableModuleSet
+    {
+        std::u8string entryName;
+        std::vector<NativeModule> modules;
     };
 
     // compile 协程的任务类型（cpp20 coroutine）：initial_suspend/final_suspend 均为
@@ -151,6 +161,11 @@ namespace biuc
         // 链接：收集目标 module 及其 import/macro 依赖的编译结果，生成原生对象并
         // 链接为 output 可执行文件（docs/compile.md §7/§8）。
         void link(const package::ModulePath &mp, const std::filesystem::path &output);
+
+        // 收集入口及其 import/macro 依赖的已编译 module 快照（依赖优先、去重；见
+        // ReachableModuleSet）。未编译/编译失败时按 link 的既有规则抛 runtime_error。
+        // 返回的 MLIR 文本是副本，调用方可脱离 mutex 与 worker 线程使用（run/JIT）。
+        ReachableModuleSet collectReachableModules(const package::ModulePath &mp);
 
         // 读取已完成 module 的编译结果（docs/compile.md §9）：Done → 结果（ast / mlir 文本 /
         // publics）；Error → 抛原错误文本（与 resultOfChecked 一致）；未注册 / 仍在编译 →

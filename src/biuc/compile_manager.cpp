@@ -164,28 +164,24 @@ CompileManager::CompileEmit CompileManager::emit(const package::ModulePath &mp)
     return CompileEmit{this, mp};
 }
 
-void CompileManager::link(const package::ModulePath &mp, const std::filesystem::path &output)
+ReachableModuleSet CompileManager::collectReachableModules(const package::ModulePath &mp)
 {
-    std::vector<NativeModule> modules;
-    std::u8string entryName;
+    ReachableModuleSet out;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto entryIt = records_.find(mp);
         if (entryIt == records_.end() || entryIt->second.state != State::Done)
             throw std::runtime_error("模块尚未编译：" + describeModule(mp));
 
-        // 从入口沿直接依赖收集全部 module；复制结果后释放锁，后续 MLIR/链接
-        // 不在 mutex_ 下运行（docs/compile.md §8/§9）。
-        entryName = moduleFullName(mp);
+        // 从入口沿直接依赖做后序 DFS：先收集依赖、再收集依赖方，得到依赖优先
+        // 顺序；seen 使重复/菱形依赖只出现一次。复制 MLIR 后释放锁，后续 JIT/
+        // 原生链接不在 mutex_ 下运行（docs/compile.md §8/§9）。
+        out.entryName = moduleFullName(mp);
         std::set<package::ModulePath, ModulePathLess> seen;
-        std::vector<package::ModulePath> stack;
-        stack.push_back(mp);
-        while (!stack.empty())
+        std::function<void(const package::ModulePath &)> visit = [&](const package::ModulePath &cur)
         {
-            package::ModulePath cur = stack.back();
-            stack.pop_back();
             if (!seen.insert(cur).second)
-                continue;
+                return;
             auto it = records_.find(cur);
             if (it == records_.end())
                 throw std::runtime_error("模块尚未编译：" + describeModule(cur));
@@ -194,12 +190,19 @@ void CompileManager::link(const package::ModulePath &mp, const std::filesystem::
                                                            : "模块编译失败：" + describeModule(cur));
             if (it->second.state != State::Done || !it->second.result || !it->second.result->mlir)
                 throw std::runtime_error("模块尚未编译：" + describeModule(cur));
-            modules.push_back(NativeModule{moduleFullName(cur), *it->second.result->mlir});
             for (const auto &dep : it->second.dependencies)
-                stack.push_back(dep);
-        }
+                visit(dep);
+            out.modules.push_back(NativeModule{moduleFullName(cur), *it->second.result->mlir});
+        };
+        visit(mp);
     }
-    linkNativeExecutable(modules, entryName, cacheDir_, output);
+    return out;
+}
+
+void CompileManager::link(const package::ModulePath &mp, const std::filesystem::path &output)
+{
+    ReachableModuleSet reachable = collectReachableModules(mp);
+    linkNativeExecutable(reachable.modules, reachable.entryName, cacheDir_, output);
 }
 
 // ---------------------------------------------------------------------------

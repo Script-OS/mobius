@@ -62,6 +62,7 @@
 **可执行文件启动（startup）组件已实现**（`src/biu_rt/startup.h` / `startup.c`）：
 
 - `runtime.h` 声明、`startup.c` 实现 `biu_runtime_run_module(BIU_FN entry, const char *module_name)`：创建 `GCState`、pin 底部栈帧与 `runtime_ctx`；构造并初始化 `builtin` module；构造入口 module shell；调用入口 module init；不依赖编译环境/JIT。
+- `startup.c` 同时实现 `biu_runtime_run_module_with_args(BIU_FN, const char*, int argc, const char *const *argv)`：参数数组含程序名槽位（build 为可执行文件路径，`run` 为 `<module>` 原文），写入 `runtime_ctx.programArgc` / `programArgv`；本次不暴露语言级读取 API。既有 `biu_runtime_run_module` 作为 `argc=0, argv=NULL` 的委托保留；build 与 run 的生产启动路径都使用带参数版本。
 - 入口 init 以 `entryDepth=1` 调用；返回后若 `ctx.exception != NULL`，置 `entryDepth=0` 调用 `biu_exception_entry_boundary` 报告并清理，返回 1；正常返回 0；最后 `releaseGCState`。
 - 由 `biuc` 原生构建生成的可执行文件启动文件调用；生成的 `main` 不含语言层参数语义。
 

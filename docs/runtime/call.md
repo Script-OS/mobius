@@ -89,9 +89,12 @@ struct runtime_ctx
                              // 初始化时 state 为 NULL / 分配失败 OOM → biu_module_cache_put/get 降级）；
                              // 读写 helpers 见 src/biu_rt/module_cache.h（消费方 = ops：biu_import 缓存 /
                              // biu_get 子模块探测，见 src/biu_rt/ops.h 与 runtime.md §2）
+    size_t programArgc;     // 启动参数个数（含 argv[0] 程序名槽位；build = OS argc，run = 1 + post-- 数）；仅保存，无语言读取 API
+    const char *const *programArgv; // 启动参数（argv[0] = build 可执行文件路径 / run 的 <module> 原文；调用方内存，至少存活到入口 init 返回）
 };
 ```
 
+- `programArgc` / `programArgv` 保存运行期启动参数（`biu_runtime_run_module_with_args` 设置；`biu_runtime_run_module` 调用时为空）；本次不新增 Mobius 语言级读取 API。
 - 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`ctx->builtins` = builtin module 对象，init 入口填充；锚点按名解析见 [type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）。
 - `error` 已删除；`exception` 是唯一异常/错误状态（NULL = 无），`exceptionTrace` 提供位置，`exceptionRoot` 是内部 GC 根，`entryDepth` 保护 import 的入口边界（[exception.md](exception.md)）。
 - **`void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)`**：运行时上下文初始化——清零全部字段、设置 `state`；`state` 非 NULL 时**立即分配** `vtableCache` 与 `moduleCache`（pin=true 的 `biu_hash_map`，hash/eq 固定为 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`，无惰性创建）。分配失败 → 相应字段保持 NULL（缓存为优化而非必需：`biu_vtable_get` 遇 NULL 降级不缓存；`biu_module_cache_put/get` 遇 NULL 降级失败/未命中，见 §3.1）。`ctx == NULL` → no-op。
