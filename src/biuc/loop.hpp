@@ -75,6 +75,7 @@ namespace biuc
         Node *cond = nullptr;  // 条件或迭代对象表达式子树
         Node *body = nullptr;  // 语句体子块（builtin/commonBlock）
         std::u8string name;    // for 的迭代变量名 / label·break·continue 的标签名
+        Tokenizer::CodePosition namePosition; // 名字 token 的源码位置
     };
 
     using LoopStmtInfo = LoopStmtInfoT<const AST>;
@@ -105,6 +106,17 @@ namespace biuc
         std::vector<std::u8string> out;
         loopCollectTokens(node, out);
         return out;
+    }
+
+    inline void loopCollectTokenNodes(const AST &node, std::vector<const TokenStream::Token *> &out)
+    {
+        for (const auto &sub : node.subNodes)
+        {
+            if (std::holds_alternative<TokenStream::Token>(sub))
+                out.push_back(&std::get<TokenStream::Token>(sub));
+            else if (std::holds_alternative<AST>(sub))
+                loopCollectTokenNodes(std::get<AST>(sub), out);
+        }
     }
 
     // 语句 → 结构信息。非循环类语句 / 结构不完整 → nullopt。
@@ -148,8 +160,13 @@ namespace biuc
         {
             if (tokens.size() < 2 && !isBreak && !isContinue)
                 return std::nullopt; // label / for 必须有名字
-            if (tokens.size() >= 2)
-                info.name = tokens[1];
+            std::vector<const TokenStream::Token *> tokenNodes;
+            loopCollectTokenNodes(stmt, tokenNodes);
+            if (tokens.size() >= 2 && tokenNodes.size() >= 2)
+            {
+                info.name = tokenNodes[1]->data;
+                info.namePosition = tokenNodes[1]->position;
+            }
         }
         if (isLabel || isBreak || isContinue)
             return info; // 无子块、无条件
@@ -198,17 +215,18 @@ namespace biuc
     // ---- $IR 节点构造 ----
 
     // 单 token（名字）载荷节点：$IR/loop_var / $IR/loop_label / $IR/break / $IR/continue
-    inline AST loopMakeNameNode(const std::u8string_view ruleName, const AST &from, const std::u8string &name)
+    inline AST loopMakeNameNode(const std::u8string_view ruleName, const AST &from,
+                                const std::u8string &name, const Tokenizer::CodePosition &position)
     {
         AST node;
         node.rule = RuleKey{std::u8string(IR_RULE_SET), std::u8string(ruleName)};
         node.subId = 0;
         node.filename = from.filename;
-        node.position = from.position;
+        node.position = position;
         node.subNodes.push_back(TokenStream::Token{
             .type = Tokenizer::TokenType::Word,
             .subtype = IdentifierTokenId,
-            .position = from.position,
+            .position = position,
             .data = name,
         });
         return node;
@@ -516,11 +534,11 @@ namespace biuc
                 loopThrowBadShape(work);
 
             if (info->kind == u8"labelStmt")
-                return {loopMakeNameNode(u8"loop_label", work, info->name)};
+                return {loopMakeNameNode(u8"loop_label", work, info->name, info->namePosition)};
             if (info->kind == u8"breakStmt")
-                return {loopMakeNameNode(u8"break", work, info->name)};
+                return {loopMakeNameNode(u8"break", work, info->name, info->namePosition)};
             if (info->kind == u8"continueStmt")
-                return {loopMakeNameNode(u8"continue", work, info->name)};
+                return {loopMakeNameNode(u8"continue", work, info->name, info->namePosition)};
 
             AST payload;
             payload.filename = work.filename;
@@ -534,7 +552,8 @@ namespace biuc
             else if (info->kind == u8"forStmt")
             {
                 payload.rule = RuleKey{std::u8string(IR_RULE_SET), u8"loop_for"};
-                payload.subNodes.push_back(loopMakeNameNode(u8"loop_var", work, info->name));
+                payload.subNodes.push_back(
+                    loopMakeNameNode(u8"loop_var", work, info->name, info->namePosition));
                 payload.subNodes.push_back(loopMakeExprNode(u8"loop_iterable", work, std::move(*info->cond)));
             }
             else

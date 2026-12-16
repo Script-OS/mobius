@@ -13,6 +13,8 @@
 #include <lsp/messages.h>
 #include <lsp/server_endpoint.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <iostream>
@@ -23,6 +25,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <unistd.h>
@@ -33,6 +36,31 @@ namespace
 {
     constexpr const char *SERVER_NAME = "biu ls";
     constexpr const char *COMPILER_SOURCE = "biu";
+
+    // 顺序必须与 HighlightTokenKind 以及 LSP 客户端看到的 legend 完全一致。
+    constexpr std::array<std::string_view, 15> SEMANTIC_TOKEN_TYPES = {
+        "namespace", "class", "enum", "interface", "parameter", "variable",
+        "property",  "enumMember", "function", "method", "keyword", "comment",
+        "string",    "number", "operator",
+    };
+    constexpr std::array<std::string_view, 3> SEMANTIC_TOKEN_MODIFIERS = {
+        "declaration", "readonly", "defaultLibrary",
+    };
+    static_assert(SEMANTIC_TOKEN_TYPES.size() ==
+                  static_cast<std::size_t>(HighlightTokenKind::Operator) + 1);
+    static_assert(SEMANTIC_TOKEN_MODIFIERS.size() == 3);
+
+    lsp::SemanticTokensLegend makeSemanticTokensLegend()
+    {
+        lsp::SemanticTokensLegend legend;
+        legend.tokenTypes.reserve(SEMANTIC_TOKEN_TYPES.size());
+        for (const std::string_view type : SEMANTIC_TOKEN_TYPES)
+            legend.tokenTypes.emplace_back(type);
+        legend.tokenModifiers.reserve(SEMANTIC_TOKEN_MODIFIERS.size());
+        for (const std::string_view modifier : SEMANTIC_TOKEN_MODIFIERS)
+            legend.tokenModifiers.emplace_back(modifier);
+        return legend;
+    }
 
     // 单次诊断编译的临时目录（RAII：成功/失败/异常都清理；位置在系统临时目录）。
     class DiagnosticTempDir
@@ -71,6 +99,15 @@ namespace
         lsp::DocumentUri uri;
         std::string text;
         int version = 0;
+        std::vector<HighlightTokenSpan> highlightTokens;
+        bool compiled = false;
+    };
+
+    struct DocumentAnalysis
+    {
+        std::vector<lsp::Diagnostic> diagnostics;
+        std::vector<HighlightTokenSpan> highlightTokens;
+        bool compiled = false;
     };
 
     // 诊断编译和格式化共用的文档/编译服务。所有回调均在 lsp-framework 的消息循环线程执行。
@@ -131,6 +168,10 @@ namespace
                                     .change = lsp::TextDocumentSyncKind::Full,
                                 },
                                 .documentFormattingProvider = true,
+                                .semanticTokensProvider = lsp::SemanticTokensOptions{
+                                    .legend = makeSemanticTokensLegend(),
+                                    .full = true,
+                                },
                             },
                             .serverInfo = lsp::ServerInfo{
                                 .name = SERVER_NAME,
@@ -154,7 +195,11 @@ namespace
                     didClose(std::move(params));
                 })
                 .onTextDocumentFormatting([this](lsp::DocumentFormattingParams &&params)
-                                              -> lsp::TextDocumentFormattingResult { return format(std::move(params)); });
+                                              -> lsp::TextDocumentFormattingResult { return format(std::move(params)); })
+                .onTextDocumentSemanticTokensFull(
+                    [this](lsp::SemanticTokensParams &&params) -> lsp::TextDocumentSemanticTokensFullResult {
+                        return semanticTokens(std::move(params));
+                    });
         }
 
         void rememberRoot(const lsp::InitializeParams &params)
@@ -201,38 +246,58 @@ namespace
             });
         }
 
-        std::vector<lsp::Diagnostic> computeDiagnostics(const std::filesystem::path &documentPath,
-                                                         const Document &document) const
+        DocumentAnalysis computeDiagnostics(const std::filesystem::path &documentPath,
+                                            const Document &document) const
         {
+            DocumentAnalysis analysis;
             try
             {
                 std::string resolveError;
                 auto entry = resolveBuildEntry(documentPath, resolveError);
                 if (!entry)
-                    return {makeFallbackDiagnostic(resolveError)};
+                {
+                    analysis.diagnostics.push_back(makeFallbackDiagnostic(resolveError));
+                    return analysis;
+                }
 
                 auto resolver = std::make_shared<package::ModuleResolver>(resolverRoot(documentPath));
                 auto modulePath = resolveEntryModulePath(entry->implPath, entry->isDir, resolver, resolveError);
                 if (!modulePath)
-                    return {makeFallbackDiagnostic(resolveError.empty() ? "入口模块解析失败" : resolveError)};
+                {
+                    analysis.diagnostics.push_back(
+                        makeFallbackDiagnostic(resolveError.empty() ? "入口模块解析失败" : resolveError));
+                    return analysis;
+                }
 
                 try
                 {
                     DiagnosticTempDir temp;
                     auto overlay = makeOverlay();
-                    CompileManager manager(temp.path(), std::move(resolver), std::move(overlay));
+                    CompileManager manager(temp.path(), std::move(resolver), std::move(overlay),
+                                           /*collectHighlightTokens=*/true);
                     manager.clean();
                     manager.emit(*modulePath).wait();
-                    return {};
+                    if (auto result = manager.tryResult(*modulePath))
+                    {
+                        analysis.highlightTokens = std::move(result->highlightTokens);
+                        analysis.compiled = true;
+                    }
+                    return analysis;
                 }
                 catch (const std::exception &e)
                 {
-                    return {makeCompilerDiagnostic(documentPath, document.text, e.what())};
+                    analysis.compiled = false;
+                    analysis.highlightTokens.clear();
+                    analysis.diagnostics.push_back(makeCompilerDiagnostic(documentPath, document.text, e.what()));
+                    return analysis;
                 }
             }
             catch (const std::exception &e)
             {
-                return {makeFallbackDiagnostic(e.what())};
+                analysis.compiled = false;
+                analysis.highlightTokens.clear();
+                analysis.diagnostics.push_back(makeFallbackDiagnostic(e.what()));
+                return analysis;
             }
         }
 
@@ -282,8 +347,11 @@ namespace
                 .version = params.textDocument.version,
             };
             documents_[*path] = std::move(document);
-            publish(documents_[*path].uri, computeDiagnostics(*path, documents_[*path]),
-                    documents_[*path].version);
+            auto &stored = documents_[*path];
+            auto analysis = computeDiagnostics(*path, stored);
+            stored.highlightTokens = std::move(analysis.highlightTokens);
+            stored.compiled = analysis.compiled;
+            publish(stored.uri, std::move(analysis.diagnostics), stored.version);
         }
 
         void didChange(lsp::DidChangeTextDocumentParams &&params)
@@ -301,7 +369,10 @@ namespace
                     it->second.text = whole->text;
             }
             it->second.version = params.textDocument.version;
-            publish(it->second.uri, computeDiagnostics(*path, it->second), it->second.version);
+            auto analysis = computeDiagnostics(*path, it->second);
+            it->second.highlightTokens = std::move(analysis.highlightTokens);
+            it->second.compiled = analysis.compiled;
+            publish(it->second.uri, std::move(analysis.diagnostics), it->second.version);
         }
 
         void didClose(lsp::DidCloseTextDocumentParams &&params)
@@ -315,6 +386,62 @@ namespace
             const auto uri = it->second.uri;
             documents_.erase(it);
             publish(uri, {}, 0);
+        }
+
+        static std::vector<lsp::Uint> encodeSemanticTokens(
+            const std::string &text, const std::vector<HighlightTokenSpan> &tokens)
+        {
+            std::vector<lsp::Uint> data;
+            bool havePrevious = false;
+            lsp::Uint previousLine = 0;
+            lsp::Uint previousCharacter = 0;
+            lsp::Uint previousEndCharacter = 0;
+            for (const HighlightTokenSpan &token : tokens)
+            {
+                if (token.length == 0)
+                    continue;
+                const auto span =
+                    lsp_support::utf16Span(text, token.position.row, token.position.col, token.length);
+                if (!span)
+                    continue;
+                const lsp::Uint line = span->position.line;
+                const lsp::Uint character = span->position.character;
+                // 缓存已由 compiler normalize；这里再守一道顺序/重叠不变式，避免把坏 token
+                // 写进 LSP 的 relative 数据流。
+                if (havePrevious)
+                {
+                    if (line < previousLine)
+                        continue;
+                    if (line == previousLine && character < previousEndCharacter)
+                        continue;
+                }
+                const lsp::Uint deltaLine = havePrevious ? line - previousLine : line;
+                const lsp::Uint deltaStart =
+                    havePrevious && deltaLine == 0 ? character - previousCharacter : character;
+                data.push_back(deltaLine);
+                data.push_back(deltaStart);
+                data.push_back(span->length);
+                data.push_back(static_cast<lsp::Uint>(token.kind));
+                data.push_back(static_cast<lsp::Uint>(token.modifiers));
+                havePrevious = true;
+                previousLine = line;
+                previousCharacter = character;
+                previousEndCharacter = character + span->length;
+            }
+            return data;
+        }
+
+        lsp::TextDocumentSemanticTokensFullResult semanticTokens(lsp::SemanticTokensParams &&params)
+        {
+            auto path = filePathOf(params.textDocument.uri);
+            if (!path || !isBiuFile(*path))
+                return lsp::SemanticTokens{};
+            auto it = documents_.find(*path);
+            if (it == documents_.end() || !it->second.compiled)
+                return lsp::SemanticTokens{};
+            return lsp::SemanticTokens{
+                .data = encodeSemanticTokens(it->second.text, it->second.highlightTokens),
+            };
         }
 
         lsp::TextDocumentFormattingResult format(const lsp::DocumentFormattingParams &params)

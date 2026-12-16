@@ -61,7 +61,9 @@ namespace biuc
     struct EnumStmtInfo
     {
         std::u8string name;                  // enum 名
+        Tokenizer::CodePosition namePosition; // enum 名 token 的源码位置
         std::vector<std::u8string> items;    // 枚举项（源码顺序）
+        std::vector<Tokenizer::CodePosition> itemPositions; // 与 items 对齐
     };
 
     [[noreturn]] inline void enumThrowBadShape(const AST &stmt)
@@ -119,6 +121,7 @@ namespace biuc
 
         EnumStmtInfo info;
         info.name = nameToken.data;
+        info.namePosition = nameToken.position;
 
         const AST *body = enumBodyOf(stmt);
         if (body == nullptr)
@@ -137,6 +140,7 @@ namespace biuc
             if (itemToken.data.empty())
                 return std::nullopt;
             info.items.push_back(itemToken.data);
+            info.itemPositions.push_back(itemToken.position);
         }
         return info;
     }
@@ -364,9 +368,10 @@ namespace biuc
             ir.subId = 0;
             ir.filename = node.filename;
             ir.position = node.position;
-            ir.subNodes.push_back(defMakeNameNode(u8"enum_name", node, info->name));
-            for (const std::u8string &item : info->items)
-                ir.subNodes.push_back(defMakeNameNode(u8"enum_item", node, item));
+            ir.subNodes.push_back(defMakeNameNode(u8"enum_name", node, info->name, info->namePosition));
+            for (size_t i = 0; i < info->items.size(); ++i)
+                ir.subNodes.push_back(
+                    defMakeNameNode(u8"enum_item", node, info->items[i], info->itemPositions[i]));
             return {std::move(ir)};
         };
 

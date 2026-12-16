@@ -179,6 +179,16 @@ namespace
             };
         }
 
+        lsp::TextDocumentSemanticTokensFullResult semanticTokens(const lsp::Uri &uri)
+        {
+            lsp::SemanticTokensParams params;
+            params.textDocument.uri = uri;
+            auto request = client_.textDocumentSemanticTokensFull(params);
+            if (!request.wait(15000))
+                throw std::runtime_error("LSP semanticTokens/full timed out");
+            return request.get();
+        }
+
         std::optional<lsp::PublishDiagnosticsParams> waitForDiagnostics(const lsp::Uri &uri, int version,
                                                                         int timeoutMs = 15000)
         {
@@ -256,6 +266,73 @@ namespace
         return {};
     }
 
+    // 语义高亮 legend 的下标（与服务端能力声明一致；协议测试直接按这个下标解码）。
+    constexpr lsp::Uint kSemanticNamespace = 0;
+    constexpr lsp::Uint kSemanticClass = 1;
+    constexpr lsp::Uint kSemanticEnum = 2;
+    constexpr lsp::Uint kSemanticInterface = 3;
+    constexpr lsp::Uint kSemanticParameter = 4;
+    constexpr lsp::Uint kSemanticVariable = 5;
+    constexpr lsp::Uint kSemanticProperty = 6;
+    constexpr lsp::Uint kSemanticEnumMember = 7;
+    constexpr lsp::Uint kSemanticFunction = 8;
+    constexpr lsp::Uint kSemanticMethod = 9;
+    constexpr lsp::Uint kSemanticKeyword = 10;
+    constexpr lsp::Uint kSemanticComment = 11;
+    constexpr lsp::Uint kSemanticString = 12;
+    constexpr lsp::Uint kSemanticNumber = 13;
+    constexpr lsp::Uint kSemanticOperator = 14;
+
+    constexpr lsp::Uint kModifierDeclaration = 1 << 0;
+    constexpr lsp::Uint kModifierReadonly = 1 << 1;
+    constexpr lsp::Uint kModifierDefaultLibrary = 1 << 2;
+
+    struct DecodedSemanticToken
+    {
+        lsp::Uint line = 0;
+        lsp::Uint character = 0;
+        lsp::Uint length = 0;
+        lsp::Uint type = 0;
+        lsp::Uint modifiers = 0;
+    };
+
+    std::vector<DecodedSemanticToken> decodeSemanticTokens(const std::vector<lsp::Uint> &data)
+    {
+        REQUIRE(data.size() % 5 == 0);
+        std::vector<DecodedSemanticToken> tokens;
+        lsp::Uint line = 0;
+        lsp::Uint character = 0;
+        for (size_t i = 0; i < data.size(); i += 5)
+        {
+            const lsp::Uint deltaLine = data[i];
+            const lsp::Uint deltaStart = data[i + 1];
+            if (deltaLine == 0)
+                character += deltaStart;
+            else
+            {
+                line += deltaLine;
+                character = deltaStart;
+            }
+            DecodedSemanticToken token{
+                .line = line,
+                .character = character,
+                .length = data[i + 2],
+                .type = data[i + 3],
+                .modifiers = data[i + 4],
+            };
+            if (!tokens.empty())
+            {
+                const auto &previous = tokens.back();
+                if (line == previous.line)
+                    REQUIRE(character >= previous.character + previous.length);
+                else
+                    REQUIRE(line > previous.line);
+            }
+            tokens.push_back(token);
+        }
+        return tokens;
+    }
+
     void writeFrame(lsp::io::Stream &stream, std::string_view body)
     {
         const auto frame = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
@@ -322,6 +399,24 @@ TEST_CASE("Lsp.InitializeCapabilities", "[lsp]")
     CHECK(*formatting);
     CHECK(result.capabilities.positionEncoding.has_value());
     CHECK(*result.capabilities.positionEncoding == lsp::PositionEncodingKind::UTF16);
+
+    REQUIRE(result.capabilities.semanticTokensProvider.has_value());
+    const auto *semantic =
+        std::get_if<lsp::SemanticTokensOptions>(&*result.capabilities.semanticTokensProvider);
+    REQUIRE(semantic != nullptr);
+    CHECK(semantic->legend.tokenTypes ==
+          std::vector<lsp::String>{"namespace", "class", "enum", "interface", "parameter", "variable",
+                                   "property", "enumMember", "function", "method", "keyword", "comment",
+                                   "string", "number", "operator"});
+    CHECK(semantic->legend.tokenModifiers ==
+          std::vector<lsp::String>{"declaration", "readonly", "defaultLibrary"});
+    REQUIRE(semantic->full.has_value());
+    const auto *full = std::get_if<lsp::Bool>(&*semantic->full);
+    REQUIRE(full != nullptr);
+    CHECK(*full);
+    CHECK_FALSE(semantic->range.has_value());
+    CHECK(std::get_if<lsp::SemanticTokensFullDelta>(&*semantic->full) == nullptr);
+
     CHECK_FALSE(result.capabilities.completionProvider.has_value());
     CHECK_FALSE(result.capabilities.hoverProvider.has_value());
     CHECK_FALSE(result.capabilities.definitionProvider.has_value());
@@ -530,5 +625,162 @@ TEST_CASE("Lsp.UriWithSpaces", "[lsp]")
     REQUIRE(diagnostics.has_value());
     CHECK(diagnostics->diagnostics.empty());
     CHECK(uri.toString().find("%20") != std::string::npos);
+    CHECK(session.finishGracefully() == 0);
+}
+
+TEST_CASE("Lsp.SemanticTokensFullAllCategories", "[lsp]")
+{
+    TempDir temp;
+    const auto root = makePackageRoot(temp);
+    const auto file = root / "demo.biu";
+    writeFile(file, "pass\n");
+    const std::string source =
+        "import builtin\n"
+        "# comment\n"
+        "enum E:\n"
+        "    A\n"
+        "interface I:\n"
+        "    const p: Any\n"
+        "    def f(a: Int) -> Any\n"
+        "class C:\n"
+        "    let prop: Any = \"hi\"\n"
+        "    def method(a: Any) -> Any:\n"
+        "        return 1\n"
+        "def top(value: Any) -> Any:\n"
+        "    return value\n"
+        "let c: C = C()\n"
+        "c.prop\n"
+        "c.method(2)\n";
+
+    LspSession session(root);
+    (void)session.initialize();
+    const auto uri = session.openDocument(file, source, 1);
+    auto diagnostics = session.waitForDiagnostics(uri, 1);
+    REQUIRE(diagnostics.has_value());
+    CHECK(diagnostics->diagnostics.empty());
+
+    auto result = session.semanticTokens(uri);
+    REQUIRE_FALSE(result.isNull());
+    CHECK_FALSE(result->resultId.has_value());
+    const auto decoded = decodeSemanticTokens(result->data);
+    REQUIRE_FALSE(decoded.empty());
+
+    std::set<lsp::Uint> types;
+    lsp::Uint allModifiers = 0;
+    for (const auto &token : decoded)
+    {
+        types.insert(token.type);
+        allModifiers |= token.modifiers;
+        CHECK((token.modifiers & ~(kModifierDeclaration | kModifierReadonly | kModifierDefaultLibrary)) == 0);
+    }
+    CHECK(types == std::set<lsp::Uint>({kSemanticNamespace, kSemanticClass, kSemanticEnum,
+                                        kSemanticInterface, kSemanticParameter, kSemanticVariable,
+                                        kSemanticProperty, kSemanticEnumMember, kSemanticFunction,
+                                        kSemanticMethod, kSemanticKeyword, kSemanticComment,
+                                        kSemanticString, kSemanticNumber, kSemanticOperator}));
+    CHECK((allModifiers & kModifierDeclaration) != 0);
+    CHECK((allModifiers & kModifierReadonly) != 0);
+    CHECK((allModifiers & kModifierDefaultLibrary) != 0);
+
+    CHECK(decoded.front().line == 0);
+    CHECK(decoded.front().character == 0);
+    CHECK(decoded.front().type == kSemanticKeyword);
+    CHECK(session.finishGracefully() == 0);
+}
+
+TEST_CASE("Lsp.SemanticTokensUtf16Positions", "[lsp]")
+{
+    TempDir temp;
+    const auto root = makePackageRoot(temp);
+    const auto file = root / "demo.biu";
+    writeFile(file, "pass\n");
+    const std::string source = "let s: Str = \"\xF0\x9F\x99\x82\"\n";
+
+    LspSession session(root);
+    (void)session.initialize();
+    const auto uri = session.openDocument(file, source, 1);
+    auto diagnostics = session.waitForDiagnostics(uri, 1);
+    REQUIRE(diagnostics.has_value());
+    CHECK(diagnostics->diagnostics.empty());
+
+    auto result = session.semanticTokens(uri);
+    REQUIRE_FALSE(result.isNull());
+    const auto decoded = decodeSemanticTokens(result->data);
+    const auto stringToken = std::find_if(decoded.begin(), decoded.end(), [](const auto &token) {
+        return token.type == kSemanticString;
+    });
+    REQUIRE(stringToken != decoded.end());
+    CHECK(stringToken->line == 0);
+    CHECK(stringToken->character == 13); // "let s: Str = " 的 UTF-16 长度
+    CHECK(stringToken->length == 4);      // quote + U+1F642 (2 units) + quote
+    CHECK(session.finishGracefully() == 0);
+}
+
+TEST_CASE("Lsp.SemanticTokensUnsavedAndCompileFailure", "[lsp]")
+{
+    TempDir temp;
+    const auto root = makePackageRoot(temp);
+    const auto file = root / "demo.biu";
+    writeFile(file, "pass\n");
+
+    LspSession session(root);
+    (void)session.initialize();
+    const auto uri = session.openDocument(file, "let first: Any = 1\n", 1);
+    auto diagnostics = session.waitForDiagnostics(uri, 1);
+    REQUIRE(diagnostics.has_value());
+    CHECK(diagnostics->diagnostics.empty());
+    auto first = session.semanticTokens(uri);
+    REQUIRE_FALSE(first.isNull());
+    REQUIRE_FALSE(first->data.empty());
+
+    session.changeDocument(uri, "def broken(\n", 2);
+    diagnostics = session.waitForDiagnostics(uri, 2);
+    REQUIRE(diagnostics.has_value());
+    REQUIRE_FALSE(diagnostics->diagnostics.empty());
+    auto broken = session.semanticTokens(uri);
+    REQUIRE_FALSE(broken.isNull());
+    CHECK(broken->data.empty());
+
+    session.changeDocument(uri, "let second: Any = 2\n", 3);
+    diagnostics = session.waitForDiagnostics(uri, 3);
+    REQUIRE(diagnostics.has_value());
+    CHECK(diagnostics->diagnostics.empty());
+    auto second = session.semanticTokens(uri);
+    REQUIRE_FALSE(second.isNull());
+    REQUIRE_FALSE(second->data.empty());
+    CHECK(second->data != first->data);
+    CHECK(session.finishGracefully() == 0);
+}
+
+TEST_CASE("Lsp.SemanticTokensRangeAndDeltaUnsupported", "[lsp]")
+{
+    TempDir temp;
+    const auto root = makePackageRoot(temp);
+    const auto file = root / "demo.biu";
+    writeFile(file, "pass\n");
+
+    LspSession session(root);
+    (void)session.initialize();
+    const auto uri = session.openDocument(file, "pass\n", 1);
+    auto diagnostics = session.waitForDiagnostics(uri, 1);
+    REQUIRE(diagnostics.has_value());
+    CHECK(diagnostics->diagnostics.empty());
+
+    lsp::SemanticTokensRangeParams rangeParams;
+    rangeParams.textDocument.uri = uri;
+    rangeParams.range = lsp::Range{
+        .start = {.line = 0, .character = 0},
+        .end = {.line = 0, .character = 4},
+    };
+    auto rangeRequest = session.client().textDocumentSemanticTokensRange(rangeParams);
+    REQUIRE(rangeRequest.wait(15000));
+    CHECK_THROWS_AS(rangeRequest.get(), lsp::ResponseError);
+
+    lsp::SemanticTokensDeltaParams deltaParams;
+    deltaParams.textDocument.uri = uri;
+    deltaParams.previousResultId = "stale";
+    auto deltaRequest = session.client().textDocumentSemanticTokensFullDelta(deltaParams);
+    REQUIRE(deltaRequest.wait(15000));
+    CHECK_THROWS_AS(deltaRequest.get(), lsp::ResponseError);
     CHECK(session.finishGracefully() == 0);
 }

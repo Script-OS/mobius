@@ -79,6 +79,7 @@ namespace biuc
         bool isFunc = false;  // false = iVar（属性）/ true = iFunc（方法）
         bool isConst = false; // iVar：`const` → true / `let` → false；iFunc 恒 true
         std::u8string name;
+        Tokenizer::CodePosition namePosition; // 成员名 token 的源码位置
         // iVar：类型约束表达式；iFunc：**返回**约束表达式（唯一进入描述表的约束）
         const AST *constraint = nullptr;
         // iFunc：值参数（argList），源码顺序。与 $IR/def 的参数载荷**完全同形**
@@ -92,6 +93,7 @@ namespace biuc
     struct InterfaceStmtInfo
     {
         std::u8string name;                  // interface 名
+        Tokenizer::CodePosition namePosition; // interface 名 token 的源码位置
         std::vector<InterfaceMember> members; // 成员（源码顺序）
     };
 
@@ -173,6 +175,7 @@ namespace biuc
                 return false;
             out.isConst = (kw->data == u8"const");
             out.name = name->data;
+            out.namePosition = name->position;
             out.constraint = &std::get<AST>(seq->subNodes[3]);
             return true;
         }
@@ -194,6 +197,7 @@ namespace biuc
             return false;
         out.isConst = true; // 方法不是可写成员（与 builtin 的接口描述表一致）
         out.name = name->data;
+        out.namePosition = name->position;
 
         // 参数列表（SeqNode{ '(', 载荷, ')' }）
         for (const AST *item : defListItems(defListInner(std::get<AST>(seq->subNodes[2]))))
@@ -231,6 +235,7 @@ namespace biuc
 
         InterfaceStmtInfo info;
         info.name = nameToken.data;
+        info.namePosition = nameToken.position;
 
         const AST *body = interfaceBodyOf(stmt);
         if (body == nullptr)
@@ -565,7 +570,8 @@ namespace biuc
             ir.subId = 0;
             ir.filename = node.filename;
             ir.position = node.position;
-            ir.subNodes.push_back(defMakeNameNode(u8"interface_name", node, info->name));
+            ir.subNodes.push_back(
+                defMakeNameNode(u8"interface_name", node, info->name, info->namePosition));
             for (const InterfaceMember &member : info->members)
             {
                 AST memberNode;
@@ -574,7 +580,7 @@ namespace biuc
                 memberNode.filename = node.filename;
                 memberNode.position = node.position;
                 memberNode.subNodes.push_back(
-                    defMakeNameNode(u8"interface_member_name", node, member.name));
+                    defMakeNameNode(u8"interface_member_name", node, member.name, member.namePosition));
                 if (member.isFunc)
                 {
                     // 参数与 $IR/def 的参数载荷**完全同形**（defMakeParamNode → $IR/def_param，

@@ -407,6 +407,9 @@ namespace biuc
 
         void reset(int aim) { pos = aim; }
 
+        // 已缓存 token 的只读视图（语义高亮词法扫描用；解析成功后 cache 覆盖整份文件）。
+        const std::vector<Token> &cachedTokens() const { return cache; }
+
         // 收集 [begin, end) token 区间内的全部注释（按源码顺序，每个 token 只检查一次，
         // 因此解析器回溯重读不会造成重复）。trailing 根据同一源码行是否已有代码 token
         // 计算；Indent/Dedent 属于结构 token，不算代码。

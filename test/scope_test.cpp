@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "catch2/catch_test_macros.hpp"
 
@@ -281,4 +283,70 @@ TEST_CASE("Scope.ClosureVarIndexOf", "[Scope]")
     // 无 closure 层（构造后未 push）→ 恒 nullopt，不崩
     LexicalScope empty;
     CHECK_FALSE(empty.closureVarIndexOf(u8("a")).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 13. semantic highlighting 元数据：绑定类别 / builtin 默认库，随 parent 层保留；
+//     内层遮蔽时同时遮蔽 category，closure 层可跨函数保留声明类别。
+// ---------------------------------------------------------------------------
+TEST_CASE("Scope.HighlightBindingMetadata", "[Scope]")
+{
+    LexicalScope scope;
+    scope.pushClosureScope();
+    scope.pushBlockScope();
+    REQUIRE(scope.bindFrameVar(u8("v"), 0, false, HighlightTokenKind::Variable));
+    REQUIRE(scope.bindFrameVar(u8("p"), 1, false, HighlightTokenKind::Parameter));
+    REQUIRE(scope.bindFrameVar(u8("f"), 2, true, HighlightTokenKind::Function));
+    REQUIRE(scope.bindFrameVar(u8("C"), 3, true, HighlightTokenKind::Class));
+    REQUIRE(scope.bindFrameVar(u8("E"), 4, true, HighlightTokenKind::Enum));
+    REQUIRE(scope.bindFrameVar(u8("I"), 5, true, HighlightTokenKind::Interface));
+
+    for (auto [name, kind] : std::vector<std::pair<const char *, HighlightTokenKind>>{
+             {"v", HighlightTokenKind::Variable},
+             {"p", HighlightTokenKind::Parameter},
+             {"f", HighlightTokenKind::Function},
+             {"C", HighlightTokenKind::Class},
+             {"E", HighlightTokenKind::Enum},
+             {"I", HighlightTokenKind::Interface}})
+    {
+        const auto binding = scope.resolve(u8(name));
+        REQUIRE(binding.has_value());
+        CHECK(binding->kind == kind);
+        CHECK_FALSE(binding->defaultLibrary);
+    }
+
+    // 内层同名变量遮蔽类别与元数据；pop 后外层恢复。
+    scope.pushBlockScope();
+    REQUIRE(scope.bindFrameVar(u8("v"), 8, true, HighlightTokenKind::Property));
+    CHECK(scope.resolve(u8("v"))->kind == HighlightTokenKind::Property);
+    CHECK(scope.resolve(u8("v"))->isConst);
+    scope.popBlockScope();
+    CHECK(scope.resolve(u8("v"))->kind == HighlightTokenKind::Variable);
+
+    // closure 层带类别；内层 closure 同名遮蔽后仍能按 depth 命中并保留元数据。
+    scope.bindClosureVar(u8("ns"), 10, true, HighlightTokenKind::Namespace);
+    scope.pushClosureScope();
+    scope.bindClosureVar(u8("fn"), 11, true, HighlightTokenKind::Function);
+    CHECK(scope.resolve(u8("ns"))->kind == HighlightTokenKind::Namespace);
+    CHECK(scope.resolve(u8("ns"))->depth == 1);
+    CHECK(scope.resolve(u8("fn"))->kind == HighlightTokenKind::Function);
+    CHECK(scope.resolve(u8("fn"))->depth == 0);
+
+    // builtin 兜底：类别来自 builtin 表，并带 defaultLibrary 元数据。
+    const auto builtinInt = scope.resolve(u8("Int"));
+    REQUIRE(builtinInt.has_value());
+    CHECK(builtinInt->place == VarPlace::Builtin);
+    CHECK(builtinInt->kind == HighlightTokenKind::Class);
+    CHECK(builtinInt->defaultLibrary);
+    CHECK(builtinInt->isConst);
+
+    const auto builtinTrue = scope.resolve(u8("True"));
+    REQUIRE(builtinTrue.has_value());
+    CHECK(builtinTrue->kind == HighlightTokenKind::EnumMember);
+    CHECK(builtinTrue->defaultLibrary);
+
+    const auto builtinOp = scope.resolve(u8("op"));
+    REQUIRE(builtinOp.has_value());
+    CHECK(builtinOp->kind == HighlightTokenKind::Function);
+    CHECK(builtinOp->defaultLibrary);
 }

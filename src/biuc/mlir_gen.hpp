@@ -114,6 +114,34 @@ namespace biuc
         if (binds.empty() || (segs.empty() && pkg == nullptr))
             throw error(*node.filename, node.position, "generateIR：$IR/import 缺少 import_pkg/import_seg 或 import_bind");
 
+        // 语义高亮：import 路径段为 namespace；模块绑定也是 namespace，from-import
+        // 绑定为 variable。builtin 目标（无 package 段的唯一 builtin 模块）额外带
+        // defaultLibrary。路径/绑定 token 的源码位置由 importSyntaxConvert 保留。
+        const bool builtinImport = pkg == nullptr && segs.size() == 1 &&
+                                   irTokenText(*segs.front(), 0) == u8"builtin";
+        if (pkg != nullptr)
+            irRecordHighlight(state, pkg->position, irTokenText(*pkg, 0),
+                              HighlightTokenKind::Namespace);
+        for (const AST *seg : segs)
+            irRecordHighlight(state, seg->position, irTokenText(*seg, 0),
+                              HighlightTokenKind::Namespace,
+                              builtinImport ? HIGHLIGHT_MOD_DEFAULT_LIBRARY : 0);
+        for (const AST *bind : binds)
+        {
+            const bool isVar = bind->subId == 2;
+            std::vector<const TokenStream::Token *> words;
+            importCollectWords(*bind, words);
+            if (words.empty())
+                continue;
+            const size_t boundIndex = words.size() - 1;
+            for (size_t i = 0; i < words.size(); ++i)
+                irRecordHighlight(state, words[i]->position, words[i]->data,
+                                  isVar ? HighlightTokenKind::Variable : HighlightTokenKind::Namespace,
+                                  HIGHLIGHT_MOD_READONLY |
+                                      (i == boundIndex ? HIGHLIGHT_MOD_DECLARATION : 0u) |
+                                      (builtinImport ? HIGHLIGHT_MOD_DEFAULT_LIBRARY : 0u));
+        }
+
         // import 只出现在函数体（$IR/func 的承载 block）内：ctx / module 取自块参数
         if (!state.ctxArg || !state.calleeArg)
             throw error(*node.filename, node.position, "generateIR：$IR/import 必须位于 $IR/func 的函数体内");
@@ -312,6 +340,12 @@ namespace biuc
         const std::u8string name = irTokenText(*nameNode, 0);
         if (name.empty())
             throw error(*node.filename, node.position, "generateIR：$IR/var_def 缺少变量名 token");
+        const bool isConst = node.subId == 1;
+        irRecordHighlight(state, nameNode->position, name,
+                          irIsMemberMode(state) ? HighlightTokenKind::Property
+                                                : HighlightTokenKind::Variable,
+                          HIGHLIGHT_MOD_DECLARATION |
+                              (isConst ? HIGHLIGHT_MOD_READONLY : 0u));
 
         const mlir::Location saved = state.loc;
         const mlir::Location stmtLoc = state.nodeLoc(node);
@@ -349,7 +383,6 @@ namespace biuc
         }
         mlir::Value valueValue = hasInit ? irFrameRead(state, initSlot) : irNull(state.builder);
         mlir::Value nameValue = irBytesLiteral(state, name);
-        const bool isConst = node.subId == 1;
 
         // 类成员模式（docs/grammar/class.md §4）：let / const 成员在成员预填充函数里
         // 求值后直接写进实例槽（类型约束由类的成员索引表在 biu_member_def 里校验）。
@@ -404,7 +437,8 @@ namespace biuc
                         state.loc);
             // 绑定在本函数的 closure 层：本函数自己的引用按 depth 0 解析到它，
             // 内层函数按 depth ≥ 1 解析到它（scope.hpp 的层栈）。
-            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, isConst))
+            if (state.scope != nullptr &&
+                !state.scope->bindClosureVar(name, closureSlot, isConst, HighlightTokenKind::Variable))
                 throw error(*node.filename, node.position,
                             "generateIR：变量「" + std::string(name.begin(), name.end()) +
                                 "」在本函数 closure 中重复定义（闭包分析结果不一致）");
@@ -424,7 +458,8 @@ namespace biuc
             if (state.scope != nullptr)
             {
                 const bool bound =
-                    state.scope->bindFrameVar(name, state.nextVarSlot, isConst);
+                    state.scope->bindFrameVar(name, state.nextVarSlot, isConst,
+                                              HighlightTokenKind::Variable);
                 if (!bound)
                     throw error(*node.filename, node.position,
                                 "generateIR：变量「" + std::string(name.begin(), name.end()) +
@@ -475,6 +510,8 @@ namespace biuc
             const std::optional<VarBinding> binding = state.scope->resolve(name);
             if (!binding)
                 irUndefinedVar(target, name);
+            irRecordHighlight(state, target.position, name, binding->kind,
+                              irHighlightBindingModifiers(*binding));
             const std::string shown(reinterpret_cast<const char *>(name.data()), name.size());
             if (binding->place == VarPlace::Builtin)
                 throw error(*target.filename, target.position,
@@ -511,7 +548,11 @@ namespace biuc
         {
             const AST &target = irStripParens(targetNode);
             const size_t baseSlot = irLowerExp(state, stack, irExpChild(target, 0)); // 槽 0
-            const std::u8string member = irLastToken(irExpChild(target, 1));        // `.名` 的末 token
+            const AST &memberSuffix = irExpChild(target, 1);
+            const std::u8string member = irLastToken(memberSuffix);                 // `.名` 的末 token
+            if (const TokenStream::Token *memberToken = irLastTokenNode(memberSuffix))
+                irRecordHighlight(state, memberToken->position, memberToken->data,
+                                  HighlightTokenKind::Property);
             const size_t valueSlot = irLowerExp(state, stack, valueNode);           // 槽 1
             mlir::Value nameBytes = irBytesLiteral(state, member);
             irCall(state, "biu_set", /*hasResult=*/false,
@@ -760,6 +801,9 @@ namespace biuc
             const std::u8string varName = irLoopVarNameOf(node);
             if (varName.empty())
                 throw error(*node.filename, node.position, "generateIR：$IR/loop（for）缺少迭代变量名");
+            if (const AST *nameNode = irLoopPartOf(node, u8"loop_var"))
+                irRecordHighlight(state, nameNode->position, varName,
+                                  HighlightTokenKind::Variable, HIGHLIGHT_MOD_DECLARATION);
             mlir::Value element = irCall(state, "biu_iter_next", /*hasResult=*/true,
                                          mlir::ValueRange{state.ctxArg, irFrameRead(state, iterSlot)});
             mlir::Value nameValue = irBytesLiteral(state, varName);
@@ -777,7 +821,9 @@ namespace biuc
                                                     mlir::ValueRange{state.ctxArg, state.frame}),
                                              irI64(state.builder, static_cast<int64_t>(closureSlot)),
                                              nameValue, anyType, element, irBool(state.builder, false)});
-                if (state.scope != nullptr && !state.scope->bindClosureVar(varName, closureSlot, false))
+                if (state.scope != nullptr &&
+                    !state.scope->bindClosureVar(varName, closureSlot, false,
+                                                 HighlightTokenKind::Variable))
                     throw error(*node.filename, node.position,
                                 "generateIR：迭代变量「" + std::string(varName.begin(), varName.end()) +
                                     "」在本函数 closure 中重复定义（闭包分析结果不一致）");
@@ -790,7 +836,9 @@ namespace biuc
                             mlir::ValueRange{state.ctxArg, state.frame,
                                              irI64(state.builder, static_cast<int64_t>(varSlot)), nameValue,
                                              anyType, element, irBool(state.builder, false)});
-                if (state.scope != nullptr && !state.scope->bindFrameVar(varName, state.nextVarSlot, false))
+                if (state.scope != nullptr &&
+                    !state.scope->bindFrameVar(varName, state.nextVarSlot, false,
+                                               HighlightTokenKind::Variable))
                     throw error(*node.filename, node.position,
                                 "generateIR：迭代变量「" + std::string(varName.begin(), varName.end()) +
                                     "」在当前词法作用域重复定义（SemanticCheck 阶段应已报错）");
@@ -1135,11 +1183,15 @@ namespace biuc
             if (nameNode != nullptr)
             {
                 const std::u8string name = irTokenText(*nameNode, 0);
+                if (const TokenStream::Token *nameToken = irLastTokenNode(*nameNode))
+                    irRecordHighlight(state, nameToken->position, nameToken->data,
+                                      HighlightTokenKind::Variable, HIGHLIGHT_MOD_DECLARATION);
                 const size_t aliasSlot = state.frameVarBase + state.nextVarSlot++;
                 if (state.scope != nullptr)
                 {
                     state.scope->pushBlockScope();
-                    state.scope->bindFrameVar(name, state.nextVarSlot - 1);
+                    state.scope->bindFrameVar(name, state.nextVarSlot - 1, false,
+                                              HighlightTokenKind::Variable);
                 }
                 mlir::Value nameBytes = irBytesLiteral(state.builder, state.block, state.ctxArg, name,
                                                        state.loc);
@@ -1375,7 +1427,7 @@ namespace biuc
         // 直筒代码因此仍是**单块**函数体（与引入 CFG 之前完全一致的形状）；只有出现
         // if / while / for / block 时才追加块，且语句生成始终跟着「当前块」走：
         // 控制流结束时 state.block 已切到它的汇合块，后续语句与函数出口都在那里。
-        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope);
+        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope, state.highlightTokens);
         bodyState.frameVarBase = peak; // 帧局部变量从求值栈峰值之后开始
         bodyState.moduleScope = moduleScope;
         bodyState.hasOwnClosure = plan.ownsClosure();
@@ -1470,6 +1522,15 @@ namespace biuc
         for (const AST *param : params)
             paramNames.push_back(irDefParamNameOf(*param));
 
+        if (const AST *nameNode = irDefPartOf(node, u8"def_name"))
+            irRecordHighlight(state, nameNode->position, name,
+                              irIsMemberMode(state) ? HighlightTokenKind::Method
+                                                    : HighlightTokenKind::Function,
+                              HIGHLIGHT_MOD_DECLARATION);
+        for (const AST *param : params)
+            irRecordHighlight(state, param->position, irDefParamNameOf(*param),
+                              HighlightTokenKind::Parameter, HIGHLIGHT_MOD_DECLARATION);
+
         const mlir::Location savedLoc = state.loc;
         const mlir::Location nodeLoc = state.nodeLoc(node);
         if (!mlir::isa<mlir::UnknownLoc>(nodeLoc))
@@ -1507,7 +1568,7 @@ namespace biuc
         auto defFn = moduleBuilder.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, symRef(symName), rawFnType);
         mlir::Block *body = defFn.addEntryBlock(moduleBuilder);
 
-        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope);
+        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope, state.highlightTokens);
         bodyState.frameVarBase = peak; // 帧局部变量从求值栈峰值之后开始
         bodyState.moduleScope = false;
         bodyState.hasOwnClosure = plan.ownsClosure();
@@ -1574,7 +1635,9 @@ namespace biuc
                                              irI64(bb, static_cast<int64_t>(closureSlot)),
                                              nameBytes, constraint, value, irBool(bb, false)},
                             nodeLoc);
-                if (state.scope != nullptr && !state.scope->bindClosureVar(pn, closureSlot, false))
+                if (state.scope != nullptr &&
+                    !state.scope->bindClosureVar(pn, closureSlot, false,
+                                                 HighlightTokenKind::Parameter))
                     throw error(*node.filename, node.position,
                                 "generateIR：参数「" + std::string(pn.begin(), pn.end()) +
                                     "」在本函数 closure 中重复定义（闭包分析结果不一致）");
@@ -1588,7 +1651,9 @@ namespace biuc
                                              irI64(bb, static_cast<int64_t>(frameSlot)),
                                              nameBytes, constraint, value, irBool(bb, false)},
                             nodeLoc);
-                if (state.scope != nullptr && !state.scope->bindFrameVar(pn, bodyState.nextVarSlot, false))
+                if (state.scope != nullptr &&
+                    !state.scope->bindFrameVar(pn, bodyState.nextVarSlot, false,
+                                               HighlightTokenKind::Parameter))
                     throw error(*node.filename, node.position,
                                 "generateIR：参数「" + std::string(pn.begin(), pn.end()) +
                                     "」重复定义（SemanticCheck 阶段应已报错）");
@@ -1675,7 +1740,8 @@ namespace biuc
             mlir::Block *thunkBlock = thunkFn.addEntryBlock(tb);
 
             const size_t tpeak = std::max<size_t>(1, irExpPeak(expr));
-            IrGenState thunkState(ctx, thunkBlock, state.moduleName, state.debug, state.scope);
+            IrGenState thunkState(ctx, thunkBlock, state.moduleName, state.debug, state.scope,
+                                  state.highlightTokens);
             thunkState.frameVarBase = tpeak;
             thunkState.moduleScope = false;
             thunkState.hasOwnClosure = false; // thunk 不拥有自己的 closure：起点就是定义处 closure
@@ -1821,7 +1887,8 @@ namespace biuc
                                              irFrameRead(state, kName), anyValue, fnObj,
                                              irBool(state.builder, true)},
                             state.loc);
-            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
+            if (state.scope != nullptr && !state.scope->bindClosureVar(
+                    name, closureSlot, true, HighlightTokenKind::Function))
                 throw error(*node.filename, node.position,
                             "generateIR：函数名「" + std::string(name.begin(), name.end()) +
                                 "」在本函数 closure 中重复定义（闭包分析结果不一致）");
@@ -1839,7 +1906,8 @@ namespace biuc
                                              irFrameRead(state, kName), anyValue, fnObj,
                                              irBool(state.builder, true)},
                             state.loc);
-            if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
+            if (state.scope != nullptr && !state.scope->bindFrameVar(
+                    name, state.nextVarSlot, true, HighlightTokenKind::Function))
                 throw error(*node.filename, node.position,
                             "generateIR：函数名「" + std::string(name.begin(), name.end()) +
                                 "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
@@ -1875,6 +1943,13 @@ namespace biuc
         if (name.empty())
             throw error(*node.filename, node.position, "generateIR：$IR/enum 缺少 enum 名");
         const std::vector<std::u8string> items = irEnumItemsOf(node);
+        if (const AST *nameNode = irEnumPartOf(node, u8"enum_name"))
+            irRecordHighlight(state, nameNode->position, name, HighlightTokenKind::Enum,
+                              HIGHLIGHT_MOD_DECLARATION);
+        for (const AST *sub : irAstChildren(node))
+            if (std::get<1>(sub->rule) == u8"enum_item")
+                irRecordHighlight(state, sub->position, irEnumPayloadNameOf(*sub),
+                                  HighlightTokenKind::EnumMember, HIGHLIGHT_MOD_DECLARATION);
 
         const mlir::Location savedLoc = state.loc;
         const mlir::Location nodeLoc = state.nodeLoc(node);
@@ -1949,7 +2024,8 @@ namespace biuc
                                              irFrameRead(state, kName), anyValue, enumObj,
                                              irBool(state.builder, true)},
                             state.loc);
-            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
+            if (state.scope != nullptr &&
+                !state.scope->bindClosureVar(name, closureSlot, true, HighlightTokenKind::Enum))
                 throw error(*node.filename, node.position,
                             "generateIR：enum 名「" + std::string(name.begin(), name.end()) +
                                 "」在本函数 closure 中重复定义（闭包分析结果不一致）");
@@ -1967,7 +2043,8 @@ namespace biuc
                                              irFrameRead(state, kName), anyValue, enumObj,
                                              irBool(state.builder, true)},
                             state.loc);
-            if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
+            if (state.scope != nullptr && !state.scope->bindFrameVar(
+                    name, state.nextVarSlot, true, HighlightTokenKind::Enum))
                 throw error(*node.filename, node.position,
                             "generateIR：enum 名「" + std::string(name.begin(), name.end()) +
                                 "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
@@ -2003,6 +2080,27 @@ namespace biuc
         if (name.empty())
             throw error(*node.filename, node.position, "generateIR：$IR/interface 缺少接口名");
         const std::vector<const AST *> members = irInterfaceMembersOf(node);
+        if (const AST *nameNode = irInterfacePartOf(node, u8"interface_name"))
+            irRecordHighlight(state, nameNode->position, name, HighlightTokenKind::Interface,
+                              HIGHLIGHT_MOD_DECLARATION);
+        for (const AST *member : members)
+        {
+            const bool isFunc = irInterfaceMemberIsFunc(*member);
+            if (const AST *memberNameNode = irInterfacePartOf(*member, u8"interface_member_name"))
+                irRecordHighlight(state, memberNameNode->position,
+                                  irInterfaceMemberNameOf(*member),
+                                  isFunc ? HighlightTokenKind::Method
+                                         : HighlightTokenKind::Property,
+                                  HIGHLIGHT_MOD_DECLARATION |
+                                      (!isFunc && irInterfaceMemberIsConst(*member)
+                                           ? HIGHLIGHT_MOD_READONLY
+                                           : 0u));
+            if (isFunc)
+                for (const AST *sub : irAstChildren(*member))
+                    if (std::get<1>(sub->rule) == u8"def_param")
+                        irRecordHighlight(state, sub->position, irDefParamNameOf(*sub),
+                                          HighlightTokenKind::Parameter, HIGHLIGHT_MOD_DECLARATION);
+        }
 
         const mlir::Location savedLoc = state.loc;
         const mlir::Location nodeLoc = state.nodeLoc(node);
@@ -2110,7 +2208,8 @@ namespace biuc
                                              irFrameRead(state, kName), anyValue, interfaceObj,
                                              irBool(state.builder, true)},
                             state.loc);
-            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
+            if (state.scope != nullptr &&
+                !state.scope->bindClosureVar(name, closureSlot, true, HighlightTokenKind::Interface))
                 throw error(*node.filename, node.position,
                             "generateIR：interface 名「" + std::string(name.begin(), name.end()) +
                                 "」在本函数 closure 中重复定义（闭包分析结果不一致）");
@@ -2128,7 +2227,8 @@ namespace biuc
                                              irFrameRead(state, kName), anyValue, interfaceObj,
                                              irBool(state.builder, true)},
                             state.loc);
-            if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
+            if (state.scope != nullptr && !state.scope->bindFrameVar(
+                    name, state.nextVarSlot, true, HighlightTokenKind::Interface))
                 throw error(*node.filename, node.position,
                             "generateIR：interface 名「" + std::string(name.begin(), name.end()) +
                                 "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
@@ -2319,6 +2419,9 @@ namespace biuc
         const std::vector<const AST *> members = irClassMembersOf(node);
         const std::vector<const AST *> mixinArgs = irClassMixinArgsOf(node);
         const std::vector<const AST *> specParams = irClassSpecParamsOf(node);
+        if (const AST *nameNode = irClassPartOf(node, u8"class_name"))
+            irRecordHighlight(state, nameNode->position, name, HighlightTokenKind::Class,
+                              HIGHLIGHT_MOD_DECLARATION);
 
         const mlir::Location savedLoc = state.loc;
         const mlir::Location nodeLoc = state.nodeLoc(node);
@@ -2433,7 +2536,8 @@ namespace biuc
             auto thunkFn = tb.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, mlir::StringAttr::get(&ctx, mlir::StringRef(reinterpret_cast<const char *>(thunkName.data()), thunkName.size())), rawFnType);
             mlir::Block *thunkBlock = thunkFn.addEntryBlock(tb);
             const size_t tpeak = std::max<size_t>(1, irExpPeak(expr));
-            IrGenState thunkState(ctx, thunkBlock, state.moduleName, state.debug, state.scope);
+            IrGenState thunkState(ctx, thunkBlock, state.moduleName, state.debug, state.scope,
+                                  state.highlightTokens);
             thunkState.frameVarBase = tpeak;
             thunkState.moduleScope = false;
             thunkState.hasOwnClosure = false;
@@ -2572,7 +2676,7 @@ namespace biuc
         auto prefillFn = mb.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, symRef(prefillSym), rawFnType);
         mlir::Block *pb = prefillFn.addEntryBlock(mb);
 
-        IrGenState ps(ctx, pb, state.moduleName, state.debug, state.scope);
+        IrGenState ps(ctx, pb, state.moduleName, state.debug, state.scope, state.highlightTokens);
         ps.frameVarBase = prefillPeak;
         ps.moduleScope = false;
         ps.hasOwnClosure = false; // 预填充体不拥有自己的 closure
@@ -2732,7 +2836,8 @@ namespace biuc
                                              irFrameRead(state, kName), anyValue, classObj,
                                              irBool(state.builder, true)},
                             state.loc);
-            if (state.scope != nullptr && !state.scope->bindClosureVar(name, closureSlot, true))
+            if (state.scope != nullptr &&
+                !state.scope->bindClosureVar(name, closureSlot, true, HighlightTokenKind::Class))
                 throw error(*node.filename, node.position,
                             "generateIR：class 名「" + std::string(name.begin(), name.end()) +
                                 "」在本函数 closure 中重复定义（闭包分析结果不一致）");
@@ -2750,7 +2855,8 @@ namespace biuc
                                              irFrameRead(state, kName), anyValue, classObj,
                                              irBool(state.builder, true)},
                             state.loc);
-            if (state.scope != nullptr && !state.scope->bindFrameVar(name, state.nextVarSlot, true))
+            if (state.scope != nullptr && !state.scope->bindFrameVar(
+                    name, state.nextVarSlot, true, HighlightTokenKind::Class))
                 throw error(*node.filename, node.position,
                             "generateIR：class 名「" + std::string(name.begin(), name.end()) +
                                 "」在当前词法作用域重复定义（VarRegister 阶段应已报错）");
@@ -2888,9 +2994,18 @@ namespace biuc
     // 与 irGenerateFunc / irDispatch 完全一致。
     inline void irBindModuleScope(LexicalScope &scope, const AST &root)
     {
-        // (名字, 是否只读)：import 绑定恒只读（import.md §4）；`$IR/var_def` 取 subId
-        //（0 = let / 1 = const）。只读性供赋值语句的编译期左值检查用（assign.md §3.1）。
-        std::vector<std::pair<std::u8string, bool>> bound;
+        // 模块作用域的编译期绑定元数据：名字 / 只读 / semantic-token category /
+        // 是否 builtin。只读性供赋值语句的左值检查用（assign.md §3.1）；其余字段仅给
+        // semantic highlighting 用。import 绑定恒只读（import.md §4）；`$IR/var_def`
+        // 取 subId（0 = let / 1 = const）。
+        struct ModuleBinding
+        {
+            std::u8string name;
+            bool isConst = true;
+            HighlightTokenKind kind = HighlightTokenKind::Variable;
+            bool defaultLibrary = false;
+        };
+        std::vector<ModuleBinding> bound;
         for (const AST *func : irAstChildren(root))
         {
             if (func->rule != RuleKey{IR_RULE_SET, u8"func"})
@@ -2902,9 +3017,24 @@ namespace biuc
             {
                 if (stmt->rule == RuleKey{IR_RULE_SET, u8"import"})
                 {
+                    const AST *pkg = nullptr;
+                    std::vector<const AST *> segs;
+                    for (const AST *sub : irAstChildren(*stmt))
+                    {
+                        if (std::get<1>(sub->rule) == u8"import_pkg")
+                            pkg = sub;
+                        else if (std::get<1>(sub->rule) == u8"import_seg")
+                            segs.push_back(sub);
+                    }
+                    const bool builtinImport = pkg == nullptr && segs.size() == 1 &&
+                                               irTokenText(*segs.front(), 0) == u8"builtin";
                     for (const AST *sub : irAstChildren(*stmt))
                         if (std::get<1>(sub->rule) == u8"import_bind")
-                            bound.emplace_back(irImportBoundName(*sub), /*isConst=*/true);
+                            bound.push_back(ModuleBinding{
+                                irImportBoundName(*sub), /*isConst=*/true,
+                                sub->subId == 2 ? HighlightTokenKind::Variable
+                                                : HighlightTokenKind::Namespace,
+                                builtinImport});
                 }
                 else if (irIsVarDef(*stmt))
                 {
@@ -2916,7 +3046,8 @@ namespace biuc
                     if (name.empty())
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/var_def 缺少变量名 token");
-                    bound.emplace_back(name, /*isConst=*/stmt->subId == 1);
+                    bound.push_back(ModuleBinding{name, /*isConst=*/stmt->subId == 1,
+                                                  HighlightTokenKind::Variable});
                 }
                 else if (irIsDefNode(*stmt))
                 {
@@ -2925,7 +3056,8 @@ namespace biuc
                     if (name.empty())
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/def 缺少函数名");
-                    bound.emplace_back(name, /*isConst=*/true);
+                    bound.push_back(ModuleBinding{name, /*isConst=*/true,
+                                                  HighlightTokenKind::Function});
                 }
                 else if (irIsEnumNode(*stmt))
                 {
@@ -2934,7 +3066,8 @@ namespace biuc
                     if (name.empty())
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/enum 缺少 enum 名");
-                    bound.emplace_back(name, /*isConst=*/true);
+                    bound.push_back(ModuleBinding{name, /*isConst=*/true,
+                                                  HighlightTokenKind::Enum});
                 }
                 else if (irIsInterfaceNode(*stmt))
                 {
@@ -2944,7 +3077,8 @@ namespace biuc
                     if (name.empty())
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/interface 缺少接口名");
-                    bound.emplace_back(name, /*isConst=*/true);
+                    bound.push_back(ModuleBinding{name, /*isConst=*/true,
+                                                  HighlightTokenKind::Interface});
                 }
                 else if (irIsClassNode(*stmt))
                 {
@@ -2953,7 +3087,8 @@ namespace biuc
                     if (name.empty())
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/class 缺少类名");
-                    bound.emplace_back(name, /*isConst=*/true);
+                    bound.push_back(ModuleBinding{name, /*isConst=*/true,
+                                                  HighlightTokenKind::Class});
                 }
                 else if (irIsDecoratedNode(*stmt))
                 {
@@ -2964,28 +3099,42 @@ namespace biuc
                         throw error(*stmt->filename, stmt->position,
                                     "generateIR：$IR/decorated 缺少被装饰的定义");
                     std::u8string name;
+                    HighlightTokenKind kind = HighlightTokenKind::Variable;
                     if (irIsDefNode(*definition))
+                    {
                         name = irDefNameOf(*definition);
+                        kind = HighlightTokenKind::Function;
+                    }
                     else if (irIsEnumNode(*definition))
+                    {
                         name = irEnumNameOf(*definition);
+                        kind = HighlightTokenKind::Enum;
+                    }
                     else if (irIsInterfaceNode(*definition))
+                    {
                         name = irInterfaceNameOf(*definition);
+                        kind = HighlightTokenKind::Interface;
+                    }
                     else if (irIsClassNode(*definition))
+                    {
                         name = irClassNameOf(*definition);
+                        kind = HighlightTokenKind::Class;
+                    }
                     if (name.empty())
                         throw error(*definition->filename, definition->position,
                                     "generateIR：$IR/decorated 的被装饰定义缺少名字");
-                    bound.emplace_back(name, /*isConst=*/true);
+                    bound.push_back(ModuleBinding{name, /*isConst=*/true, kind});
                 }
             }
         }
         for (const auto &entry : bound)
         {
-            const std::u8string &name = entry.first;
+            const std::u8string &name = entry.name;
             // 重名：模块 closure 一个名字只能有一条 var_desc（运行期 biu_scope_var_def /
             // biu_scope_define 同样拒绝）。VarRegister 已按 rootScope 双向查重，这里是
             // 生成期的兜底（例如嵌入宿主绕过 transform 直接喂 $IR 树）。
-            if (!scope.bindClosureVar(name, scope.closureVarCount(), entry.second))
+            if (!scope.bindClosureVar(name, scope.closureVarCount(), entry.isConst, entry.kind,
+                                      entry.defaultLibrary))
                 throw error(*root.filename, root.position,
                             "generateIR：模块作用域变量名重复（" + std::string(name.begin(), name.end()) + "）");
         }
@@ -3006,7 +3155,8 @@ namespace biuc
     inline mlir::OwningOpRef<mlir::ModuleOp> generateIR(mlir::MLIRContext &ctx, const AST &root,
                                                        std::u8string_view moduleName,
                                                        bool emitDebugInfo = true,
-                                                       std::span<const std::u8string> ambientVars = {})
+                                                       std::span<const std::u8string> ambientVars = {},
+                                                       HighlightTokenCollector *highlightTokens = nullptr)
     {
         if (root.rule != RuleKey{IR_RULE_SET, u8"module"})
             throw error(*root.filename, root.position, "generateIR：根节点必须为 $IR/module");
@@ -3057,7 +3207,7 @@ namespace biuc
         irBindModuleScope(scope, root);
 
         // $IR/module 的子节点 → MLIR 节点，按表分派并追加到 module body
-        IrGenState state(ctx, body, moduleName, &debugInfo, &scope);
+        IrGenState state(ctx, body, moduleName, &debugInfo, &scope, highlightTokens);
         irDispatch(state, root);
 
         return mlir::OwningOpRef<mlir::ModuleOp>(moduleOp);

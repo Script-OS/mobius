@@ -86,6 +86,7 @@ namespace biuc
     struct ClassStmtInfo
     {
         std::u8string name;              // 类名
+        Tokenizer::CodePosition namePosition; // 类名 token 的源码位置
         std::vector<DefItem> specParams; // 类型特化参数（typeArgList；可为空）
         const AST *body = nullptr;       // 类体子块（builtin/classBlock）
     };
@@ -177,6 +178,7 @@ namespace biuc
         if (kw.type != Tokenizer::TokenType::Word || kw.data != u8"class")
             return std::nullopt;
         info.name = std::get<TokenStream::Token>(root->subNodes[1]).data;
+        info.namePosition = std::get<TokenStream::Token>(root->subNodes[1]).position;
         if (info.name.empty())
             return std::nullopt;
 
@@ -691,7 +693,7 @@ namespace biuc
             ir.subId = 0;
             ir.filename = node.filename;
             ir.position = node.position;
-            ir.subNodes.push_back(defMakeNameNode(u8"class_name", node, info->name));
+            ir.subNodes.push_back(defMakeNameNode(u8"class_name", node, info->name, info->namePosition));
 
             // 类型特化参数：与 $IR/def 的参数载荷同形（$IR/def_param，subId 0）
             if (!info->specParams.empty())

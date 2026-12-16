@@ -34,6 +34,7 @@
 #include "llvm/BinaryFormat/Dwarf.h"         // DW_LANG_*（DICompileUnit 的语言码）
 
 #include "closure.hpp"   // IrClosurePlan（闭包捕获计划，docs/grammar/def.md §5）
+#include "highlight_tokens.hpp" // 可选语义高亮 token 收集器
 #include "parser.hpp"    // AST / error()
 #include "scope.hpp"     // LexicalScope（编译期词法作用域解析，docs/grammar/exp.md §9.8）
 #include "transform.hpp" // IR_RULE_SET / BUILTIN_RULE_SET
@@ -137,6 +138,8 @@ namespace biuc
         mlir::Location loc;               // 「当前生成位置」，默认 UnknownLoc
         LexicalScope *scope = nullptr; // 编译期词法作用域（generateIR 建立、逐层转发；
                                        // 生成期按源码顺序绑定变量名 → 非 const）
+        HighlightTokenCollector *highlightTokens = nullptr; // 语义高亮旁路收集器（默认关闭；
+                                                             // 只记录，不影响生成结果）
         size_t frameVarBase = 0;          // 帧内局部变量起始槽（= 本函数的求值栈峰值）
         size_t nextVarSlot = 0;           // 本函数**下一个**帧变量槽（函数级序数，源码顺序递增；
                                           // 控制流级作用域在运行期无实体，不重新编号）
@@ -193,9 +196,10 @@ namespace biuc
         size_t memberScratch = 0;
 
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
-                   IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr)
+                   IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr,
+                   HighlightTokenCollector *tokenCollector = nullptr)
             : ctx(context), block(target), moduleName(name), builder(&context), debug(debugInfo),
-              loc(mlir::UnknownLoc::get(&context)), scope(lexicalScope)
+              loc(mlir::UnknownLoc::get(&context)), scope(lexicalScope), highlightTokens(tokenCollector)
         {
             builder.setInsertionPointToEnd(target);
         }
@@ -217,6 +221,28 @@ namespace biuc
             frame = frameValue;
         }
     };
+
+    // 解析结果 → semantic-token 修饰符。source `const` 变量、import 绑定和 builtin
+    // 是只读着色对象；def / class / enum / interface 本身虽以 const 变量绑定，但
+    // 不属于语言层的 “只读变量” 语义，不额外加 readonly。
+    inline uint32_t irHighlightBindingModifiers(const VarBinding &binding)
+    {
+        if (binding.defaultLibrary)
+            return HIGHLIGHT_MOD_READONLY | HIGHLIGHT_MOD_DEFAULT_LIBRARY;
+        if (binding.isConst && (binding.kind == HighlightTokenKind::Variable ||
+                                binding.kind == HighlightTokenKind::Property ||
+                                binding.kind == HighlightTokenKind::Namespace))
+            return HIGHLIGHT_MOD_READONLY;
+        return 0;
+    }
+
+    inline void irRecordHighlight(IrGenState &state, const Tokenizer::CodePosition &position,
+                                  std::u8string_view text, HighlightTokenKind kind,
+                                  uint32_t modifiers = 0)
+    {
+        if (state.highlightTokens != nullptr)
+            state.highlightTokens->add(position, text, kind, modifiers);
+    }
 
     // ---- 语句级 CFG 辅助（docs/grammar/loop.md §4）----
     //

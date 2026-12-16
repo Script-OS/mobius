@@ -642,6 +642,9 @@ namespace biuc
             //（缺失处继承父节点，根兜底 {1,1}）——必须在全部 SyntaxConvert 之后，以免
             //影响转换回调内部按位置做的比较。
             fillMissingPositions(result);
+            // 最后一轮 SyntaxConvert 后父链可能已失效；语义高亮需要从 Member 节点查
+            // 其是否为调用目标（method/property），因此在最终 $IR 上重建父链。
+            linkParents(result);
             return result;
         }
     };

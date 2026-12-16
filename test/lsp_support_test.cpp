@@ -73,3 +73,30 @@ TEST_CASE("LspSupport.Utf16PositionAndRange", "[lsp]")
     CHECK(wholeUnicode.end.line == 1);
     CHECK(wholeUnicode.end.character == 0);
 }
+
+TEST_CASE("LspSupport.Utf16TokenSpan", "[lsp]")
+{
+    const std::string source = "a\xF0\x9F\x99\x82" "b\n注\n";
+
+    const auto emoji = utf16Span(source, 1, 2, 1); // U+1F642 = 2 UTF-16 code units
+    REQUIRE(emoji.has_value());
+    CHECK(emoji->position.line == 0);
+    CHECK(emoji->position.character == 1);
+    CHECK(emoji->length == 2);
+
+    const auto afterEmoji = utf16Span(source, 1, 3, 1); // b
+    REQUIRE(afterEmoji.has_value());
+    CHECK(afterEmoji->position.character == 3);
+    CHECK(afterEmoji->length == 1);
+
+    const auto cjk = utf16Span(source, 2, 1, 1);
+    REQUIRE(cjk.has_value());
+    CHECK(cjk->position.line == 1);
+    CHECK(cjk->position.character == 0);
+    CHECK(cjk->length == 1);
+
+    CHECK_FALSE(utf16Span(source, 1, 1, 4).has_value()); // 越过行尾
+    CHECK_FALSE(utf16Span(source, 1, 0, 1).has_value());
+    CHECK_FALSE(utf16Span(source, 9, 1, 1).has_value());
+    CHECK(utf16Span(source, 1, 1, 0).has_value()); // 零长度本身允许
+}

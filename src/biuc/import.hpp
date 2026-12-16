@@ -92,8 +92,11 @@ namespace biuc
     {
         ImportKind kind = ImportKind::Mod;
         std::vector<std::u8string> segments;     // 模块名各段（已去掉 ROOT/LIBS 头；绑定名用）
+        std::vector<Tokenizer::CodePosition> segmentPositions; // 与 segments 对齐
         std::vector<std::u8string> vars;         // 被引入的变量名（Mod* 形式为空）
+        std::vector<Tokenizer::CodePosition> varPositions; // 与 vars 对齐
         std::optional<std::u8string> alias;      // 别名（仅 *Alias 形式）
+        std::optional<Tokenizer::CodePosition> aliasPosition;
         bool builtinTarget = false;              // 目标为 runtime 内置 builtin 模块
         std::vector<package::ModulePath> levels; // 各前缀层（长度 = segments.size()）
         std::vector<bool> levelHasSource;        // 各层是否有源文件（→ 是否传 init 符号）
@@ -162,8 +165,11 @@ namespace biuc
     {
         ImportKind kind = ImportKind::Mod;
         std::vector<std::u8string> segments;
+        std::vector<Tokenizer::CodePosition> segmentPositions;
         std::vector<std::u8string> vars;
+        std::vector<Tokenizer::CodePosition> varPositions;
         std::optional<std::u8string> alias;
+        std::optional<Tokenizer::CodePosition> aliasPosition;
     };
 
     inline std::optional<ImportStmtInfo> importStmtInfo(const AST &stmt)
@@ -176,7 +182,10 @@ namespace biuc
         {
             info.kind = ImportKind::Mod;
             for (size_t i = 1; i < words.size(); ++i) // words[0] = import
+            {
                 info.segments.push_back(words[i]->data);
+                info.segmentPositions.push_back(words[i]->position);
+            }
         }
         else if (ruleName == u8"importModAlias")
         {
@@ -184,8 +193,12 @@ namespace biuc
             if (words.size() < 4) // import + ≥1 段 + as + 别名
                 return std::nullopt;
             info.alias = words.back()->data;
+            info.aliasPosition = words.back()->position;
             for (size_t i = 1; i + 2 < words.size(); ++i) // 去掉首 import 与尾 as + 别名
+            {
                 info.segments.push_back(words[i]->data);
+                info.segmentPositions.push_back(words[i]->position);
+            }
         }
         else if (ruleName == u8"importVar" || ruleName == u8"importVarAlias")
         {
@@ -205,12 +218,21 @@ namespace biuc
             if (withAlias && words.size() < importPos + 4) // import + 变量 + as + 别名
                 return std::nullopt;
             for (size_t i = 1; i < importPos; ++i) // words[0] = from
+            {
                 info.segments.push_back(words[i]->data);
+                info.segmentPositions.push_back(words[i]->position);
+            }
             const size_t varEnd = withAlias ? words.size() - 2 : words.size(); // 去尾 as + 别名
             for (size_t i = importPos + 1; i < varEnd; ++i)
+            {
                 info.vars.push_back(words[i]->data);
+                info.varPositions.push_back(words[i]->position);
+            }
             if (withAlias)
+            {
                 info.alias = words.back()->data;
+                info.aliasPosition = words.back()->position;
+            }
             if (info.vars.empty())
                 return std::nullopt;
         }
@@ -260,20 +282,21 @@ namespace biuc
 
     // 只含 token 的 AST 节点（$IR/import_seg、$IR/import_bind 的载荷）
     inline AST importMakeNode(const RuleKey &rule, size_t subId, const std::shared_ptr<std::string> &filename,
-                              const Tokenizer::CodePosition &position, const std::vector<std::u8string> &texts)
+                              const std::vector<Tokenizer::CodePosition> &positions,
+                              const std::vector<std::u8string> &texts)
     {
         AST node;
         node.rule = rule;
         node.subId = subId;
         node.filename = filename;
-        node.position = position;
-        for (const auto &text : texts)
+        node.position = positions.empty() ? Tokenizer::CodePosition{} : positions.front();
+        for (size_t i = 0; i < texts.size(); ++i)
         {
             node.subNodes.push_back(TokenStream::Token{
                 .type = Tokenizer::TokenType::Word,
                 .subtype = IdentifierTokenId,
-                .position = position,
-                .data = text,
+                .position = i < positions.size() ? positions[i] : node.position,
+                .data = texts[i],
             });
         }
         return node;
@@ -421,8 +444,13 @@ namespace biuc
             ImportEntry entry;
             entry.kind = info->kind;
             entry.segments = queryParts;
+            entry.segmentPositions = info->segmentPositions;
+            if (entry.segmentPositions.size() > queryParts.size())
+                entry.segmentPositions.erase(entry.segmentPositions.begin()); // ROOT / LIBS
             entry.vars = info->vars;
+            entry.varPositions = info->varPositions;
             entry.alias = info->alias;
+            entry.aliasPosition = info->aliasPosition;
             entry.filename = *node.filename;
             entry.row = static_cast<size_t>(node.position.row);
             entry.col = static_cast<size_t>(node.position.col);
@@ -589,37 +617,58 @@ namespace biuc
             ir.subId = 0;
             ir.filename = node.filename;
             ir.position = node.position;
+            auto sourcePosition = [&](const std::vector<Tokenizer::CodePosition> &positions,
+                                      size_t index) -> Tokenizer::CodePosition {
+                return index < positions.size() ? positions[index] : node.position;
+            };
+            auto segmentPosition = [&](size_t index) -> Tokenizer::CodePosition {
+                return sourcePosition(entry->segmentPositions, index);
+            };
+            auto canonicalPosition = [&](size_t index) -> Tokenizer::CodePosition {
+                // 非 builtin 的 canonicalParts 是 package 段之后的源模块段。
+                return sourcePosition(entry->segmentPositions,
+                                      entry->builtinTarget ? index : index + 1);
+            };
             // package 段（链根，目录型空白 module）：非 builtin 目标才有；subId = 首段模块
             // 在链中的下标（0 = package 段本身，如 LIBS.pkg / LIBS.pkg.mod；1 = 包内第一段）
             if (!entry->builtinTarget)
                 ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_pkg"},
-                                                     entry->firstSegIndex, node.filename, node.position,
-                                                     {entry->packageName}));
+                                                     entry->firstSegIndex, node.filename,
+                                                     {segmentPosition(0)}, {entry->packageName}));
             // 规范模块段（不含 package 段）：subId = 1 该段有源文件（传 init 符号）/ 0 目录型
             for (size_t j = 0; j < entry->canonicalParts.size(); ++j)
                 ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_seg"},
                                                      entry->canonicalHasSource[j] ? 1 : 0, node.filename,
-                                                     node.position, {entry->canonicalParts[j]}));
+                                                     {canonicalPosition(j)}, {entry->canonicalParts[j]}));
             // 绑定节点：0 = 根模块（首段）；1 = 末段模块；2 = 末段模块的成员变量
             switch (entry->kind)
             {
             case ImportKind::Mod:
                 ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 0,
-                                                     node.filename, node.position, {entry->segments.front()}));
+                                                     node.filename, {segmentPosition(0)},
+                                                     {entry->segments.front()}));
                 break;
             case ImportKind::ModAlias:
                 ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 1,
-                                                     node.filename, node.position, {*entry->alias}));
+                                                     node.filename,
+                                                     {entry->aliasPosition.value_or(node.position)},
+                                                     {*entry->alias}));
                 break;
             case ImportKind::Var:
-                for (const auto &v : entry->vars)
+                for (size_t i = 0; i < entry->vars.size(); ++i)
+                {
+                    const auto position = sourcePosition(entry->varPositions, i);
                     ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 2,
-                                                         node.filename, node.position, {v, v}));
+                                                         node.filename, {position, position},
+                                                         {entry->vars[i], entry->vars[i]}));
+                }
                 break;
             case ImportKind::VarAlias:
-                ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 2,
-                                                     node.filename, node.position,
-                                                     {entry->vars.front(), *entry->alias}));
+                ir.subNodes.push_back(importMakeNode(
+                    RuleKey{std::u8string(IR_RULE_SET), u8"import_bind"}, 2, node.filename,
+                    {sourcePosition(entry->varPositions, 0),
+                     entry->aliasPosition.value_or(node.position)},
+                    {entry->vars.front(), *entry->alias}));
                 break;
             }
             return {std::move(ir)};

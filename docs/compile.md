@@ -456,3 +456,24 @@ $IR AST --generateIR--> MLIR(func/llvm/scf/cf) --convert-scf-to-cf--> --convert-
 - **无 `DILexicalBlock` 作用域树**：单块函数体，函数级 subprogram 足以表达行表。
 - **只用 `DIEmissionKind::LineTablesOnly`**：不产出类型 / 变量 DI。
 - **不落 `.o` / `.debug_line`**：验证到 LLVM IR 的 `!dbg` 元数据为止；由 `!dbg` 生成 `.debug_line` 是 LLVM 的既有职责。
+
+## 12. 语义高亮 token 收集（compiler 侧）
+
+compiler 提供一套**只读旁路**的 highlight-token 收集能力，供 `biu ls` 的 `textDocument/semanticTokens/full` 使用（协议与图例见 [cli.md](cli.md) §9）。它不参与语义检查、MLIR 生成或运行期 ABI；默认关闭，`build` / `run` 不开启。
+
+### 12.1 数据模型
+
+- `src/biuc/highlight_tokens.hpp` 定义 `HighlightTokenKind`（`namespace` / `class` / `enum` / `interface` / `parameter` / `variable` / `property` / `enumMember` / `function` / `method` / `keyword` / `comment` / `string` / `number` / `operator`）与 modifier 位（`declaration` / `readonly` / `defaultLibrary`）。
+- `HighlightTokenSpan` 贮存源码 `Tokenizer::CodePosition`（1-based 行列）、**code-point 长度**、类别和 modifier 位；UTF-16 换算留给 LSP 层。类别枚举顺序与 `biu ls` 的 legend 直接对齐。
+- `HighlightTokenCollector` 是可选的 `IrGenState` 旁路指针；未启用时所有记录操作都是空操作。`CollectLexicalHighlightTokens` 从 TokenStream 产出 `keyword` / `comment` / `string` / `number` / `operator`，并跳过非关键字 Word 标识符，交给语义路径处理。`normalizeHighlightTokens` 按位置排序、合并同范围同类别并丢弃重叠项。
+
+### 12.2 作用域元数据与代码生成钩子
+
+- `LexicalScope` 的 `SlotInfo` / `VarBinding` 增加 token category、只读与 `defaultLibrary` 元数据；`bindFrameVar` / `bindClosureVar` 的现有参数保持默认值，生成路径逐处传入实际声明类别（变量 / 参数 / 函数 / 类 / 枚举 / 接口 / import namespace / import variable）。builtin 兜底由 `builtinHighlightKind` 给出类别并带 `defaultLibrary`。
+- `generateIR` 增加末位可选 `HighlightTokenCollector*`，`IrGenState` 将其转发到函数体、默认值 thunk 与类预填充状态。声明站点（var/def/enum/interface/class/import/loop/except）记录 `declaration` token，读取与赋值站点记录引用 token；成员声明/访问区分 property/method，method 的判定依据是**调用上下文**（Member 节点是否为 FuncCall/TypeSpec 的 callee，不推导 receiver 类型）。
+- 为了让声明 token 指向真实名字而不是整条语句起点，`$IR` 的 name/param 载荷保留 parser token 的原始位置（var / def / enum / class / interface / import / loop 的构造点）。`runTransforms` 末尾对最终 `$IR` 重建 parent 链，成员调用的 method/property 判定因此可沿最终树查询。
+- 词法 token 与语义标识符在 `CompileManager` 编译成功后合并、排序、去重后写入 `CompileResult::highlightTokens`。`CompileManager` 构造参数 `collectHighlightTokens` 默认 `false`；`biu ls` 诊断编译显式开启，因此开启与否不影响 MLIR 文本，也不改变 `CompileResult` 既有字段。
+
+### 12.3 验证
+
+`test/semantic_highlight_test.cpp` 覆盖词法类别、Unicode code-point 长度、变量/参数/函数/类型/成员/import/builtin 分类及 modifier 位；`test/compile_manager_test.cpp` 覆盖默认关闭为空、开启后产出、以及开启/关闭时 MLIR 文本一致。协议层的 UTF-16 编码与文档版本缓存测试见 [cli.md](cli.md) §9。

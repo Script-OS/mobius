@@ -133,6 +133,26 @@ namespace biuc
         return tokens.back();
     }
 
+    inline void irCollectTokenNodes(const AST &node, std::vector<const TokenStream::Token *> &out)
+    {
+        for (const auto &sub : node.subNodes)
+        {
+            if (std::holds_alternative<TokenStream::Token>(sub))
+                out.push_back(&std::get<TokenStream::Token>(sub));
+            else if (std::holds_alternative<AST>(sub))
+                irCollectTokenNodes(std::get<AST>(sub), out);
+        }
+    }
+
+    // 成员名 token 的位置/原文；语义高亮需要在真正的 `.Identifier` 位置记录 token，
+    // 不能使用 Member 节点本身的 base 起点。
+    inline const TokenStream::Token *irLastTokenNode(const AST &node)
+    {
+        std::vector<const TokenStream::Token *> tokens;
+        irCollectTokenNodes(node, tokens);
+        return tokens.empty() ? nullptr : tokens.back();
+    }
+
     // ---- 括号后缀的列表载荷（FuncCall `(…)` / Index `[…]` / TypeSpec `{…}` / FuncType 参数表）----
     //
     // 解析引擎把列表规则的结果原样放进 SeqNode 结果里，形状（test/common_exp_test.cpp 锁定）：
@@ -272,6 +292,7 @@ namespace biuc
         const std::optional<VarBinding> binding = state.scope->resolve(name);
         if (!binding)
             irUndefinedVar(node, name);
+        irRecordHighlight(state, node.position, name, binding->kind, irHighlightBindingModifiers(*binding));
 
         mlir::Value value;
         switch (binding->place)
@@ -561,6 +582,17 @@ namespace biuc
         return irLowerExp(state, stack, irExpChild(node, 0));
     }
 
+    // 成员引用是否为调用目标（`base.name(...)` / `base.name{...}`）。首版不推导 receiver
+    // 类型，按调用上下文区分 method/property（规格明确此规则）。
+    inline bool irMemberIsCallTarget(const AST &node)
+    {
+        const AST *parent = node.parent;
+        if (parent == nullptr || parent->rule != RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"})
+            return false;
+        return parent->subId == static_cast<size_t>(CommonExpId::FuncCall) ||
+               parent->subId == static_cast<size_t>(CommonExpId::TypeSpec);
+    }
+
     // ---- 层 1：成员访问（base 占槽 d，读取结果覆写 d）----
     // 只走 `biu_get`（**默认解 ref**，docs/grammar/ref.md §6）——成员读没有「保持 ref」
     // 变体：`biu_get` 的解 ref 不可撤销，且成员槽里不可能存在 ref（ops.h §10）。
@@ -568,7 +600,12 @@ namespace biuc
     {
         const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // depth = slot + 1
         // 成员名在 `.Identifier` 后缀的 SeqNode 结果里（子 AST 的最后一个 token）
-        const std::u8string name = irLastToken(irExpChild(node, 1));
+        const AST &suffix = irExpChild(node, 1);
+        const std::u8string name = irLastToken(suffix);
+        if (const TokenStream::Token *memberToken = irLastTokenNode(suffix))
+            irRecordHighlight(state, memberToken->position, memberToken->data,
+                              irMemberIsCallTarget(node) ? HighlightTokenKind::Method
+                                                         : HighlightTokenKind::Property);
         mlir::Value nameBytes = irBytesLiteral(state, name);
         mlir::Value base = irFrameRead(state, slot);
         mlir::Value value = irCall(state, "biu_get", /*hasResult=*/true,

@@ -68,6 +68,7 @@ namespace biuc
     struct DefItem
     {
         std::u8string name;            // 参数名（或类型参数名）
+        Tokenizer::CodePosition namePosition; // 参数名 token 的源码位置
         const AST *typeExpr = nullptr; // 约束子表达式（nullptr = 省略）
         const AST *defaultExpr = nullptr; // 默认值子表达式（nullptr = 省略）
     };
@@ -76,6 +77,7 @@ namespace biuc
     struct DefStmtInfo
     {
         std::u8string name;               // 函数名
+        Tokenizer::CodePosition namePosition; // 函数名 token 的源码位置
         std::vector<DefItem> typeArgs;    // 类型特化参数（typeArgList；可为空 = 无该组）
         std::vector<DefItem> params;      // 一般参数（argList；可为空 = `()`）
         const AST *retExpr = nullptr;     // 返回值约束子表达式
@@ -106,6 +108,18 @@ namespace biuc
         std::vector<std::u8string> out;
         defCollectTokens(node, out);
         return out;
+    }
+
+    // 子树内全部 token 指针（与 defCollectTokens 同顺序；声明名字位置/长度用）。
+    inline void defCollectTokenNodes(const AST &node, std::vector<const TokenStream::Token *> &out)
+    {
+        for (const auto &sub : node.subNodes)
+        {
+            if (std::holds_alternative<TokenStream::Token>(sub))
+                out.push_back(&std::get<TokenStream::Token>(sub));
+            else if (std::holds_alternative<AST>(sub))
+                defCollectTokenNodes(std::get<AST>(sub), out);
+        }
     }
 
     // 列表节点（`( … )` / `{ … }`）→ 括号之间的载荷 AST；空列表的载荷是空 SeqNode。
@@ -163,6 +177,7 @@ namespace biuc
             return std::nullopt;
         DefItem out;
         out.name = std::get<TokenStream::Token>(item.subNodes[0]).data;
+        out.namePosition = std::get<TokenStream::Token>(item.subNodes[0]).position;
         if (out.name.empty())
             return std::nullopt;
         if (std::holds_alternative<AST>(item.subNodes[1]))
@@ -199,10 +214,12 @@ namespace biuc
         // root = SeqNode{ 'def', 名字, 类型参数组, 参数列表, '->', 返回约束 }
         if (root->subNodes.size() < 6)
             return std::nullopt;
-        const std::vector<std::u8string> tokens = defTokens(stmt);
-        if (tokens.size() < 2)
+        std::vector<const TokenStream::Token *> tokenNodes;
+        defCollectTokenNodes(stmt, tokenNodes);
+        if (tokenNodes.size() < 2)
             return std::nullopt;
-        info.name = tokens[1];
+        info.name = tokenNodes[1]->data;
+        info.namePosition = tokenNodes[1]->position;
         if (info.name.empty())
             return std::nullopt;
 
@@ -261,17 +278,18 @@ namespace biuc
 
     // 单 token（名字）载荷节点：$IR/def_name / $IR/def_param（参数名）
     inline AST defMakeNameNode(const std::u8string_view ruleName, const AST &from,
-                               const std::u8string &name, size_t subId = 0)
+                               const std::u8string &name, const Tokenizer::CodePosition &position,
+                               size_t subId = 0)
     {
         AST node;
         node.rule = RuleKey{std::u8string(IR_RULE_SET), std::u8string(ruleName)};
         node.subId = subId;
         node.filename = from.filename;
-        node.position = from.position;
+        node.position = position;
         node.subNodes.push_back(TokenStream::Token{
             .type = Tokenizer::TokenType::Word,
             .subtype = IdentifierTokenId,
-            .position = from.position,
+            .position = position,
             .data = name,
         });
         return node;
@@ -303,12 +321,12 @@ namespace biuc
         node.rule = RuleKey{std::u8string(IR_RULE_SET), u8"def_param"};
         node.subId = static_cast<decltype(node.subId)>(subId);
         node.filename = from.filename;
-        node.position = from.position;
+        node.position = item.namePosition;
         // 参数名 = def_param 的**首个裸 token**（不另设子节点，docs/grammar/def.md §2）
         node.subNodes.push_back(TokenStream::Token{
             .type = Tokenizer::TokenType::Word,
             .subtype = IdentifierTokenId,
-            .position = node.position,
+            .position = item.namePosition,
             .data = item.name,
         });
         if (item.typeExpr != nullptr)
@@ -647,7 +665,7 @@ namespace biuc
             ir.subId = 0;
             ir.filename = node.filename;
             ir.position = node.position;
-            ir.subNodes.push_back(defMakeNameNode(u8"def_name", node, info->name));
+            ir.subNodes.push_back(defMakeNameNode(u8"def_name", node, info->name, info->namePosition));
             // 类型特化参数：整组包一层 $IR/def_spec（无该组则不伪造空节点）
             if (!info->typeArgs.empty())
             {

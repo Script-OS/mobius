@@ -2,6 +2,7 @@
 #ifndef BIUC_LSP_SUPPORT_HPP
 #define BIUC_LSP_SUPPORT_HPP
 
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -28,6 +29,16 @@ namespace biuc::lsp_support
     // 将编译器 1-based row/column（column 按 Unicode code point 计数）转换为 LSP
     // 0-based Position（column 按 UTF-16 code unit 计数）。row/column 越界时返回 nullopt。
     std::optional<lsp::Position> utf16Position(std::string_view text, int row, int column);
+
+    // 一个 token 的 LSP 起点 + UTF-16 code-unit 长度。row/column 与 codePointLength
+    // 均按 compiler 的 code-point 坐标系；超出行界或 column 非法时返回 nullopt。
+    struct Utf16Span
+    {
+        lsp::Position position;
+        lsp::Uint length = 0;
+    };
+    std::optional<Utf16Span> utf16Span(std::string_view text, int row, int column,
+                                       std::size_t codePointLength);
 
     // 从同一行错误位置到行尾的 LSP Range；row/column 越界时返回 nullopt。
     std::optional<lsp::Range> diagnosticRange(std::string_view text, int row, int column);

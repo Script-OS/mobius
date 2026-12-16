@@ -69,6 +69,7 @@ namespace biuc
     {
         VarKind kind = VarKind::Let;
         std::u8string name;         // 变量名（第 ② 部分）
+        Tokenizer::CodePosition namePosition; // 变量名 token 的源码位置
         const AST *typeExpr = nullptr; // 类型约束子表达式（第 ③ 部分；nullptr = 省略）
         const AST *initExpr = nullptr; // 初始化子表达式（第 ④ 部分；nullptr = 省略）
     };
@@ -113,6 +114,7 @@ namespace biuc
         else
             return std::nullopt;
         info.name = std::get<TokenStream::Token>(seq->subNodes[1]).data;
+        info.namePosition = std::get<TokenStream::Token>(seq->subNodes[1]).position;
         if (info.name.empty())
             return std::nullopt;
         if (std::holds_alternative<AST>(seq->subNodes[2]))
@@ -295,7 +297,7 @@ namespace biuc
             ir.subId = info->kind == VarKind::Const ? 1 : 0; // 0 = let、1 = const
             ir.filename = node.filename;
             ir.position = node.position;
-            ir.subNodes.push_back(varMakeNameNode(node.filename, node.position, info->name));
+            ir.subNodes.push_back(varMakeNameNode(node.filename, info->namePosition, info->name));
             // 可选的载荷子节点按固定顺序追加；有无由规则名判定（$IR/var_type /
             // $IR/var_init），省略的部分**不伪造空节点**——$IR 如实反映源码。
             if (info->typeExpr != nullptr)

@@ -317,3 +317,47 @@ TEST_CASE("CompileManager.ReachableModulesDependencyFirst", "[CompileManager]")
     for (const auto &module : reachable.modules)
         CHECK_FALSE(module.mlir.empty());
 }
+
+TEST_CASE("CompileManager.HighlightTokensOptIn", "[CompileManager]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "let x: Any = 1\n");
+    auto a = fileModule(dir.path, u8"a");
+
+    CompileManager off(dir.path / ".biu_cache_off", makeResolver(dir.path));
+    off.clean();
+    REQUIRE_NOTHROW(off.emit(a).wait());
+    const auto offResult = off.tryResult(a);
+    REQUIRE(offResult.has_value());
+    CHECK(offResult->highlightTokens.empty());
+
+    CompileManager on(dir.path / ".biu_cache_on", makeResolver(dir.path), nullptr,
+                      /*collectHighlightTokens=*/true);
+    on.clean();
+    REQUIRE_NOTHROW(on.emit(a).wait());
+    const auto onResult = on.tryResult(a);
+    REQUIRE(onResult.has_value());
+    CHECK_FALSE(onResult->highlightTokens.empty());
+    CHECK(onResult->mlir == offResult->mlir);
+
+    bool hasVariableDecl = false;
+    bool hasBuiltinClass = false;
+    bool hasLexicalKeyword = false;
+    for (const auto &token : onResult->highlightTokens)
+    {
+        if (token.kind == biuc::HighlightTokenKind::Variable && token.position.row == 1 &&
+            token.position.col == 5 && token.length == 1 &&
+            (token.modifiers & biuc::HIGHLIGHT_MOD_DECLARATION) != 0)
+            hasVariableDecl = true;
+        if (token.kind == biuc::HighlightTokenKind::Class && token.position.row == 1 &&
+            token.position.col == 8 && token.length == 3 &&
+            (token.modifiers & biuc::HIGHLIGHT_MOD_DEFAULT_LIBRARY) != 0)
+            hasBuiltinClass = true;
+        if (token.kind == biuc::HighlightTokenKind::Keyword && token.position.row == 1 &&
+            token.position.col == 1 && token.length == 3)
+            hasLexicalKeyword = true;
+    }
+    CHECK(hasVariableDecl);
+    CHECK(hasBuiltinClass);
+    CHECK(hasLexicalKeyword);
+}

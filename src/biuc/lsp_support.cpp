@@ -196,6 +196,26 @@ std::optional<lsp::Position> utf16Position(std::string_view text, int row, int c
     };
 }
 
+std::optional<Utf16Span> utf16Span(std::string_view text, int row, int column,
+                                   std::size_t codePointLength)
+{
+    const auto line = lineView(text, row);
+    if (!line || column < 1)
+        return std::nullopt;
+    const std::size_t start = static_cast<std::size_t>(column - 1);
+    const std::size_t points = codepointCount(*line);
+    if (start > points || codePointLength > points - start)
+        return std::nullopt;
+    const std::size_t end = start + codePointLength;
+    return Utf16Span{
+        .position = lsp::Position{
+            .line = static_cast<lsp::Uint>(row - 1),
+            .character = static_cast<lsp::Uint>(utf16UnitsAt(*line, start)),
+        },
+        .length = static_cast<lsp::Uint>(utf16UnitsAt(*line, end) - utf16UnitsAt(*line, start)),
+    };
+}
+
 std::optional<lsp::Range> diagnosticRange(std::string_view text, int row, int column)
 {
     const auto start = utf16Position(text, row, column);

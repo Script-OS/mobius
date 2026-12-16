@@ -42,6 +42,7 @@
 #include "package.hpp"
 #include "parser.hpp"
 #include "compile.hpp" // PublicEntry（公开内容登记条目，docs/compile.md §4）
+#include "highlight_tokens.hpp" // 可选语义高亮 token
 #include "native_backend.hpp" // NativeModule（可达 module 快照 / 原生链接共用）
 
 namespace biuc
@@ -56,6 +57,9 @@ namespace biuc
         std::optional<std::string> mlir;
         std::string error;
         std::vector<PublicEntry> publics;
+        // 可选语义高亮结果（默认关闭；仅 LSP 诊断编译开启）。源码顺序、已去重，
+        // 包含语义标识符与词法类别两类 token。
+        std::vector<HighlightTokenSpan> highlightTokens;
     };
 
     // 入口可达 module 快照：modules 按**依赖优先**顺序（先被依赖项，后依赖方），
@@ -132,7 +136,8 @@ namespace biuc
         //（构造即启动 worker 线程，析构停止并 join）。sourceOverlay 可选：入口及
         // import/macro 依赖编译优先使用覆盖内容，未覆盖时从磁盘读取。
         CompileManager(const std::filesystem::path &cacheDir, std::shared_ptr<package::ModuleResolver> resolver,
-                       std::shared_ptr<const SourceOverlay> sourceOverlay = nullptr);
+                       std::shared_ptr<const SourceOverlay> sourceOverlay = nullptr,
+                       bool collectHighlightTokens = false);
         ~CompileManager();
 
         CompileManager(const CompileManager &) = delete;
@@ -216,6 +221,7 @@ namespace biuc
         std::filesystem::path cacheDir_;
         std::shared_ptr<package::ModuleResolver> resolver_;
         std::shared_ptr<const SourceOverlay> sourceOverlay_;
+        bool collectHighlightTokens_ = false; // 只在构造时设置；worker 只读
         std::mutex mutex_;
         std::condition_variable cv_;
         std::queue<std::variant<package::ModulePath, CompileTaskHandle>> queue_;

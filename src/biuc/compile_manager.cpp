@@ -119,8 +119,10 @@ namespace
 } // namespace
 
 CompileManager::CompileManager(const std::filesystem::path &cacheDir, std::shared_ptr<package::ModuleResolver> resolver,
-                               std::shared_ptr<const SourceOverlay> sourceOverlay)
-    : cacheDir_(cacheDir), resolver_(std::move(resolver)), sourceOverlay_(std::move(sourceOverlay))
+                               std::shared_ptr<const SourceOverlay> sourceOverlay,
+                               bool collectHighlightTokens)
+    : cacheDir_(cacheDir), resolver_(std::move(resolver)), sourceOverlay_(std::move(sourceOverlay)),
+      collectHighlightTokens_(collectHighlightTokens)
 {
     // 全部成员已初始化后再启动 worker（stop_ 在 worker_ 之前声明并带类内初始值）。
     worker_ = std::thread(&CompileManager::workerLoop, this);
@@ -321,17 +323,29 @@ CompileTask CompileManager::compile(package::ModulePath mp)
     // 纯 $IR AST → MLIR（docs/compile.md §1 流程⑤ / §3）：先 transform 到 $IR，再生成
     // 一个 MLIR module 并把文本存入编译结果（产物落盘 / 可执行文件仍留空）。
     std::string mlirText;
+    HighlightTokenCollector highlightCollector;
+    HighlightTokenCollector *highlightSink = collectHighlightTokens_ ? &highlightCollector : nullptr;
+    std::vector<HighlightTokenSpan> highlightTokens;
     {
         mlir::DialectRegistry registry;
         registry.insert<mlir::func::FuncDialect>();
         registry.insert<mlir::LLVM::LLVMDialect>();
         mlir::MLIRContext mlirCtx(registry);
-        auto moduleOp = generateIR(mlirCtx, finalAst, moduleFullName(mp));
+        auto moduleOp = generateIR(mlirCtx, finalAst, moduleFullName(mp),
+                                   /*emitDebugInfo=*/true, {}, highlightSink);
         llvm::raw_string_ostream os(mlirText);
         moduleOp->print(os);
     }
+    if (highlightSink != nullptr)
+    {
+        highlightTokens = collectLexicalHighlightTokens(ctx.lexer);
+        highlightTokens.insert(highlightTokens.end(), highlightCollector.tokens().begin(),
+                               highlightCollector.tokens().end());
+        highlightTokens = normalizeHighlightTokens(std::move(highlightTokens));
+    }
 
-    h.promise().result = CompileResult{std::move(finalAst), std::move(mlirText), {}, ctx.publics};
+    h.promise().result =
+        CompileResult{std::move(finalAst), std::move(mlirText), {}, ctx.publics, std::move(highlightTokens)};
     co_return;
 }
 
