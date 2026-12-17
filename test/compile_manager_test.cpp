@@ -361,3 +361,34 @@ TEST_CASE("CompileManager.HighlightTokensOptIn", "[CompileManager]")
     CHECK(hasBuiltinClass);
     CHECK(hasLexicalKeyword);
 }
+
+TEST_CASE("CompileManager.DebugInfoOptIn", "[CompileManager]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu", "let x: Any = 1\n");
+    auto a = fileModule(dir.path, u8"a");
+
+    CompileManager off(dir.path / ".biu_cache_off", makeResolver(dir.path));
+    off.clean();
+    REQUIRE_NOTHROW(off.emit(a).wait());
+    const auto offResult = off.tryResult(a);
+    REQUIRE(offResult.has_value());
+    REQUIRE(offResult->mlir.has_value());
+    const std::string &offMlir = *offResult->mlir;
+    CHECK(offMlir.find("llvm.di_subprogram") == std::string::npos);
+    CHECK(offMlir.find("loc(") == std::string::npos);
+
+    CompileManager on(dir.path / ".biu_cache_on", makeResolver(dir.path), nullptr,
+                      /*collectHighlightTokens=*/false, /*emitDebugInfo=*/true);
+    on.clean();
+    REQUIRE_NOTHROW(on.emit(a).wait());
+    const auto onResult = on.tryResult(a);
+    REQUIRE(onResult.has_value());
+    REQUIRE(onResult->mlir.has_value());
+    const std::string &onMlir = *onResult->mlir;
+    CHECK(onMlir != offMlir);
+    CHECK(onMlir.find("llvm.di_subprogram") != std::string::npos);
+    CHECK(onMlir.find("llvm.di_compile_unit") != std::string::npos);
+    CHECK(onMlir.find("loc(") != std::string::npos);
+    CHECK(onMlir.find("a.biu") != std::string::npos);
+}

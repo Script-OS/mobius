@@ -314,7 +314,7 @@
 ### 7.1 原生代码生成与链接
 
 - `CompileManager::collectReachableModules(entry)` 从入口沿直接依赖做后序 DFS，收集全部可达 module（`import` 与 `#biu:macro` 目标）的 `CompileResult::mlir`，返回 `ReachableModuleSet{entryName, modules}`；`modules` 为**依赖优先**顺序且每 module 只出现一次。`CompileManager::link(entry, output)` 复用该快照并交给原生后端，JIT 运行同样使用它；MLIR 文本在释放 `mutex_` 前复制。
-- 原生后端对每个 module 的 MLIR 文本执行 `SCF→CF`、`ControlFlow→LLVM`、`Func→LLVM`、`ConvertToLLVM` 降级并校验，经 `mlir::translateModuleToLLVMIR` 与 host `TargetMachine`（PIC）在 `.biu_cache/objects/` 生成 `.o`。
+- 原生后端对每个 module 的 MLIR 文本执行 `SCF→CF`、`ControlFlow→LLVM`、`Func→LLVM`、`ConvertToLLVM` 降级并校验，经 `mlir::translateModuleToLLVMIR` 与 host `TargetMachine`（PIC）在 `.biu_cache/objects/` 生成 `.o`。`biu build -g` / `--debug-info` 时，`CompileManager` 保留源码 Location/DI 文本，原生后端在 `ConvertToLLVM` 后额外 materialize `llvm.func` 的 `DISubprogram`，使对象和最终 ELF 的 `.debug_line` 覆盖用户 `.biu` 源码；默认构建不运行该调试步骤（细节见 §11）。
 - 生成器为入口 module 生成极小 C 启动文件：以 `asm` 标签声明 `biu_module$init$<mangle(entry)>`，其 `main` 调用运行期 API `biu_runtime_run_module(entry, entryFullName)`。启动文件编译为对象后，与全部 module 对象、`libbiu_rt.so` 一起由 `cc` 链接；链接参数包含运行时库目录的 `-L` 与 `-Wl,-rpath,<runtime-dir>`。
 - 启动 API（`src/biu_rt/startup.c`）初始化 GC/runtime/builtin，构造入口 module shell，以 `entryDepth=1` 调用入口 init；返回后若仍有未捕获异常，置 `entryDepth=0` 走 `biu_exception_entry_boundary` 报告并返回 1，否则返回 0；最后释放 GCState。因此生成程序不依赖编译环境/JIT，异常退出码为非零。
 - 生成程序不新增用户可见 `main` 语法；生成的 `main(int argc, char **argv)` 把 OS `argc/argv`（`argv[0]` 为调用时的可执行文件路径）原样交给运行期启动 API 写入 `runtime_ctx`；入口 init 仍是原 `.biu` 模块的初始化入口。
@@ -389,7 +389,7 @@ CLI 接口已定义（程序 `biu`，子命令 `pkg init` / `build` / `run` / `l
 | macro-import 宏入口注入（依赖编译流程已实现：引用 module + 全部 emit + 挂起等待 + 错误传播；触发格式（编译器注释 `#biu:macro`）已实现，见 §6.4） | §6.2/§6.4 | roadmap §1「macro-import 语句格式」 |
 | 多 module 编译并发接线（单 worker + 协程挂起交错已实现，见 §9；入口点指定 / 线程级并行未接线） | §6.1 | roadmap §1「多 module 编译序列与并行（任务队列）」 |
 | 编译期 JIT 执行（MLIR ExecutionEngine） | §6.3 | roadmap §1「编译期 JIT 执行（MLIR ExecutionEngine）」 |
-| 调试信息的深入项（变量 DIE / `DILexicalBlock` 作用域树 / `DIEmissionKind::Full` / `.debug_line` 落盘） | §11 | roadmap §1「调试信息（源码位置 / DWARF 行表）」 |
+| 调试信息的深入项（变量 DIE / `DILexicalBlock` 作用域树 / `DIEmissionKind::Full`）；`biu build -g` 的行级 `.debug_line` 已实现（见 §11） | §11 | roadmap §1「调试信息（源码位置 / DWARF 行表）」 |
 | 变量定义 / 赋值语句（**已实现**——`src/biuc/scope.hpp` + `Var` 按槽号直取，见 [grammar/exp.md](grammar/exp.md) §9.8、[grammar/var.md](grammar/var.md)、[grammar/assign.md](grammar/assign.md)；嵌套 block 的控制流语句尚未落地，故帧局部变量与函数级 closure 变量当前恒为 0） | §5（变量名注册阶段）/ [grammar/exp.md](grammar/exp.md) §9.8.4 | roadmap §1「词法作用域与编译期变量位置分配」 |
 
 ---
@@ -434,12 +434,12 @@ $IR AST --generateIR--> MLIR(func/llvm/scf/cf) --convert-scf-to-cf--> --convert-
 ```
 
 - 只有 `convert-to-llvm` **保留** `func.func` 的 Location（它整体转发 `getLoc()`），subprogram 才会到达 `DebugTranslation`。
-- 行表的依据是「函数有 subprogram 属性」——MLIR 文档原文：「Having a debug info subprogram attribute on a function is required for emitting line tables from MLIR FileLocCol locations」。若某条管线在转换中丢了 Location 元数据，可在 `convert-to-llvm` 之后追加 `mlir::LLVM::createDIScopeForLLVMFuncOpPass()`（`llvm-legalize-for-export` 系列，`DIEmissionKind::LineTablesOnly` 为默认值）重新 materialize。
-- 默认的 `OpPrintingFlags` **不打印** Location 与 DI 元数据；要看它们需 `OpPrintingFlags::enableDebugInfo()`，等价于 `mlir-opt -mlir-print-debuginfo`。`CompileResult::mlir` 存的是默认 flags 的文本（结构为主），调试信息在 Location 上、渲染时按需开启。
+- 行表的依据是「函数有 subprogram 属性」——MLIR 文档原文：「Having a debug info subprogram attribute on a function is required for emitting line tables from MLIR FileLocCol locations」。原生后端在调试构建的 `convert-to-llvm` 之后运行 `mlir::LLVM::createDIScopeForLLVMFuncOpPass()`（`llvm-legalize-for-export` 系列，`DIEmissionKind::LineTablesOnly` 为默认值）重新 materialize `llvm.func` 的调试作用域；默认构建不运行该 pass（该 pass 会为解析到的 MLIR 位置合成 `compiled.mlir` 行表，不能无条件启用）。
+- 默认的 `OpPrintingFlags` **不打印** Location 与 DI 元数据；要看它们需 `OpPrintingFlags::enableDebugInfo()`，等价于 `mlir-opt -mlir-print-debuginfo`。`CompileResult::mlir` 默认仍以默认 flags 打印（结构为主）；`biu build -g` / `--debug-info` 会通过 `CompileManager` 的调试信息开关用 `enableDebugInfo()` 打印，使该文本自带 Location/DI 元数据并随 `NativeModule::mlir` 传给原生后端。调试信息在文本中渲染后，原生后端重新解析时不会丢失。
 
 ### 11.5 验证方式（已固化为测试）
 
-`test/exp_lowering_test.cpp` 的 `[DebugInfo]` 组与 `test/mlir_gen_test.cpp` 的调试信息用例覆盖：位置补齐（`$IR` 树无 `{0,0}`）、逐指令 `FileLineColLoc` 的行列值、函数 `FusedLoc + DISubprogramAttr`（两个入口都有、line ≥ 1）、MLIR 文本里的 `loc(...)` 与 `llvm.di_*`、以及**LLVM IR 里的真实行号**：
+`test/exp_lowering_test.cpp` 的 `[DebugInfo]` 组与 `test/mlir_gen_test.cpp` 的调试信息用例覆盖：位置补齐（`$IR` 树无 `{0,0}`）、逐指令 `FileLineColLoc` 的行列值、函数 `FusedLoc + DISubprogramAttr`（两个入口都有、line ≥ 1）、MLIR 文本里的 `loc(...)` 与 `llvm.di_*`、以及**LLVM IR 里的真实行号**；`CompileManager.DebugInfoOptIn`（`test/compile_manager_test.cpp`）验证调试开关开启时 `CompileResult::mlir` 含 `loc(...)`/DI 元数据、默认路径不含；`test/cli_test.cpp` 的 `Cli.BuildDebugInfo*` 用 `readelf --debug-dump=decodedline` 验证入口/依赖 `.biu` 源文件及行号，并确认默认构建不含 `.debug_line`：
 
 ```text
 !llvm.dbg.cu = !{!1}
@@ -455,7 +455,7 @@ $IR AST --generateIR--> MLIR(func/llvm/scf/cf) --convert-scf-to-cf--> --convert-
 - **无变量 DIE**：`DILocalVariableAttr` / `dbg.value` 不生成——帧槽没有可映射的语言层名字（模块级变量落 closure、帧变量只在嵌套 block 内出现且当前不可达），编造 `$slot0` 只会污染调试体验。
 - **无 `DILexicalBlock` 作用域树**：单块函数体，函数级 subprogram 足以表达行表。
 - **只用 `DIEmissionKind::LineTablesOnly`**：不产出类型 / 变量 DI。
-- **不落 `.o` / `.debug_line`**：验证到 LLVM IR 的 `!dbg` 元数据为止；由 `!dbg` 生成 `.debug_line` 是 LLVM 的既有职责。
+- **只有调试构建落 `.debug_line`**：`biu build` 默认不要求、不生成行表；`-g` / `--debug-info` 时对象文件与最终 ELF 保留行表，入口及依赖用户 `.biu` module 的源文件/行号由 `readelf --debug-dump=decodedline` 验证。生成程序不需要调试器即可运行；构建产物中的调试信息不依赖 `libbiu_rt.so` 的调试信息。
 
 ## 12. 语义高亮 token 收集（compiler 侧）
 

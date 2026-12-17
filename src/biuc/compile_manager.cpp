@@ -120,9 +120,9 @@ namespace
 
 CompileManager::CompileManager(const std::filesystem::path &cacheDir, std::shared_ptr<package::ModuleResolver> resolver,
                                std::shared_ptr<const SourceOverlay> sourceOverlay,
-                               bool collectHighlightTokens)
+                               bool collectHighlightTokens, bool emitDebugInfo)
     : cacheDir_(cacheDir), resolver_(std::move(resolver)), sourceOverlay_(std::move(sourceOverlay)),
-      collectHighlightTokens_(collectHighlightTokens)
+      collectHighlightTokens_(collectHighlightTokens), emitDebugInfo_(emitDebugInfo)
 {
     // 全部成员已初始化后再启动 worker（stop_ 在 worker_ 之前声明并带类内初始值）。
     worker_ = std::thread(&CompileManager::workerLoop, this);
@@ -218,7 +218,7 @@ ReachableModuleSet CompileManager::collectReachableModules(const package::Module
 void CompileManager::link(const package::ModulePath &mp, const std::filesystem::path &output)
 {
     ReachableModuleSet reachable = collectReachableModules(mp);
-    linkNativeExecutable(reachable.modules, reachable.entryName, cacheDir_, output);
+    linkNativeExecutable(reachable.modules, reachable.entryName, cacheDir_, output, emitDebugInfo_);
 }
 
 // ---------------------------------------------------------------------------
@@ -334,7 +334,10 @@ CompileTask CompileManager::compile(package::ModulePath mp)
         auto moduleOp = generateIR(mlirCtx, finalAst, moduleFullName(mp),
                                    /*emitDebugInfo=*/true, {}, highlightSink);
         llvm::raw_string_ostream os(mlirText);
-        moduleOp->print(os);
+        mlir::OpPrintingFlags printFlags;
+        if (emitDebugInfo_)
+            printFlags.enableDebugInfo();
+        moduleOp->print(os, printFlags);
     }
     if (highlightSink != nullptr)
     {

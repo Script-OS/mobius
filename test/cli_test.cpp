@@ -178,6 +178,32 @@ namespace
         return ss.str();
     }
 
+    // 对构建产物运行 readelf（GNU binutils 随 C 工具链提供）；输出合并 stdout/stderr。
+    RunResult runReadElf(const std::filesystem::path &file, const std::vector<std::string> &args)
+    {
+        std::vector<std::string> allArgs = args;
+        allArgs.push_back(file.string());
+        return runProgram("/usr/bin/readelf", allArgs);
+    }
+
+    // decodedline 行格式为 "<文件名> <行号> <地址> ..."；按文件基名与行号匹配。
+    bool hasDecodedLine(const std::string &dump, const std::string &file, int line)
+    {
+        std::istringstream rows(dump);
+        std::string row;
+        while (std::getline(rows, row))
+        {
+            std::istringstream cells(row);
+            std::string name;
+            int rowLine = 0;
+            if (!(cells >> name >> rowLine))
+                continue;
+            if (name.find(file) != std::string::npos && rowLine == line)
+                return true;
+        }
+        return false;
+    }
+
 } // namespace
 
 TEST_CASE("Cli.PkgInitCreatesYaml", "[cli]")
@@ -734,4 +760,95 @@ TEST_CASE("Cli.LsInvalidArguments", "[cli]")
     CHECK(runArgsCapture({"ls", "demo.biu"}, dir.path).code == 1);
     CHECK(runArgsCapture({"ls", "--bad"}, dir.path).code == 1);
     CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+}
+
+TEST_CASE("Cli.BuildDebugInfoOption", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu", "pass\n");
+
+    const RunResult help = runProgram(BIU_COMPILER_PATH, {"build", "--help"});
+    CHECK(help.code == 0);
+    CHECK(help.output.find("-g") != std::string::npos);
+    CHECK(help.output.find("--debug-info") != std::string::npos);
+
+    const StdoutResult shortFlag = runArgsCapture({"build", "demo.biu", "-g"}, dir.path);
+    CHECK(shortFlag.code == 0);
+    CHECK(shortFlag.error.empty());
+    CHECK(std::filesystem::is_regular_file(dir.path / "demo"));
+    CHECK(runProgram(dir.path / "demo").code == 0);
+
+    const StdoutResult longFlag = runArgsCapture({"build", "demo.biu", "--debug-info", "-o", "debug.bin"}, dir.path);
+    CHECK(longFlag.code == 0);
+    CHECK(longFlag.error.empty());
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "debug.bin"));
+    CHECK(runProgram(dir.path / "debug.bin").code == 0);
+
+    // 构建选项只属于 build；run 仍拒绝该参数。
+    const StdoutResult runFlag = runArgsCapture({"run", "demo.biu", "-g"}, dir.path);
+    CHECK(runFlag.code == 1);
+    CHECK(runFlag.error.find("Unknown argument") != std::string::npos);
+}
+
+TEST_CASE("Cli.BuildDebugInfoLineTable", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu",
+              "let x: Any = 1\n"
+              "def add(a: Any, b: Any) -> Any:\n"
+              "    let s: Any = a\n"
+              "    return s\n"
+              "add(x, 2)\n");
+
+    const StdoutResult plain = runArgsCapture({"build", "demo.biu", "-o", "plain"}, dir.path);
+    CHECK(plain.code == 0);
+    CHECK(plain.error.empty());
+    const RunResult plainSections = runReadElf(dir.path / "plain", {"-S"});
+    CHECK(plainSections.code == 0);
+    CHECK(plainSections.output.find(".debug_line") == std::string::npos);
+
+    const StdoutResult debug = runArgsCapture({"build", "demo.biu", "-g", "-o", "debug"}, dir.path);
+    CHECK(debug.code == 0);
+    CHECK(debug.error.empty());
+    const RunResult debugSections = runReadElf(dir.path / "debug", {"-S"});
+    CHECK(debugSections.code == 0);
+    CHECK(debugSections.output.find(".debug_line") != std::string::npos);
+    const RunResult decoded = runReadElf(dir.path / "debug", {"--debug-dump=decodedline"});
+    CHECK(decoded.code == 0);
+    CHECK(hasDecodedLine(decoded.output, "demo.biu", 1));
+    CHECK(hasDecodedLine(decoded.output, "demo.biu", 2));
+    CHECK(hasDecodedLine(decoded.output, "demo.biu", 3));
+    CHECK(hasDecodedLine(decoded.output, "demo.biu", 4));
+    CHECK(runProgram(dir.path / "debug").code == 0);
+
+    const StdoutResult normalSame = runArgsCapture({"build", "demo.biu", "-o", "same"}, dir.path);
+    const StdoutResult debugSame = runArgsCapture({"build", "demo.biu", "-g", "-o", "same"}, dir.path);
+    CHECK(normalSame.code == debugSame.code);
+    CHECK(normalSame.output == debugSame.output);
+    CHECK(normalSame.error == debugSame.error);
+}
+
+TEST_CASE("Cli.BuildDebugInfoDependencyAndException", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "package.yaml", "name: pkg\n");
+    writeFile(dir.path / "sub.biu", "let y: Any = 2\ny\n");
+    writeFile(dir.path / "main.biu", "import ROOT.sub\nlet x: Any = 1\nx\n");
+
+    const StdoutResult build = runArgsCapture({"build", "main.biu", "--debug-info"}, dir.path);
+    CHECK(build.code == 0);
+    CHECK(build.error.empty());
+    const RunResult decoded = runReadElf(dir.path / "main", {"--debug-dump=decodedline"});
+    CHECK(decoded.code == 0);
+    CHECK(hasDecodedLine(decoded.output, "main.biu", 2));
+    CHECK(hasDecodedLine(decoded.output, "sub.biu", 1));
+    CHECK(runProgram(dir.path / "main").code == 0);
+
+    writeFile(dir.path / "boom.biu", "raise 1\n");
+    const StdoutResult boomBuild = runArgsCapture({"build", "boom.biu", "-g"}, dir.path);
+    CHECK(boomBuild.code == 0);
+    CHECK(boomBuild.error.empty());
+    const RunResult boomRun = runProgram(dir.path / "boom");
+    CHECK(boomRun.code == 1);
+    CHECK(boomRun.output.find("uncaught") != std::string::npos);
 }

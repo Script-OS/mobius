@@ -16,11 +16,14 @@ namespace biuc
     };
 
     // 将 modules 生成原生对象并链接为可执行文件 output。
+    // debugInfo 开启时在降级管线中 materialize llvm.func 的调试作用域，使
+    // .biu 源码行表进入对象/ELF；默认关闭，避免默认产物生成 compiled.mlir 行表。
     // 失败抛 std::runtime_error；成功时 output 为原子替换后的可执行文件。
     void linkNativeExecutable(const std::vector<NativeModule> &modules,
                               const std::u8string &entryFullName,
                               const std::filesystem::path &cacheDir,
-                              const std::filesystem::path &output);
+                              const std::filesystem::path &output,
+                              bool debugInfo = false);
 }
 
 #endif // BIUC_NATIVE_BACKEND_HPP

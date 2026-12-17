@@ -86,8 +86,9 @@ namespace
         return 0;
     }
 
-    // biu build <module> [-o <file>]（docs/cli.md §3）
-    int cmdBuild(const std::string &module, const std::string &output, const std::filesystem::path &cwd)
+    // biu build <module> [-o <file>] [-g|--debug-info]（docs/cli.md §3）
+    int cmdBuild(const std::string &module, const std::string &output, bool debugInfo,
+                 const std::filesystem::path &cwd)
     {
         const std::filesystem::path cwdAbs = std::filesystem::absolute(cwd);
         std::filesystem::path entry = module;
@@ -175,7 +176,8 @@ namespace
         //    emit 提交编译（返回可等待完成对象，.wait() 同步等待完成）→ link 生成并链接可执行文件
         try
         {
-            CompileManager manager(cwdAbs / ".biu_cache", resolver);
+            CompileManager manager(cwdAbs / ".biu_cache", resolver, nullptr,
+                                   /*collectHighlightTokens=*/false, debugInfo);
             manager.clean();
             auto done = manager.emit(*mp);
             done.wait();
@@ -490,6 +492,9 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
     build.add_description("编译：入口解析（包路径 + ModulePath）→ CompileManager（clean/emit/link）→ 当前目录生成可执行文件");
     build.add_argument("module").help("入口模块文件路径：.biu 文件，或带有实现的目录 module");
     build.add_argument("-o", "--output").help("输出可执行文件路径（默认当前目录下入口 module stem）").default_value(std::string{});
+    build.add_argument("-g", "--debug-info")
+        .flag()
+        .help("在原生可执行文件中保留 .biu 源码行级 DWARF 调试信息（不生成变量 DIE）");
 
     argparse::ArgumentParser fmt("fmt");
     fmt.add_description("格式化单个 .biu 文件或目录内全部 .biu 文件（默认原地写回）");
@@ -542,7 +547,8 @@ int runArgs(const std::vector<std::string> &args, const std::filesystem::path &c
         return 1;
     }
     if (biu.is_subcommand_used(build))
-        return cmdBuild(build.get<std::string>("module"), build.get<std::string>("output"), cwd);
+        return cmdBuild(build.get<std::string>("module"), build.get<std::string>("output"),
+                        build.get<bool>("-g"), cwd);
     if (biu.is_subcommand_used(run))
         return cmdRun(run.get<std::string>("module"),
                       run.get<std::vector<std::string>>("--"), cwd);

@@ -9,6 +9,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -148,7 +149,8 @@ namespace
         return output;
     }
 
-    void emitNativeObject(const NativeModule &module, const std::filesystem::path &objectPath)
+    void emitNativeObject(const NativeModule &module, const std::filesystem::path &objectPath,
+                          bool debugInfo)
     {
         mlir::DialectRegistry registry;
         registry.insert<mlir::func::FuncDialect>();
@@ -170,6 +172,10 @@ namespace
         pm.addPass(mlir::createConvertControlFlowToLLVMPass());
         pm.addPass(mlir::createConvertFuncToLLVMPass());
         pm.addPass(mlir::createConvertToLLVMPass());
+        // 仅在显式调试构建中 materialize DISubprogram：该 pass 会为 MLIR 文本位置
+        // 合成调试作用域，若默认构建也运行会产出 compiled.mlir 行表。
+        if (debugInfo)
+            pm.addPass(mlir::LLVM::createDIScopeForLLVMFuncOpPass());
         if (mlir::failed(pm.run(mlirModule)) || mlir::failed(mlir::verify(mlirModule)))
             throw std::runtime_error("原生后端：MLIR 降级失败：" + std::string(module.fullName.begin(), module.fullName.end()));
 
@@ -229,7 +235,8 @@ namespace
 void linkNativeExecutable(const std::vector<NativeModule> &modules,
                           const std::u8string &entryFullName,
                           const std::filesystem::path &cacheDir,
-                          const std::filesystem::path &output)
+                          const std::filesystem::path &output,
+                          bool debugInfo)
 {
     if (modules.empty())
         throw std::runtime_error("原生链接：没有可链接的 module");
@@ -250,7 +257,7 @@ void linkNativeExecutable(const std::vector<NativeModule> &modules,
     for (size_t i = 0; i < modules.size(); ++i)
     {
         std::filesystem::path object = objectsDir / ("module_" + std::to_string(i) + ".o");
-        emitNativeObject(modules[i], object);
+        emitNativeObject(modules[i], object, debugInfo);
         objects.push_back(std::move(object));
     }
 

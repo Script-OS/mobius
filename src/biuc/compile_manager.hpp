@@ -137,7 +137,7 @@ namespace biuc
         // import/macro 依赖编译优先使用覆盖内容，未覆盖时从磁盘读取。
         CompileManager(const std::filesystem::path &cacheDir, std::shared_ptr<package::ModuleResolver> resolver,
                        std::shared_ptr<const SourceOverlay> sourceOverlay = nullptr,
-                       bool collectHighlightTokens = false);
+                       bool collectHighlightTokens = false, bool emitDebugInfo = false);
         ~CompileManager();
 
         CompileManager(const CompileManager &) = delete;
@@ -222,6 +222,7 @@ namespace biuc
         std::shared_ptr<package::ModuleResolver> resolver_;
         std::shared_ptr<const SourceOverlay> sourceOverlay_;
         bool collectHighlightTokens_ = false; // 只在构造时设置；worker 只读
+        bool emitDebugInfo_ = false;          // 只在构造时设置；开启时把调试元数据写入 CompileResult::mlir
         std::mutex mutex_;
         std::condition_variable cv_;
         std::queue<std::variant<package::ModulePath, CompileTaskHandle>> queue_;
