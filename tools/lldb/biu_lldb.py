@@ -127,12 +127,13 @@ class _VariableRecord:
 
 
 class _ValueRecord:
-    __slots__ = ("id", "value_ptr", "children", "by_name")
+    __slots__ = ("id", "value_ptr", "children", "member_children", "by_name")
 
     def __init__(self, value_id, value_ptr):
         self.id = value_id
         self.value_ptr = value_ptr
         self.children = None
+        self.member_children = None
         self.by_name = {}
 
 
@@ -600,7 +601,7 @@ class _DebuggerService:
     def _has_children(self, context, value_ptr):
         if value_ptr == 0:
             return False
-        return context._runtime_ptr("biu_debug_member_count", value_ptr) > 0
+        return context._runtime_ptr("biu_debug_value_has_children", value_ptr) > 0
 
     def _ensure_value_record(self, value_ptr):
         record = self._value_references.get(value_ptr)
@@ -643,8 +644,31 @@ class _DebuggerService:
         if value_record.children is not None:
             return value_record.children
         value = value_record.value_ptr
-        if context._runtime_ptr_int("biu_debug_member_supported", value) == 0:
-            raise BiuError("值不是可查看成员的用户 class 实例")
+        count = context._runtime_ptr("biu_debug_value_child_count", value)
+        children = []
+        for index in range(count):
+            name = context._runtime_text_u64("biu_debug_value_child_name", value, index)
+            if not name:
+                continue
+            type_name = (context._runtime_text_u64("biu_debug_value_child_type", value, index)
+                         or "?")
+            child_value = context._runtime_text_u64(
+                "biu_debug_value_child_value", value, index)
+            child_ptr = context._runtime_ptr_u64(
+                "biu_debug_value_child_value_ptr", value, index)
+            value_ref = (self._value_reference(child_ptr)
+                         if self._has_children(context, child_ptr) else 0)
+            children.append(_VariableRecord(name, type_name, child_value,
+                                            child_ptr, value_ref))
+        value_record.children = children
+        value_record.by_name = {child.name: child for child in children}
+        return children
+
+    def _member_children(self, context, value_record):
+        """Class-only member command path; commands must not see generic container children."""
+        if value_record.member_children is not None:
+            return value_record.member_children
+        value = value_record.value_ptr
         count = context._runtime_ptr("biu_debug_member_count", value)
         children = []
         for index in range(count):
@@ -661,8 +685,7 @@ class _DebuggerService:
                          if self._has_children(context, child_ptr) else 0)
             children.append(_VariableRecord(name, type_name, member_value,
                                             child_ptr, value_ref))
-        value_record.children = children
-        value_record.by_name = {child.name: child for child in children}
+        value_record.member_children = children
         return children
 
     def children_by_reference(self, debugger, value_reference):
@@ -674,17 +697,13 @@ class _DebuggerService:
 
     def member_children(self, debugger, variable, base_name):
         context = self._context(debugger)
-        if variable.value_reference:
-            record = self._references.get(variable.value_reference)
-            if isinstance(record, _ValueRecord):
-                return self._children(context, record)
         value = variable.value_ptr
         if context._runtime_ptr_int("biu_debug_member_supported", value) == 0:
             raise BiuError("变量「%s」的值不是可查看成员的用户 class 实例" % base_name)
         if context._runtime_ptr("biu_debug_member_count", value) == 0:
             return []
         record = self._ensure_value_record(value)
-        return self._children(context, record)
+        return self._member_children(context, record)
 
     def find_variable(self, debugger, name):
         context, record = self._selected_frame_record(debugger)

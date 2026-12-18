@@ -1,6 +1,6 @@
 # 调试支持演进路线（LLDB + 原生 build 产物 + Python 插件）
 
-> 状态：**阶段 1、阶段 2 已实现；阶段 3 已开始**。阶段 1 已归档 OpenSpec change [add-build-debug-info](../openspec/changes/archive/2026-12-17-add-build-debug-info/proposal.md)；阶段 2 由 [add-lldb-variable-inspection](../openspec/changes/archive/2026-12-18-add-lldb-variable-inspection/proposal.md) 实现，成员扩展由 [add-lldb-member-inspection](../openspec/changes/archive/2026-12-18-add-lldb-member-inspection/proposal.md) 实现；阶段 3 的首个插件侧基础 change `add-debugger-service` 提供结构化 Python 调试服务并完成 CodeLLDB 1.12.1 评估，后续工作按 [debugging-codelldb.md](debugging-codelldb.md) 拆分为多个独立 change。
+> 状态：**阶段 1、阶段 2 已实现；阶段 3 进行中**。阶段 1 已归档 OpenSpec change [add-build-debug-info](../openspec/changes/archive/2026-12-17-add-build-debug-info/proposal.md)；阶段 2 由 [add-lldb-variable-inspection](../openspec/changes/archive/2026-12-18-add-lldb-variable-inspection/proposal.md) 实现，成员扩展由 [add-lldb-member-inspection](../openspec/changes/archive/2026-12-18-add-lldb-member-inspection/proposal.md) 实现；阶段 3 的首个插件侧基础 change `add-debugger-service` 提供结构化 Python 调试服务并完成 CodeLLDB 1.12.1 评估，值树扩展 `add-debugger-value-tree` 在同一服务上增加通用只读值树与泛型实参显示。后续工作按 [debugging-codelldb.md](debugging-codelldb.md) 拆分为多个独立 change。
 > 目标不是自研一个调试器，而是让标准 LLDB 调试 `biu build` 产物，并用 LLDB Python 扩展补足语言层变量查看。
 
 ## 1. 路线目标与边界
@@ -11,7 +11,7 @@
 |---|---|---|---|
 | 阶段 1 | 源码行断点与调用栈 | **已实现**：原生 build 产物中的 DWARF 行表、`biu build -g/--debug-info` | 变量 DIE、LLDB 插件、`run` JIT 调试 |
 | 阶段 2 | 最小运行时变量查看 | **已实现**：调试 metadata、运行时只读 ABI、LLDB Python `biu vars` / `biu print` / `biu frames`、基础值格式化 | 原生 `frame variable`、完整表达式求值、DAP |
-| 阶段 3 | 完整调试体验 | **进行中**：`add-debugger-service` 提供结构化 Python 调试服务并完成 CodeLLDB 1.12.1 评估；后续拆分为 Mobius 表达式求值、完整值树、UI/DAP 适配等独立 change | 自研调试协议与进程控制 |
+| 阶段 3 | 完整调试体验 | **进行中**：`add-debugger-service` 提供结构化 Python 调试服务并完成 CodeLLDB 1.12.1 评估；`add-debugger-value-tree` 扩展 List/Dict/Set/Str/迭代器/函数/closure/class/type_spec 值树与泛型实参显示；后续拆分为 Mobius 表达式求值、UI/DAP 适配等独立 change | 自研调试协议与进程控制 |
 
 整体选择：
 
@@ -127,12 +127,13 @@ $ lldb-20 ./demo
 
 **已完成的第一步**：`add-debugger-service` 在 LLDB 插件中增加传输中立的 Python 调试服务（`debug_frames` / `debug_scopes` / `debug_variables` / `debug_children`、独立服务版本和 stop 内引用生命周期），新增只读成员值指针 ABI，并让现有 `biu` 命令复用同一服务。它还完成了 CodeLLDB 1.12.1 + VSCode 1.143.1 的 `initCommands` 加载与限制评估，记录在 [debugging-codelldb.md](debugging-codelldb.md)：CodeLLDB 可以作为执行控制/DAP 宿主，但其原生 Variables/Scopes/Watch 不会显示 Mobius 变量。
 
+**值树扩展**：`add-debugger-value-tree` 在同一服务上增加通用只读子值 ABI 与值树，覆盖 List/Dict/Set/Str、内建迭代器、函数/closure、class 对象和 type_spec；类型/值显示保留泛型实参，读取仍保持 stop 引用生命周期、只读无 GC 与 CodeLLDB 加载兼容性。`biu members` / `biu print p.x` 继续走 class-only 成员路径，结构化服务可提供更完整的子值树。
+
 **后续独立 change**：
 
 1. **Mobius 表达式求值**：解析并求值变量引用、成员路径、字面量、运算符和函数调用，供 Watch/Evaluate、条件断点或语言专用输入框使用；不能复用 CodeLLDB 的 C++/Python 求值器；
-2. **完整值树**：List/Dict/Set、字符串/迭代器、函数/闭包/class 对象、泛型类型参数等只读子值；
-3. **UI/适配层**：CodeLLDB Python webview 的语言面板，或自定义 DAP 适配器/VSCode 扩展；若只接受 CodeLLDB 原生 Variables 面板，还需独立的原生变量物化/完整 DWARF DI change；
-4. **可选的原生栈过滤/线程扩展**：界面层消费语言帧或自有栈视图，避免直接显示运行期 C 帧。
+2. **UI/适配层**：CodeLLDB Python webview 的语言面板，或自定义 DAP 适配器/VSCode 扩展；若只接受 CodeLLDB 原生 Variables 面板，还需独立的原生变量物化/完整 DWARF DI change；
+3. **可选的原生栈过滤/线程扩展**：界面层消费语言帧或自有栈视图，避免直接显示运行期 C 帧。
 
 阶段 3 是独立的大工程，已拆分为上述多个 change，不再按“单个完整调试器 change”规划；每个 change 都应有独立 proposal、spec、验证和归档。
 

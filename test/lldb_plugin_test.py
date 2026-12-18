@@ -86,6 +86,13 @@ def json_line(output, marker):
     raise TestFailure("missing output marker %r:\n%s" % (marker, output))
 
 
+def line_containing(source, needle):
+    for index, line in enumerate(source.splitlines(), 1):
+        if needle in line:
+            return index
+    raise TestFailure("missing source marker %r" % needle)
+
+
 def script_exec(code):
     return "script exec(%r, globals())" % code
 
@@ -822,6 +829,347 @@ def test_service_stale_references(biu, lldb, plugin):
               "stale reference query leaked a traceback")
 
 
+def test_service_value_tree(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-value-tree-") as temp:
+        directory = Path(temp)
+        source = (
+            "class Base:\n"
+            "    let baseValue: Int = 1\n"
+            "class Box:\n"
+            "    mixin(Base)\n"
+            "    let value: Int = 2\n"
+            "    def method() -> Int:\n"
+            "        return 0\n"
+            "let xs: Any = List{Int}()\n"
+            "xs.push(1)\n"
+            "xs.push(2)\n"
+            "xs.push(3)\n"
+            "let d: Any = Dict{Str, Int}()\n"
+            "d.insert(\"b\", 2)\n"
+            "d.insert(\"a\", 1)\n"
+            "d.insert(\"c\", 3)\n"
+            "let s: Any = Set{Int}()\n"
+            "s.insert(9)\n"
+            "s.insert(4)\n"
+            "s.insert(7)\n"
+            "let text: Str = \"A\u00e9\U0001F600\"\n"
+            "let list_iter: Any = xs.iter()\n"
+            "let dict_iter: Any = d.iter()\n"
+            "let set_iter: Any = s.iter()\n"
+            "let str_iter: Any = text.iter()\n"
+            "let nested: Any = [xs, text]\n"
+            "let cls_obj: Any = Box\n"
+            "let type_obj: Any = List{Int}\n"
+            "def inspect() -> Any:\n"
+            "    let captured: Int = 42\n"
+            "    def inner() -> Int:\n"
+            "        return captured\n"
+            "    let f: Any = inner\n"
+            "    let box: Any = Box()\n"
+            "    let bound: Any = box.method\n"
+            "    return 123\n"
+            "inspect()\n"
+            "let after: Int = 1\n"
+            "after\n"
+        )
+        write(directory / "tree.biu", source)
+        build(biu, directory, "tree.biu")
+        first_line = line_containing(source, "    return 123")
+        second_line = line_containing(source, "let after: Int = 1")
+        first_code = (
+            "import biu_lldb, json\n"
+            "fs=biu_lldb.debug_frames()\n"
+            "sel=[f for f in fs if f['selected']][0]\n"
+            "sc=biu_lldb.debug_scopes(sel['id'])\n"
+            "vs=[v for s in sc for v in biu_lldb.debug_variables(s['variablesReference'])]\n"
+            "by={v['name']:v for v in vs}\n"
+            "def ch(v):\n"
+            "    return biu_lldb.debug_children(v['variablesReference']) if v and v['variablesReference'] else []\n"
+            "def child(v, name):\n"
+            "    return next((c for c in ch(v) if c['name'] == name), None)\n"
+            "names=['xs','d','s','text','list_iter','dict_iter','set_iter','str_iter','nested','cls_obj','type_obj','f','bound']\n"
+            "data={'vars':{n:by.get(n) for n in names},'children':{}}\n"
+            "data['children']['xs']=ch(by['xs'])\n"
+            "data['children']['d']=ch(by['d'])\n"
+            "data['children']['s']=ch(by['s'])\n"
+            "data['children']['text']=ch(by['text'])\n"
+            "li=ch(by['list_iter']); data['children']['list_iter']=li\n"
+            "data['children']['list_iter_container']=ch(child(by['list_iter'],'container'))\n"
+            "data['children']['dict_iter']=ch(by['dict_iter'])\n"
+            "data['children']['set_iter']=ch(by['set_iter'])\n"
+            "data['children']['str_iter']=ch(by['str_iter'])\n"
+            "nested=ch(by['nested']); data['children']['nested']=nested\n"
+            "nested0=next((c for c in nested if c['name']=='[0]'), None)\n"
+            "data['children']['nested_0']=ch(nested0)\n"
+            "data['children']['cls_obj']=ch(by['cls_obj'])\n"
+            "data['children']['type_obj']=ch(by['type_obj'])\n"
+            "f_kids=ch(by['f']); data['children']['f']=f_kids\n"
+            "data['children']['f_closure']=ch(child(by['f'],'closure'))\n"
+            "bound_kids=ch(by['bound']); data['children']['bound']=bound_kids\n"
+            "data['children']['bound_self']=ch(child(by['bound'],'self'))\n"
+            "data['repeat']={'xs':[ch(by['xs']),ch(by['xs'])],'f':[ch(by['f']),ch(by['f'])]}\n"
+            "old_refs={n:by[n]['variablesReference'] for n in ['xs','d','f','bound','type_obj']}\n"
+            "data['old_refs']=old_refs\n"
+            "print('SERVICE_TREE ' + json.dumps(data))\n"
+        )
+        stale_code = (
+            "import biu_lldb\n"
+            "for label, ref in old_refs.items():\n"
+            "    try:\n"
+            "        biu_lldb.debug_children(ref)\n"
+            "        print('SERVICE_STALE_' + label + ' no-error')\n"
+            "    except biu_lldb.BiuError as error:\n"
+            "        print('SERVICE_STALE_' + label + ' ' + str(error))\n"
+        )
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file tree.biu --line %d" % first_line,
+                "breakpoint set --file tree.biu --line %d" % second_line,
+                "run",
+                script_exec(first_code),
+                "continue",
+                script_exec(stale_code),
+            ],
+        )
+        data = json_line(output, "SERVICE_TREE ")
+        variables = data["vars"]
+        children = data["children"]
+        check(all(variables.get(name) is not None for name in variables),
+              "service tree variable lookup failed")
+        for name in ("xs", "d", "s", "text", "list_iter", "dict_iter",
+                     "set_iter", "str_iter", "nested", "cls_obj", "type_obj",
+                     "f", "bound"):
+            check(variables[name]["variablesReference"] > 0,
+                  "%s value reference missing" % name)
+        check(variables["xs"]["value"].startswith("<builtin.List<builtin.Int> @"),
+              "List generic type missing from value text")
+        check(variables["d"]["value"].startswith(
+                  "<builtin.Dict<builtin.Str, builtin.Int> @"),
+              "Dict generic type missing from value text")
+        check(variables["s"]["value"].startswith("<builtin.Set<builtin.Int> @"),
+              "Set generic type missing from value text")
+        check(variables["type_obj"]["value"].startswith("<builtin.List<builtin.Int> @"),
+              "type_spec generic type missing from value text")
+        check(variables["text"]["value"] == "\"A\u00e9\U0001F600\"",
+              "Unicode string value text mismatch")
+        check(variables["f"]["value"].startswith("<inner @ "),
+              "function value summary missing")
+        check(variables["bound"]["value"].startswith("<method @ "),
+              "bound method value summary missing")
+
+        xs = children["xs"]
+        check([c["name"] for c in xs] == ["[0]", "[1]", "[2]"],
+              "List child order mismatch")
+        check([c["type"] for c in xs] == ["builtin.Int"] * 3,
+              "List child types mismatch")
+        check([c["value"] for c in xs] == ["1", "2", "3"],
+              "List child values mismatch")
+
+        d = children["d"]
+        check([c["name"] for c in d] ==
+              ["[0].key", "[0].value", "[1].key", "[1].value", "[2].key", "[2].value"],
+              "Dict child order/names mismatch")
+        check([c["value"] for c in d] == ["\"b\"", "2", "\"a\"", "1", "\"c\"", "3"],
+              "Dict insertion order/key-value mismatch")
+        check([c["type"] for c in d] ==
+              ["builtin.Str", "builtin.Int", "builtin.Str", "builtin.Int",
+               "builtin.Str", "builtin.Int"],
+              "Dict child types mismatch")
+
+        s = children["s"]
+        check([c["name"] for c in s] == ["[0]", "[1]", "[2]"],
+              "Set child names mismatch")
+        check([c["value"] for c in s] == ["9", "4", "7"],
+              "Set insertion order mismatch")
+
+        text = children["text"]
+        check([c["name"] for c in text] == ["[0]", "[1]", "[2]"],
+              "Str child names mismatch")
+        check([c["type"] for c in text] == ["builtin.Str"] * 3,
+              "Str child types mismatch")
+        check([c["value"] for c in text] ==
+              ["\"A\"", "\"\u00e9\"", "\"\U0001F600\""],
+              "Str Unicode child values mismatch")
+
+        list_iter = children["list_iter"]
+        check([c["name"] for c in list_iter] == ["container", "position"],
+              "List iterator children mismatch")
+        check(list_iter[0]["type"] == "builtin.List<builtin.Int>",
+              "List iterator container type missing generic args")
+        check(list_iter[1]["type"] == "builtin.Int" and
+              list_iter[1]["value"] == "0",
+              "List iterator position mismatch")
+        check([c["value"] for c in children["list_iter_container"]] == ["1", "2", "3"],
+              "List iterator container expansion failed")
+        check([c["name"] for c in children["dict_iter"]] == ["container", "position"],
+              "Dict iterator children mismatch")
+        check(children["dict_iter"][0]["type"] ==
+              "builtin.Dict<builtin.Str, builtin.Int>",
+              "Dict iterator container type mismatch")
+        check(children["dict_iter"][1]["value"] == "0",
+              "Dict iterator position mismatch")
+        check([c["name"] for c in children["set_iter"]] == ["container", "position"],
+              "Set iterator children mismatch")
+        check(children["set_iter"][0]["type"] == "builtin.Set<builtin.Int>",
+              "Set iterator container type mismatch")
+        check(children["set_iter"][1]["value"] == "0",
+              "Set iterator position mismatch")
+        check([c["name"] for c in children["str_iter"]] == ["container", "position"],
+              "Str iterator children mismatch")
+        check(children["str_iter"][0]["type"] == "builtin.Str",
+              "Str iterator container type mismatch")
+        check(children["str_iter"][1]["value"] == "0",
+              "Str iterator position mismatch")
+
+        nested = children["nested"]
+        check([c["name"] for c in nested] == ["[0]", "[1]"],
+              "nested List child names mismatch")
+        check(nested[0]["type"] == "builtin.List<builtin.Int>",
+              "nested List element type missing generic args")
+        check(nested[1]["type"] == "builtin.Str",
+              "nested Str element type mismatch")
+        check([c["value"] for c in children["nested_0"]] == ["1", "2", "3"],
+              "nested List child expansion failed")
+
+        cls_obj = children["cls_obj"]
+        check([c["name"] for c in cls_obj] == ["mixin[0]"],
+              "class object children mismatch")
+        check(cls_obj[0]["type"] == "type" and cls_obj[0]["value"] == "Base" and
+              cls_obj[0]["variablesReference"] == 0,
+              "class mixin child shape mismatch")
+        type_obj = children["type_obj"]
+        check([c["name"] for c in type_obj] == ["raw", "typeArg[0][0]"],
+              "type_spec child names mismatch")
+        check([c["value"] for c in type_obj] == ["builtin.List", "builtin.Int"],
+              "type_spec raw/typeArg values mismatch")
+        check(all(c["type"] == "type" and c["variablesReference"] == 0
+                  for c in type_obj),
+              "type_spec children should be synthetic leaves")
+
+        f_children = children["f"]
+        check([c["name"] for c in f_children] == ["closure"],
+              "closure-only function children mismatch")
+        f_closure = children["f_closure"]
+        check([c["name"] for c in f_closure] == ["captured", "<parent>"],
+              "closure capture/parent children mismatch")
+        check(f_closure[0]["type"] == "builtin.Int" and
+              f_closure[0]["value"] == "42",
+              "closure captured binding mismatch")
+        check(f_closure[1]["type"] == "closure",
+              "closure parent type mismatch")
+        bound_children = children["bound"]
+        check([c["name"] for c in bound_children] == ["closure", "self"],
+              "bound method children mismatch")
+        check(bound_children[1]["type"] == "Box",
+              "bound method self type mismatch")
+        check([c["name"] for c in children["bound_self"]] == ["baseValue", "value"],
+              "bound method self fields mismatch")
+        check([c["value"] for c in children["bound_self"]] == ["1", "2"],
+              "bound method self field values mismatch")
+
+        check(data["repeat"]["xs"][0] == data["repeat"]["xs"][1],
+              "same-stop List expansion is not stable")
+        check(data["repeat"]["f"][0] == data["repeat"]["f"][1],
+              "same-stop function expansion is not stable")
+        check(all(ref > 0 for ref in data["old_refs"].values()),
+              "old value reference missing")
+        for label in data["old_refs"]:
+            check("SERVICE_STALE_%s no-error" % label not in output,
+                  "stale %s reference was accepted" % label)
+            check("SERVICE_STALE_%s " % label in output,
+                  "missing stale %s reference diagnostic" % label)
+        check("值引用已失效" in output, "stale value reference error is unclear")
+        check("Traceback (most recent call last)" not in output,
+              "value tree query leaked a traceback")
+
+
+def test_service_value_tree_commands(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-value-tree-commands-") as temp:
+        directory = Path(temp)
+        source = (
+            "class Box:\n"
+            "    let value: Int = 2\n"
+            "    def method() -> Int:\n"
+            "        return 0\n"
+            "let xs: Any = List{Int}()\n"
+            "xs.push(1)\n"
+            "let type_obj: Any = List{Int}\n"
+            "let text: Str = \"module\"\n"
+            "let box: Any = Box()\n"
+            "let cls_obj: Any = Box\n"
+            "def inspect() -> Any:\n"
+            "    let text: Str = \"local\"\n"
+            "    let box: Any = Box()\n"
+            "    return 789\n"
+            "inspect()\n"
+            "let after: Int = 1\n"
+            "after\n"
+        )
+        write(directory / "commands.biu", source)
+        build(biu, directory, "commands.biu")
+        break_line = line_containing(source, "    return 789")
+        base_commands = [
+            target(directory / "debug"),
+            import_plugin(plugin),
+            "breakpoint set --file commands.biu --line %d" % break_line,
+            "run",
+        ]
+        success_output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            base_commands + [
+                "biu vars",
+                "biu print xs",
+                "biu print type_obj",
+                "biu print text",
+                "biu print box.value",
+                "biu members box",
+            ],
+        )
+        member_error_output = run_lldb(
+            lldb, plugin, directory, base_commands + ["biu print box.missing"])
+        class_only_output = run_lldb(
+            lldb, plugin, directory, base_commands + ["biu members xs"])
+        type_error_output = run_lldb(
+            lldb, plugin, directory, base_commands + ["biu members type_obj"])
+        missing_var_output = run_lldb(
+            lldb, plugin, directory, base_commands + ["biu print missing"])
+        check(success_output.count("xs: builtin.Any = <builtin.List<builtin.Int> @") >= 2,
+              "generic List type text missing from vars/print")
+        check(success_output.count(
+                  "type_obj: builtin.Any = <builtin.List<builtin.Int> @") >= 2,
+              "generic type_spec text missing from vars/print")
+        check('text: builtin.Str = "local"' in success_output,
+              "local shadowing value missing from commands")
+        check('text: builtin.Str = "module"' not in success_output,
+              "shadowed module variable leaked into commands")
+        check("box.value: builtin.Int = 2" in success_output,
+              "class member command output missing")
+        check("box.method" not in success_output and
+              "box.__init__" not in success_output,
+              "method or implicit __init__ leaked into members")
+        check("对象「box」中没有可见数据成员「missing」" in member_error_output,
+              "missing class member error text changed")
+        check("找不到" in missing_var_output and "missing" in missing_var_output,
+              "missing variable error text changed")
+        check("不是可查看成员的用户 class 实例" in class_only_output and
+              "xs" in class_only_output,
+              "class-only member command boundary changed for List")
+        check("不是可查看成员的用户 class 实例" in type_error_output and
+              "type_obj" in type_error_output,
+              "class-only member command boundary changed for type_spec")
+        for output in (success_output, member_error_output, class_only_output,
+                       type_error_output, missing_var_output):
+            check("Traceback (most recent call last)" not in output,
+                  "value tree command query leaked a traceback")
+
+
 def main(argv):
     if len(argv) != 4:
         print("usage: lldb_plugin_test.py <biu> <lldb> <source-dir>", file=sys.stderr)
@@ -849,6 +1197,8 @@ def main(argv):
         ("service scope shadowing", test_service_scope_shadowing),
         ("service class children", test_service_class_children),
         ("service stale references", test_service_stale_references),
+        ("service value tree", test_service_value_tree),
+        ("service value tree commands", test_service_value_tree_commands),
     ]
     for name, test in tests:
         print("== %s ==" % name, flush=True)

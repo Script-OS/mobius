@@ -89,6 +89,25 @@ extern "C"
     const char *biu_debug_member_value(biu_ptr value, size_t index);
     biu_ptr biu_debug_member_value_ptr(biu_ptr value, size_t index);
 
+    // 通用值子值只读读取（docs/runtime/debug.md）：
+    //   user class 数据成员仍经 member_* 路径；另支持内建 List/Dict/Set/Str、
+    //   List/Dict/Set/Str 迭代器、函数对象、closure、class 对象和 type_spec。
+    //   has_children 是低成本的“是否有子值”判断；child_count 返回实际子值数；
+    //   child_* 第 index 项对真实值返回名称/类型/值/归一化值指针，对合成展示子值
+    //   （字符串字符、类型显示等）child_value_ptr 返回 NULL。
+    //   顺序由各值种类固定：List/Set 按索引或插入序，Dict entry 为
+    //   `[i].key` / `[i].value`，Str 字符为 `[i]`，迭代器为 `container`/`position`，
+    //   函数为 `closure`/`self`，closure 为捕获 binding + `<parent>`，class 为
+    //   `mixin[i]`，type_spec 为 `raw` + `typeArg[layer][i]`。
+    //   非法/越界/unsupported 返回空名、`?` 类型或 `<invalid child>`，不置错。
+    //   所有接口不分配 GC、不改变 ctx->exception；文本缓冲与 member_* 同类独立。
+    int biu_debug_value_has_children(biu_ptr value);
+    size_t biu_debug_value_child_count(biu_ptr value);
+    const char *biu_debug_value_child_name(biu_ptr value, size_t index);
+    const char *biu_debug_value_child_type(biu_ptr value, size_t index);
+    const char *biu_debug_value_child_value(biu_ptr value, size_t index);
+    biu_ptr biu_debug_value_child_value_ptr(biu_ptr value, size_t index);
+
 #ifdef __cplusplus
 }
 #endif

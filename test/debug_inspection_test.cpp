@@ -21,9 +21,13 @@
 
 #include "../src/biu_rt/bigint.h"
 #include "../src/biu_rt/debug.h"
+#include "../src/biu_rt/dict.h"
 #include "../src/biu_rt/gc/gc.h"
+#include "../src/biu_rt/list.h"
 #include "../src/biu_rt/ops.h"
+#include "../src/biu_rt/set.h"
 #include "../src/biu_rt/str.h"
+#include "../src/biu_rt/type_sys.h"
 
 extern "C" biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
     asm(BIU_MODULE_INIT_SYMBOL(builtin));
@@ -109,6 +113,19 @@ namespace
             return (biu_ptr)closure;
         }
 
+        biu_ptr makeClosureWithBinding(biu_ptr parent, const char *name, biu_ptr type, biu_ptr value)
+        {
+            biu_tuple *closure = biu_closure_create_with_parent(state, true, 1, parent);
+            REQUIRE(closure != nullptr);
+            biu_tuple *var = biu_var_create(state, true);
+            REQUIRE(var != nullptr);
+            var->value[BIU_VAR_NAME_FIELD] = (biu_ptr)makeBytes(name);
+            var->value[BIU_VAR_TYPE_FIELD] = type;
+            var->value[BIU_VAR_VALUE_FIELD] = value;
+            closure->value[BIU_CLOSURE_VAR_BASE] = (biu_ptr)var;
+            return (biu_ptr)closure;
+        }
+
         biu_object *makeModuleWithClosure(biu_ptr closure)
         {
             biu_object *module = createGCObject(state, true, nullptr, nullptr, 2);
@@ -172,6 +189,20 @@ namespace
             pinGCItem(state, native);
             biu_ptr fn = biu_func_new(&ctx, (biu_ptr)makeBytes(name), nullptr, nullptr,
                                       native, nullptr, nullptr);
+            REQUIRE(fn != nullptr);
+            REQUIRE(ctx.exception == nullptr);
+            pinGCItem(state, fn);
+            unpinGCItem(native);
+            return fn;
+        }
+
+        biu_ptr makeFunctionWithClosure(const char *name, biu_ptr closure)
+        {
+            biu_ptr native = biu_native_new(&ctx, (biu_ptr)&debugNoopFn);
+            REQUIRE(native != nullptr);
+            pinGCItem(state, native);
+            biu_ptr fn = biu_func_new(&ctx, (biu_ptr)makeBytes(name), nullptr, nullptr,
+                                      native, nullptr, closure);
             REQUIRE(fn != nullptr);
             REQUIRE(ctx.exception == nullptr);
             pinGCItem(state, fn);
@@ -618,6 +649,499 @@ TEST_CASE("DebugInspection.VarDescFormatting", "[debug-inspection]")
     CHECK(fallback.find("<bytes @ 0x") == 0);
     CHECK(fallback.back() == '>');
 
+    CHECK(fixture.ctx.exception == exceptionMarker);
+    CHECK(fixture.gcHeapUsed() == usedBefore);
+    fixture.ctx.exception = nullptr;
+}
+
+TEST_CASE("DebugInspection.ValueTreeContainersAndStrings", "[debug-inspection]")
+{
+    DebugInspectionFixture fixture;
+    biu_ptr intType = biu_builtin_var(&fixture.ctx, "Int");
+    biu_ptr strType = biu_builtin_var(&fixture.ctx, "Str");
+    REQUIRE(intType != nullptr);
+    REQUIRE(strType != nullptr);
+
+    biu_ptr one = fixture.makeInt(1);
+    biu_ptr two = fixture.makeInt(2);
+    biu_ptr three = fixture.makeInt(3);
+
+    biu_ptr list = biu_list_new(&fixture.ctx, intType);
+    REQUIRE(list != nullptr);
+    pinGCItem(fixture.state, list);
+    biu_list_push(&fixture.ctx, list, one);
+    biu_list_push(&fixture.ctx, list, two);
+    biu_list_push(&fixture.ctx, list, three);
+    REQUIRE(fixture.ctx.exception == nullptr);
+
+    CHECK(biu_debug_value_has_children(list) == 1);
+    CHECK(biu_debug_value_child_count(list) == 3);
+    CHECK(std::string(biu_debug_value_child_name(list, 0)) == "[0]");
+    CHECK(std::string(biu_debug_value_child_name(list, 2)) == "[2]");
+    CHECK(std::string(biu_debug_value_child_type(list, 0)) == "builtin.Int");
+    CHECK(std::string(biu_debug_value_child_value(list, 0)) == "1");
+    CHECK(std::string(biu_debug_value_child_value(list, 2)) == "3");
+    CHECK(biu_debug_value_child_value_ptr(list, 0) == one);
+    CHECK(biu_debug_value_child_value_ptr(list, 2) == three);
+    CHECK(std::string(biu_debug_value_child_name(list, 3)).empty());
+    CHECK(std::string(biu_debug_value_child_type(list, 3)) == "?");
+    CHECK(std::string(biu_debug_value_child_value(list, 3)) == "<invalid child>");
+    CHECK(biu_debug_value_child_value_ptr(list, 3) == nullptr);
+
+    // 嵌套 List：元素类型自身保留泛型实参，子值可继续展开。
+    biu_ptr inner = biu_list_new(&fixture.ctx, intType);
+    REQUIRE(inner != nullptr);
+    pinGCItem(fixture.state, inner);
+    biu_list_push(&fixture.ctx, inner, fixture.makeInt(10));
+    biu_list_push(&fixture.ctx, inner, fixture.makeInt(20));
+    REQUIRE(fixture.ctx.exception == nullptr);
+    biu_ptr innerType = ((biu_object *)inner)->type;
+    biu_ptr outer = biu_list_new(&fixture.ctx, innerType);
+    REQUIRE(outer != nullptr);
+    pinGCItem(fixture.state, outer);
+    biu_list_push(&fixture.ctx, outer, inner);
+    REQUIRE(fixture.ctx.exception == nullptr);
+    CHECK(biu_debug_value_child_count(outer) == 1);
+    CHECK(std::string(biu_debug_value_child_type(outer, 0)) ==
+          "builtin.List<builtin.Int>");
+    CHECK(biu_debug_value_child_value_ptr(outer, 0) == inner);
+    CHECK(biu_debug_value_has_children(biu_debug_value_child_value_ptr(outer, 0)) == 1);
+    CHECK(std::string(biu_debug_value_child_value(
+              biu_debug_value_child_value_ptr(outer, 0), 1)) == "20");
+
+    // Dict 按插入顺序暴露 key/value 条目。
+    biu_ptr dict = biu_dict_new(&fixture.ctx, intType, strType);
+    REQUIRE(dict != nullptr);
+    pinGCItem(fixture.state, dict);
+    biu_ptr dictKeyTwo = fixture.makeInt(2);
+    biu_ptr dictKeyOne = fixture.makeInt(1);
+    biu_ptr dictKeyThree = fixture.makeInt(3);
+    biu_ptr dictValueTwo = fixture.makeStr("two");
+    biu_ptr dictValueOne = fixture.makeStr("one");
+    biu_ptr dictValueThree = fixture.makeStr("three");
+    biu_dict_insert(&fixture.ctx, dict, dictKeyTwo, dictValueTwo);
+    biu_dict_insert(&fixture.ctx, dict, dictKeyOne, dictValueOne);
+    biu_dict_insert(&fixture.ctx, dict, dictKeyThree, dictValueThree);
+    REQUIRE(fixture.ctx.exception == nullptr);
+    CHECK(biu_debug_value_has_children(dict) == 1);
+    CHECK(biu_debug_value_child_count(dict) == 6);
+    CHECK(std::string(biu_debug_value_child_name(dict, 0)) == "[0].key");
+    CHECK(std::string(biu_debug_value_child_name(dict, 1)) == "[0].value");
+    CHECK(std::string(biu_debug_value_child_name(dict, 4)) == "[2].key");
+    CHECK(std::string(biu_debug_value_child_name(dict, 5)) == "[2].value");
+    CHECK(std::string(biu_debug_value_child_value(dict, 0)) == "2");
+    CHECK(std::string(biu_debug_value_child_value(dict, 1)) == "\"two\"");
+    CHECK(std::string(biu_debug_value_child_value(dict, 2)) == "1");
+    CHECK(std::string(biu_debug_value_child_value(dict, 3)) == "\"one\"");
+    CHECK(std::string(biu_debug_value_child_value(dict, 4)) == "3");
+    CHECK(std::string(biu_debug_value_child_value(dict, 5)) == "\"three\"");
+    CHECK(std::string(biu_debug_value_child_type(dict, 0)) == "builtin.Int");
+    CHECK(std::string(biu_debug_value_child_type(dict, 1)) == "builtin.Str");
+    CHECK(biu_debug_value_child_value_ptr(dict, 0) == dictKeyTwo);
+    CHECK(biu_debug_value_child_value_ptr(dict, 1) == dictValueTwo);
+    CHECK(std::string(biu_debug_value_child_name(dict, 6)).empty());
+    CHECK(biu_debug_value_child_value_ptr(dict, 6) == nullptr);
+
+    // Set 按插入顺序返回元素。
+    biu_ptr set = biu_set_new(&fixture.ctx, intType);
+    REQUIRE(set != nullptr);
+    pinGCItem(fixture.state, set);
+    biu_ptr setNine = fixture.makeInt(9);
+    biu_ptr setFour = fixture.makeInt(4);
+    biu_ptr setSeven = fixture.makeInt(7);
+    biu_set_insert(&fixture.ctx, set, setNine);
+    biu_set_insert(&fixture.ctx, set, setFour);
+    biu_set_insert(&fixture.ctx, set, setSeven);
+    REQUIRE(fixture.ctx.exception == nullptr);
+    CHECK(biu_debug_value_has_children(set) == 1);
+    CHECK(biu_debug_value_child_count(set) == 3);
+    CHECK(std::string(biu_debug_value_child_name(set, 1)) == "[1]");
+    CHECK(std::string(biu_debug_value_child_value(set, 0)) == "9");
+    CHECK(std::string(biu_debug_value_child_value(set, 1)) == "4");
+    CHECK(std::string(biu_debug_value_child_value(set, 2)) == "7");
+    CHECK(biu_debug_value_child_value_ptr(set, 1) == setFour);
+
+    // Str 按 Unicode scalar 暴露字符；空串和畸形载荷安全降级。
+    biu_ptr str = fixture.makeStr("A\xC3\xA9\xF0\x9F\x98\x80");
+    CHECK(biu_debug_value_has_children(str) == 1);
+    CHECK(biu_debug_value_child_count(str) == 3);
+    CHECK(std::string(biu_debug_value_child_name(str, 1)) == "[1]");
+    CHECK(std::string(biu_debug_value_child_type(str, 1)) == "builtin.Str");
+    CHECK(std::string(biu_debug_value_child_value(str, 0)) == "\"A\"");
+    CHECK(std::string(biu_debug_value_child_value(str, 1)) == "\"\xC3\xA9\"");
+    CHECK(std::string(biu_debug_value_child_value(str, 2)) ==
+          "\"\xF0\x9F\x98\x80\"");
+    CHECK(biu_debug_value_child_value_ptr(str, 0) == nullptr);
+    CHECK(std::string(biu_debug_value_child_name(str, 3)).empty());
+    CHECK(std::string(biu_debug_value_child_type(str, 3)) == "?");
+    CHECK(std::string(biu_debug_value_child_value(str, 3)) == "<invalid child>");
+
+    biu_ptr emptyStr = fixture.makeStr("");
+    CHECK(biu_debug_value_has_children(emptyStr) == 0);
+    CHECK(biu_debug_value_child_count(emptyStr) == 0);
+    CHECK(std::string(biu_debug_value_child_name(emptyStr, 0)).empty());
+    CHECK(biu_debug_value_child_value_ptr(emptyStr, 0) == nullptr);
+
+    biu_ptr invalidStr = fixture.makeStr("");
+    biu_bytes *invalidPayload = createGCBytes(fixture.state, true, 1);
+    REQUIRE(invalidPayload != nullptr);
+    invalidPayload->value[0] = 0xFF;
+    object_set_field((biu_object *)invalidStr, BIU_STR_IMPL_SLOT,
+                     (biu_ptr)invalidPayload, FIELD_TAG_COMMON);
+    CHECK(biu_debug_value_has_children(invalidStr) == 1);
+    CHECK(biu_debug_value_child_count(invalidStr) == 0);
+    CHECK(std::string(biu_debug_value_child_name(invalidStr, 0)).empty());
+    CHECK(std::string(biu_debug_value_child_type(invalidStr, 0)) == "?");
+    CHECK(std::string(biu_debug_value_child_value(invalidStr, 0)) ==
+          "<invalid child>");
+
+    // 空容器没有子值。
+    biu_ptr emptyList = biu_list_new(&fixture.ctx, intType);
+    biu_ptr emptyDict = biu_dict_new(&fixture.ctx, intType, strType);
+    biu_ptr emptySet = biu_set_new(&fixture.ctx, intType);
+    REQUIRE(emptyList != nullptr);
+    REQUIRE(emptyDict != nullptr);
+    REQUIRE(emptySet != nullptr);
+    pinGCItem(fixture.state, emptyList);
+    pinGCItem(fixture.state, emptyDict);
+    pinGCItem(fixture.state, emptySet);
+    CHECK(biu_debug_value_has_children(emptyList) == 0);
+    CHECK(biu_debug_value_has_children(emptyDict) == 0);
+    CHECK(biu_debug_value_has_children(emptySet) == 0);
+    CHECK(biu_debug_value_child_count(emptyList) == 0);
+    CHECK(biu_debug_value_child_count(emptyDict) == 0);
+    CHECK(biu_debug_value_child_count(emptySet) == 0);
+
+    // 畸形 List：$size 不是整数时安全降级，不置错。
+    biu_ptr malformedList = biu_list_new(&fixture.ctx, intType);
+    REQUIRE(malformedList != nullptr);
+    pinGCItem(fixture.state, malformedList);
+    object_set_field((biu_object *)malformedList, BIU_LIST_SIZE_SLOT,
+                     (biu_ptr)fixture.makeStr("not-an-int"), FIELD_TAG_COMMON);
+    CHECK(biu_debug_value_has_children(malformedList) == 0);
+    CHECK(biu_debug_value_child_count(malformedList) == 0);
+    CHECK(std::string(biu_debug_value_child_name(malformedList, 0)).empty());
+    CHECK(std::string(biu_debug_value_child_type(malformedList, 0)) == "?");
+    CHECK(std::string(biu_debug_value_child_value(malformedList, 0)) ==
+          "<invalid child>");
+    CHECK(fixture.ctx.exception == nullptr);
+
+    // 迭代器暴露容器/位置；读取不推进状态。
+    biu_ptr listIter = biu_list_iter(&fixture.ctx, list);
+    biu_ptr dictIter = biu_dict_iter(&fixture.ctx, dict);
+    biu_ptr setIter = biu_set_iter(&fixture.ctx, set);
+    biu_ptr strIter = biu_str_iter(&fixture.ctx, str);
+    REQUIRE(listIter != nullptr);
+    REQUIRE(dictIter != nullptr);
+    REQUIRE(setIter != nullptr);
+    REQUIRE(strIter != nullptr);
+    pinGCItem(fixture.state, listIter);
+    pinGCItem(fixture.state, dictIter);
+    pinGCItem(fixture.state, setIter);
+    pinGCItem(fixture.state, strIter);
+    REQUIRE(fixture.ctx.exception == nullptr);
+    auto checkIterator = [&](biu_ptr iterator, biu_ptr container,
+                             const char *containerType)
+    {
+        CHECK(biu_debug_value_has_children(iterator) == 1);
+        CHECK(biu_debug_value_child_count(iterator) == 2);
+        CHECK(std::string(biu_debug_value_child_name(iterator, 0)) == "container");
+        CHECK(std::string(biu_debug_value_child_name(iterator, 1)) == "position");
+        CHECK(std::string(biu_debug_value_child_type(iterator, 0)) == containerType);
+        CHECK(biu_debug_value_child_value_ptr(iterator, 0) == container);
+        CHECK(std::string(biu_debug_value_child_type(iterator, 1)) == "builtin.Int");
+        CHECK(std::string(biu_debug_value_child_value(iterator, 1)) == "0");
+        // 反复读取后位置仍为 0，迭代器未被推进。
+        CHECK(std::string(biu_debug_value_child_value(iterator, 1)) == "0");
+    };
+    checkIterator(listIter, list, "builtin.List<builtin.Int>");
+    checkIterator(dictIter, dict, "builtin.Dict<builtin.Int, builtin.Str>");
+    checkIterator(setIter, set, "builtin.Set<builtin.Int>");
+    checkIterator(strIter, str, "builtin.Str");
+
+    // 标量和 None 没有通用子值。
+    CHECK(biu_debug_value_has_children(nullptr) == 0);
+    CHECK(biu_debug_value_has_children(one) == 0);
+    CHECK(biu_debug_value_child_count(one) == 0);
+
+    // 查询保持 ctx->exception 且不分配 GC 对象。
+    const biu_ptr exceptionMarker = (biu_ptr)fixture.state->emptyTuple;
+    fixture.ctx.exception = exceptionMarker;
+    const size_t usedBefore = fixture.gcHeapUsed();
+    (void)biu_debug_value_has_children(list);
+    (void)biu_debug_value_child_count(dict);
+    (void)biu_debug_value_child_name(outer, 0);
+    (void)biu_debug_value_child_type(outer, 0);
+    (void)biu_debug_value_child_value(outer, 0);
+    (void)biu_debug_value_child_value_ptr(outer, 0);
+    (void)biu_debug_value_child_name(list, 999);
+    (void)biu_debug_value_child_type(malformedList, 0);
+    (void)biu_debug_value_child_value(invalidStr, 0);
+    (void)biu_debug_value_child_count(malformedList);
+    CHECK(fixture.ctx.exception == exceptionMarker);
+    CHECK(fixture.gcHeapUsed() == usedBefore);
+    fixture.ctx.exception = nullptr;
+}
+
+TEST_CASE("DebugInspection.ValueTreeFunctionsTypes", "[debug-inspection]")
+{
+    DebugInspectionFixture fixture;
+    biu_ptr anyType = biu_builtin_var(&fixture.ctx, "Any");
+    biu_ptr intType = biu_builtin_var(&fixture.ctx, "Int");
+    biu_ptr strType = biu_builtin_var(&fixture.ctx, "Str");
+    biu_ptr listClass = biu_builtin_var(&fixture.ctx, "List");
+    biu_ptr typeSpecMeta = biu_builtin_var(&fixture.ctx, "TypeSpec");
+    REQUIRE(anyType != nullptr);
+    REQUIRE(intType != nullptr);
+    REQUIRE(strType != nullptr);
+    REQUIRE(listClass != nullptr);
+    REQUIRE(typeSpecMeta != nullptr);
+
+    auto typeVar = [&](biu_ptr type) -> biu_ptr
+    {
+        biu_tuple *var = biu_var_create(fixture.state, true);
+        REQUIRE(var != nullptr);
+        var->value[BIU_VAR_TYPE_FIELD] = type;
+        return (biu_ptr)var;
+    };
+    auto makeManualSpec = [&](biu_ptr raw,
+                              const std::vector<std::vector<biu_ptr>> &layersArgs) -> biu_object *
+    {
+        biu_tuple *layers = createGCTuple(fixture.state, true, layersArgs.size());
+        REQUIRE(layers != nullptr);
+        for (size_t i = 0; i < layersArgs.size(); ++i)
+        {
+            biu_tuple *layer = createGCTuple(fixture.state, true, layersArgs[i].size());
+            REQUIRE(layer != nullptr);
+            for (size_t j = 0; j < layersArgs[i].size(); ++j)
+                layer->value[j] = layersArgs[i][j];
+            layers->value[i] = (biu_ptr)layer;
+        }
+        biu_object *spec = createGCObject(fixture.state, true, typeSpecMeta, nullptr, 2);
+        REQUIRE(spec != nullptr);
+        spec->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
+        object_set_field(spec, BIU_TYPE_SPEC_RAW_FIELD, raw, FIELD_TAG_COMMON);
+        object_set_field(spec, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)layers, FIELD_TAG_COMMON);
+        return spec;
+    };
+
+    // 泛型类型显示与 type_spec 子值：List{Int}、Dict{Str, Int}、List{Dict{Str, Int}}。
+    biu_ptr listInstance = biu_list_new(&fixture.ctx, intType);
+    REQUIRE(listInstance != nullptr);
+    pinGCItem(fixture.state, listInstance);
+    biu_ptr listSpec = ((biu_object *)listInstance)->type;
+    REQUIRE(listSpec != nullptr);
+    REQUIRE(((biu_object *)listSpec)->extendType == BIU_TYPE_SPEC_EXTEND_TYPE);
+    CHECK(biu_debug_value_has_children(listSpec) == 1);
+    CHECK(biu_debug_value_child_count(listSpec) == 2);
+    CHECK(std::string(biu_debug_value_child_name(listSpec, 0)) == "raw");
+    CHECK(std::string(biu_debug_value_child_type(listSpec, 0)) == "type");
+    CHECK(std::string(biu_debug_value_child_value(listSpec, 0)) == "builtin.List");
+    CHECK(biu_debug_value_child_value_ptr(listSpec, 0) == nullptr);
+    CHECK(std::string(biu_debug_value_child_name(listSpec, 1)) == "typeArg[0][0]");
+    CHECK(std::string(biu_debug_value_child_type(listSpec, 1)) == "type");
+    CHECK(std::string(biu_debug_value_child_value(listSpec, 1)) == "builtin.Int");
+    CHECK(biu_debug_value_child_value_ptr(listSpec, 1) == nullptr);
+    CHECK(std::string(biu_debug_value_child_name(listSpec, 2)).empty());
+    CHECK(std::string(biu_debug_value_child_value(listSpec, 2)) == "<invalid child>");
+
+    biu_ptr dictInstance = biu_dict_new(&fixture.ctx, strType, intType);
+    REQUIRE(dictInstance != nullptr);
+    pinGCItem(fixture.state, dictInstance);
+    biu_ptr dictSpec = ((biu_object *)dictInstance)->type;
+    CHECK(biu_debug_value_child_count(dictSpec) == 3);
+    CHECK(std::string(biu_debug_value_child_name(dictSpec, 0)) == "raw");
+    CHECK(std::string(biu_debug_value_child_name(dictSpec, 1)) == "typeArg[0][0]");
+    CHECK(std::string(biu_debug_value_child_name(dictSpec, 2)) == "typeArg[0][1]");
+    CHECK(std::string(biu_debug_value_child_value(dictSpec, 0)) == "builtin.Dict");
+    CHECK(std::string(biu_debug_value_child_value(dictSpec, 1)) == "builtin.Str");
+    CHECK(std::string(biu_debug_value_child_value(dictSpec, 2)) == "builtin.Int");
+
+    biu_ptr nestedList = biu_list_new(&fixture.ctx, dictSpec);
+    REQUIRE(nestedList != nullptr);
+    pinGCItem(fixture.state, nestedList);
+    biu_ptr nestedSpec = ((biu_object *)nestedList)->type;
+    biu_ptr nestedTypeVar = typeVar(nestedSpec);
+    CHECK(std::string(biu_debug_var_type(nestedTypeVar)) ==
+          "builtin.List<builtin.Dict<builtin.Str, builtin.Int>>");
+    CHECK(biu_debug_value_child_count(nestedSpec) == 2);
+    CHECK(std::string(biu_debug_value_child_value(nestedSpec, 1)) ==
+          "builtin.Dict<builtin.Str, builtin.Int>");
+
+    // 多层类型特化按 raw<layer0><layer1>... 展示。
+    biu_object *multiSpec = makeManualSpec(listClass, {{intType}, {strType}});
+    biu_ptr multiTypeVar = typeVar((biu_ptr)multiSpec);
+    CHECK(std::string(biu_debug_var_type(multiTypeVar)) ==
+          "builtin.List<builtin.Int><builtin.Str>");
+    CHECK(biu_debug_value_child_count((biu_ptr)multiSpec) == 3);
+    CHECK(std::string(biu_debug_value_child_name((biu_ptr)multiSpec, 2)) ==
+          "typeArg[1][0]");
+    CHECK(std::string(biu_debug_value_child_value((biu_ptr)multiSpec, 2)) ==
+          "builtin.Str");
+
+    // class 对象只暴露 mixin 结构（不把成员索引表当作值子值）。
+    biu_object *baseClass = fixture.makeClass("Base", {
+        {"__init__", nullptr},
+        {"baseField", intType},
+    });
+    biu_tuple *mixins = createGCTuple(fixture.state, true, 1);
+    REQUIRE(mixins != nullptr);
+    mixins->value[0] = (biu_ptr)baseClass;
+    biu_object *derivedClass = fixture.makeClass("Derived", {
+        {"__init__", nullptr},
+        {"own", intType},
+    }, (biu_ptr)mixins);
+    CHECK(biu_debug_value_has_children((biu_ptr)baseClass) == 0);
+    CHECK(biu_debug_value_child_count((biu_ptr)baseClass) == 0);
+    CHECK(biu_debug_value_has_children((biu_ptr)derivedClass) == 1);
+    CHECK(biu_debug_value_child_count((biu_ptr)derivedClass) == 1);
+    CHECK(std::string(biu_debug_value_child_name((biu_ptr)derivedClass, 0)) ==
+          "mixin[0]");
+    CHECK(std::string(biu_debug_value_child_type((biu_ptr)derivedClass, 0)) ==
+          "type");
+    CHECK(std::string(biu_debug_value_child_value((biu_ptr)derivedClass, 0)) ==
+          "Base");
+    CHECK(biu_debug_value_child_value_ptr((biu_ptr)derivedClass, 0) == nullptr);
+
+    // closure 暴露捕获绑定与父 closure，父链可继续展开。
+    biu_ptr parentClosure = fixture.makeClosureWithBinding(
+        nullptr, "outer", intType, fixture.makeInt(7));
+    biu_ptr closure = fixture.makeClosureWithBinding(
+        parentClosure, "captured", intType, fixture.makeInt(42));
+    CHECK(biu_debug_value_has_children(closure) == 1);
+    CHECK(biu_debug_value_child_count(closure) == 2);
+    CHECK(std::string(biu_debug_value_child_name(closure, 0)) == "captured");
+    CHECK(std::string(biu_debug_value_child_type(closure, 0)) == "builtin.Int");
+    CHECK(std::string(biu_debug_value_child_value(closure, 0)) == "42");
+    CHECK(biu_debug_value_child_value_ptr(closure, 0) != nullptr);
+    CHECK(std::string(biu_debug_value_child_name(closure, 1)) == "<parent>");
+    CHECK(std::string(biu_debug_value_child_type(closure, 1)) == "closure");
+    CHECK(std::string(biu_debug_value_child_value(closure, 1)).rfind("<closure @ ", 0) == 0);
+    CHECK(biu_debug_value_child_value_ptr(closure, 1) == parentClosure);
+    CHECK(biu_debug_value_child_count(parentClosure) == 1);
+    CHECK(std::string(biu_debug_value_child_name(parentClosure, 0)) == "outer");
+    CHECK(std::string(biu_debug_value_child_value(parentClosure, 0)) == "7");
+
+    // 函数对象暴露 closure/self；self 上的用户 class 字段可继续展开。
+    biu_ptr fn = fixture.makeFunctionWithClosure("with_closure", closure);
+    CHECK(biu_debug_value_has_children(fn) == 1);
+    CHECK(biu_debug_value_child_count(fn) == 1);
+    CHECK(std::string(biu_debug_value_child_name(fn, 0)) == "closure");
+    CHECK(std::string(biu_debug_value_child_type(fn, 0)) == "closure");
+    CHECK(std::string(biu_debug_value_child_value(fn, 0)).rfind("<closure @ ", 0) == 0);
+    CHECK(biu_debug_value_child_value_ptr(fn, 0) == closure);
+
+    biu_object *boundInstance = fixture.instantiate(derivedClass);
+    REQUIRE(biu_member_def(&fixture.ctx, (biu_ptr)boundInstance,
+                           (biu_ptr)fixture.makeBytes("own"),
+                           fixture.makeInt(99), false));
+    REQUIRE(fixture.ctx.exception == nullptr);
+    biu_func_obj_bind_self(&fixture.ctx, fn, (biu_ptr)boundInstance);
+    REQUIRE(fixture.ctx.exception == nullptr);
+    CHECK(biu_debug_value_child_count(fn) == 2);
+    CHECK(std::string(biu_debug_value_child_name(fn, 0)) == "closure");
+    CHECK(std::string(biu_debug_value_child_name(fn, 1)) == "self");
+    CHECK(std::string(biu_debug_value_child_type(fn, 1)) == "Derived");
+    CHECK(biu_debug_value_child_value_ptr(fn, 1) == (biu_ptr)boundInstance);
+    CHECK(biu_debug_value_has_children((biu_ptr)boundInstance) == 1);
+
+    // 函数类型特化：保留 closure/self 值子值，类型显示包含实参。
+    biu_tuple *specDesc = createGCTuple(fixture.state, true, BIU_PARAM_STRIDE);
+    REQUIRE(specDesc != nullptr);
+    specDesc->value[BIU_PARAM_NAME_OFF] = (biu_ptr)fixture.makeBytes("T");
+    specDesc->value[BIU_PARAM_TYPE_OFF] = anyType;
+    biu_object *fnDesc = (biu_object *)((biu_object *)fn)->type;
+    REQUIRE(fnDesc != nullptr);
+    object_set_field(fnDesc, BIU_FUNC_SPEC_DESC_FIELD, (biu_ptr)specDesc, FIELD_TAG_COMMON);
+    biu_tuple *specArgs = createGCTuple(fixture.state, true, 1);
+    REQUIRE(specArgs != nullptr);
+    specArgs->value[0] = intType;
+    biu_ptr specializedFn = biu_type_spec(&fixture.ctx, fn, (biu_ptr)specArgs);
+    REQUIRE(specializedFn != nullptr);
+    REQUIRE(fixture.ctx.exception == nullptr);
+    pinGCItem(fixture.state, specializedFn);
+    CHECK(((biu_object *)specializedFn)->type != (biu_ptr)fnDesc);
+    CHECK(biu_debug_value_child_count(specializedFn) == 2);
+    CHECK(std::string(biu_debug_value_child_name(specializedFn, 0)) == "closure");
+    CHECK(std::string(biu_debug_value_child_name(specializedFn, 1)) == "self");
+    CHECK(biu_debug_value_child_value_ptr(specializedFn, 0) == closure);
+    CHECK(biu_debug_value_child_value_ptr(specializedFn, 1) == (biu_ptr)boundInstance);
+    biu_ptr specializedTypeVar = typeVar(((biu_object *)specializedFn)->type);
+    CHECK(std::string(biu_debug_var_type(specializedTypeVar)) ==
+          "with_closure<builtin.Int>");
+
+    // 循环类型：类型文本有界回退，不无限递归。
+    biu_object *cycleSpec = createGCObject(fixture.state, true, typeSpecMeta, nullptr, 2);
+    REQUIRE(cycleSpec != nullptr);
+    cycleSpec->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
+    object_set_field(cycleSpec, BIU_TYPE_SPEC_RAW_FIELD, listClass, FIELD_TAG_COMMON);
+    biu_tuple *cycleLayer = createGCTuple(fixture.state, true, 1);
+    biu_tuple *cycleLayers = createGCTuple(fixture.state, true, 1);
+    REQUIRE(cycleLayer != nullptr);
+    REQUIRE(cycleLayers != nullptr);
+    cycleLayer->value[0] = (biu_ptr)cycleSpec;
+    cycleLayers->value[0] = (biu_ptr)cycleLayer;
+    object_set_field(cycleSpec, BIU_TYPE_SPEC_ARGS_FIELD, (biu_ptr)cycleLayers,
+                     FIELD_TAG_COMMON);
+    biu_ptr cycleTypeVar = typeVar((biu_ptr)cycleSpec);
+    CHECK(std::string(biu_debug_var_type(cycleTypeVar)) == "builtin.List<...>");
+    CHECK(biu_debug_value_child_count((biu_ptr)cycleSpec) == 2);
+    CHECK(biu_debug_value_child_value((biu_ptr)cycleSpec, 1) ==
+          std::string("builtin.List<...>"));
+
+    // 过深类型：达到深度上限后安全截断。
+    biu_ptr depthType = (biu_ptr)intType;
+    for (size_t i = 0; i < 20; ++i)
+        depthType = (biu_ptr)makeManualSpec(listClass, {{depthType}});
+    biu_ptr depthTypeVar = typeVar(depthType);
+    const std::string depthText = biu_debug_var_type(depthTypeVar);
+    CHECK(depthText.find("...") != std::string::npos);
+    CHECK(depthText.size() < 600);
+
+    // 畸形 type_spec：args 非元组时不崩溃；缺失 raw 槽时安全回退为 TypeSpec。
+    biu_object *badArgsSpec = createGCObject(fixture.state, true, typeSpecMeta, nullptr, 2);
+    REQUIRE(badArgsSpec != nullptr);
+    badArgsSpec->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
+    object_set_field(badArgsSpec, BIU_TYPE_SPEC_RAW_FIELD, listClass, FIELD_TAG_COMMON);
+    object_set_field(badArgsSpec, BIU_TYPE_SPEC_ARGS_FIELD,
+                     (biu_ptr)fixture.makeStr("not-layers"), FIELD_TAG_COMMON);
+    biu_ptr badArgsTypeVar = typeVar((biu_ptr)badArgsSpec);
+    CHECK(biu_debug_value_has_children((biu_ptr)badArgsSpec) == 1);
+    CHECK(biu_debug_value_child_count((biu_ptr)badArgsSpec) == 1);
+    CHECK(std::string(biu_debug_value_child_name((biu_ptr)badArgsSpec, 0)) == "raw");
+    CHECK(std::string(biu_debug_var_type(badArgsTypeVar)) == "builtin.List");
+    CHECK(std::string(biu_debug_value_child_name((biu_ptr)badArgsSpec, 1)).empty());
+
+    biu_object *shortSpec = createGCObject(fixture.state, true, typeSpecMeta, nullptr, 1);
+    REQUIRE(shortSpec != nullptr);
+    shortSpec->extendType = BIU_TYPE_SPEC_EXTEND_TYPE;
+    biu_ptr shortTypeVar = typeVar((biu_ptr)shortSpec);
+    CHECK(biu_debug_value_has_children((biu_ptr)shortSpec) == 0);
+    CHECK(biu_debug_value_child_count((biu_ptr)shortSpec) == 0);
+    CHECK(std::string(biu_debug_var_type(shortTypeVar)) == "TypeSpec");
+
+    // 查询保持 ctx->exception 且不分配 GC 对象（含循环/过深类型与函数/类/closure）。
+    const biu_ptr exceptionMarker = (biu_ptr)fixture.state->emptyTuple;
+    fixture.ctx.exception = exceptionMarker;
+    const size_t usedBefore = fixture.gcHeapUsed();
+    (void)biu_debug_value_has_children(listSpec);
+    (void)biu_debug_value_has_children(fn);
+    (void)biu_debug_value_has_children(closure);
+    (void)biu_debug_value_has_children((biu_ptr)derivedClass);
+    (void)biu_debug_value_child_count(dictSpec);
+    (void)biu_debug_value_child_count(fn);
+    (void)biu_debug_value_child_name(closure, 1);
+    (void)biu_debug_value_child_type(fn, 1);
+    (void)biu_debug_value_child_value(closure, 0);
+    (void)biu_debug_value_child_value_ptr(fn, 1);
+    (void)biu_debug_value_child_name(dictSpec, 999);
+    (void)biu_debug_value_child_type((biu_ptr)cycleSpec, 0);
+    (void)biu_debug_value_child_value((biu_ptr)cycleSpec, 1);
+    (void)biu_debug_var_type(nestedTypeVar);
+    (void)biu_debug_var_type(specializedTypeVar);
+    (void)biu_debug_var_type(cycleTypeVar);
+    (void)biu_debug_var_type(depthTypeVar);
+    (void)biu_debug_var_type(shortTypeVar);
     CHECK(fixture.ctx.exception == exceptionMarker);
     CHECK(fixture.gcHeapUsed() == usedBefore);
     fixture.ctx.exception = nullptr;
