@@ -75,7 +75,7 @@ set_target_properties(compiler PROPERTIES OUTPUT_NAME "biu")  # 程序名 biu（
 # 保序 hash 表工具类见 docs/runtime/hash_map.md；murmur 为开源代码，原样编入不改动——
 # 其 rotl32/rotl64 为 C99 语义的 inline（非 static），无优化编译下 GCC 不内联也不导出符号，
 # 故对该文件单独加 -O2（仅编译选项，源码零改动）
-add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c src/biu_rt/builtin.c src/biu_rt/bigint.c src/biu_rt/str.c src/biu_rt/flt.c src/biu_rt/list.c src/biu_rt/dict.c src/biu_rt/set.c src/biu_rt/exception.c src/biu_rt/startup.c src/biu_rt/hash_map.c src/biu_rt/module_cache.c src/biu_rt/ops.c src/biu_rt/murmur/MurmurHash3.c)
+add_library(biu_rt SHARED src/biu_rt/runtime.c src/biu_rt/gc/gc.c src/biu_rt/gc/mm.c src/biu_rt/gc/queue.c src/biu_rt/layout.c src/biu_rt/call.c src/biu_rt/type_sys.c src/biu_rt/builtin.c src/biu_rt/bigint.c src/biu_rt/str.c src/biu_rt/flt.c src/biu_rt/list.c src/biu_rt/dict.c src/biu_rt/set.c src/biu_rt/exception.c src/biu_rt/startup.c src/biu_rt/hash_map.c src/biu_rt/module_cache.c src/biu_rt/ops.c src/biu_rt/debug.c src/biu_rt/murmur/MurmurHash3.c)
 set_source_files_properties(src/biu_rt/murmur/MurmurHash3.c PROPERTIES COMPILE_OPTIONS "-O2")
 target_include_directories(biu_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt ${GMP_INCLUDE_DIR})
 target_link_libraries(biu_rt PRIVATE mimalloc atomic ${GMP_LIBRARY})
@@ -111,7 +111,7 @@ target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu
 target_compile_definitions(unit_test PRIVATE MOBIUS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}" BIU_COMPILER_PATH="$<TARGET_FILE:compiler>")
 target_link_libraries(unit_test PRIVATE biuc_core lsp Catch2::Catch2WithMain biu_rt atomic ${GMP_LIBRARY})  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）；GMP：测试用 mpz_t 作 builtin.Int 算术 oracle；lsp：LSP 协议测试
 add_dependencies(unit_test compiler)
-catch_discover_tests(unit_test)  # 当前 956 个 Catch2 用例逐个注册为 ctest 用例
+catch_discover_tests(unit_test)  # 当前 963 个 Catch2 用例逐个注册为 ctest 用例
 
 # --- MLIR 冒烟测试（docs/compile.md §1/§9）---
 # 独立于 unit_test：libMLIR.so 运行期依赖若无法解析仅本用例失败，不影响既有用例。
@@ -130,6 +130,19 @@ add_executable(mlir_gen_test test/mlir_gen_test.cpp)
 target_include_directories(mlir_gen_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${MLIR_INCLUDE_DIR})
 target_link_libraries(mlir_gen_test PRIVATE ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})
 add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
+
+# --- LLDB Python 插件集成测试（docs/debugging.md 阶段 2）---
+# 需要可用的 LLDB（优先 lldb-20）与 Python 3；缺少任意一个时该测试不注册。
+find_package(Python3 COMPONENTS Interpreter QUIET)
+find_program(LLDB_EXECUTABLE NAMES lldb-20 lldb)
+if(Python3_Interpreter_FOUND AND LLDB_EXECUTABLE)
+  add_test(NAME lldb_plugin_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/lldb_plugin_test.py
+            $<TARGET_FILE:compiler> ${LLDB_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(lldb_plugin_test PROPERTIES TIMEOUT 240)
+else()
+  message(STATUS "LLDB/Python3 未找到，跳过 lldb_plugin_test")
+endif()
 
 set(CPACK_PROJECT_NAME ${PROJECT_NAME})
 set(CPACK_PROJECT_VERSION ${PROJECT_VERSION})

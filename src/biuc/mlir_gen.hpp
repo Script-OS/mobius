@@ -644,10 +644,10 @@ namespace biuc
             const bool savedModuleScope = state.moduleScope;
             state.moduleScope = false; // 分支体内的变量落本函数栈帧（var.md §2）
             if (state.scope != nullptr)
-                state.scope->pushBlockScope();
+                irDebugPushBlockScope(state, bodyNode);
             irDispatch(state, bodyNode);
             if (state.scope != nullptr)
-                state.scope->popBlockScope();
+                irDebugPopBlockScope(state);
             state.moduleScope = savedModuleScope;
             // 语句体里可能嵌了 if / loop：控制流停在**它们的汇合块**（不是 block 本身），
             // 因此续接必须从当前块出发（插入点已在 state.block 末尾）。
@@ -794,7 +794,7 @@ namespace biuc
         const bool savedModuleScope = state.moduleScope;
         state.moduleScope = false; // 循环体内的变量落本函数栈帧（loop.md §5）
         if (state.scope != nullptr)
-            state.scope->pushBlockScope();
+            irDebugPushBlockScope(state, bodyNode);
         if (isFor)
         {
             // 迭代变量：每次迭代重新定义（写同一个函数级槽），体内可见、体外不可见
@@ -851,7 +851,7 @@ namespace biuc
         irDispatch(state, bodyNode);
         state.loops.pop_back();
         if (state.scope != nullptr)
-            state.scope->popBlockScope();
+            irDebugPopBlockScope(state);
         state.moduleScope = savedModuleScope;
         // 回边从**当前块**出发：体内可能嵌了 if / loop，控制流停在它们的汇合块
         if (!irTerminated(state.block))
@@ -1189,7 +1189,7 @@ namespace biuc
                 const size_t aliasSlot = state.frameVarBase + state.nextVarSlot++;
                 if (state.scope != nullptr)
                 {
-                    state.scope->pushBlockScope();
+                    irDebugPushBlockScope(state, *excepts[i]);
                     state.scope->bindFrameVar(name, state.nextVarSlot - 1, false,
                                               HighlightTokenKind::Variable);
                 }
@@ -1213,7 +1213,7 @@ namespace biuc
             state.cleanups.resize(bodyOuterCleanupDepth);
             state.tryDispatch.resize(bodyOuterTryDepth);
             if (state.scope != nullptr && nameNode != nullptr)
-                state.scope->popBlockScope();
+                irDebugPopBlockScope(state);
         }
 
         // 无匹配 / 分支体异常：若有 finally 先执行，再重抛。
@@ -1395,14 +1395,23 @@ namespace biuc
         // 才是函数局部变量（docs/grammar/if.md §4）——按 moduleScope 二分统计；
         // 被内层捕获的声明落本函数 closure，也不占帧槽（docs/grammar/def.md §5）。
         const size_t frameVars = irFrameVarCountOfBlock(carrier, moduleScope, &plan);
+        const bool debugMetadata = state.debugMetadata != nullptr;
+        const size_t debugClosureSlot = peak + frameVars;
         mlir::OpBuilder entryBuilder(&ctx);
         entryBuilder.setInsertionPointToStart(body);
         mlir::Value callerFrame = irCall(entryBuilder, "biu_frame_current", /*hasResult=*/true,
                                          mlir::ValueRange{body->getArgument(0)}, nodeLoc);
         mlir::Value frame = irCall(entryBuilder, "biu_frame_enter", /*hasResult=*/true,
                                    mlir::ValueRange{body->getArgument(0),
-                                                    irI64(entryBuilder, static_cast<int64_t>(peak + frameVars))},
+                                                    irI64(entryBuilder, static_cast<int64_t>(
+                                                        peak + frameVars + (debugMetadata ? 1 : 0)))},
                                    nodeLoc);
+        if (debugMetadata)
+        {
+            irEmitDebugFrameEnter(entryBuilder, moduleBody, body->getArgument(0),
+                                  body->getArgument(1), frame, debugClosureSlot, nodeLoc);
+            irDebugBeginFunction(state, symName, peak, debugClosureSlot);
+        }
         // 模块入口同样记录调用方帧（return.md §4）：模块作用域内不允许 `return`，此处
         // 仅为让 IrGenState 的不变量「函数体状态必有 callerFrame」无例外成立。
         state.callerFrame = callerFrame;
@@ -1427,7 +1436,8 @@ namespace biuc
         // 直筒代码因此仍是**单块**函数体（与引入 CFG 之前完全一致的形状）；只有出现
         // if / while / for / block 时才追加块，且语句生成始终跟着「当前块」走：
         // 控制流结束时 state.block 已切到它的汇合块，后续语句与函数出口都在那里。
-        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope, state.highlightTokens);
+        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope, state.highlightTokens,
+                             state.debugMetadata);
         bodyState.frameVarBase = peak; // 帧局部变量从求值栈峰值之后开始
         bodyState.moduleScope = moduleScope;
         bodyState.hasOwnClosure = plan.ownsClosure();
@@ -1445,7 +1455,7 @@ namespace biuc
         irSetBlock(bodyState, body);
         if (bodyState.scope != nullptr)
         {
-            bodyState.scope->pushBlockScope();
+            irDebugPushBlockScope(bodyState, node);
             // 本函数自己的 closure 层：**只在拥有被捕获变量时**压入（运行期对应上面那次
             // biu_frame_open_closure），使内层函数按名解析到的 depth 与运行期链逐层对齐。
             if (plan.ownsClosure())
@@ -1456,7 +1466,7 @@ namespace biuc
         {
             if (plan.ownsClosure())
                 bodyState.scope->popFunctionClosureScope();
-            bodyState.scope->popBlockScope();
+            irDebugPopBlockScope(bodyState);
         }
 
         // ---- 出口：断链 + 还原调用方帧，然后返回被构造的 module 对象（callee）----
@@ -1485,6 +1495,7 @@ namespace biuc
                                                       mlir::ValueRange{body->getArgument(1)});
         // ---- 终结符兜底 + 死块剪除（与 $IR/def 共用的收尾工具）----
         irFinishFunctionBody(body->getParent(), body, exitBuilder, nodeLoc);
+        irDebugEndFunction(state);
     }
 
     // $IR/def（函数定义语句，docs/grammar/def.md §4）分两段：
@@ -1568,20 +1579,30 @@ namespace biuc
         auto defFn = moduleBuilder.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, symRef(symName), rawFnType);
         mlir::Block *body = defFn.addEntryBlock(moduleBuilder);
 
-        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope, state.highlightTokens);
+        IrGenState bodyState(ctx, body, state.moduleName, state.debug, state.scope, state.highlightTokens,
+                             state.debugMetadata);
         bodyState.frameVarBase = peak; // 帧局部变量从求值栈峰值之后开始
         bodyState.moduleScope = false;
         bodyState.hasOwnClosure = plan.ownsClosure();
         bodyState.closurePlan = &plan;
         bodyState.loops.clear(); // 循环栈每函数独立（break / continue 不可跨函数）
+        const bool debugMetadata = state.debugMetadata != nullptr;
+        const size_t debugClosureSlot = peak + frameVars;
 
         mlir::OpBuilder &bb = bodyState.builder;
         mlir::Value callerFrame = irCall(bb, "biu_frame_current", /*hasResult=*/true,
                                          mlir::ValueRange{body->getArgument(0)}, nodeLoc);
         mlir::Value frame = irCall(bb, "biu_frame_enter", /*hasResult=*/true,
                                    mlir::ValueRange{body->getArgument(0),
-                                                    irI64(bb, static_cast<int64_t>(peak + frameVars))},
+                                                    irI64(bb, static_cast<int64_t>(
+                                                        peak + frameVars + (debugMetadata ? 1 : 0)))},
                                    nodeLoc);
+        if (debugMetadata)
+        {
+            irEmitDebugFrameEnter(bb, moduleBody, body->getArgument(0),
+                                  body->getArgument(1), frame, debugClosureSlot, nodeLoc);
+            irDebugBeginFunction(state, symName, peak, debugClosureSlot);
+        }
         bodyState.setFuncArgs(body->getArgument(0), body->getArgument(1), frame);
         // `return` 语句的两个前提（docs/grammar/return.md §4）：调用方帧（就地断链用）
         // 与「本函数体属于用户函数」标记。默认值 thunk 不设 inDefBody——thunk 体是
@@ -1609,7 +1630,7 @@ namespace biuc
 
         if (state.scope != nullptr)
         {
-            state.scope->pushBlockScope();
+            irDebugPushBlockScope(state, node);
             if (plan.ownsClosure())
                 state.scope->pushFunctionClosureScope();
         }
@@ -1692,8 +1713,9 @@ namespace biuc
         {
             if (plan.ownsClosure())
                 state.scope->popFunctionClosureScope();
-            state.scope->popBlockScope();
+            irDebugPopBlockScope(state);
         }
+        irDebugEndFunction(state);
 
         // ==================== ② 定义点装配 ====================
         // 槽：0 名字 / 1 类型参数表 / 2 参数表 / 3 返回值约束 / 4 函数指针 native；
@@ -1740,8 +1762,9 @@ namespace biuc
             mlir::Block *thunkBlock = thunkFn.addEntryBlock(tb);
 
             const size_t tpeak = std::max<size_t>(1, irExpPeak(expr));
+            const bool debugMetadata = state.debugMetadata != nullptr;
             IrGenState thunkState(ctx, thunkBlock, state.moduleName, state.debug, state.scope,
-                                  state.highlightTokens);
+                                  state.highlightTokens, state.debugMetadata);
             thunkState.frameVarBase = tpeak;
             thunkState.moduleScope = false;
             thunkState.hasOwnClosure = false; // thunk 不拥有自己的 closure：起点就是定义处 closure
@@ -1751,8 +1774,15 @@ namespace biuc
                                          mlir::ValueRange{thunkBlock->getArgument(0)}, nodeLoc);
             mlir::Value tFrame = irCall(t, "biu_frame_enter", /*hasResult=*/true,
                                         mlir::ValueRange{thunkBlock->getArgument(0),
-                                                         irI64(t, static_cast<int64_t>(tpeak))},
+                                                         irI64(t, static_cast<int64_t>(
+                                                             tpeak + (debugMetadata ? 1 : 0)))},
                                         nodeLoc);
+            if (debugMetadata)
+            {
+                irEmitDebugFrameEnter(t, moduleBody, thunkBlock->getArgument(0),
+                                      thunkBlock->getArgument(1), tFrame, tpeak, nodeLoc);
+                irDebugBeginFunction(thunkState, thunkName, tpeak, tpeak);
+            }
             thunkState.setFuncArgs(thunkBlock->getArgument(0), thunkBlock->getArgument(1), tFrame);
             if (state.scope != nullptr)
                 state.scope->pushBlockScope();
@@ -1765,6 +1795,8 @@ namespace biuc
                    mlir::ValueRange{thunkBlock->getArgument(0), tCaller}, nodeLoc);
             t.create<mlir::LLVM::ReturnOp>(nodeLoc, mlir::ValueRange{result});
             irFinishFunctionBody(&thunkFn.getBody(), thunkBlock, t, nodeLoc);
+            if (debugMetadata)
+                irDebugEndFunction(thunkState);
 
             auto thunkAddr = state.builder.create<mlir::LLVM::AddressOfOp>(
                 nodeLoc, ptr, mlir::FlatSymbolRefAttr::get(&ctx, symRef(thunkName)));
@@ -2536,8 +2568,9 @@ namespace biuc
             auto thunkFn = tb.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, mlir::StringAttr::get(&ctx, mlir::StringRef(reinterpret_cast<const char *>(thunkName.data()), thunkName.size())), rawFnType);
             mlir::Block *thunkBlock = thunkFn.addEntryBlock(tb);
             const size_t tpeak = std::max<size_t>(1, irExpPeak(expr));
+            const bool debugMetadata = state.debugMetadata != nullptr;
             IrGenState thunkState(ctx, thunkBlock, state.moduleName, state.debug, state.scope,
-                                  state.highlightTokens);
+                                  state.highlightTokens, state.debugMetadata);
             thunkState.frameVarBase = tpeak;
             thunkState.moduleScope = false;
             thunkState.hasOwnClosure = false;
@@ -2547,8 +2580,15 @@ namespace biuc
                                          mlir::ValueRange{thunkBlock->getArgument(0)}, nodeLoc);
             mlir::Value tFrame = irCall(t, "biu_frame_enter", /*hasResult=*/true,
                                         mlir::ValueRange{thunkBlock->getArgument(0),
-                                                         irI64(t, static_cast<int64_t>(tpeak))},
+                                                         irI64(t, static_cast<int64_t>(
+                                                             tpeak + (debugMetadata ? 1 : 0)))},
                                         nodeLoc);
+            if (debugMetadata)
+            {
+                irEmitDebugFrameEnter(t, moduleBody, thunkBlock->getArgument(0),
+                                      thunkBlock->getArgument(1), tFrame, tpeak, nodeLoc);
+                irDebugBeginFunction(thunkState, thunkName, tpeak, tpeak);
+            }
             thunkState.setFuncArgs(thunkBlock->getArgument(0), thunkBlock->getArgument(1), tFrame);
             if (state.scope != nullptr)
                 state.scope->pushBlockScope();
@@ -2561,6 +2601,8 @@ namespace biuc
                    mlir::ValueRange{thunkBlock->getArgument(0), tCaller}, nodeLoc);
             t.create<mlir::LLVM::ReturnOp>(nodeLoc, mlir::ValueRange{result});
             irFinishFunctionBody(&thunkFn.getBody(), thunkBlock, t, nodeLoc);
+            if (debugMetadata)
+                irDebugEndFunction(thunkState);
             auto thunkAddr = state.builder.create<mlir::LLVM::AddressOfOp>(
                 nodeLoc, ptr, mlir::FlatSymbolRefAttr::get(&ctx, mlir::StringRef(reinterpret_cast<const char *>(thunkName.data()), thunkName.size())));
             return irCall(state.builder, "biu_native_new", /*hasResult=*/true,
@@ -2676,7 +2718,8 @@ namespace biuc
         auto prefillFn = mb.create<mlir::LLVM::LLVMFuncOp>(nodeLoc, symRef(prefillSym), rawFnType);
         mlir::Block *pb = prefillFn.addEntryBlock(mb);
 
-        IrGenState ps(ctx, pb, state.moduleName, state.debug, state.scope, state.highlightTokens);
+        IrGenState ps(ctx, pb, state.moduleName, state.debug, state.scope, state.highlightTokens,
+                      state.debugMetadata);
         ps.frameVarBase = prefillPeak;
         ps.moduleScope = false;
         ps.hasOwnClosure = false; // 预填充体不拥有自己的 closure
@@ -2685,10 +2728,18 @@ namespace biuc
         mlir::Value pCtx = pb->getArgument(0);
         mlir::Value pCaller = irCall(pbld, "biu_frame_current", /*hasResult=*/true,
                                      mlir::ValueRange{pCtx}, nodeLoc);
+        const bool debugMetadata = state.debugMetadata != nullptr;
         mlir::Value pFrame = irCall(pbld, "biu_frame_enter", /*hasResult=*/true,
                                     mlir::ValueRange{pCtx,
-                                                     irI64(pbld, static_cast<int64_t>(prefillPeak + 1))},
+                                                     irI64(pbld, static_cast<int64_t>(
+                                                         prefillPeak + 1 + (debugMetadata ? 1 : 0)))},
                                     nodeLoc);
+        if (debugMetadata)
+        {
+            irEmitDebugFrameEnter(pbld, moduleBody, pCtx, pb->getArgument(1), pFrame,
+                                  prefillPeak + 1, nodeLoc);
+            irDebugBeginFunction(ps, prefillSym, prefillPeak, prefillPeak + 1);
+        }
         ps.setFuncArgs(pCtx, pb->getArgument(1), pFrame);
         // 实例句柄 + 成员名暂存槽（都在表达式槽位之上，互不干扰）
         ps.prefillInst = irCall(ps, "biu_arg_at", /*hasResult=*/true,
@@ -2727,6 +2778,8 @@ namespace biuc
                mlir::ValueRange{pCtx, pCaller}, nodeLoc);
         pbld.create<mlir::LLVM::ReturnOp>(nodeLoc, mlir::ValueRange{irNull(pbld)});
         irFinishFunctionBody(&prefillFn.getBody(), pb, pbld, nodeLoc);
+        if (debugMetadata)
+            irDebugEndFunction(ps);
 
         mlir::Value prefillAddr = state.builder.create<mlir::LLVM::AddressOfOp>(
             nodeLoc, ptr, mlir::FlatSymbolRefAttr::get(&ctx, symRef(prefillSym)));
@@ -3156,7 +3209,8 @@ namespace biuc
                                                        std::u8string_view moduleName,
                                                        bool emitDebugInfo = true,
                                                        std::span<const std::u8string> ambientVars = {},
-                                                       HighlightTokenCollector *highlightTokens = nullptr)
+                                                       HighlightTokenCollector *highlightTokens = nullptr,
+                                                       DebugMetadataCollector *debugMetadata = nullptr)
     {
         if (root.rule != RuleKey{IR_RULE_SET, u8"module"})
             throw error(*root.filename, root.position, "generateIR：根节点必须为 $IR/module");
@@ -3207,7 +3261,7 @@ namespace biuc
         irBindModuleScope(scope, root);
 
         // $IR/module 的子节点 → MLIR 节点，按表分派并追加到 module body
-        IrGenState state(ctx, body, moduleName, &debugInfo, &scope, highlightTokens);
+        IrGenState state(ctx, body, moduleName, &debugInfo, &scope, highlightTokens, debugMetadata);
         irDispatch(state, root);
 
         return mlir::OwningOpRef<mlir::ModuleOp>(moduleOp);

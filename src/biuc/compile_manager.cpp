@@ -22,6 +22,7 @@
 #include "compile_manager.hpp"
 
 #include "compile.hpp"
+#include "debug_metadata.hpp" // 调试检查 metadata 收集（-g）
 #include "mlir_gen.hpp" // generateIR（$IR AST → MLIR；biuc_core 链接 libMLIR）
 #include "native_backend.hpp" // 原生对象 + 可执行文件链接
 #include "tokenizer.hpp"
@@ -208,7 +209,8 @@ ReachableModuleSet CompileManager::collectReachableModules(const package::Module
                 throw std::runtime_error("模块尚未编译：" + describeModule(cur));
             for (const auto &dep : it->second.dependencies)
                 visit(dep);
-            out.modules.push_back(NativeModule{moduleFullName(cur), *it->second.result->mlir});
+            out.modules.push_back(NativeModule{moduleFullName(cur), *it->second.result->mlir,
+                                               it->second.result->debugMetadata});
         };
         visit(mp);
     }
@@ -325,20 +327,25 @@ CompileTask CompileManager::compile(package::ModulePath mp)
     std::string mlirText;
     HighlightTokenCollector highlightCollector;
     HighlightTokenCollector *highlightSink = collectHighlightTokens_ ? &highlightCollector : nullptr;
+    DebugMetadataCollector debugMetadataCollector;
+    DebugMetadataCollector *debugMetadataSink = emitDebugInfo_ ? &debugMetadataCollector : nullptr;
     std::vector<HighlightTokenSpan> highlightTokens;
+    std::string debugMetadata;
     {
         mlir::DialectRegistry registry;
         registry.insert<mlir::func::FuncDialect>();
         registry.insert<mlir::LLVM::LLVMDialect>();
         mlir::MLIRContext mlirCtx(registry);
         auto moduleOp = generateIR(mlirCtx, finalAst, moduleFullName(mp),
-                                   /*emitDebugInfo=*/true, {}, highlightSink);
+                                   /*emitDebugInfo=*/true, {}, highlightSink, debugMetadataSink);
         llvm::raw_string_ostream os(mlirText);
         mlir::OpPrintingFlags printFlags;
         if (emitDebugInfo_)
             printFlags.enableDebugInfo();
         moduleOp->print(os, printFlags);
     }
+    if (debugMetadataSink != nullptr)
+        debugMetadata = debugMetadataCollector.toJson();
     if (highlightSink != nullptr)
     {
         highlightTokens = collectLexicalHighlightTokens(ctx.lexer);
@@ -348,7 +355,8 @@ CompileTask CompileManager::compile(package::ModulePath mp)
     }
 
     h.promise().result =
-        CompileResult{std::move(finalAst), std::move(mlirText), {}, ctx.publics, std::move(highlightTokens)};
+        CompileResult{std::move(finalAst), std::move(mlirText), {}, ctx.publics,
+                      std::move(highlightTokens), std::move(debugMetadata)};
     co_return;
 }
 

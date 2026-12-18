@@ -34,6 +34,7 @@
 #include "llvm/BinaryFormat/Dwarf.h"         // DW_LANG_*（DICompileUnit 的语言码）
 
 #include "closure.hpp"   // IrClosurePlan（闭包捕获计划，docs/grammar/def.md §5）
+#include "debug_metadata.hpp" // 调试检查元数据收集（docs/debugging.md 阶段 2）
 #include "highlight_tokens.hpp" // 可选语义高亮 token 收集器
 #include "parser.hpp"    // AST / error()
 #include "scope.hpp"     // LexicalScope（编译期词法作用域解析，docs/grammar/exp.md §9.8）
@@ -140,6 +141,9 @@ namespace biuc
                                        // 生成期按源码顺序绑定变量名 → 非 const）
         HighlightTokenCollector *highlightTokens = nullptr; // 语义高亮旁路收集器（默认关闭；
                                                              // 只记录，不影响生成结果）
+        DebugMetadataCollector *debugMetadata = nullptr; // 调试检查元数据收集器（默认关闭；
+                                                         // 非空才追加帧调试槽并记录）
+
         size_t frameVarBase = 0;          // 帧内局部变量起始槽（= 本函数的求值栈峰值）
         size_t nextVarSlot = 0;           // 本函数**下一个**帧变量槽（函数级序数，源码顺序递增；
                                           // 控制流级作用域在运行期无实体，不重新编号）
@@ -197,9 +201,11 @@ namespace biuc
 
         IrGenState(mlir::MLIRContext &context, mlir::Block *target, std::u8string_view name,
                    IrDebugInfo const *debugInfo = nullptr, LexicalScope *lexicalScope = nullptr,
-                   HighlightTokenCollector *tokenCollector = nullptr)
+                   HighlightTokenCollector *tokenCollector = nullptr,
+                   DebugMetadataCollector *metadataCollector = nullptr)
             : ctx(context), block(target), moduleName(name), builder(&context), debug(debugInfo),
-              loc(mlir::UnknownLoc::get(&context)), scope(lexicalScope), highlightTokens(tokenCollector)
+              loc(mlir::UnknownLoc::get(&context)), scope(lexicalScope), highlightTokens(tokenCollector),
+              debugMetadata(metadataCollector)
         {
             builder.setInsertionPointToEnd(target);
         }
@@ -221,6 +227,50 @@ namespace biuc
             frame = frameValue;
         }
     };
+
+    // ---- 调试检查 metadata 收集辅助（docs/debugging.md 阶段 2）----
+    //
+    // 只在 state.debugMetadata 非空（CompileManager 的 -g 开关开启）时生效；默认构建
+    // 不记录 metadata、不追加 debug 槽、不生成调试登记调用。
+    inline void irDebugBeginFunction(IrGenState &state, const std::u8string &symbol,
+                                     size_t frameVarBase, size_t debugClosureSlot)
+    {
+        if (state.debugMetadata == nullptr)
+            return;
+        state.debugMetadata->beginFunction(
+            std::string(reinterpret_cast<const char *>(symbol.data()), symbol.size()),
+            frameVarBase, debugClosureSlot);
+    }
+
+    inline void irDebugEndFunction(IrGenState &state)
+    {
+        if (state.debugMetadata != nullptr)
+            state.debugMetadata->endFunction();
+    }
+
+    inline void irDebugPushBlockScope(IrGenState &state, const AST &node)
+    {
+        if (state.debugMetadata != nullptr)
+        {
+            const std::pair<int, int> lines = irDebugSourceLines(node);
+            state.debugMetadata->beginScope(lines.first, lines.second);
+        }
+        if (state.scope != nullptr)
+            state.scope->pushBlockScope();
+    }
+
+    inline void irDebugPopBlockScope(IrGenState &state)
+    {
+        if (state.debugMetadata != nullptr)
+        {
+            static const std::vector<size_t> empty;
+            state.debugMetadata->endScope(state.scope != nullptr
+                                              ? state.scope->currentBlockFrameSlots()
+                                              : empty);
+        }
+        if (state.scope != nullptr)
+            state.scope->popBlockScope();
+    }
 
     // 解析结果 → semantic-token 修饰符。source `const` 变量、import 绑定和 builtin
     // 是只读着色对象；def / class / enum / interface 本身虽以 const 变量绑定，但
@@ -647,6 +697,31 @@ namespace biuc
     inline mlir::Value irCall(IrGenState &state, llvm::StringRef callee, bool hasResult, mlir::ValueRange args)
     {
         return irCall(state.builder, callee, hasResult, args, state.loc);
+    }
+
+    // 调试构建的帧登记：只声明/生成 biu_debug_frame_enter（运行期 ABI 见
+    // src/biu_rt/debug.h）。调用点由 metadata collector 开关门控。
+    inline void irDeclareDebugRuntimeFns(mlir::Block *moduleBody)
+    {
+        mlir::MLIRContext *ctx = moduleBody->getParentOp()->getContext();
+        mlir::Type ptr = irPtrType(*ctx);
+        mlir::Type i64 = mlir::IntegerType::get(ctx, 64);
+        mlir::Type voidTy = mlir::LLVM::LLVMVoidType::get(ctx);
+        irEnsureDecl(moduleBody, "biu_debug_frame_enter", voidTy, {ptr, ptr, ptr, i64});
+    }
+
+    inline void irEmitDebugFrameEnter(mlir::OpBuilder &builder, mlir::Block *moduleBody,
+                                      mlir::Value ctxArg, mlir::Value calleeArg,
+                                      mlir::Value frame, size_t debugClosureSlot,
+                                      mlir::Location loc)
+    {
+        if (moduleBody == nullptr)
+            throw std::runtime_error("generateIR：无法定位调试帧登记所需的 module body");
+        irDeclareDebugRuntimeFns(moduleBody);
+        irCallTyped(builder, "biu_debug_frame_enter", mlir::Type{},
+                    mlir::ValueRange{ctxArg, frame, calleeArg,
+                                     irI64(builder, static_cast<int64_t>(debugClosureSlot))},
+                    loc);
     }
 
     // node 的 AST 子节点（$IR/import 的 seg / bind、$IR/exp 的表达式子树）

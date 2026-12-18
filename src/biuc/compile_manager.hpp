@@ -60,6 +60,9 @@ namespace biuc
         // 可选语义高亮结果（默认关闭；仅 LSP 诊断编译开启）。源码顺序、已去重，
         // 包含语义标识符与词法类别两类 token。
         std::vector<HighlightTokenSpan> highlightTokens;
+        // 调试检查 metadata（仅 emitDebugInfo 开启时非空）：带版本号的 JSON 对象，
+        // 含本 module 的带帧函数、源码作用域树、帧槽位与 debug 槽（保存 callee）。
+        std::string debugMetadata;
     };
 
     // 入口可达 module 快照：modules 按**依赖优先**顺序（先被依赖项，后依赖方），

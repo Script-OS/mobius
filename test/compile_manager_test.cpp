@@ -23,7 +23,10 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <string>
+
+#include <lsp/json/json.h>
 
 #include "../src/biuc/compile_manager.hpp"
 
@@ -391,4 +394,104 @@ TEST_CASE("CompileManager.DebugInfoOptIn", "[CompileManager]")
     CHECK(onMlir.find("llvm.di_compile_unit") != std::string::npos);
     CHECK(onMlir.find("loc(") != std::string::npos);
     CHECK(onMlir.find("a.biu") != std::string::npos);
+}
+
+TEST_CASE("CompileManager.DebugInspectionMetadata", "[CompileManager]")
+{
+    TempDir dir;
+    writeFile(dir.path / "a.biu",
+              "#biu:macro b\n"
+              "def calc(x: Any) -> Any:\n"
+              "    let y: Any = x\n"
+              "    if True:\n"
+              "        let z: Any = y\n"
+              "        return z\n"
+              "    return y\n"
+              "calc(3)\n");
+    writeFile(dir.path / "b.biu",
+              "def other(k: Any) -> Any:\n"
+              "    let m: Any = k\n"
+              "    return m\n");
+    auto a = fileModule(dir.path, u8"a");
+    auto b = fileModule(dir.path, u8"b");
+
+    CompileManager off(dir.path / ".biu_cache_off", makeResolver(dir.path));
+    off.clean();
+    REQUIRE_NOTHROW(off.emit(a).wait());
+    const auto offResult = off.tryResult(a);
+    REQUIRE(offResult.has_value());
+    CHECK(offResult->debugMetadata.empty());
+    REQUIRE(offResult->mlir.has_value());
+    CHECK(offResult->mlir->find("biu_debug_frame_enter") == std::string::npos);
+
+    CompileManager on(dir.path / ".biu_cache_on", makeResolver(dir.path), nullptr,
+                      /*collectHighlightTokens=*/false, /*emitDebugInfo=*/true);
+    on.clean();
+    REQUIRE_NOTHROW(on.emit(a).wait());
+    const auto onResult = on.tryResult(a);
+    const auto depResult = on.tryResult(b);
+    REQUIRE(onResult.has_value());
+    REQUIRE(depResult.has_value());
+    REQUIRE_FALSE(onResult->debugMetadata.empty());
+    REQUIRE_FALSE(depResult->debugMetadata.empty());
+    REQUIRE(onResult->mlir.has_value());
+    CHECK(onResult->mlir->find("biu_debug_frame_enter") != std::string::npos);
+
+    lsp::json::Value root = lsp::json::parse(onResult->debugMetadata);
+    REQUIRE(root.isObject());
+    const lsp::json::Value *version = root.object().find("version");
+    REQUIRE(version != nullptr);
+    CHECK(version->integer() == 1);
+    const lsp::json::Value *functions = root.object().find("functions");
+    REQUIRE(functions != nullptr);
+    REQUIRE(functions->isArray());
+
+    const lsp::json::Value *calc = nullptr;
+    for (const auto &function : functions->array())
+    {
+        if (!function.isObject())
+            continue;
+        const lsp::json::Value *symbol = function.object().find("symbol");
+        if (symbol != nullptr && symbol->isString() &&
+            symbol->string() == "biu_def$test.a$calc$0")
+        {
+            calc = &function;
+            break;
+        }
+    }
+    REQUIRE(calc != nullptr);
+    const lsp::json::Value *frameVarBaseValue = calc->object().find("frameVarBase");
+    const lsp::json::Value *debugClosureSlotValue = calc->object().find("debugClosureSlot");
+    const lsp::json::Value *scopes = calc->object().find("scopes");
+    REQUIRE(frameVarBaseValue != nullptr);
+    REQUIRE(debugClosureSlotValue != nullptr);
+    REQUIRE(scopes != nullptr);
+    REQUIRE(scopes->isArray());
+    const int frameVarBase = frameVarBaseValue->integer();
+    const int debugClosureSlot = debugClosureSlotValue->integer();
+    CHECK(debugClosureSlot > frameVarBase);
+
+    std::set<int> frameSlots;
+    bool hasNestedScope = false;
+    for (const auto &scopeValue : scopes->array())
+    {
+        REQUIRE(scopeValue.isObject());
+        const lsp::json::Object &scope = scopeValue.object();
+        const lsp::json::Value *parent = scope.find("parent");
+        const lsp::json::Value *slots = scope.find("frameSlots");
+        REQUIRE(parent != nullptr);
+        REQUIRE(slots != nullptr);
+        REQUIRE(slots->isArray());
+        if (parent->integer() >= 0)
+            hasNestedScope = true;
+        for (const auto &slot : slots->array())
+            frameSlots.insert(slot.integer());
+    }
+    CHECK(hasNestedScope);
+    CHECK(frameSlots.size() == 3); // 参数 x、let y、内层 let z
+    REQUIRE(!frameSlots.empty());
+    CHECK(debugClosureSlot > *frameSlots.rbegin());
+
+    // 依赖 module 也有自己的 metadata；函数符号可唯一识别。
+    CHECK(depResult->debugMetadata.find("biu_def$test.b$other$0") != std::string::npos);
 }

@@ -13,6 +13,7 @@ namespace biuc
     {
         std::u8string fullName; // 规范 module 全名（含 package 首段）
         std::string mlir;       // CompileResult::mlir
+        std::string debugMetadata; // CompileResult::debugMetadata（调试构建的 JSON；默认空）
     };
 
     // 将 modules 生成原生对象并链接为可执行文件 output。

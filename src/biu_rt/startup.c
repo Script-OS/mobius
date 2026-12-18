@@ -1,6 +1,7 @@
 #include "startup.h"
 
 #include "call.h"
+#include "debug.h"
 #include "exception.h"
 #include "gc/gc.h"
 #include "layout.h"
@@ -93,8 +94,11 @@ static int run_module_impl(BIU_FN entry, const char *module_name,
 
     // 入口 module 以 depth=1 调用：生成 init 自己的入口边界（depth=0 才报告）
     // 不会提前清理异常，由启动器统一检查并输出 stderr / 决定退出码。
+    // 调试读取口只在用户 module init/调用期间看到活动 runtime_ctx。
     ctx.entryDepth = 1;
+    biu_debug_set_current_ctx(&ctx);
     (void)entry(&ctx, (biu_ptr)module, (biu_ptr)state->emptyTuple);
+    biu_debug_set_current_ctx(NULL);
     const bool failed = ctx.exception != NULL;
     ctx.entryDepth = 0;
     if (failed)

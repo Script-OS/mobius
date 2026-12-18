@@ -26,6 +26,7 @@
 //     不触碰 ctx->exception。
 
 #include "ops.h"
+#include "debug.h" // 调试帧栈出口登记（biu_frame_leave）
 #include "layout.h" // BIU_FUNC_OBJ_SELF_FIELD / BIU_FUNC_OBJ_SELF_TYPE_FIELD（函数对象两槽，ops.h §13）
 #include "bigint.h"        // biu_int_impl_of（比较结果 builtin.Int 的载荷符号，ops.h §6）
 #include "module_cache.h" // moduleCache 读写（子模块探测 / import 缓存）
@@ -1434,6 +1435,7 @@ void biu_frame_leave(runtime_ctx *ctx, biu_ptr callerFrame)
 {
     if (ctx == NULL)
         return;
+    biu_debug_frame_leave(ctx); // 调试构建：在当前帧退出前弹出调试帧栈
     biu_tuple *caller = (biu_tuple *)callerFrame;
     if (caller != NULL && caller->head.type == GC_TYPE_TUPLE)
         biu_frame_unlink(caller); // 断链：本帧失去唯一可达路径 → 交 GC（layout.md §2.3）

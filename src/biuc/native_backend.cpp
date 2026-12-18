@@ -2,6 +2,8 @@
 
 #include "mlir_util.hpp" // irMangleModuleName
 
+#include <lsp/json/json.h> // 调试检查 metadata 聚合
+
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMPass.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
@@ -230,6 +232,51 @@ namespace
         if (!out.good())
             throw std::runtime_error("写入启动文件失败：" + source.string());
     }
+
+    // 聚合各 module 的调试检查 metadata：每个 module 的 JSON 是
+    //   {"version":1,"functions":[...]}
+    // 最终产物只保留一个 version 和合并后的 functions 数组。
+    std::string mergeDebugMetadata(const std::vector<NativeModule> &modules)
+    {
+        lsp::json::Array functions;
+        for (const NativeModule &module : modules)
+        {
+            if (module.debugMetadata.empty())
+                continue;
+            try
+            {
+                lsp::json::Value parsed = lsp::json::parse(module.debugMetadata);
+                if (!parsed.isObject())
+                    throw std::runtime_error("不是 JSON 对象");
+                lsp::json::Object &object = parsed.object();
+                lsp::json::Value *entries = object.find("functions");
+                if (entries == nullptr || !entries->isArray())
+                    throw std::runtime_error("缺少 functions 数组");
+                for (lsp::json::Value &entry : entries->array())
+                    functions.push_back(std::move(entry));
+            }
+            catch (const std::exception &e)
+            {
+                throw std::runtime_error("原生链接：调试 metadata 聚合失败（module " +
+                                         std::string(module.fullName.begin(), module.fullName.end()) +
+                                         "）：" + e.what());
+            }
+        }
+        lsp::json::Object root;
+        root.insert("version", 1);
+        root.insert("functions", std::move(functions));
+        return lsp::json::stringify(root);
+    }
+
+    void writeDebugMetadataC(const std::filesystem::path &source, const std::string &json)
+    {
+        std::ofstream out(source);
+        if (!out.good())
+            throw std::runtime_error("无法写入调试 metadata 文件：" + source.string());
+        out << "const char biu_debug_metadata[] = \"" << cEscape(json) << "\";\n";
+        if (!out.good())
+            throw std::runtime_error("写入调试 metadata 文件失败：" + source.string());
+    }
 } // namespace
 
 void linkNativeExecutable(const std::vector<NativeModule> &modules,
@@ -267,6 +314,16 @@ void linkNativeExecutable(const std::vector<NativeModule> &modules,
     runTool({"cc", "-I" + includeDir.string(), "-fPIC", "-c", startupSource.string(),
              "-o", startupObject.string()},
             "编译可执行启动文件");
+
+    if (debugInfo)
+    {
+        const std::filesystem::path metadataSource = cacheDir / "debug_metadata.c";
+        const std::filesystem::path metadataObject = cacheDir / "debug_metadata.o";
+        writeDebugMetadataC(metadataSource, mergeDebugMetadata(modules));
+        runTool({"cc", "-fPIC", "-c", metadataSource.string(), "-o", metadataObject.string()},
+                "编译调试 metadata");
+        objects.push_back(metadataObject);
+    }
 
     std::filesystem::path temp = output;
     temp += ".biu_tmp_" + std::to_string(static_cast<long long>(getpid()));

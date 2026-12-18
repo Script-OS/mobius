@@ -852,3 +852,33 @@ TEST_CASE("Cli.BuildDebugInfoDependencyAndException", "[cli]")
     CHECK(boomRun.code == 1);
     CHECK(boomRun.output.find("uncaught") != std::string::npos);
 }
+
+TEST_CASE("Cli.BuildDebugInspectionMetadata", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "demo.biu",
+              "def calc(x: Any) -> Any:\n"
+              "    let y: Any = x\n"
+              "    if True:\n"
+              "        let z: Any = y\n"
+              "        return z\n"
+              "    return y\n"
+              "calc(3)\n");
+
+    const StdoutResult plain = runArgsCapture({"build", "demo.biu", "-o", "plain"}, dir.path);
+    CHECK(plain.code == 0);
+    CHECK(plain.error.empty());
+    const RunResult plainSymbols = runReadElf(dir.path / "plain", {"-sW"});
+    CHECK(plainSymbols.code == 0);
+    CHECK(plainSymbols.output.find("biu_debug_metadata") == std::string::npos);
+
+    const StdoutResult debug = runArgsCapture({"build", "demo.biu", "-g", "-o", "debug"}, dir.path);
+    CHECK(debug.code == 0);
+    CHECK(debug.error.empty());
+    const RunResult debugSymbols = runReadElf(dir.path / "debug", {"-sW"});
+    CHECK(debugSymbols.code == 0);
+    CHECK(debugSymbols.output.find("biu_debug_metadata") != std::string::npos);
+
+    CHECK(runProgram(dir.path / "plain").code == 0);
+    CHECK(runProgram(dir.path / "debug").code == 0);
+}

@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""LLDB integration tests for tools/lldb/biu_lldb.py.
+
+Usage: lldb_plugin_test.py <biu> <lldb> <source-dir>
+
+The test builds temporary Mobius programs, drives lldb-20 in batch mode, and
+asserts on the plugin's console output. It requires the plugin plus the LLDB
+that provides the embedded Python API (`import lldb`).
+"""
+
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+class TestFailure(AssertionError):
+    pass
+
+
+def check(condition, message):
+    if not condition:
+        raise TestFailure(message)
+
+
+def run_tool(args, cwd, timeout=120):
+    result = subprocess.run(
+        args,
+        cwd=cwd,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=timeout,
+    )
+    return result
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def build(biu, directory, entry, output="debug", debug=True):
+    args = [str(biu), "build", str(entry), "-o", str(output)]
+    if debug:
+        args.append("-g")
+    result = run_tool(args, directory)
+    if result.returncode != 0:
+        raise TestFailure(
+            "biu build failed (%s):\n%s" % (" ".join(args), result.stdout)
+        )
+
+
+def select_frame_command(needle):
+    return (
+        "script thread=lldb.process.GetSelectedThread(); "
+        "thread.SetSelectedFrame(next(i for i in range(thread.GetNumFrames()) "
+        "if %r in (thread.GetFrameAtIndex(i).GetFunctionName() or '')))" % needle
+    )
+
+
+def run_lldb(lldb, plugin, directory, commands, timeout=120):
+    args = [str(lldb), "-b"]
+    for command in commands:
+        args.extend(["-o", command])
+    args.extend(["-o", "quit"])
+    result = run_tool(args, directory, timeout=timeout)
+    return result.stdout
+
+
+def import_plugin(plugin):
+    return "command script import %s" % shlex.quote(str(plugin))
+
+
+def target(binary):
+    return "target create %s" % shlex.quote(str(binary))
+
+
+def write_core_program(directory):
+    write(
+        directory / "demo.biu",
+        "let g: Any = 1\n"
+        "let big: Any = 123456789012345678901234567890\n"
+        "let nothing: Any = None\n"
+        "def outer(n: Any) -> Any:\n"
+        "    let captured: Any = n\n"
+        "    def inner() -> Any:\n"
+        "        let local_text: Any = \"hi\"\n"
+        "        let copy: Any = captured\n"
+        "        return local_text\n"
+        "    return inner()\n"
+        "outer(g)\n",
+    )
+
+
+def test_core_commands(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-core-") as temp:
+        directory = Path(temp)
+        write_core_program(directory)
+        build(biu, directory, "demo.biu")
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "help biu",
+                "breakpoint set --file demo.biu --line 9",
+                "run",
+                "biu frames",
+                "biu vars",
+                "biu print local_text",
+                "biu print captured",
+                "biu print big",
+                "biu print nothing",
+                "biu print missing",
+            ],
+        )
+        for command in ("frames", "print", "vars"):
+            check(command in output, "plugin help does not mention %r" % command)
+        check("biu_def$.demo$inner$0" in output, "inner frame missing from biu frames")
+        check("biu_def$.demo$outer$0" in output, "outer frame missing from biu frames")
+        check("biu_module$init$.demo" in output, "module init frame missing from biu frames")
+        check("biu_call" not in output, "runtime C frame biu_call leaked into plugin output")
+        check("run_module_impl" not in output, "runtime C frame run_module_impl leaked")
+        check(
+            'local_text: builtin.Any = "hi"' in output,
+            "local string variable not formatted",
+        )
+        check('captured: builtin.Any = 1' in output, "closure variable not found")
+        check(
+            "big: builtin.Any = 123456789012345678901234567890" in output,
+            "large integer not formatted",
+        )
+        check("nothing: builtin.Any = None" in output, "None not formatted")
+        check("找不到" in output and "missing" in output, "missing variable error missing")
+        check("Traceback (most recent call last)" not in output, "plugin leaked a traceback")
+
+
+def test_module_variables(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-module-") as temp:
+        directory = Path(temp)
+        write(
+            directory / "target.biu",
+            "let a: Int = 1 + 2\n"
+            "let b: Int = 3 + 4\n",
+        )
+        build(biu, directory, "target.biu", output="target")
+        # 停在第二行：a 已通过模块 closure 追加，b 尚未初始化。模块 init 帧的
+        # callee 是 module 对象，运行期必须从当前 module.body[1] 解析 closure，
+        # 不能使用进入模块 init 时缓存的空 closure 快照。
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "target"),
+                import_plugin(plugin),
+                "breakpoint set --file target.biu --line 2",
+                "run",
+                "biu frames",
+                "biu vars",
+                "biu print a",
+                "biu print b",
+            ],
+        )
+        check("biu_module$init$.target" in output, "module init frame missing")
+        check("a: builtin.Int = 3" in output, "module variable a not visible")
+        check("b: builtin.Int" not in output, "uninitialized module variable b leaked")
+        check("找不到" in output and "b" in output, "not-yet-defined module variable error missing")
+        check("Traceback (most recent call last)" not in output, "plugin leaked a traceback")
+
+
+def test_selected_outer_frame(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-outer-") as temp:
+        directory = Path(temp)
+        write_core_program(directory)
+        build(biu, directory, "demo.biu")
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file demo.biu --line 9",
+                "run",
+                select_frame_command("outer"),
+                "biu vars",
+                "biu print captured",
+                "biu print n",
+            ],
+        )
+        check("n: builtin.Any = 1" in output, "outer frame parameter not shown")
+        check("captured: builtin.Any = 1" in output, "outer frame local not shown")
+        check(
+            "local_text: builtin.Any" not in output,
+            "inner frame local appeared while outer frame was selected",
+        )
+        check("biu_def$.demo$outer$0" in output, "outer frame selection failed")
+
+
+def test_scope_filtering_and_shadowing(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-scope-") as temp:
+        directory = Path(temp)
+        write(
+            directory / "demo.biu",
+            "let g: Any = 1\n"
+            "def f() -> Any:\n"
+            "    let g: Any = 2\n"
+            "    if True:\n"
+            "        let inner: Any = 3\n"
+            "        let y: Any = inner\n"
+            "    let z: Any = g\n"
+            "    return z\n"
+            "f()\n",
+        )
+        build(biu, directory, "demo.biu")
+        inside = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file demo.biu --line 6",
+                "run",
+                "biu vars",
+                "biu print g",
+                "biu print inner",
+            ],
+        )
+        check("g: builtin.Any = 2" in inside, "inner scope shadowing g failed")
+        check("g: builtin.Any = 1" not in inside, "module-level shadowed g leaked")
+        check("inner: builtin.Any = 3" in inside, "nested scope variable missing")
+
+        after = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file demo.biu --line 7",
+                "run",
+                "biu vars",
+                "biu print inner",
+            ],
+        )
+        check("g: builtin.Any = 2" in after, "local g missing after if scope")
+        check("inner: builtin.Any" not in after, "inactive nested variable leaked")
+        check("找不到" in after and "inner" in after, "missing inner variable error missing")
+
+
+def test_no_process_and_non_mobius_frame(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-errors-") as temp:
+        directory = Path(temp)
+        write_core_program(directory)
+        build(biu, directory, "demo.biu")
+
+        no_process = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [target(directory / "debug"), import_plugin(plugin), "biu frames"],
+        )
+        check("没有活动进程" in no_process, "no-process error missing")
+
+        wrong_frame = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file demo.biu --line 9",
+                "run",
+                select_frame_command("run_module_impl"),
+                "biu vars",
+            ],
+        )
+        check("不是 Mobius 帧" in wrong_frame, "non-Mobius frame error missing")
+
+
+def test_default_build_has_no_metadata(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-plain-") as temp:
+        directory = Path(temp)
+        write_core_program(directory)
+        build(biu, directory, "demo.biu", output="plain", debug=False)
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "plain"),
+                import_plugin(plugin),
+                "breakpoint set --name main",
+                "run",
+                "biu vars",
+            ],
+        )
+        check("没有调试检查 metadata" in output, "default-build metadata error missing")
+        check("biu build -g" in output, "default-build error should mention -g")
+
+
+def test_class_members(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-members-") as temp:
+        directory = Path(temp)
+        write(
+            directory / "member.biu",
+            "def helper() -> Any:\n"
+            "    return 7\n"
+            "\n"
+            "class Base:\n"
+            "    let inherited: Int = 10\n"
+            "\n"
+            "class Point:\n"
+            "    mixin(Base)\n"
+            "    let x: Int = 1\n"
+            "    let y: Int = 2\n"
+            "    const nothing: None = None\n"
+            "    let callback: Any = helper\n"
+            "    def sum() -> Int:\n"
+            "        return 0\n"
+            "\n"
+            "class Empty:\n"
+            "    def unused() -> Any:\n"
+            "        return 0\n"
+            "\n"
+            "let p: Point = Point()\n"
+            "let e: Empty = Empty()\n"
+            "let n: Int = 3\n"
+            "p\n",
+        )
+        build(biu, directory, "member.biu", output="member")
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "member"),
+                import_plugin(plugin),
+                "breakpoint set --file member.biu --line 23",
+                "run",
+                "biu frames",
+                "biu vars",
+                "biu print p",
+                "biu members p",
+                "biu members e",
+                "biu print p.x",
+                "biu print p.inherited",
+                "biu print p.nothing",
+                "biu print p.callback",
+            ],
+        )
+        check("biu_module$init$.member" in output, "module init frame missing")
+        check("p: Point = <Point @ 0x" in output, "class instance variable not shown")
+        check("p.inherited: builtin.Int = 10" in output, "mixin field missing")
+        check("p.x: builtin.Int = 1" in output, "x field missing")
+        check("p.y: builtin.Int = 2" in output, "y field missing")
+        check("p.nothing: None = None" in output, "None-typed field missing")
+        check("p.callback: builtin.Any = <" in output, "function-valued field missing")
+        check("p.sum:" not in output, "instance method was listed as a data member")
+        check("p.__init__:" not in output, "implicit __init__ was listed as a field")
+        check("(no visible members)" in output, "empty class did not report no members")
+        check("p.x: builtin.Int = 1" in output, "biu print p.x failed")
+        check("p.nothing: None = None" in output, "biu print p.nothing failed")
+        # 成员顺序：mixin 字段在前，派生字段随后
+        positions = [
+            output.index("p.inherited:"),
+            output.index("p.x:"),
+            output.index("p.y:"),
+            output.index("p.nothing:"),
+            output.index("p.callback:"),
+        ]
+        check(positions == sorted(positions), "member order is not stable")
+        check("Traceback (most recent call last)" not in output, "plugin leaked a traceback")
+
+        error_cases = [
+            ("biu print p.sum", "没有可见数据成员"),
+            ("biu print p.missing", "没有可见数据成员"),
+            ("biu print p.x.y", "只支持一级成员路径"),
+            ("biu print n.x", "不是可查看成员的用户 class 实例"),
+            ("biu members n", "不是可查看成员的用户 class 实例"),
+            ("biu members p.x", "只支持词法变量名"),
+        ]
+        for command, expected in error_cases:
+            error_output = run_lldb(
+                lldb,
+                plugin,
+                directory,
+                [
+                    target(directory / "member"),
+                    import_plugin(plugin),
+                    "breakpoint set --file member.biu --line 23",
+                    "run",
+                    command,
+                ],
+            )
+            check(expected in error_output, "missing error for %r" % command)
+            check("Traceback (most recent call last)" not in error_output,
+                  "plugin leaked a traceback for %r" % command)
+
+
+def test_dependency_metadata(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-dep-") as temp:
+        directory = Path(temp)
+        write(directory / "package.yaml", "name: pkg\n")
+        write(
+            directory / "sub.biu",
+            "def helper(x: Any) -> Any:\n"
+            "    let y: Any = x\n"
+            "    return y\n",
+        )
+        write(directory / "main.biu", "import ROOT.sub\nsub.helper(3)\n")
+        build(biu, directory, "main.biu")
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file sub.biu --line 3",
+                "run",
+                "biu frames",
+                "biu vars",
+                "biu print x",
+            ],
+        )
+        check("biu_def$pkg.sub$helper$0" in output, "dependency helper frame missing")
+        check("biu_module$init$pkg.main" in output, "entry module frame missing")
+        check("x: builtin.Any = 3" in output, "dependency function parameter missing")
+        check("y: builtin.Any = 3" in output, "dependency function local missing")
+
+
+def main(argv):
+    if len(argv) != 4:
+        print("usage: lldb_plugin_test.py <biu> <lldb> <source-dir>", file=sys.stderr)
+        return 2
+    biu = Path(argv[1]).resolve()
+    lldb = Path(argv[2]).resolve()
+    source_dir = Path(argv[3]).resolve()
+    plugin = source_dir / "tools" / "lldb" / "biu_lldb.py"
+    check(plugin.is_file(), "plugin not found: %s" % plugin)
+    check(biu.is_file(), "compiler not found: %s" % biu)
+    check(lldb.is_file(), "lldb not found: %s" % lldb)
+
+    tests = [
+        ("core commands", test_core_commands),
+        ("module variables", test_module_variables),
+        ("class members", test_class_members),
+        ("selected outer frame", test_selected_outer_frame),
+        ("scope filtering and shadowing", test_scope_filtering_and_shadowing),
+        ("no process / non-Mobius frame", test_no_process_and_non_mobius_frame),
+        ("default build error", test_default_build_has_no_metadata),
+        ("dependency metadata", test_dependency_metadata),
+    ]
+    for name, test in tests:
+        print("== %s ==" % name, flush=True)
+        test(biu, lldb, plugin)
+        print("   PASS", flush=True)
+    print("all LLDB plugin tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except TestFailure as error:
+        print("FAIL: %s" % error, file=sys.stderr)
+        sys.exit(1)

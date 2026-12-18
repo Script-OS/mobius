@@ -314,7 +314,7 @@
 ### 7.1 原生代码生成与链接
 
 - `CompileManager::collectReachableModules(entry)` 从入口沿直接依赖做后序 DFS，收集全部可达 module（`import` 与 `#biu:macro` 目标）的 `CompileResult::mlir`，返回 `ReachableModuleSet{entryName, modules}`；`modules` 为**依赖优先**顺序且每 module 只出现一次。`CompileManager::link(entry, output)` 复用该快照并交给原生后端，JIT 运行同样使用它；MLIR 文本在释放 `mutex_` 前复制。
-- 原生后端对每个 module 的 MLIR 文本执行 `SCF→CF`、`ControlFlow→LLVM`、`Func→LLVM`、`ConvertToLLVM` 降级并校验，经 `mlir::translateModuleToLLVMIR` 与 host `TargetMachine`（PIC）在 `.biu_cache/objects/` 生成 `.o`。`biu build -g` / `--debug-info` 时，`CompileManager` 保留源码 Location/DI 文本，原生后端在 `ConvertToLLVM` 后额外 materialize `llvm.func` 的 `DISubprogram`，使对象和最终 ELF 的 `.debug_line` 覆盖用户 `.biu` 源码；默认构建不运行该调试步骤（细节见 §11）。
+- 原生后端对每个 module 的 MLIR 文本执行 `SCF→CF`、`ControlFlow→LLVM`、`Func→LLVM`、`ConvertToLLVM` 降级并校验，经 `mlir::translateModuleToLLVMIR` 与 host `TargetMachine`（PIC）在 `.biu_cache/objects/` 生成 `.o`。`biu build -g` / `--debug-info` 时，`CompileManager` 保留源码 Location/DI 文本，原生后端在 `ConvertToLLVM` 后额外 materialize `llvm.func` 的 `DISubprogram`，使对象和最终 ELF 的 `.debug_line` 覆盖用户 `.biu` 源码；默认构建不运行该调试步骤（细节见 §11）。调试构建还聚合各可达 module 的调试检查 metadata，生成并链接 `debug_metadata.c`，在 ELF 中提供全局 `biu_debug_metadata` 字符串符号（§11.7）；默认构建不生成该符号。
 - 生成器为入口 module 生成极小 C 启动文件：以 `asm` 标签声明 `biu_module$init$<mangle(entry)>`，其 `main` 调用运行期 API `biu_runtime_run_module(entry, entryFullName)`。启动文件编译为对象后，与全部 module 对象、`libbiu_rt.so` 一起由 `cc` 链接；链接参数包含运行时库目录的 `-L` 与 `-Wl,-rpath,<runtime-dir>`。
 - 启动 API（`src/biu_rt/startup.c`）初始化 GC/runtime/builtin，构造入口 module shell，以 `entryDepth=1` 调用入口 init；返回后若仍有未捕获异常，置 `entryDepth=0` 走 `biu_exception_entry_boundary` 报告并返回 1，否则返回 0；最后释放 GCState。因此生成程序不依赖编译环境/JIT，异常退出码为非零。
 - 生成程序不新增用户可见 `main` 语法；生成的 `main(int argc, char **argv)` 把 OS `argc/argv`（`argv[0]` 为调用时的可执行文件路径）原样交给运行期启动 API 写入 `runtime_ctx`；入口 init 仍是原 `.biu` 模块的初始化入口。
@@ -452,10 +452,22 @@ $IR AST --generateIR--> MLIR(func/llvm/scf/cf) --convert-scf-to-cf--> --convert-
 
 ### 11.6 限制（非目标）
 
-- **无变量 DIE**：`DILocalVariableAttr` / `dbg.value` 不生成——帧槽没有可映射的语言层名字（模块级变量落 closure、帧变量只在嵌套 block 内出现且当前不可达），编造 `$slot0` 只会污染调试体验。
-- **无 `DILexicalBlock` 作用域树**：单块函数体，函数级 subprogram 足以表达行表。
+- **无变量 DIE**：`DILocalVariableAttr` / `dbg.value` 不生成——帧槽没有可映射的语言层名字（模块级变量落 closure、帧变量只在嵌套 block 内出现且当前不可达），编造 `$slot0` 只会污染调试体验。阶段 2 的变量查看由**独立的调试检查 metadata + 运行时只读 ABI + LLDB Python 插件**实现（§11.7、[runtime/debug.md](runtime/debug.md)），不改变这里只发行表的 DWARF 路径。
+- **无 `DILexicalBlock` 作用域树**：单块函数体，函数级 subprogram 足以表达行表。调试检查 metadata 另外记录源码作用域到帧槽位的映射，但那不是 DWARF DIE。
 - **只用 `DIEmissionKind::LineTablesOnly`**：不产出类型 / 变量 DI。
 - **只有调试构建落 `.debug_line`**：`biu build` 默认不要求、不生成行表；`-g` / `--debug-info` 时对象文件与最终 ELF 保留行表，入口及依赖用户 `.biu` module 的源文件/行号由 `readelf --debug-dump=decodedline` 验证。生成程序不需要调试器即可运行；构建产物中的调试信息不依赖 `libbiu_rt.so` 的调试信息。
+
+### 11.7 调试检查 metadata 与 debug 槽（阶段 2）
+
+调试构建除了行表，还携带一份**非 DWARF** 的调试检查 metadata，供 LLDB Python 插件把源码位置/作用域映射到运行期帧槽。实现分三段：
+
+1. **编译期收集**：`src/biuc/debug_metadata.hpp` 的 `DebugMetadataCollector` 在代码生成期间收集带帧函数（module init / def / 默认值 thunk / class prefill 等）。每个函数记录 `symbol`、`frameVarBase`、`debugClosureSlot`，以及按 push/pop 顺序建立的作用域树：`{startLine, endLine, parent, frameSlots}`。`frameSlots` 是实际帧变量区偏移（`frameVarBase + 函数级相对槽号`）。变量名、类型和值**不在 metadata 中复制**，而由运行期 `var_desc` 提供。
+2. **开关与传递**：`CompileManager` 的 `emitDebugInfo`（`-g` / `--debug-info`）开启时创建 collector，经 `generateIR` 的额外参数传入；每 module 的结果写入 `CompileResult::debugMetadata`，再由 `CompileManager` 复制到 `NativeModule::debugMetadata`。默认构建不收集；`biu run` 的 JIT 路径也不启用。
+3. **链接嵌入**：`linkNativeExecutable` 在链接阶段把可达 module 的 JSON 合并为单一带版本号文档（`version:1` + `functions` 数组），生成 `.biu_cache/debug_metadata.c` 中的全局 `const char biu_debug_metadata[]` 字符串并编译、链接进 ELF。LLDB 插件通过 ELF 符号读取该字符串，不需要旁路文件。默认构建不生成该源/对象，也不产生 `biu_debug_metadata` 符号。
+
+**额外 debug 槽**：调试构建中，每个带帧函数的帧在原有变量/求值槽之后追加一个隐藏槽，保存该帧的 **callee**（函数/类/模块/函数描述对象等 GC 对象）。代码生成在 `biu_frame_enter` 后生成 `biu_debug_frame_enter(ctx, frame, callee, debugClosureSlot)` 调用；帧容量只在该开关下 `+1`，槽位位于 `debugClosureSlot`（帧变量区偏移）。运行时通过 `biu_callee_closure` **实时**从 callee 解析定义点 closure：普通函数/类/描述对象的 closure 稳定不变，module init 的 callee 是 module 对象，后续模块级 `let` / `const` / `import` 会替换 `module.body[1]`，实时解析才能看到当前模块 closure（不会停在入口快照）。该槽是 frame tuple 的一部分，参与 GC 标记。默认构建既不追加槽也不生成登记调用。运行时登记、调试帧栈与读取/格式化 ABI 见 [runtime/debug.md](runtime/debug.md)。
+
+验证：`test/compile_manager_test.cpp` 的 `CompileManager.DebugInspectionMetadata` 解析 module metadata，验证入口/依赖函数、嵌套作用域、三个帧槽位、debug 槽及默认关闭路径；`test/cli_test.cpp` 的 `Cli.BuildDebugInspectionMetadata` 用 `readelf -sW` 检查调试 ELF 含 `biu_debug_metadata`、默认 ELF 不含。LLDB 端到端测试见 `docs/debugging.md` 阶段 2 与 `test/lldb_plugin_test.py`。
 
 ## 12. 语义高亮 token 收集（compiler 侧）
 

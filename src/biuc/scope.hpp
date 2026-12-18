@@ -179,6 +179,19 @@ namespace biuc
             return total;
         }
 
+        // 最内层块作用域中直接绑定的帧变量槽号（函数级相对序号；不含 closure / builtin）。
+        // 调试 metadata 在该块退出前用它取得“这个源码作用域拥有哪些帧变量”。
+        std::vector<size_t> currentBlockFrameSlots() const
+        {
+            std::vector<size_t> slots;
+            if (blocks.empty())
+                return slots;
+            for (const auto &entry : blocks.back())
+                if (entry.second.place == VarPlace::Frame)
+                    slots.push_back(entry.second.index);
+            return slots;
+        }
+
         size_t closureDepth() const { return closures.size(); }
         size_t blockDepth() const { return blocks.size(); }
 
