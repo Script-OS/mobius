@@ -10,8 +10,8 @@
 //     iface 穿透写（校验按 impl 表）
 //   - biu_set_fast：直写 + 越界/CONST/REF/约束拒绝；module / 内部类型 / hash map 拒绝；
 //     iface 翻译写
-//   - biu_import：根模块（builtin）/ 目录型逐级链 a.b.c / 缓存命中恒等 + init 不重跑 /
-//     非法名与降级（moduleCache 缺失 → 每次新建 pin=true）
+//   - biu_import：根模块（builtin canonical 锚点优先；锚点为空时首次 init）/ 目录型逐级链
+//     a.b.c / 缓存命中恒等 + init 不重跑 / 非法名与降级（moduleCache 缺失 → 每次新建 pin=true）
 //   - biu_compare（ops.h §6）：六符 × 三符号真值表（True/False 符号量恒等 + 种类判定）/
 //     分派形态（2 个位置实参、left→right 顺序、self 槽不改写）/ 反射命中右表 /
 //     op 与操作数校验 / Compare 返回非 builtin.Int 或载荷非法 / 无 __op_table 匹配
@@ -35,6 +35,7 @@
 #include "../src/biu_rt/ops.h"       // 被测六函数（经 call.h 引入 runtime_ctx / 布局宏）
 #include "../src/biu_rt/bigint.h"    // biu_int_from_i64 / biu_int_impl（Compare 返回值）
 #include "../src/biu_rt/hash_map.h"  // BIU_HASH_MAP_EXTEND_TYPE（map 识别断言）
+#include "../src/biu_rt/module_cache.h" // builtin canonical 锚点与缓存索引校验
 
 // 标准模块入口声明（layout.md §6.3）：前置声明携带 asm 标签绑定导出符号
 // （与 builtin_test.cpp 同机制）——Import.BuiltinRoot 用例经真实 init 装配 builtin。
@@ -69,6 +70,15 @@ namespace
     {
         ++g_importBuiltinCalls;
         return BIU_MODULE_INIT_FN(builtin)(ctx, callee, args);
+    }
+
+    // BIU_FN 桩：scope 预分配测试只需要一个函数对象持有 closure（从不调用）
+    static biu_ptr scopeNoopFn(runtime_ctx *ctx, biu_ptr callee, biu_ptr args)
+    {
+        (void)ctx;
+        (void)callee;
+        (void)args;
+        return nullptr;
     }
 
     struct OpsTestFixture
@@ -145,6 +155,11 @@ namespace
                 return 0;
             biu_tuple *vars = (biu_tuple *)varsPtr;
             return vars->size > (size_t)BIU_CLOSURE_VAR_BASE ? vars->size - (size_t)BIU_CLOSURE_VAR_BASE : 0;
+        }
+
+        size_t gcHeapUsed() const
+        {
+            return state->heap->used.load();
         }
 
         // 合成 class 对象（type_sys_test makeClass 模式）：extendType = CLASS、
@@ -946,10 +961,11 @@ TEST_CASE("Import.BuiltinRoot", "[ops]")
     CHECK(m1->type == moduleType);
     CHECK(((biu_ptr)m1)->gcInfo.unpin == true); // 缓存可用 → 静止 unpin（经根表可达）
 
-    // 缓存优先：二次 import 恒等且 init 不重跑
+    // canonical 锚点优先：二次 import 恒等且 init 不重跑
     biu_object *m2 = (biu_object *)biu_import(&f.ctx, nullptr, makeBytes(f.state, "builtin"), importBuiltinFn);
     REQUIRE(m2 == m1);
     CHECK(g_importBuiltinCalls == 1);
+    CHECK(f.ctx.builtins == (biu_ptr)m1);
 
     // GC×2 后 module 经 moduleCache 根表保活 → 三次 import 仍命中恒等
     GCCollect(f.state, nullptr);
@@ -957,6 +973,131 @@ TEST_CASE("Import.BuiltinRoot", "[ops]")
     biu_object *m3 = (biu_object *)biu_import(&f.ctx, nullptr, makeBytes(f.state, "builtin"), importBuiltinFn);
     REQUIRE(m3 == m1);
     CHECK(g_importBuiltinCalls == 1);
+    CHECK(f.ctx.builtins == (biu_ptr)m1);
+}
+
+// ---------------------------------------------------------------------------
+// Import.BuiltinAnchorCanonical：已有合法 ctx->builtins 时，根 builtin import 必须
+// 直接复用 canonical 锚点；不执行 init、不改锚点/类型对象，并同步 moduleCache。
+// ---------------------------------------------------------------------------
+TEST_CASE("Import.BuiltinAnchorCanonical", "[ops]")
+{
+    OpsTestFixture f;
+    biu_bytes *name = makeBytes(f.state, "builtin");
+    biu_ptr anyBefore = f.closureVar(f.builtinMod, "Any");
+    biu_ptr intBefore = f.closureVar(f.builtinMod, "Int");
+    biu_ptr symbolsBefore = f.ctx.operatorSymbols;
+    bool unpinBefore = ((biu_ptr)f.builtinMod)->gcInfo.unpin;
+    g_importBuiltinCalls = 0;
+
+    biu_ptr m1 = biu_import(&f.ctx, nullptr, name, importBuiltinFn);
+    REQUIRE(m1 != nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(m1 == (biu_ptr)f.builtinMod);
+    CHECK(f.ctx.builtins == (biu_ptr)f.builtinMod);
+    CHECK(g_importBuiltinCalls == 0);
+    CHECK(f.closureVar(f.builtinMod, "Any") == anyBefore);
+    CHECK(f.closureVar(f.builtinMod, "Int") == intBefore);
+    CHECK(f.ctx.operatorSymbols == symbolsBefore);
+    CHECK(((biu_ptr)f.builtinMod)->gcInfo.unpin == unpinBefore);
+    CHECK(biu_module_cache_get(&f.ctx, name) == f.builtinMod);
+
+    // 再次 import 仍返回同一锚点；模块缓存仅作为索引保持同一对象。
+    biu_ptr m2 = biu_import(&f.ctx, nullptr, name, importBuiltinFn);
+    REQUIRE(m2 == m1);
+    CHECK(g_importBuiltinCalls == 0);
+    CHECK(f.ctx.builtins == (biu_ptr)f.builtinMod);
+
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(biu_module_cache_get(&f.ctx, name) == f.builtinMod);
+    REQUIRE(f.ctx.builtins == (biu_ptr)f.builtinMod);
+    CHECK(g_importBuiltinCalls == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Import.BuiltinAnchorOverridesStaleCache：moduleCache 中已有旧 builtin 条目时，
+// import 仍以 ctx->builtins 为准，并把缓存索引校正到 canonical 实例。
+// ---------------------------------------------------------------------------
+TEST_CASE("Import.BuiltinAnchorOverridesStaleCache", "[ops]")
+{
+    OpsTestFixture f;
+    biu_bytes *name = makeBytes(f.state, "builtin");
+    biu_object *stale = createGCObject(f.state, true, nullptr, nullptr, 2);
+    stale->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(stale, BIU_MODULE_NAME_FIELD, (biu_ptr)name, FIELD_TAG_COMMON);
+    REQUIRE(biu_module_cache_put(&f.ctx, stale));
+    REQUIRE(biu_module_cache_get(&f.ctx, name) == stale);
+
+    g_importBuiltinCalls = 0;
+    biu_ptr got = biu_import(&f.ctx, nullptr, name, importBuiltinFn);
+    REQUIRE(got != nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(got == (biu_ptr)f.builtinMod);
+    CHECK(f.ctx.builtins == (biu_ptr)f.builtinMod);
+    CHECK(g_importBuiltinCalls == 0);
+    CHECK(biu_module_cache_get(&f.ctx, name) == f.builtinMod);
+}
+
+// ---------------------------------------------------------------------------
+// Import.BuiltinAnchorCacheUnavailable：moduleCache 缺失（降级路径）时，已有
+// canonical builtin 仍直接返回；不新建 module、不重新初始化、不分配堆对象。
+// ---------------------------------------------------------------------------
+TEST_CASE("Import.BuiltinAnchorCacheUnavailable", "[ops]")
+{
+    OpsTestFixture f;
+    biu_bytes *name = makeBytes(f.state, "builtin");
+    biu_object *anchor = (biu_object *)f.ctx.builtins;
+    REQUIRE(anchor == f.builtinMod);
+    f.ctx.moduleCache = nullptr;
+    g_importBuiltinCalls = 0;
+    size_t heapBefore = f.gcHeapUsed();
+
+    biu_ptr got = biu_import(&f.ctx, nullptr, name, importBuiltinFn);
+    REQUIRE(got != nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(got == (biu_ptr)anchor);
+    CHECK(f.ctx.builtins == (biu_ptr)anchor);
+    CHECK(g_importBuiltinCalls == 0);
+    CHECK(f.gcHeapUsed() == heapBefore);
+}
+
+// ---------------------------------------------------------------------------
+// Import.BuiltinAnchorMalformed：ctx->builtins 非空但不是合法 builtin module 时
+// 必须失败；不得创建/初始化第二个 builtin。
+// ---------------------------------------------------------------------------
+TEST_CASE("Import.BuiltinAnchorMalformed", "[ops]")
+{
+    OpsTestFixture f;
+    biu_bytes *name = makeBytes(f.state, "builtin");
+    biu_ptr realAnchor = (biu_ptr)f.builtinMod;
+    g_importBuiltinCalls = 0;
+
+    // 非 module 对象
+    biu_bytes *bad = makeBytes(f.state, "not-a-module");
+    f.ctx.builtins = (biu_ptr)bad;
+    f.ctx.exception = nullptr;
+    biu_ptr got = biu_import(&f.ctx, nullptr, name, importBuiltinFn);
+    CHECK(got == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(g_importBuiltinCalls == 0);
+    CHECK(f.ctx.builtins == (biu_ptr)bad);
+
+    // 合法 module 但名字不是 builtin
+    biu_object *wrong = createGCObject(f.state, true, nullptr, nullptr, 2);
+    wrong->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(wrong, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "other"),
+                     FIELD_TAG_COMMON);
+    f.ctx.builtins = (biu_ptr)wrong;
+    f.ctx.exception = nullptr;
+    got = biu_import(&f.ctx, nullptr, name, importBuiltinFn);
+    CHECK(got == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(g_importBuiltinCalls == 0);
+    CHECK(f.ctx.builtins == (biu_ptr)wrong);
+
+    f.ctx.builtins = realAnchor;
+    f.ctx.exception = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,6 +2283,148 @@ TEST_CASE("Ops.ScopeVarDefVsScopeDefine", "[ops]")
     f.ctx.exception = nullptr;
     CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)varName, intT, trueV, false));
     CHECK(f.ctx.exception != nullptr);
+}
+
+TEST_CASE("Ops.ScopeReserve", "[ops]")
+{
+    OpsTestFixture f;
+    biu_object *mod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "demo"),
+                     FIELD_TAG_COMMON);
+
+    // 空环境预分配：parent 槽为空、全部变量槽为空；closure 已挂接并解除 pin。
+    REQUIRE(biu_scope_reserve(&f.ctx, (biu_ptr)mod, 3));
+    REQUIRE(f.ctx.exception == nullptr);
+    biu_ptr closurePtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    REQUIRE(closurePtr != nullptr);
+    biu_tuple *closure = (biu_tuple *)closurePtr;
+    CHECK(closure->size == (size_t)BIU_CLOSURE_VAR_BASE + 3);
+    CHECK(closure->value[BIU_CLOSURE_PARENT_FIELD] == nullptr);
+    for (size_t i = BIU_CLOSURE_VAR_BASE; i < closure->size; ++i)
+        CHECK(closure->value[i] == nullptr);
+    CHECK(((biu_ptr)closure)->gcInfo.unpin == true);
+
+    // 未初始化槽不是 None/占位 var_desc：读取报错。
+    CHECK(biu_closure_var_at(&f.ctx, closurePtr, 0) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+
+    // 容量足够：no-op、不分配、body[1] 不变。
+    const size_t usedBefore = f.gcHeapUsed();
+    REQUIRE(biu_scope_reserve(&f.ctx, (biu_ptr)mod, 2));
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]) == closurePtr);
+    CHECK(f.gcHeapUsed() == usedBefore);
+
+    // 定义前创建的函数对象保存当前模块 closure；后续原位填充后仍看到同一个 closure。
+    biu_object *fn = f.mkCallable(scopeNoopFn, "f");
+    biu_object *desc = (biu_object *)fn->type;
+    REQUIRE(desc != nullptr);
+    object_set_field(desc, BIU_FUNC_CLOSURE_FIELD, closurePtr, FIELD_TAG_COMMON);
+    CHECK(biu_callee_closure(&f.ctx, (biu_ptr)fn) == closurePtr);
+
+    biu_ptr anyT = f.closureVar(f.builtinMod, "Any");
+    REQUIRE(anyT != nullptr);
+    biu_object *vA = createGCObject(f.state, true, nullptr, nullptr, 1);
+    biu_object *vB = createGCObject(f.state, true, nullptr, nullptr, 1);
+    biu_object *vC = createGCObject(f.state, true, nullptr, nullptr, 1);
+    biu_bytes *nameA = makeBytes(f.state, "A");
+    biu_bytes *nameB = makeBytes(f.state, "B");
+    biu_bytes *nameC = makeBytes(f.state, "C");
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameA, anyT, (biu_ptr)vA, false));
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameB, anyT, (biu_ptr)vB, false));
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)nameC, (biu_ptr)vC, false));
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]) == closurePtr); // 三次原位填入不换 tuple
+    CHECK(biu_callee_closure(&f.ctx, (biu_ptr)fn) == closurePtr);
+    CHECK(biu_closure_var_at(&f.ctx, closurePtr, 0) == (biu_ptr)vA);
+    CHECK(biu_closure_var_at(&f.ctx, closurePtr, 1) == (biu_ptr)vB);
+    CHECK(biu_closure_var_at(&f.ctx, closurePtr, 2) == (biu_ptr)vC);
+    CHECK(f.findVar(mod, "A") != nullptr);
+
+    // 同名重复仍拒绝（预分配空槽不会绕过名字查重）。
+    f.ctx.exception = nullptr;
+    CHECK_FALSE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameA, anyT, (biu_ptr)vA, false));
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+
+    // 槽满后保持旧追加行为：新 tuple（原 3 个 var_desc 原样保留）。
+    biu_tuple *vdA = f.findVar(mod, "A");
+    biu_tuple *vdB = f.findVar(mod, "B");
+    biu_tuple *vdC = f.findVar(mod, "C");
+    biu_object *vD = createGCObject(f.state, true, nullptr, nullptr, 1);
+    biu_bytes *nameD = makeBytes(f.state, "D");
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod, (biu_ptr)nameD, anyT, (biu_ptr)vD, false));
+    biu_tuple *grown = (biu_tuple *)biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    REQUIRE(grown != nullptr);
+    CHECK(grown != closure);
+    CHECK(grown->size == (size_t)BIU_CLOSURE_VAR_BASE + 4);
+    CHECK(grown->value[0] == nullptr);
+    CHECK(grown->value[1] == (biu_ptr)vdA);
+    CHECK(grown->value[2] == (biu_ptr)vdB);
+    CHECK(grown->value[3] == (biu_ptr)vdC);
+    CHECK(grown->value[4] != nullptr);
+    // 旧函数仍引用旧 closure，原 3 个槽可读（真实编译路径在满槽前不会扩容）。
+    CHECK(biu_callee_closure(&f.ctx, (biu_ptr)fn) == closurePtr);
+    CHECK(biu_closure_var_at(&f.ctx, closurePtr, 0) == (biu_ptr)vA);
+
+    // 扩容保留父 closure 与已有变量槽。
+    biu_object *mod2 = createGCObject(f.state, true, nullptr, nullptr, 2);
+    mod2->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(mod2, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "demo2"),
+                     FIELD_TAG_COMMON);
+    biu_tuple *parent = biu_closure_create(f.state, true, 0);
+    biu_tuple *small = biu_closure_create_with_parent(f.state, true, 1, (biu_ptr)parent);
+    object_set_field(mod2, BIU_MODULE_VARS_FIELD, (biu_ptr)small, FIELD_TAG_COMMON);
+    REQUIRE(biu_scope_var_def(&f.ctx, (biu_ptr)mod2, (biu_ptr)nameA, anyT, (biu_ptr)vA, false));
+    biu_tuple *smallVd = f.findVar(mod2, "A");
+    REQUIRE(smallVd != nullptr);
+    CHECK(biu_slot_ptr(mod2->body[BIU_MODULE_VARS_FIELD]) == (biu_ptr)small);
+    REQUIRE(biu_scope_reserve(&f.ctx, (biu_ptr)mod2, 3));
+    CHECK(f.ctx.exception == nullptr);
+    biu_tuple *resized = (biu_tuple *)biu_slot_ptr(mod2->body[BIU_MODULE_VARS_FIELD]);
+    REQUIRE(resized != nullptr);
+    CHECK(resized != small);
+    CHECK(resized->size == (size_t)BIU_CLOSURE_VAR_BASE + 3);
+    CHECK(resized->value[BIU_CLOSURE_PARENT_FIELD] == (biu_ptr)parent);
+    CHECK(resized->value[BIU_CLOSURE_VAR_BASE] == (biu_ptr)smallVd);
+    CHECK(resized->value[BIU_CLOSURE_VAR_BASE + 1] == nullptr);
+    CHECK(resized->value[BIU_CLOSURE_VAR_BASE + 2] == nullptr);
+
+    // GC 后模块变量与稳定 closure 仍可读（closure 已挂接、旧函数对象可达）。
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    CHECK(biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]) == (biu_ptr)grown);
+    CHECK(biu_closure_var_at(&f.ctx, (biu_ptr)grown, 0) == (biu_ptr)vA);
+
+    // 非法目标 / 畸形环境 / 空 ctx 失败并置错。
+    biu_object *plain = createGCObject(f.state, true, nullptr, nullptr, 2);
+    f.ctx.exception = nullptr;
+    CHECK_FALSE(biu_scope_reserve(&f.ctx, (biu_ptr)plain, 1));
+    CHECK(f.ctx.exception != nullptr);
+    biu_object *badMod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    badMod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(badMod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "bad"),
+                     FIELD_TAG_COMMON);
+    object_set_field(badMod, BIU_MODULE_VARS_FIELD,
+                     (biu_ptr)createGCObject(f.state, true, nullptr, nullptr, 1), FIELD_TAG_COMMON);
+    f.ctx.exception = nullptr;
+    CHECK_FALSE(biu_scope_reserve(&f.ctx, (biu_ptr)badMod, 1));
+    CHECK(f.ctx.exception != nullptr);
+    CHECK_FALSE(biu_scope_reserve(nullptr, (biu_ptr)mod, 1));
+
+    // 没有模块变量槽且没有既有环境：保持 body[1] 为空，不分配空 closure。
+    biu_object *emptyMod = createGCObject(f.state, true, nullptr, nullptr, 2);
+    emptyMod->extendType = BIU_MODULE_EXTEND_TYPE;
+    object_set_field(emptyMod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(f.state, "empty"),
+                     FIELD_TAG_COMMON);
+    f.ctx.exception = nullptr;
+    const size_t emptyUsedBefore = f.gcHeapUsed();
+    REQUIRE(biu_scope_reserve(&f.ctx, (biu_ptr)emptyMod, 0));
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_slot_ptr(emptyMod->body[BIU_MODULE_VARS_FIELD]) == nullptr);
+    CHECK(f.gcHeapUsed() == emptyUsedBefore);
 }
 
 // ---------------------------------------------------------------------------

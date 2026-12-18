@@ -174,6 +174,14 @@ llvm.return %v                        // 裸 return → %v = null（builtin.None
 因此普通调用方看到的是解引用后的值，只有 `biu_call_keep_ref` / `biu_invoke_keep_ref`
 看到裸 ref。
 
+### 5.3 返回表达式与闭包捕获
+
+`return` 的取值表达式也属于闭包捕获分析的表达式遍历范围（[def.md](def.md) §5.4）：内层
+函数直接 `return outer_local` 或 `return ref(outer_local)` 时，外层局部进入外层函数的
+closure 计划；return 位于 `if` / 循环块内同样按既有块作用域规则解析。裸 `return`、返回
+内层自己声明的局部，或返回模块绑定 / import 绑定，不新增捕获；捕获槽号仍按外层声明
+出现顺序分配。无需先写 `let copy: Any = captured` 再 `return copy` 才能返回外层局部。
+
 ---
 
 ## 6. 非目标与已知限制

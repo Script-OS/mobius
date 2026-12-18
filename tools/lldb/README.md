@@ -47,7 +47,7 @@ $ lldb-20 ./demo
 - `biu print <name>`：按词法顺序（激活帧作用域由内向外，再 closure 链由内向外）查找并显示一个词法变量；也支持 `p.x` 形式读取用户 class 实例的一个数据成员。
 - `biu members <name>`：枚举当前帧中某个用户 class 实例变量的数据成员，逐行输出 `基变量.字段: 类型 = 值`；方法、隐式 `__init__` 和内建 class 实例的内部槽不列出。
 
-module init 帧的 module closure 会在每个模块级 `let` / `const` / `import` 后替换；插件读取的是当前 `module.body[1]`，因此停在 module init 的后续源码行时能看到已经追加的模块变量（`test_module_variables` 对应 `target.biu` 的两行 module 变量场景）。
+编译器生成的 module init 入口会按预扫描槽位总数预分配模块 closure，后续 `let` / `const` / `import` 优先填入空槽；插件读取当前 `module.body[1]`，停在 module init 的后续源码行时能看到已初始化模块变量，也跳过尚未填值的空槽。提前定义的函数/类保存的模块 closure 保持稳定，因此在其函数帧中也能观察后置模块变量；无预分配/槽满的直接运行期追加仍可能替换 `body[1]`，插件不缓存 closure 快照。
 
 假设当前选中帧中有 `let p: Point = Point()`（`Point` 含 `x` / `y` 字段和一个实例方法）：
 
@@ -97,7 +97,7 @@ big: builtin.Any = 123456789012345678901234567890
 `test/lldb_plugin_test.py` 在临时目录构建调试/默认程序，驱动 `lldb-20` 验证：
 
 - 命令加载、`biu frames` / `vars` / `print` / `members`；
-- 局部变量、闭包变量、模块变量（含 module init 后续追加）、大小整数、字符串、`None`、缺失变量；
+- 局部变量、闭包变量、模块变量（含预分配 module closure、初始化前空槽隐藏与函数帧中的后置模块绑定）、大小整数、字符串、`None`、缺失变量；
 - 用户 class 实例数据成员：字段、mixin/继承合并、`None` 字段、函数值字段、方法与隐式 `__init__` 排除、空实例、非实例/成员缺失/多级路径错误；
 - 同名声遮蔽、嵌套作用域非活动变量被过滤；
 - 选中的外层 Mobius 帧；

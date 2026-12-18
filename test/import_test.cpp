@@ -264,14 +264,14 @@ namespace
             return mod;
         }
 
-        // 生成代码实际 import 到的 builtin 实例（经 biu_import 走 moduleCache；
-        // JIT 第一次 import 时构造并缓存，后续调用返回同一实例）
+        // 夹具预装的 canonical builtin（ctx.builtins）。JIT 生成的根 builtin import
+        // 在锚点存在时必须复用该对象，不创建新 module、不重新执行 init，也不经
+        // moduleCache 另建实例；直接返回 builtinMod 供测试断言编译产物绑定一致。
         biu_object *runtimeBuiltin()
         {
-            biu_ptr got = biu_import(&ctx, nullptr, makeBytes(state, "builtin"), nullptr);
-            REQUIRE(got != nullptr);
+            REQUIRE(ctx.builtins == (biu_ptr)builtinMod);
             REQUIRE(ctx.exception == nullptr);
-            return (biu_object *)got;
+            return builtinMod;
         }
 
         // 该 builtin 实例里的变量值（docs/builtin.md §3 变量表）
@@ -313,6 +313,7 @@ namespace
             {"biu_get", reinterpret_cast<void *>(&biu_get)},
             {"biu_bytes_new", reinterpret_cast<void *>(&biu_bytes_new)},
             {"biu_scope_define", reinterpret_cast<void *>(&biu_scope_define)},
+            {"biu_scope_reserve", reinterpret_cast<void *>(&biu_scope_reserve)},
             {"biu_frame_current", reinterpret_cast<void *>(&biu_frame_current)},
             {"biu_frame_enter", reinterpret_cast<void *>(&biu_frame_enter)},
             {"biu_frame_leave", reinterpret_cast<void *>(&biu_frame_leave)},

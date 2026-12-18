@@ -118,26 +118,26 @@ closure 对象是一个 `biu_tuple`，是**作用域链的一节**（词法作�
   [builtin.md](../builtin.md) §3 变量表）。
 - **谁住在这里**：模块 closure 同时承载 **import 绑定**（`biu_scope_define`）与
   **模块级 `let` / `const`**（`biu_scope_var_def`）——两者都是「模块根 scope 的名字」，共用
-  同一条追加序（[grammar/var.md](../grammar/var.md) §2）。嵌套 block 内的变量**不在这里**，
+  同一条预扫描槽序（[grammar/var.md](../grammar/var.md) §2）。嵌套 block 内的变量**不在这里**，
   它们落函数栈帧的变量区（§2.4）。
-- **变量追加**：两条原语都整体替换 `body[1]` 为新元组（旧元组作废），
-  旧元素原样搬运（含 `value[0]` 的父槽），新变量恒追加在 `BIU_CLOSURE_VAR_BASE + 已有变量数`
-  ——所以「编译期槽号 == 运行期追加顺序」由同一次追加语义保证。也正因为该替换，
-  **不要把 `callee.__closure` 缓存进寄存器后跨 import 复用**：变量访问每次重新取
-  （`biu_callee_closure` 是 O(1)）。
-- **已知约束（当前不可达）**：`biu_frame_open_closure` 的 `parent` 在函数入口取一次。
-  若某天出现「同一个 module init 函数既有自己的 closure 变量、又在 import 之后再读
-  模块作用域变量」的组合，入口取到的父会是 import 之前的旧元组（`biu_scope_define`
-  会整体替换 `body[1]`）。`let` / `const` 定义的变量落的是**帧**（不是函数级 closure），
-  故今天这条路径仍不可达（`needsClosure()` 恒 false）；实现「嵌套函数 / 变量捕获」时需要
-  把父改为**在使用点重新取**（[roadmap.md](../roadmap.md) §1「变量定义与初始化语句」留空项）。
+- **预分配**：编译器生成的 module init 入口在任何顶层语句前调用
+  `biu_scope_reserve(ctx, module, slots)`，按 `irBindModuleScope` 预扫描的模块槽位总数
+  创建或扩展 `module.body[1]`（保留 `value[0]` 父槽和已有变量槽）。后续顶层函数/类
+  在定义点保存的模块 closure 指针因此保持稳定，能读到之后初始化的模块绑定；空槽保持
+  NULL，不伪造 var_desc。
+- **变量写入**：`biu_scope_define` / `biu_scope_var_def` 优先填入第一个空变量槽，不替换
+  元组；只有没有空槽（宿主直接调用或未预分配/容量不足的旧路径）才复制旧元素并追加更长的
+  closure、替换 `body[1]`。「编译期槽号 == 运行期写入顺序」仍由预扫描顺序和空槽起始位置
+  保证。
+- **缓存纪律**：预分配路径中模块 closure 稳定，但无预分配/槽满路径仍可能替换 `body[1]`；
+  `biu_callee_closure` 每次调用重新读取，调用方不得把结果缓存后跨更新复用。
 
 ## 4. var_desc 对象
 
 - var_desc 对象是一个 `biu_tuple` 类型对象。
 - **具体定义细节暂时保留**（变量名、类型、值、读写语义等留待类型系统/变量语义相关文档补全后另行实现；见 [roadmap.md](../roadmap.md) §4）。
 - **部分定义（模块变量环境专用）**：作 closure 元素（模块变量 / 函数级 closure 变量）时，var_desc 采用最小约定——size 2，`value[0]` = `biu_bytes` 变量名、`value[1]` = 变量值（可为 NULL = `builtin.None`）。builtin module 的 init 入口已按此填充 27 个模块变量（[builtin.md](../builtin.md) §3 变量表）。
-- **值槽可带 field tag**：`value[1]` 允许带 `FIELD_TAG_CONST`（import 绑定即 const，见 [grammar/import.md](../grammar/import.md) §4）——`biu_get` 读时经 `biu_slot_ptr` 归一化，`biu_set` 遇 CONST 拒绝覆盖；GC 对 tuple 槽位本就按 tag 掩码（[gc.md](gc.md) §3.4）。新增模块变量只能经 `biu_scope_define`（`ops.h` §7），`biu_set` 仅可覆盖既有变量。
+- **值槽可带 field tag**：`value[1]` 允许带 `FIELD_TAG_CONST`（import 绑定即 const，见 [grammar/import.md](../grammar/import.md) §4）——`biu_get` 读时经 `biu_slot_ptr` 归一化，`biu_set` 遇 CONST 拒绝覆盖；GC 对 tuple 槽位本就按 tag 掩码（[gc.md](gc.md) §3.4）。新增模块变量只能经 `biu_scope_define` / `biu_scope_var_def`（`ops.h` §7），`biu_set` 仅可覆盖既有变量。
 - 本阶段仅提供创建原语（`biu_var_create`，槽位清零），并约定其作为 closure 的元素类型。
   帧变量区（`value[3]` 起）**直接存值**，不套 var_desc：局部变量按槽号直取
   （`ops.h` §8 `biu_frame_read`），不需要名字。

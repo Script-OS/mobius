@@ -107,9 +107,14 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
   的 `init` 入口里；该入口的栈帧在返回时经 `biu_frame_leave` 断链回收。变量若留在帧里，
   `init` 一返回就失联。模块 closure 由 module 对象持有，是唯一能跨 `init` 存活的载体
   ——这也是 `import` 绑定一直以来的落点。
-- **模块级槽号**＝模块 closure 的追加序：`generateIR` 先把模块作用域的全部名字
-  （`$IR/import` 的绑定名 + `$IR/var_def` 的变量名）按**源码顺序**预扫描进
-  `LexicalScope`（`irBindModuleScope`），运行期按同一顺序追加 → 编译期槽号 == 运行期槽号。
+- **模块级槽号**＝模块 closure 的预扫描槽序：`generateIR` 先把模块作用域的全部名字
+  （`$IR/import` 的绑定名 + `$IR/var_def` 的变量名 + 顶层定义名）按**源码顺序**预扫描进
+  `LexicalScope`（`irBindModuleScope`）；module init 入口先按总数调用
+  `biu_scope_reserve` 预分配 closure，运行期按同一顺序写入第一个空槽（无空槽才追加）→
+  编译期槽号 == 运行期槽号。
+- **模块环境稳定性**：预分配的 closure 被顶层函数/类在定义点保存；后续模块级绑定原位
+  填入，不会替换它们的闭包。因此 `def` / `class` 即使早于后续 `let` / `const` / `import`
+  创建，之后调用仍能读取这些后置绑定；未初始化槽保持 NULL，提前读取报运行期错误。
 - **嵌套 block 的槽号**＝`frameVarBase`（= 本函数求值栈峰值）+ 函数级变量序数。
 - 名字**只用于编译期解析**：生成代码里既没有变量名字符串的比较，也没有运行期查表
   ——模块级 `Var` 取值为 `biu_closure_var_at(模块 closure, 常量槽号)`，嵌套 block 内为
@@ -204,7 +209,9 @@ $IR/var_def   subId 0 = let / 1 = const
 | **嵌套 block** | `subId != 0` | `biu_var_def(ctx, frame, frameVarBase + n, name, type, value, isConst)` | 生成后 `bindFrameVar(name, n)`（此刻才对后续语句可见）、`n += 1` |
 
 模块级路径**不再写栈帧**——这是「`init` 返回后变量仍存在」的原因。帧容量公式随之变为
-「求值栈峰值 + （模块级路径下 0，否则该 block 的 `$IR/var_def` 数）」。
+「求值栈峰值 + （模块级路径下 0，否则该 block 的 `$IR/var_def` 数）」。此外，
+`biu_module$init$` 入口先调用 `biu_scope_reserve` 预分配全部模块槽位；上表的
+`biu_scope_var_def` 调用优先填入第一个空槽。
 
 ### 5.2 「无约束 = Any」只剩 `$IR` 兜底
 
@@ -306,7 +313,7 @@ demo_const.biu    const k: Int = 42                              （const 必须
 | 文件 | 覆盖 |
 |---|---|
 | `test/var_test.cpp`（`[var]`） | 文法四种组合 / `const` 两组合 / 畸形语句（**含缺类型约束 `let x` / `let x = 5` / `const k = 5` → 解析失败**）/ 类型里的 `:` 边界；同块重名；模块级与 `import` 绑定的双向重名（两种源码顺序）；非导出（`_p` / `_k`）变量照样分配、且不进 `publics`；`$IR/var_def` 的 `subId` 与载荷子节点存在性组合（**`var_type` 恒在**）；运行期 `biu_var_def` / `biu_frame_var_value` 三槽、const tag、类型约束（含 `None` 约束）、非法入参 |
-| `test/exp_lowering_test.cpp`（`[var]` 5 用例） | MLIR 结构：模块级走 `biu_scope_var_def`、帧容量 = `peak + 0`、**类型实参来自源码约束表达式（求值栈读回）**、`const` 的 `isConst` 立即量、临时槽弹出顺序；**模块 closure 槽序**（`let a: Any` / `import builtin` / `let b: Any` → 0/1/2）；JIT 真实执行：**`init` 返回后 `biu_get` 仍取回值**、非导出变量同样可取、`const` 拒绝覆盖；示例程序跑通 |
+| `test/exp_lowering_test.cpp`（`[var]` 6 用例） | MLIR 结构：模块级走 `biu_scope_var_def`、模块 init 入口 `biu_scope_reserve` 的槽位数与调用顺序、帧容量 = `peak + 0`、**类型实参来自源码约束表达式（求值栈读回）**、`const` 的 `isConst` 立即量、临时槽弹出顺序；**模块 closure 槽序**（`let a: Any` / `import builtin` / `let b: Any` → 0/1/2）；JIT 真实执行：**`init` 返回后 `biu_get` 仍取回值**、非导出变量同样可取、`const` 拒绝覆盖；示例程序跑通 |
 | `test/scope_test.cpp`（`[Scope]`） | 块作用域栈 push / pop、内层遮蔽外层、外层不可见内层、同块重名拒绝 / 不同块同名允许；与 closure / builtin 兜底的查找顺序；`closureVarIndexOf` 只查 closure 层 |
 | `test/ops_test.cpp`（`[ops]`） | `biu_scope_var_def`：三槽内容、约束**真的执行**（`Int` 约束 + `True` 值 → 置错）、`NULL` 类型槽 = `builtin.None`（不是 Any）、同名重复拒绝、非法入参、GC 后仍可达；与 `biu_scope_define` 的不对称（后者填 Any 且不检查） |
 | `test/builtin_test.cpp`（`[builtin]`） | 16 个导出变量的 var_desc 恒 3 槽、类型约束槽 = `builtin.Any` 对象（不是 NULL） |

@@ -7,7 +7,10 @@
 // 子表 key "foo" → 子表 key "bar"）。完整名恒为**规范 module 名**（package 名 + 规范
 // 模块段，docs/module.md §5.4），故**根层即 package**：跨 package 的同名 module 落在
 // 不同子树，互不共享条目（测试 ModuleCache.PackageIsolation；`builtin` 为无 package
-// 段的全局名，直接位于根表）。每条目值 = 长度 2 的 biu_tuple：
+// 段的全局名，直接位于根表）。根 `builtin` 的实例身份由 runtime_ctx.builtins
+// canonical 锚点决定：biu_import 在锚点存在时直接返回锚点，并尽力把根表 `builtin`
+// 条目对齐到它；本缓存只是索引，不能成为第二个 builtin 实例的来源。每条目值 =
+// 长度 2 的 biu_tuple：
 //   value[0] = 该路径前缀的 module 实例（纯路径容器、尚未导入 → NULL）
 //   value[1] = 子模块 hash 表（叶子 = 空表；全部条目形状统一）
 // GC 可达性与 pin 纪律：根表 ctx->moduleCache pin=true，整树经条目引用保活（子表与

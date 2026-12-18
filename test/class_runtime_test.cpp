@@ -348,6 +348,7 @@ namespace
                 {"biu_bytes_new", reinterpret_cast<void *>(&biu_bytes_new)},
                 {"biu_scope_define", reinterpret_cast<void *>(&biu_scope_define)},
                 {"biu_scope_var_def", reinterpret_cast<void *>(&biu_scope_var_def)},
+                {"biu_scope_reserve", reinterpret_cast<void *>(&biu_scope_reserve)},
                 {"biu_frame_current", reinterpret_cast<void *>(&biu_frame_current)},
                 {"biu_frame_enter", reinterpret_cast<void *>(&biu_frame_enter)},
                 {"biu_frame_leave", reinterpret_cast<void *>(&biu_frame_leave)},
@@ -711,6 +712,34 @@ namespace
         biu_ptr y = biu_get(&f.ctx, instPtr, mkBytes(f.state, "y"));
         REQUIRE(y != nullptr);
         CHECK(f.intEquals(y, 2));
+    }
+
+    TEST_CASE("ClassRuntime.JitLateModuleBinding", "[class-runtime]")
+    {
+        // class 在模块变量 base 之前定义：class metadata/prefill closure 必须持有稳定模块
+        // 环境，实例化时的字段预填充和方法调用才能读到后置的 base。
+        ClassRuntimeFixture f;
+        biu_object *mod = f.jitRun(
+            "class C:\n"
+            "    let x: Any = base\n"
+            "    def get() -> Any:\n"
+            "        return base\n"
+            "let base: Any = 42\n"
+            "let p: Any = C()\n"
+            "let r: Any = p.get()\n",
+            "crt_late_module");
+        REQUIRE(f.ctx.exception == nullptr);
+
+        biu_ptr p = f.moduleVarValue(mod, "p");
+        REQUIRE(p != nullptr);
+        biu_ptr x = biu_get(&f.ctx, p, mkBytes(f.state, "x"));
+        REQUIRE(x != nullptr);
+        REQUIRE(f.ctx.exception == nullptr);
+        CHECK(f.intEquals(x, 42));
+
+        biu_ptr r = f.moduleVarValue(mod, "r");
+        REQUIRE(r != nullptr);
+        CHECK(f.intEquals(r, 42));
     }
 
     TEST_CASE("ClassRuntime.JitNoInit", "[class-runtime]")

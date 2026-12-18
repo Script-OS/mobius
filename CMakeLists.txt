@@ -111,7 +111,7 @@ target_include_directories(unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/biu
 target_compile_definitions(unit_test PRIVATE MOBIUS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}" BIU_COMPILER_PATH="$<TARGET_FILE:compiler>")
 target_link_libraries(unit_test PRIVATE biuc_core lsp Catch2::Catch2WithMain biu_rt atomic ${GMP_LIBRARY})  # 16 字节 CAS 需 libatomic（queue.h std::atomic<QueueCountPtr>）；GMP：测试用 mpz_t 作 builtin.Int 算术 oracle；lsp：LSP 协议测试
 add_dependencies(unit_test compiler)
-catch_discover_tests(unit_test)  # 当前 963 个 Catch2 用例逐个注册为 ctest 用例
+catch_discover_tests(unit_test)  # 当前 985 个 Catch2 用例逐个注册为 ctest 用例
 
 # --- MLIR 冒烟测试（docs/compile.md §1/§9）---
 # 独立于 unit_test：libMLIR.so 运行期依赖若无法解析仅本用例失败，不影响既有用例。

@@ -833,6 +833,7 @@ namespace
             {"biu_get", reinterpret_cast<void *>(&biu_get)},
             {"biu_bytes_new", reinterpret_cast<void *>(&biu_bytes_new)},
             {"biu_scope_define", reinterpret_cast<void *>(&biu_scope_define)},
+            {"biu_scope_reserve", reinterpret_cast<void *>(&biu_scope_reserve)},
             // §8 栈帧与求值栈 + 运算符符号（docs/grammar/exp.md §9）
             {"biu_frame_current", reinterpret_cast<void *>(&biu_frame_current)},
             {"biu_frame_enter", reinterpret_cast<void *>(&biu_frame_enter)},
@@ -2495,6 +2496,50 @@ TEST_CASE("ExpLowering.MlirModuleScopeSlots", "[ExpLowering][var]")
     //（显式约束的 `let a: Any = 1`：类型占槽 0、初始化从槽 1 起 → 峰值 2）
     REQUIRE(callsOf(calls, "biu_frame_enter").size() == 1);
     CHECK(constI64(callsOf(calls, "biu_frame_enter")[0].operands[1]) == (int64_t)(2 + 0));
+}
+
+TEST_CASE("ExpLowering.MlirModuleReserve", "[ExpLowering][var]")
+{
+    // 模块 init 入口必须先按预扫描槽位数预分配模块 closure，再创建顶层函数对象和定义
+    // 后续绑定；顺序错了，函数对象会保存空/短 closure，后置绑定不可见。
+    auto module = generateModule(
+        compileSource("def f() -> Any:\n"
+                      "    return a\n"
+                      "let a: Any = 42\n"),
+        "test.modreserve");
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+
+    const auto reserve = callsOf(calls, "biu_scope_reserve");
+    REQUIRE(reserve.size() == 1);
+    CHECK(constI64(reserve[0].operands[2]) == 2); // f + a 两个模块槽位
+
+    size_t reserveIndex = calls.size();
+    size_t funcIndex = calls.size();
+    size_t varDefIndex = calls.size();
+    for (size_t i = 0; i < calls.size(); ++i)
+    {
+        if (calls[i].callee == "biu_scope_reserve" && reserveIndex == calls.size())
+            reserveIndex = i;
+        else if (calls[i].callee == "biu_func_new" && funcIndex == calls.size())
+            funcIndex = i;
+        else if (calls[i].callee == "biu_scope_var_def" && varDefIndex == calls.size())
+            varDefIndex = i;
+    }
+    REQUIRE(reserveIndex < calls.size());
+    REQUIRE(funcIndex < calls.size());
+    REQUIRE(varDefIndex < calls.size());
+    CHECK(reserveIndex < funcIndex);
+    CHECK(funcIndex < varDefIndex);
+
+    // 模块宏入口不预分配模块 closure（宏入口不是模块初始化语句的承载入口）。
+    for (auto fn : module->getBodyRegion().front().getOps<mlir::func::FuncOp>())
+    {
+        if (fn.getName().find("biu_module$macro$") == std::string::npos)
+            continue;
+        const auto macroCalls = collectCalls(fn.getBody().front());
+        CHECK(countCalls(macroCalls, "biu_scope_reserve") == 0);
+    }
 }
 
 TEST_CASE("ExpLowering.JitModuleScopeVars", "[ExpLowering][var]")

@@ -1406,6 +1406,18 @@ namespace biuc
                                                     irI64(entryBuilder, static_cast<int64_t>(
                                                         peak + frameVars + (debugMetadata ? 1 : 0)))},
                                    nodeLoc);
+        // 模块作用域稳定环境：在打开本函数 closure、执行任何顶层 def/class/let/import 之前，
+        // 按预扫描槽位总数预分配 module.body[1]；后续绑定优先填空槽，不替换 closure 元组，
+        // 使顶层定义点保存的模块 closure 引用持续有效。模块宏入口（subId 1）不预分配。
+        if (moduleScope && state.scope != nullptr)
+        {
+            (void)irCallTyped(entryBuilder, "biu_scope_reserve",
+                              mlir::IntegerType::get(&ctx, 1),
+                              mlir::ValueRange{body->getArgument(0), body->getArgument(1),
+                                               irI64(entryBuilder, static_cast<int64_t>(
+                                                   state.scope->closureVarCount()))},
+                              nodeLoc);
+        }
         if (debugMetadata)
         {
             irEmitDebugFrameEnter(entryBuilder, moduleBody, body->getArgument(0),
@@ -1421,8 +1433,8 @@ namespace biuc
         // （callee.__closure），变量槽由变量定义语句经 biu_closure_var_def 填充。
         if (plan.ownsClosure())
         {
-            // 注意：父必须在**使用点**取，不能在入口缓存——import 会替换 module.body[1]，
-            // 同一个 init 函数里 import 之后的 closure 父仍是同一个模块作用域但元组已换。
+            // 注意：父必须在**使用点**取，不能在入口缓存——即使模块 init 入口已预分配稳定
+            // 模块 closure，运行期无空槽的旧追加路径仍可能替换 body[1]；调用方不得跨更新缓存。
             (void)irCall(entryBuilder, "biu_frame_open_closure", /*hasResult=*/true,
                    mlir::ValueRange{body->getArgument(0), frame,
                                     irCall(entryBuilder, "biu_callee_closure", /*hasResult=*/true,

@@ -100,7 +100,8 @@
 // 入参对象的 GC 状态，与全仓 C API 惯例一致）。
 // biu_import 返回 module 的 GC 契约：缓存可用 → 静止 unpin（经 ctx->moduleCache
 // pin=true 根表可达链保活）；缓存不可用（降级）→ 保持 pin=true 返回（防悬垂、
-// 每次调用新建、无去重）；长期持用方自行 pin/挂接。
+// 每次调用新建、无去重）；长期持用方自行 pin/挂接。根 builtin 返回 canonical
+// ctx->builtins 锚点时保持其既有 pin 状态，缓存同步只改索引、不替换锚点。
 
 // ── 5. import（biu_import）───────────────────────────────────────
 // 实现 import 操作（逐级使用约定：name 为单段、不含 '.'）。
@@ -109,6 +110,11 @@
 // 文件）→ biu_import(pkg, "a", init) → …，故末段 module 的 body[0] = "pkg.a"。
 // moduleCache 的 trie 首层因此恒为 package 名 → 跨 package 的同名 module 落在不同子树，
 // 互不共享条目。唯一无 package 段的名字是 runtime 内置的 "builtin"（全局名，直接位于根表）。
+//   * 根 builtin 特例：base_mod NULL 且 name == "builtin" 时，若 ctx->builtins 非空，
+//     先校验它是合法 module 且 body[0] 名为 "builtin"；合法则直接返回锚点（不建 shell、
+//     不查缓存、不调 mod_init；缓存可用时尽力把根 builtin 条目对齐到该锚点），非法则
+//     error。ctx->builtins 为空时继续常规路径（首次 import 构造/初始化后由 builtin init
+//     填入锚点）。缓存只是索引，不能提供第二个 builtin 实例。
 //   * 校验：ctx 非 NULL；name 为 biu_bytes、非空、不含 '.'；base_mod 为 NULL
 //     （根模块）或合法 module 对象；ctx->state 非 NULL；违者 error + NULL。
 //   * 完整名 = base_mod 的 body[0] 名 + "." + name（base_mod NULL → 即 name），
@@ -158,15 +164,20 @@
 //   biu_bytes_new(ctx, data, len, pin) —— MLIR 的 global 常量是裸字节，需转成 biu_bytes
 //     才能交给 biu_import / biu_scope_define（名字载体）。代码生成一律 pin=true 创建、
 //     用毕显式 unpinGCItem（期间即使触发 GC 也不会被回收）。
+//   biu_scope_reserve(ctx, module, slots) —— 模块初始化入口预分配稳定 closure：
+//     module.body[1] 为空或容量不足时创建/替换为 [父槽 + slots 个变量槽] 的 closure，
+//     保留已有父槽与变量槽；容量足够时 no-op。模块环境保持同一指针后，顶层函数/类
+//     在后续模块绑定初始化前保存的 closure 仍能读到那些绑定。
 //   biu_scope_define(ctx, module, name, value, isConst) —— 把变量定义进模块的变量环境
-//     （module body[1] closure）：追加 var_desc [name, 带 tag 的 value]。这是「赋值到
-//     scope」的唯一入口——biu_set 对 module 只允许覆盖既有变量、不可新增。
+//     （module body[1] closure）：优先填入第一个空变量槽；没有空槽时才追加并重建更长
+//     的 closure [name, 带 tag 的 value]。这是「赋值到 scope」的唯一入口——biu_set 对
+//     module 只允许覆盖既有变量、不可新增。
 // 权限（const）：值槽以 FIELD_TAG_CONST 标记写入，读侧 biu_get 归一化（biu_slot_ptr），
 // 写侧 biu_set 拒绝覆盖；GC 的 tuple 槽位标记本就按 tag 掩码（docs/runtime/gc.md §3.4），
 // 故带 tag 的值对 GC 安全。非 const 写入用 FIELD_TAG_COMMON（tag 0 = 裸指针，与既有
 // builtin 变量兼容）。
-// 错误与 GC 纪律：与 §4 一致（入口清 ctx->exception、失败置哨兵）；两个函数失败的出口均
-// 不遗留 pin 对象（已创建未挂接的一律 unpin）。
+// 错误与 GC 纪律：这三个函数失败时置 ctx->exception 并返回 false（**入口不清**，与 §4 的
+// 自洽清零不同）；失败出口均不遗留 pin 对象（已创建未挂接的一律 unpin）。
 
 // ── 8. 栈帧生命周期与求值栈（biu_frame_* / biu_op_symbol_at）──────────────────
 // 供代码生成使用（消费方 = 表达式语句的 MLIR 降级，docs/grammar/exp.md §9）：
@@ -276,8 +287,9 @@ extern "C"
 
     // import：import base_mod 的子模块（逐级使用：name 为单段、不含 '.'）；
     // base_mod == NULL → 根模块（完整名即 name）。语义见上 §5。
-    // 成功返回被 import 的 module 对象（缓存命中 / mod_init 构造 / 目录型空白构造
-    // 三种形态；返回对象 GC 契约见 §4）；失败返回 NULL 并置 ctx->exception。
+    // 成功返回被 import 的 module 对象（根 builtin 的 canonical 锚点 / 缓存命中 /
+    // mod_init 构造 / 目录型空白构造；返回对象 GC 契约见 §4）；失败返回 NULL 并置
+    // ctx->exception。
     biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN mod_init);
 
     // 比较：六个比较运算符（builtin.Operator 的 LT/LE/GT/GE/EQ/NEQ 符号量）经比较协议
@@ -293,20 +305,30 @@ extern "C"
     // 成功返回新对象；失败（ctx/state 为 NULL、非法入参、OOM）返回 NULL 并置 ctx->exception。
     biu_bytes *biu_bytes_new(runtime_ctx *ctx, const char *data, size_t len, bool pin);
 
+    // 预分配模块变量环境（§7，模块初始化入口使用）：
+    //   module 须为 module 对象；slots 是需要的变量槽总数（不含父槽）。
+    //   若 body[1] 为空：slots > 0 时创建 BIU_CLOSURE_VAR_BASE + slots 的 closure
+    //   （父槽 NULL，槽位全空）；slots == 0 时保持 body[1] 为空（无模块变量的既有布局）。
+    //   若已有合法 closure 但 size < 基准 + slots：创建更大的 closure 并保留父槽与全部已有
+    //   变量槽；若容量足够：no-op。成功返回 true；失败置 ctx->exception 并返回 false。
+    // 不创建 var_desc：空槽保持 NULL，未初始化访问仍由 biu_closure_var_at 报错。
+    bool biu_scope_reserve(runtime_ctx *ctx, biu_ptr module, size_t slots);
+
     // 在 module 的变量环境（body[1] closure）中定义变量（§7，import 语句的落地原语）：
     //   module  须为 module 对象（extendType == BIU_MODULE_EXTEND_TYPE 且 size == 2）
     //   name    须为非空 biu_bytes（写入 var_desc 后与值相互保活）
     //   value   变量值（可为 NULL = builtin.None）
     //   isConst true → 值槽以 FIELD_TAG_CONST 标记（biu_get 读时归一化、biu_set 拒绝覆盖）
-    // 同名已存在 → 失败。成功把 [name, Any, 带 tag 的 value] 作为新 var_desc 追加到变量
-    // 环境（重建更长的 closure 元组，旧元素原样保留），并返回 true；失败返回 false 并置
-    // ctx->exception。类型约束槽填 builtin.Any（import 绑定没有源码级约束语法，由本构造器
-    // 自己声明该默认值——**不是**把 var_desc 类型槽的 NULL 重解释成 Any：NULL 恒为
-    // builtin.None，见 layout.h）；builtin 锚点不可用时留 NULL（降级，无人依赖该内容）。
+    // 同名已存在 → 失败。成功把 [name, Any, 带 tag 的 value] 作为 var_desc 写入第一个空
+    // 变量槽（预分配 closure 保持同一指针）；没有空槽时才重建更长的 closure 元组并追加，
+    // 旧元素原样保留。成功返回 true；失败返回 false 并置 ctx->exception。类型约束槽填
+    // builtin.Any（import 绑定没有源码级约束语法，由本构造器自己声明该默认值——**不是**把
+    // var_desc 类型槽的 NULL 重解释成 Any：NULL 恒为 builtin.None，见 layout.h）；builtin
+    // 锚点不可用时留 NULL（降级，无人依赖该内容）。
     bool biu_scope_define(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst);
 
     // 同上，但**带类型约束**的变量定义原语（docs/grammar/var.md §2/§6）：把模块级
-    // `let` / `const` 的 var_desc 追加进 module 的变量环境。
+    // `let` / `const` 的 var_desc 写入 module 的变量环境（优先填空槽，没有空槽时追加）。
     //   type  类型约束对象。`NULL` 保持本义 = builtin.None（「只允许 None」）；省略约束时
     //         由**生成代码**显式传 biu_builtin_var_at(ctx, BIU_BUILTIN_ANY)（编译期义务）。
     //         本函数**不做** `type == NULL → Any` 的特判。
@@ -332,7 +354,8 @@ extern "C"
     //     class → body[BIU_CLASS_CLOSURE_FIELD]（类型参数默认 thunk 使用）
     //     函数描述对象 → body[BIU_FUNC_CLOSURE_FIELD]
     //     其余 callee 种类 → 无 __closure 布局 → NULL 并置错
-    //     **每次调用都重新读取**：import 执行期间会替换 body[1]，调用方不得跨 import 缓存。
+    //     **每次调用都重新读取**：没有空槽的追加路径仍会替换 body[1]，调用方不得跨更新缓存；
+    //     编译器生成的模块 init 入口已预分配模块 closure，函数/类定义点保存的引用保持有效。
     //   biu_closure_var_at(closure, index) —— closure[BIU_CLOSURE_VAR_BASE + index]
     //     → var_desc.value[BIU_VAR_VALUE_FIELD]（biu_slot_ptr 归一化 tag）。越界 /
     //     非 closure / 元素非 var_desc → NULL 并置错。

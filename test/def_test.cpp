@@ -295,8 +295,10 @@ namespace
         // 机器码即被释放，之后经函数对象调用就是野指针（表现为置错或 SIGSEGV）。
         std::unique_ptr<mlir::ExecutionEngine> engine;
 
-        // 编译 + JIT + 执行 init 入口；返回模块对象（engine 留在 fixture 里保活）
-        biu_object *jitRun(const std::string &text, const std::string &name)
+        // 编译 + JIT + 执行 init 入口；返回模块对象（engine 留在 fixture 里保活）。
+        // keepException=true 时以 entryDepth=1 调用，入口边界不会清掉异常，供错误断言。
+        biu_object *jitRun(const std::string &text, const std::string &name,
+                           bool keepException = false)
         {
             AST finalAst = compileText(text);
             auto module = generateModule(finalAst, "def_demo." + name);
@@ -309,7 +311,11 @@ namespace
             auto fn = reinterpret_cast<biu_ptr (*)(runtime_ctx *, biu_ptr, biu_ptr)>(addr.get());
 
             biu_object *mod = makeModuleShell("def_demo." + name);
+            const int savedDepth = ctx.entryDepth;
+            if (keepException)
+                ctx.entryDepth = savedDepth + 1;
             biu_ptr returned = fn(&ctx, (biu_ptr)mod, (biu_ptr)state->emptyTuple);
+            ctx.entryDepth = savedDepth;
             CHECK(returned == (biu_ptr)mod);
             return mod;
         }
@@ -345,6 +351,7 @@ namespace
                 {"biu_bytes_new", reinterpret_cast<void *>(&biu_bytes_new)},
                 {"biu_scope_define", reinterpret_cast<void *>(&biu_scope_define)},
                 {"biu_scope_var_def", reinterpret_cast<void *>(&biu_scope_var_def)},
+                {"biu_scope_reserve", reinterpret_cast<void *>(&biu_scope_reserve)},
                 {"biu_frame_current", reinterpret_cast<void *>(&biu_frame_current)},
                 {"biu_frame_enter", reinterpret_cast<void *>(&biu_frame_enter)},
                 {"biu_frame_leave", reinterpret_cast<void *>(&biu_frame_leave)},
@@ -828,6 +835,103 @@ TEST_CASE("Def.JitInnerReadsModuleVar", "[def]")
     CHECK(seen == 9);
 }
 
+TEST_CASE("Def.JitReadsLaterModuleBinding", "[def]")
+{
+    // 顶层函数在模块变量定义前创建；预分配 module closure 后，后续绑定原位填入，
+    // 函数定义点保存的 closure 指针保持有效。
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "def f() -> Any:\n"
+        "    return a\n"
+        "const a: Any = 42\n",
+        "latebinding");
+    REQUIRE(f.ctx.exception == nullptr);
+    biu_ptr fn = f.moduleVarValue(mod, "f");
+    REQUIRE(fn != nullptr);
+
+    // 多次调用看到同一个已初始化的后置绑定值。
+    for (int i = 0; i < 2; ++i)
+    {
+        biu_ptr result = f.call(fn, {});
+        REQUIRE(result != nullptr);
+        CHECK(f.ctx.exception == nullptr);
+        int64_t value = 0;
+        REQUIRE(f.intValueOf(result, value));
+        CHECK(value == 42);
+    }
+}
+
+TEST_CASE("Def.JitNestedClosureReadsLaterModuleBinding", "[def]")
+{
+    // 嵌套闭包在模块绑定初始化前创建并保存，绑定初始化后才调用它。
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "def make() -> Any:\n"
+        "    def inner() -> Any:\n"
+        "        return a\n"
+        "    return inner\n"
+        "let holder: Any = make()\n"
+        "let a: Any = 43\n"
+        "let result: Any = holder()\n",
+        "lateclosure");
+    REQUIRE(f.ctx.exception == nullptr);
+    int64_t value = 0;
+    REQUIRE(f.moduleVarInt(mod, "result", value));
+    CHECK(value == 43);
+}
+
+TEST_CASE("Def.JitUninitializedLaterModuleBindingErrors", "[def]")
+{
+    // 预分配的空槽不是 None/占位值：在 let a 之前调用函数必须报错；
+    // 随后初始化完成、清除错误后再调用则应成功。
+    DefFixture f;
+    biu_object *mod = f.jitRun(
+        "def f() -> Any:\n"
+        "    return a\n"
+        "f()\n"
+        "let a: Any = 42\n",
+        "lateuninit", /*keepException=*/true);
+    REQUIRE(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+
+    biu_ptr fn = f.moduleVarValue(mod, "f");
+    REQUIRE(fn != nullptr);
+    biu_ptr result = f.call(fn, {});
+    REQUIRE(result != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    int64_t value = 0;
+    REQUIRE(f.intValueOf(result, value));
+    CHECK(value == 42);
+}
+
+TEST_CASE("Def.JitLateBuiltinImport", "[def]")
+{
+    // 函数定义早于 from builtin import：builtin 必须仍是同一 canonical 实例，
+    // 否则函数定义点保存的 Any 约束与 import 后解析到的类型锚点会失去同一身份。
+    DefFixture f;
+    biu_ptr intBefore = f.moduleVarValue(f.builtinMod, "Int");
+    biu_ptr anyBefore = f.moduleVarValue(f.builtinMod, "Any");
+    REQUIRE(intBefore != nullptr);
+    REQUIRE(anyBefore != nullptr);
+
+    biu_object *mod = f.jitRun(
+        "def get_int() -> Any:\n"
+        "    return Int\n"
+        "from builtin import Int\n"
+        "let packed: Any = get_int()\n"
+        "pass\n",
+        "latebuiltin");
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(f.ctx.builtins == (biu_ptr)f.builtinMod);
+    CHECK(f.moduleVarValue(f.builtinMod, "Int") == intBefore);
+    CHECK(f.moduleVarValue(f.builtinMod, "Any") == anyBefore);
+    CHECK(f.moduleVarValue(mod, "Int") == intBefore);
+
+    biu_ptr packed = f.moduleVarValue(mod, "packed");
+    REQUIRE(packed != nullptr);
+    CHECK(packed == intBefore);
+}
+
 TEST_CASE("Def.JitDefaultThunkCapturesOuter", "[def]")
 {
     // 默认值 thunk 也是嵌套函数边界：`b: Int = base` 能捕获外层局部
@@ -1043,15 +1147,14 @@ TEST_CASE("Return.JitRefValue", "[return]")
 
 TEST_CASE("Return.JitCapturedValue", "[return]")
 {
-    // ⑧ return 一个来自**外层**函数的值：内层把捕获变量读入本帧局部后再返回
+    // ⑧ return 一个来自**外层**函数的值：内层直接 return 捕获变量（无需复制到本帧局部）
     DefFixture f;
     biu_object *mod = f.jitRun(
         "let seen: Any = 0\n"
         "def outer() -> Any:\n"
         "    let base: Any = 5\n"
         "    def inner() -> Int:\n"
-        "        let v: Any = base\n"
-        "        return v\n"
+        "        return base\n"
         "    let got: Any = inner()\n"
         "    seen = got\n"
         "    pass\n",

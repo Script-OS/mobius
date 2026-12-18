@@ -162,6 +162,7 @@ llvm.return %arg1 : !llvm.ptr                                     ; init 返回�
 
 - `%arg0 / %arg1 / %arg2` = `$IR/func` 函数体的三个入口参数（`ctx` / `callee` / `args`，BIU_FN 契约，[runtime/layout.md](../runtime/layout.md) §6.2）；`biu_scope_define` 的目标模块就是 `callee`。
 - **链从 package 层起**：`biu_import(NULL, "pkg", NULL)` 构造 package 段（目录型空白 module——包根 module 恒无实现文件），随后逐规范段下行；`moduleCache` 的 trie 首层即 package 名，故跨 package 的同名 module 落在不同子树（[call.md](../runtime/call.md) §3.1）。`builtin` 无 package 段（runtime 内置全局名），链根直接是 `builtin`。
+- **根 `builtin` 的运行期身份**：根 `builtin` import 解析到当前运行期上下文已有的 canonical builtin（`ctx->builtins`）。锚点存在时直接复用同一 module 对象，不因 import 新建、重新初始化或替换 builtin；锚点为空时才首次构造并初始化一次。普通用户模块仍按既有 `moduleCache` 缓存/初始化语义处理。
 - **init 符号**：第 j 段的 init 符号 = `biu_module$init$` + mangle(package 名 + 段…段 j)——与编译该 module 时 `moduleFullName` 生成的符号一致（`compile_manager.cpp`）。
 - 绑定值：`importMod` → 首段模块（下标由 `$IR/import_pkg.subId` 给出）；`importModAlias` → 末段模块；`importVar*` → `llvm.call @biu_get(ctx, 末段模块, 变量名bytes)`。
 - **LLVM 方言的符号可见性**：被 `llvm.call` / `llvm.mlir.addressof` 引用的符号必须在 module 作用域可见，故生成前先写 `llvm.func` 外部声明（`irEnsureDecl`，已存在则跳过）。
@@ -176,9 +177,10 @@ llvm.return %arg1 : !llvm.ptr                                     ; init 返回�
 | API | 契约 |
 |---|---|
 | `biu_bytes *biu_bytes_new(ctx, const char *data, size_t len, bool pin)` | 新建 `biu_bytes`（复制 `data[0..len)`）；`data` 可为 NULL（`len == 0`）；失败返回 NULL 并置错 |
-| `bool biu_scope_define(ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst)` | 把 `[name, 带 tag 的 value]` 追加进 module 的变量环境（重建更长的 closure，旧元素原样保留）；同名已存在 → 失败；`isConst` → `FIELD_TAG_CONST` |
+| `bool biu_scope_reserve(ctx, biu_ptr module, size_t slots)` | 模块 init 入口预分配 `body[1]` 的稳定 closure（保留父槽与已有变量槽；容量足够 no-op；`slots==0` 且无既有环境时保持为空） |
+| `bool biu_scope_define(ctx, biu_ptr module, biu_ptr name, biu_ptr value, bool isConst)` | 把 `[name, 带 tag 的 value]` 写入 module 的变量环境：优先填第一个空槽，无空槽才重建更长 closure 并追加；同名已存在 → 失败；`isConst` → `FIELD_TAG_CONST` |
 
-两函数均遵循 ops 的「入口清 `ctx->error`、失败置哨兵」纪律，失败出口不遗留 pin 对象。`biu_get` 对模块变量的返回值经 `biu_slot_ptr` 归一化；`biu_set` 拒绝覆盖 const 变量。
+这些函数均遵循 ops 的错误纪律（失败置 `ctx->exception`、成功不额外清既有异常），失败出口不遗留 pin 对象。`biu_get` 对模块变量的返回值经 `biu_slot_ptr` 归一化；`biu_set` 拒绝覆盖 const 变量。
 
 ## 7. 示例程序与测试基准
 
@@ -207,11 +209,11 @@ libs/other_lib/mod.biu        # pass（与 grammarlib/mod.biu 叶段同名、不
 > （`grammar_test/exp/` 只有 `demo_var_member.biu` 保留，因为它演示的正是「导入的模块按名
 > 绑定为模块变量」）。
 
-`test/import_test.cpp`（`[import]`）分八组：解析（四形式 / 多变量 / 多段名）、解析负例、语义正例（builtin 特例、ROOT、LIBS、publics）、语义负例（裸头、模块不存在、缺 resolver、变量不存在、非公开名、名字冲突、**跨 package 边界**）、transform（`$IR/import` + `$IR/import_pkg` + `$IR/import_seg` 结构、`$IR/pass`）、MLIR 结构（`biu_import` / `biu_get` / `biu_scope_define` / `biu_bytes_new` 计数、全局常量数、规范名符号、`verify()`）、`CompileManager` 全流程（依赖编译 + `CompileResult::mlir` 文本，符号为规范全名）、**JIT 真实执行**（`convert-to-llvm` → `mlir::ExecutionEngine` → 调用 `biu_module$init$<规范名>`，断言模块变量环境真的多出 const 绑定且 `biu_set` 拒绝覆盖）。跨包唯一性由 `Import.CrossPackageSymbols`（两个 init 符号不同）与运行期用例 `ModuleCache.PackageIsolation` / `Import.PackageLevelChain` 守护。
+`test/import_test.cpp`（`[import]`）分八组：解析（四形式 / 多变量 / 多段名）、解析负例、语义正例（builtin 特例、ROOT、LIBS、publics）、语义负例（裸头、模块不存在、缺 resolver、变量不存在、非公开名、名字冲突、**跨 package 边界**）、transform（`$IR/import` + `$IR/import_pkg` + `$IR/import_seg` 结构、`$IR/pass`）、MLIR 结构（`biu_import` / `biu_get` / `biu_scope_define` / `biu_bytes_new` 计数、全局常量数、规范名符号、`verify()`）、`CompileManager` 全流程（依赖编译 + `CompileResult::mlir` 文本，符号为规范全名）、**JIT 真实执行**（`convert-to-llvm` → `mlir::ExecutionEngine` → 调用 `biu_module$init$<规范名>`，断言模块变量环境真的多出 const 绑定且 `biu_set` 拒绝覆盖）。跨包唯一性由 `Import.CrossPackageSymbols`（两个 init 符号不同）与运行期用例 `ModuleCache.PackageIsolation` / `Import.PackageLevelChain` 守护。根 builtin 的 canonical 锚点身份在本文件的 `Import.JitImport*` 中通过夹具 `builtinMod` 断言；锚点/缓存运行期规则与后置 builtin import 分别由 `test/ops_test.cpp` 的 `Import.BuiltinAnchor*`、`test/def_test.cpp` 的 `Def.JitLateBuiltinImport` 与 `test/cli_test.cpp` 的 `Cli.LateBuiltinImportNativeAndJit` 守护。
 
 ## 8. 已知限制与非目标
 
-- `builtin` 是 runtime 内置的**全局名**（无 package 段，直接位于 `moduleCache` 根表）；若某 package 命名为 `builtin` 会与之冲突（保留名）。
+- `builtin` 是 runtime 内置的**全局名**（无 package 段，直接位于 `moduleCache` 根表）；根 builtin import 以 `ctx->builtins` 为 canonical 锚点，锚点存在时复用同一对象，不创建第二个 builtin。若某 package 命名为 `builtin` 会与之冲突（保留名）。
 - 包根 module 恒为目录形态、无实现文件（[module.md](../module.md) §5），因此 package 段的 `mod_init` 恒为 NULL；`from LIBS.<包> import v` 这类「从包根取变量」的语句运行期必然取不到变量（编译期因无 publics 表而不校验）。
 - 不支持 `import *` 批量导入、嵌套 / 条件导入、多行续写。
 - 表达式求值 lowering 已实现一个子集（`expression-stmt` → `$IR/exp` → 栈式 runtime 调用，中间结果 push/pop 进当前帧临时槽，见 [exp.md](exp.md) §9）——import 之外的语句现在也能生成代码；仍未实现的是 [exp.md](exp.md) §9.3 的留空节点（`FuncCall` / `TypeSpec` / `Str` / `Self` / `FuncType` / `Is` / `And` / `Xor` / `Or` / `Await` / `Range`，编译期报错）。`$IR/macro_*` 的运行期注册语义同样留空（[compile.md](../compile.md) §6.2/§10）。

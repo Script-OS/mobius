@@ -405,9 +405,11 @@ MLIR / LLVM 的 SSA 值**不是 GC 根**。求值过程中会新建 GC 对象（
 2. `$IR` 树里每个 `$IR/import` 的 `import_bind` 绑定名与每个 `$IR/var_def` 的 `$IR/var_name`
    名字，**按源码顺序混合**（`irBindModuleScope` 预扫描）。
 
-这个顺序与 `irGenerateImport` / `irGenerateVarDef` 生成 `biu_scope_define` /
-`biu_scope_var_def` 的调用顺序**逐项一致**（同一棵树、同一遍历顺序、同一批取名字的 helper），
-所以「编译期下标 == 运行期追加顺序」是构造上成立的，不是巧合。端到端由 `ExpLowering.JitModuleVarIndex`（两次 import 读第二个绑定）
+这个顺序与生成期 `biu_scope_define` / `biu_scope_var_def` 的写入顺序**逐项一致**（同一棵树、
+同一遍历顺序、同一批取名字的 helper）；模块 init 入口还先以预扫描总数调用
+`biu_scope_reserve` 预分配 closure，后续写入优先填第一个空槽（无空槽才追加替换）。所以
+「编译期下标 == 运行期槽号」是构造上成立的，不是巧合。端到端由
+`ExpLowering.JitModuleVarIndex`（两次 import 读第二个绑定）、`ExpLowering.MlirModuleReserve`
 与 `Import.*` 的 JIT 用例兜住。
 
 #### 9.8.4 closure 与「按需创建」
@@ -427,6 +429,10 @@ closure 是作用域链的一节（[runtime/layout.md](../runtime/layout.md) §3
 * **模块作用域不是可捕获层**：模块承载 block 里的 `let` / `const` / `def` 名活在模块 closure
   （链根），嵌套函数对它们的引用只是沿链访问，**不重复捕获**。判据仍是那一条：
   只有活在**栈帧**里的声明才需要搬进 closure。
+* **模块环境稳定性**：module init 入口在所有顶层语句前以预扫描槽位总数调用
+  `biu_scope_reserve`，后续 `let` / `const` / `import` / 定义绑定按同一顺序填第一个空槽。
+  因此顶层函数/类在定义点保存的模块 closure 不是旧快照，后置绑定初始化后对其调用可见；
+  空槽保持未填，初始化前读取仍报运行期错误。
 
 **帧路径已随 `if` 分支体启用**（[if.md](if.md) §4.1）：分支体内的 `let` / `const` 落本函数栈帧
 （块作用域在进入 / 退出分支体时压弹），帧容量由 `irExpPeakOfBlock` / `irFrameVarCountOfBlock`
@@ -445,7 +451,8 @@ closure 是作用域链的一节（[runtime/layout.md](../runtime/layout.md) §3
 - `test/exp_lowering_test.cpp`：`ExpLowering.MlirVarDirect`（`biu_closure_var_at` 的槽号立即量、
   无 `biu_get`）、`.MlirBuiltinDefault`（`biu_builtin_var_at` 下标 = `BIU_BUILTIN_TRUE` / `FALSE`）、
   `.VarUndefined`（编译错误）、`.JitBuiltinDefault`（不 import 取到 builtin 符号量）、
-  `.JitModuleVarIndex`（编译期下标 == `biu_scope_define` 追加顺序）。
+  `.JitModuleVarIndex`（编译期下标 == 模块绑定写入顺序）、`.MlirModuleReserve`（模块 init 入口
+  预分配调用先于顶层定义且槽位数等于预扫描总数）。
 - `test/mlir_gen_test.cpp`：手构 `$IR` 路径的编号 / 直取 / 未定义抛错。
 - `test/ops_test.cpp`：`Ops.ClosureParentLayout` / `.ScopeDefineFromNull` / `.CalleeClosure` /
   `.FrameOpenClosure`（运行期原语）。

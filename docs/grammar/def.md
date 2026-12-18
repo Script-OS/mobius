@@ -149,6 +149,11 @@ class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样�
 <定义 const 变量：被捕获 → biu_closure_var_def；模块作用域 → biu_scope_var_def；否则 biu_var_def>
 ```
 
+模块 init 入口在生成任何顶层定义前先调用 `biu_scope_reserve` 预分配完整模块 closure；因此
+顶层 `def` 的 `%closure`（无自己 closure 时取 `biu_callee_closure(%callee)`）指向稳定的模块
+环境。后续模块级 `let` / `const` / `import` / 定义名优先填入该 closure 的空槽，提前创建的
+函数对象仍能在之后读到这些绑定。
+
 **默认值**：`biu_call` 的默认值机制是「调用 native 工厂」（`call.c` 步骤 7）。故每个带
 默认值的参数生成一个**无参 thunk** `llvm.func`，包成 `biu_native` 填进参数表的
 `BIU_PARAM_DEFAULT_OFF`；类型特化参数的默认值同样生成 thunk 写入 `%spec`（供 `biu_type_spec` 尾部填充）。thunk 与函数体一样是**嵌套函数边界**，因此也可捕获外层变量；
@@ -189,6 +194,9 @@ class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样�
   拥有自己的层 → `biu_frame_closure(frame)`，否则 → `biu_callee_closure(callee)`；
   **hops = depth**（不做任何偏移修正）。
 * 定义点按同一判据取 closure（§4.3），因此**跳过没有 closure 的函数层**，两侧对齐。
+* 模块层 closure 由 module init 入口用 `biu_scope_reserve` 预分配完整槽位；后续模块绑定优先
+  填空槽。顶层函数/类保存的模块 closure 因此保持稳定，后置 `let` / `const` / `import` 对
+  之后调用可见；未初始化槽仍保持 NULL 并在读取时报错。
 
 ### 5.3 被捕获变量的落点
 
@@ -210,6 +218,7 @@ class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样�
   里求值（不是定义点），因此外层函数的局部变量被类体引用时必须计入捕获；`mixin` 实参与
   类型特化实参仍在**定义点（外层）**求值（[class.md](class.md) §7）。
 * 声明点：`$IR/var_def` 的名字、`$IR/def` 的函数名、`for` 的迭代变量、参数。
+* `$IR/return` 的取值表达式按普通表达式遍历：直接 `return captured`、`return ref(captured)`，以及 `if` / 循环块内的 `return` 都产生引用；裸 `return` 没有表达式子节点，不产生引用。引用解析仍遵循块作用域与嵌套函数边界规则。
 * 在嵌套边界内引用的**本函数声明** → 标记捕获（递归下探，两级以上同样成立）。
 * closure 槽号按**声明出现顺序**分配（与生成器逐条发射声明的顺序一致）。
 * `outerNames`（模块级变量 / import 绑定）视为「更外层声明」——它们活在 closure 链根，
@@ -273,6 +282,9 @@ class、实例方法 = 实例）解析其中的裸 `Self`（其它约束原样�
 | `JitInnerWritesOuterLocal` | 内层**写**外层局部 → 外层读到新值（断言 `seen == 42`） |
 | `JitClosureSurvivesFrame` | `outer` 返回、栈帧销毁后经模块变量调用内层 → 仍读到 `7` |
 | `JitInnerReadsModuleVar` | 内层读模块级变量 → `9`（经模块 closure，不重复捕获） |
+| `JitReadsLaterModuleBinding` | 顶层函数早于模块变量定义创建，初始化后多次调用读到 `42` |
+| `JitNestedClosureReadsLaterModuleBinding` | 嵌套闭包在模块绑定初始化前创建并保存，初始化后调用读到 `43` |
+| `JitUninitializedLaterModuleBindingErrors` | 模块绑定初始化前调用报运行期错误；初始化后清除错误再调用成功 |
 | `JitDefaultThunkCapturesOuter` | 默认值 thunk 捕获外层局部 |
 | `CapturedConstWriteRejected` | 被捕获的 `const` 在内层赋值 → `generateIR` 阶段报错 |
 

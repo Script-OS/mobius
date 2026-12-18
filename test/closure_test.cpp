@@ -13,6 +13,7 @@
 //   6. 默认值 thunk 内引用外层名 → 捕获（thunk 与函数体同为嵌套函数边界）
 //   7. 块作用域：`if` 分支体内被捕获的变量同样计入
 //   8. 已在更外层声明的名字（模块级变量 / import 绑定）→ 不作为本函数捕获
+//   9. `return` 的取值表达式（直接 / ref / if·loop 内）参与捕获分析
 
 #include <catch2/catch_all.hpp>
 
@@ -367,4 +368,135 @@ TEST_CASE("Closure.TopLevelFuncHasNoCaptures", "[closure]")
         "    let s: Any = a\n"
         "    pass\n"));
     CHECK_FALSE(plan.ownsClosure());
+}
+
+// ---------------------------------------------------------------------------
+// 8. return 取值表达式参与捕获分析
+// ---------------------------------------------------------------------------
+TEST_CASE("Closure.CapturesFromDirectReturn", "[closure]")
+{
+    // 内层只通过 return 引用外层局部 → 外层必须拥有 closure 槽。
+    const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
+        "def outer() -> Any:\n"
+        "    let captured: Any = 1\n"
+        "    def inner() -> Any:\n"
+        "        return captured\n"
+        "    pass\n"));
+    REQUIRE(plan.ownsClosure());
+    REQUIRE(plan.captured.size() == 1);
+    CHECK(plan.captured[0] == u8"captured");
+}
+
+TEST_CASE("Closure.CapturesFromReturnRef", "[closure]")
+{
+    // return ref(captured) 的引用同样进入捕获计划。
+    const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
+        "def outer() -> Any:\n"
+        "    let captured: Any = 1\n"
+        "    def inner() -> Any:\n"
+        "        return ref(captured)\n"
+        "    pass\n"));
+    REQUIRE(plan.ownsClosure());
+    REQUIRE(plan.captured.size() == 1);
+    CHECK(plan.captured[0] == u8"captured");
+}
+
+TEST_CASE("Closure.CapturesFromReturnInBlocks", "[closure]")
+{
+    // return 位于 if / while 体的块作用域内，仍应计入外层捕获。
+    const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
+        "def outer() -> Any:\n"
+        "    let captured: Any = 1\n"
+        "    def inner() -> Any:\n"
+        "        if True:\n"
+        "            return captured\n"
+        "        while True:\n"
+        "            return captured\n"
+        "        return\n"
+        "    pass\n"));
+    REQUIRE(plan.ownsClosure());
+    REQUIRE(plan.captured.size() == 1);
+    CHECK(plan.captured[0] == u8"captured");
+}
+
+TEST_CASE("Closure.ReturnDoesNotCaptureBareOrInnerLocal", "[closure]")
+{
+    // 裸 return 不产生捕获；返回内层自己的局部也不捕获外层。
+    const IrClosurePlan bare = irClosurePlanOf(firstDefBody(
+        "def outer() -> Any:\n"
+        "    let base: Any = 1\n"
+        "    def inner() -> Any:\n"
+        "        return\n"
+        "    pass\n"));
+    CHECK_FALSE(bare.ownsClosure());
+
+    const IrClosurePlan own = irClosurePlanOf(firstDefBody(
+        "def outer() -> Any:\n"
+        "    let base: Any = 1\n"
+        "    def inner() -> Any:\n"
+        "        let own: Any = 2\n"
+        "        return own\n"
+        "    pass\n"));
+    CHECK_FALSE(own.ownsClosure());
+}
+
+TEST_CASE("Closure.ReturnDoesNotCaptureModuleVar", "[closure]")
+{
+    // 模块级绑定活在 closure 链根，不出现在当前函数的捕获列表。
+    const IrClosurePlan plan = irClosurePlanOf(
+        firstDefBody("def outer() -> Any:\n"
+                     "    def inner() -> Any:\n"
+                     "        return moduleVar\n"
+                     "    pass\n"),
+        {}, {u8"moduleVar"});
+    CHECK_FALSE(plan.ownsClosure());
+}
+
+TEST_CASE("Closure.CapturesMultipleReturnVarsInDeclarationOrder", "[closure]")
+{
+    // 多个变量只通过 return 被引用时，槽号仍按声明顺序（不是 return 出现顺序）。
+    const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
+        "def outer() -> Any:\n"
+        "    let a: Any = 1\n"
+        "    let b: Any = 2\n"
+        "    def inner() -> Any:\n"
+        "        if True:\n"
+        "            return b\n"
+        "        return a\n"
+        "    pass\n"));
+    REQUIRE(plan.captured.size() == 2);
+    CHECK(plan.captured[0] == u8"a");
+    CHECK(plan.captured[1] == u8"b");
+    CHECK(plan.slotOf(u8"a").value() == 0);
+    CHECK(plan.slotOf(u8"b").value() == 1);
+}
+
+TEST_CASE("Closure.CapturesParameterFromReturn", "[closure]")
+{
+    // 外层参数通过 return 被内层引用时同样需要捕获。
+    const IrClosurePlan plan = irClosurePlanOf(
+        firstDefBody("def outer(n: Int) -> Any:\n"
+                     "    def inner() -> Any:\n"
+                     "        return n\n"
+                     "    pass\n"),
+        {u8"n"});
+    REQUIRE(plan.ownsClosure());
+    REQUIRE(plan.captured.size() == 1);
+    CHECK(plan.captured[0] == u8"n");
+}
+
+TEST_CASE("Closure.TwoLevelReturnCapturesOuter", "[closure]")
+{
+    // 最内层通过 return 引用 outer 的局部 → outer 仍须拥有 closure。
+    const IrClosurePlan plan = irClosurePlanOf(firstDefBody(
+        "def outer() -> Any:\n"
+        "    let base: Any = 1\n"
+        "    def mid() -> Any:\n"
+        "        def inner() -> Any:\n"
+        "            return base\n"
+        "        pass\n"
+        "    pass\n"));
+    REQUIRE(plan.ownsClosure());
+    REQUIRE(plan.captured.size() == 1);
+    CHECK(plan.captured[0] == u8"base");
 }

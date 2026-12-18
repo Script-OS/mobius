@@ -50,7 +50,7 @@ biu_debug_frame_enter(ctx, frame, callee, debugClosureSlot)
        └─ 取 biu_callee_closure(ctx, callee) → 当前定义点 closure
 ```
 
-**为什么保存 callee 而不是 closure 快照**：module init 帧的 callee 是 module 对象；模块级每个 `let` / `const` / `import` 都会重建并替换 `module.body[1]` 的模块 closure。入口时缓存 closure 会看不到之后定义的模块变量（`target.biu` 这类程序就是典型场景）。函数 / 类 / 函数描述对象的 closure 在定义点后稳定，因此每帧保存 callee 并对所有帧统一实时解析即可；对 module init 得到的是当前模块 closure，对普通函数得到的是稳定的定义点 closure。
+**为什么保存 callee 而不是 closure 快照**：module init 帧的 callee 是 module 对象；编译器生成的 module init 入口会先为模块作用域预分配完整 closure（`biu_scope_reserve`），后续 `let` / `const` / `import` 优先填空槽，因此正常编译路径中的模块环境是稳定的。但无预分配或槽满的直接运行期追加路径仍可能重建并替换 `module.body[1]`，入口时缓存 closure 会看不到之后定义的模块变量（`target.biu` 这类程序就是典型场景）。函数 / 类 / 函数描述对象的 closure 在定义点后稳定，因此每帧保存 callee 并对所有帧统一实时解析即可；对 module init 得到的是当前模块 closure，对普通函数得到的是稳定的定义点 closure。
 
 该槽位于 frame tuple 内，参与 GC 标记；但调试读取时仍按 metadata 的 `debugClosureSlot` 访问，不能把它和 `frame[BIU_FRAME_CLOSURE]` 混为同一层。插件构造 closure 链的规则：
 
@@ -119,7 +119,8 @@ biu_debug_frame_enter(ctx, frame, callee, debugClosureSlot)
 
 - `DebugInspection.StartupRegistersCurrentContext`：启动器登记当前上下文、入口可读取当前帧、退出后清除；
 - `DebugInspection.FrameClosureAndVarReads`：当前/父帧、debug 槽、自身 closure、closure 父链、变量槽、非法输入及无上下文路径，异常/GC 状态保持；
-- `DebugInspection.ModuleClosureIsLive`：module init 的 callee 保存后，模块级变量追加替换 `module.body[1]` 时读取到新 closure，不返回入口快照；
+- `DebugInspection.ModuleClosureIsLive`：module init 的 callee 保存后，无预分配的直接追加替换 `module.body[1]` 时仍读取到新 closure，不返回入口快照；
+- `DebugInspection.PreallocatedModuleClosure`：预分配的空槽保持未填、逐槽原位填入后定义点 closure 指针稳定，空槽不伪造 var_desc；
 - `DebugInspection.InstanceMemberReads`：用户 class 实例字段、mixin/继承合并、`None` 字段、函数值字段、方法/隐式 `__init__` 排除、内建 class 实例与 class/module/函数等非实例值、越界索引、原始值指针、无 GC 分配和异常保持；
 - `DebugInspection.VarDescFormatting`：大整数、Unicode 转义字符串、`None`、const 标签、未填哨兵、类型对象和 bytes fallback，并断言 GC 堆用量不增长。
 

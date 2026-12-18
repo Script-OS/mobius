@@ -377,6 +377,15 @@ namespace biuc
                 walkNestedClass(stmt, an);
                 return;
             }
+            if (isIr(stmt, u8"return"))
+            {
+                // 返回值表达式（裸 return 无子节点）同样参与捕获分析；复用 walkExpr，
+                // 不引入新作用域或声明，边界/遮蔽/槽号规则保持既有逻辑。
+                for (const auto &sub : stmt.subNodes)
+                    if (std::holds_alternative<AST>(sub))
+                        walkExpr(std::get<AST>(sub), an);
+                return;
+            }
             if (isIr(stmt, u8"assign"))
             {
                 for (const auto &sub : stmt.subNodes)

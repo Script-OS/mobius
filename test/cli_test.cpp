@@ -745,6 +745,102 @@ TEST_CASE("Cli.RunImportDependency", "[cli]")
 }
 
 
+TEST_CASE("Cli.LateModuleBindingNativeAndJit", "[cli]")
+{
+    TempDir dir;
+
+    // 成功路径：函数在模块 let 之前定义，初始化后调用应可读到后置绑定。
+    writeFile(dir.path / "late.biu",
+              "def f() -> Any:\n"
+              "    return a\n"
+              "let a: Any = 42\n"
+              "let x: Any = f()\n"
+              "pass\n");
+    const StdoutResult jit = runArgsCapture({"run", "late.biu"}, dir.path);
+    CHECK(jit.code == 0);
+    CHECK(jit.output.empty());
+    CHECK(jit.error.empty());
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+
+    const StdoutResult built = runArgsCapture({"build", "late.biu", "-o", "late"}, dir.path);
+    CHECK(built.code == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "late"));
+    const RunResult native = runProgram(dir.path / "late");
+    CHECK(native.code == 0);
+    CHECK(native.output.empty());
+
+    // 初始化前读取路径：预分配空槽必须仍报运行期错误，build 与 run 结果一致。
+    writeFile(dir.path / "late_error.biu",
+              "def f() -> Any:\n"
+              "    return a\n"
+              "f()\n"
+              "let a: Any = 42\n");
+    const StdoutResult jitError = runArgsCapture({"run", "late_error.biu"}, dir.path);
+    CHECK(jitError.code == 1);
+    CHECK(jitError.error.find("uncaught") != std::string::npos);
+
+    const StdoutResult builtError =
+        runArgsCapture({"build", "late_error.biu", "-o", "late_error"}, dir.path);
+    CHECK(builtError.code == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "late_error"));
+    const RunResult nativeError = runProgram(dir.path / "late_error");
+    CHECK(nativeError.code == 1);
+    CHECK(nativeError.output.find("uncaught") != std::string::npos);
+
+    // 后置 import 绑定：函数早于用户模块 import 创建，初始化后调用应返回该绑定。
+    // 使用不含 builtin import 的用户模块，聚焦模块 closure 稳定性。
+    TempDir importDir;
+    writeFile(importDir.path / "package.yaml", "name: latepkg\n");
+    writeFile(importDir.path / "leaf.biu", "pass\n");
+    writeFile(importDir.path / "holder.biu", "import ROOT.leaf\n");
+    writeFile(importDir.path / "late_import.biu",
+              "def get_leaf() -> Any:\n"
+              "    return leaf\n"
+              "from ROOT.holder import leaf\n"
+              "let packed: Any = get_leaf()\n"
+              "pass\n");
+    const StdoutResult jitImport = runArgsCapture({"run", "late_import.biu"}, importDir.path);
+    CHECK(jitImport.code == 0);
+    CHECK(jitImport.output.empty());
+    CHECK(jitImport.error.empty());
+
+    const StdoutResult builtImport =
+        runArgsCapture({"build", "late_import.biu", "-o", "late_import"}, importDir.path);
+    CHECK(builtImport.code == 0);
+    REQUIRE(std::filesystem::is_regular_file(importDir.path / "late_import"));
+    const RunResult nativeImport = runProgram(importDir.path / "late_import");
+    CHECK(nativeImport.code == 0);
+    CHECK(nativeImport.output.empty());
+}
+
+TEST_CASE("Cli.LateBuiltinImportNativeAndJit", "[cli]")
+{
+    TempDir dir;
+    writeFile(dir.path / "late_builtin.biu",
+              "def get_int() -> Any:\n"
+              "    return Int\n"
+              "from builtin import Int\n"
+              "let packed: Any = get_int()\n"
+              "pass\n");
+
+    // 后置 builtin import：函数定义点保存的 Any/Int 锚点必须与 import 后的
+    // builtin canonical 实例一致；run（JIT）与 build（原生）均应成功。
+    const StdoutResult jit = runArgsCapture({"run", "late_builtin.biu"}, dir.path);
+    CHECK(jit.code == 0);
+    CHECK(jit.output.empty());
+    CHECK(jit.error.empty());
+    CHECK_FALSE(std::filesystem::exists(dir.path / ".biu_cache"));
+
+    const StdoutResult built =
+        runArgsCapture({"build", "late_builtin.biu", "-o", "late_builtin"}, dir.path);
+    CHECK(built.code == 0);
+    CHECK(built.error.empty());
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "late_builtin"));
+    const RunResult native = runProgram(dir.path / "late_builtin");
+    CHECK(native.code == 0);
+    CHECK(native.output.empty());
+}
+
 TEST_CASE("Cli.RunArgvShape", "[cli]")
 {
     const std::vector<std::string> noArgs = biuc::cli::makeRunArgv("demo.biu", {});

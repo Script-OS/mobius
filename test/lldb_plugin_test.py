@@ -88,8 +88,7 @@ def write_core_program(directory):
         "    let captured: Any = n\n"
         "    def inner() -> Any:\n"
         "        let local_text: Any = \"hi\"\n"
-        "        let copy: Any = captured\n"
-        "        return local_text\n"
+        "        return captured\n"
         "    return inner()\n"
         "outer(g)\n",
     )
@@ -108,7 +107,7 @@ def test_core_commands(biu, lldb, plugin):
                 target(directory / "debug"),
                 import_plugin(plugin),
                 "help biu",
-                "breakpoint set --file demo.biu --line 9",
+                "breakpoint set --file demo.biu --line 8",
                 "run",
                 "biu frames",
                 "biu vars",
@@ -174,6 +173,40 @@ def test_module_variables(biu, lldb, plugin):
         check("Traceback (most recent call last)" not in output, "plugin leaked a traceback")
 
 
+def test_late_module_binding(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-late-module-") as temp:
+        directory = Path(temp)
+        write(
+            directory / "late.biu",
+            "def get() -> Any:\n"
+            "    return a\n"
+            "let a: Any = 42\n"
+            "let result: Any = get()\n"
+            "result\n",
+        )
+        build(biu, directory, "late.biu", output="late")
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "late"),
+                import_plugin(plugin),
+                "breakpoint set --file late.biu --line 2",
+                "run",
+                "biu frames",
+                "biu vars",
+                "biu print a",
+            ],
+        )
+        check("biu_def$.late$get$0" in output, "get frame missing")
+        check("biu_module$init$.late" in output, "module init frame missing")
+        # 函数定义早于 let a；调用发生在 a 初始化之后，函数帧的 closure 链应看到 a。
+        check("a: builtin.Any = 42" in output, "late module binding not visible in get frame")
+        check("result: builtin.Any" not in output, "uninitialized module binding leaked")
+        check("Traceback (most recent call last)" not in output, "plugin leaked a traceback")
+
+
 def test_selected_outer_frame(biu, lldb, plugin):
     with tempfile.TemporaryDirectory(prefix="biu-lldb-outer-") as temp:
         directory = Path(temp)
@@ -186,7 +219,7 @@ def test_selected_outer_frame(biu, lldb, plugin):
             [
                 target(directory / "debug"),
                 import_plugin(plugin),
-                "breakpoint set --file demo.biu --line 9",
+                "breakpoint set --file demo.biu --line 8",
                 "run",
                 select_frame_command("outer"),
                 "biu vars",
@@ -276,7 +309,7 @@ def test_no_process_and_non_mobius_frame(biu, lldb, plugin):
             [
                 target(directory / "debug"),
                 import_plugin(plugin),
-                "breakpoint set --file demo.biu --line 9",
+                "breakpoint set --file demo.biu --line 8",
                 "run",
                 select_frame_command("run_module_impl"),
                 "biu vars",
@@ -453,6 +486,7 @@ def main(argv):
         ("core commands", test_core_commands),
         ("module variables", test_module_variables),
         ("class members", test_class_members),
+        ("late module binding", test_late_module_binding),
         ("selected outer frame", test_selected_outer_frame),
         ("scope filtering and shadowing", test_scope_filtering_and_shadowing),
         ("no process / non-Mobius frame", test_no_process_and_non_mobius_frame),

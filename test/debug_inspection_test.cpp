@@ -329,6 +329,46 @@ TEST_CASE("DebugInspection.ModuleClosureIsLive", "[debug-inspection]")
     fixture.ctx.exception = nullptr;
 }
 
+TEST_CASE("DebugInspection.PreallocatedModuleClosure", "[debug-inspection]")
+{
+    DebugInspectionFixture fixture;
+    biu_ptr frame = biu_frame_enter(&fixture.ctx, 1);
+    REQUIRE(frame != nullptr);
+
+    biu_tuple *initialClosure = biu_closure_create(fixture.state, true, 0);
+    REQUIRE(initialClosure != nullptr);
+    biu_object *module = fixture.makeModuleWithClosure((biu_ptr)initialClosure);
+    biu_debug_frame_enter(&fixture.ctx, frame, (biu_ptr)module, 0);
+
+    // 预分配替换空 closure；空槽不伪造 var_desc，debug 计数是容量（插件按空槽跳过）。
+    REQUIRE(biu_scope_reserve(&fixture.ctx, (biu_ptr)module, 3));
+    biu_ptr stable = biu_debug_frame_definition_closure(frame, 0);
+    REQUIRE(stable != nullptr);
+    CHECK(stable != (biu_ptr)initialClosure);
+    CHECK(biu_debug_closure_var_count(stable) == 3);
+    for (size_t index = 0; index < 3; ++index)
+        CHECK(biu_debug_closure_var_desc(stable, index) == nullptr);
+
+    // 后续定义原位填槽，定义点 closure 指针保持稳定，首个槽出现后其余仍为空。
+    biu_ptr anyType = biu_builtin_var(&fixture.ctx, "Any");
+    REQUIRE(anyType != nullptr);
+    REQUIRE(biu_scope_var_def(&fixture.ctx, (biu_ptr)module,
+                              (biu_ptr)fixture.makeBytes("later"), anyType, nullptr, false));
+    CHECK(biu_debug_frame_definition_closure(frame, 0) == stable);
+    CHECK(biu_debug_closure_var_count(stable) == 3);
+    biu_ptr varDesc = biu_debug_closure_var_desc(stable, 0);
+    REQUIRE(varDesc != nullptr);
+    CHECK(std::string(biu_debug_var_name(varDesc)) == "later");
+    CHECK(biu_debug_closure_var_desc(stable, 1) == nullptr);
+    CHECK(biu_debug_closure_var_desc(stable, 2) == nullptr);
+
+    const biu_ptr exceptionMarker = (biu_ptr)fixture.state->emptyTuple;
+    fixture.ctx.exception = exceptionMarker;
+    (void)biu_debug_frame_definition_closure(frame, 0);
+    CHECK(fixture.ctx.exception == exceptionMarker);
+    fixture.ctx.exception = nullptr;
+}
+
 TEST_CASE("DebugInspection.InstanceMemberReads", "[debug-inspection]")
 {
     DebugInspectionFixture fixture;

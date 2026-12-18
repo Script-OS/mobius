@@ -479,6 +479,8 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_import", ptr, {ptr, ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_get", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_scope_define", voidTy, {ptr, ptr, ptr, ptr, i1});
+        // §7 模块作用域预分配（模块 init 入口）：slots = 完整模块 closure 变量槽数
+        irEnsureDecl(moduleBody, "biu_scope_reserve", i1, {ptr, ptr, i64});
         // §7 模块级变量定义（docs/grammar/var.md §2/§6）：带类型约束，返回 bool（丢弃）
         irEnsureDecl(moduleBody, "biu_scope_var_def", i1, {ptr, ptr, ptr, ptr, ptr, i1});
         // §10：ref 对象（docs/grammar/ref.md §5）——构造 / 解 ref / 保持 ref 校验，

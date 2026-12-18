@@ -88,20 +88,21 @@ struct runtime_ctx
                              // 结构与契约见 §3.1）；biu_runtime_ctx_init 初始化时立即分配（NULL = 未初始化 /
                              // 初始化时 state 为 NULL / 分配失败 OOM → biu_module_cache_put/get 降级）；
                              // 读写 helpers 见 src/biu_rt/module_cache.h（消费方 = ops：biu_import 缓存 /
-                             // biu_get 子模块探测，见 src/biu_rt/ops.h 与 runtime.md §2）
+                             // 根 builtin 锚点索引 / biu_get 子模块探测，见 src/biu_rt/ops.h 与
+                             // runtime.md §2）；根 builtin 的身份仍以 ctx->builtins 为准
     size_t programArgc;     // 启动参数个数（含 argv[0] 程序名槽位；build = OS argc，run = 1 + post-- 数）；仅保存，无语言读取 API
     const char *const *programArgv; // 启动参数（argv[0] = build 可执行文件路径 / run 的 <module> 原文；调用方内存，至少存活到入口 init 返回）
 };
 ```
 
 - `programArgc` / `programArgv` 保存运行期启动参数（`biu_runtime_run_module_with_args` 设置；`biu_runtime_run_module` 调用时为空）；本次不新增 Mobius 语言级读取 API。
-- 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`ctx->builtins` = builtin module 对象，init 入口填充；锚点按名解析见 [type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）。
+- 存储调用时必要的信息，包括但不限于 caller 的虚拟栈帧、builtin 锚点（`ctx->builtins` = 本 ctx 的 canonical builtin module 对象，init 入口填充；根 `builtin` import 复用该对象，不创建第二个 builtin；锚点按名解析见 [type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）。
 - `error` 已删除；`exception` 是唯一异常/错误状态（NULL = 无），`exceptionTrace` 提供位置，`exceptionRoot` 是内部 GC 根，`entryDepth` 保护 import 的入口边界（[exception.md](exception.md)）。
 - **`void biu_runtime_ctx_init(runtime_ctx *ctx, GCState *state)`**：运行时上下文初始化——清零全部字段、设置 `state`；`state` 非 NULL 时**立即分配** `vtableCache` 与 `moduleCache`（pin=true 的 `biu_hash_map`，hash/eq 固定为 `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`，无惰性创建）。分配失败 → 相应字段保持 NULL（缓存为优化而非必需：`biu_vtable_get` 遇 NULL 降级不缓存；`biu_module_cache_put/get` 遇 NULL 降级失败/未命中，见 §3.1）。`ctx == NULL` → no-op。
 
 ## 3.1 moduleCache（模块实例缓存）
 
-`runtime_ctx.moduleCache` 为**已 import 的 module 实例缓存**——**消费方 = ops 组件**：`biu_import`（import 缓存优先，命中不重复执行 init）与 `biu_get`（module 子模块探测，命中优先于模块变量），契约见 `src/biu_rt/ops.h`（§5 / §2，总览见 [runtime.md](runtime.md) §2 ops 组件）；语言层 import 语句已接线：编译期经 `ModuleResolver` 逐前缀解析并生成 `biu_import` 链（**从 package 层起**）+ `biu_scope_define`（见 [grammar/import.md](../grammar/import.md) §5）。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
+`runtime_ctx.moduleCache` 为**已 import 的 module 实例缓存**——**消费方 = ops 组件**：`biu_import`（import 缓存优先，命中不重复执行 init）与 `biu_get`（module 子模块探测，命中优先于模块变量），契约见 `src/biu_rt/ops.h`（§5 / §2，总览见 [runtime.md](runtime.md) §2 ops 组件）；语言层 import 语句已接线：编译期经 `ModuleResolver` 逐前缀解析并生成 `biu_import` 链（**从 package 层起**）+ `biu_scope_define`（见 [grammar/import.md](../grammar/import.md) §5）。根 `builtin` 的 canonical 身份由 `ctx->builtins` 持有：锚点存在时 `biu_import` 直接返回锚点，并尽力把根表 `builtin` 条目对齐到该对象，缓存不能产生第二个 builtin。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
 
 **结构**：按模块名段（`.` 分隔）分层的**嵌套 `biu_hash_map` 树**（trie）。根表即 `ctx->moduleCache`；每层 key = 完整模块名的一段（`biu_bytes` 段名，GC 对象，hash/eq = `biu_hash_map_hash_bytes` / `biu_hash_map_eq_bytes`），路径拼接 = 完整模块名：
 
@@ -110,7 +111,7 @@ put "pkg.foo.bar" →
   根表 { "pkg" → 条目 } → 子表 { "foo" → 条目 } → 子表 { "bar" → 条目（叶）}
 ```
 
-**首层 = package 名（跨包唯一性）**：完整名恒为**规范 module 名**（[module.md](../module.md) §5.4：`package.name + "." + parts…`），故 trie 的第一层就是 package——`pkgA.mod` 与 `pkgB.mod` 落在两棵独立子树，同名叶段互不共享条目。`biu_import` 链因此**从 package 层起**：`biu_import(NULL, "pkgA", NULL)` 构造 package 段（目录型空白 module，因包根 module 恒无实现文件）→ `biu_import(pkgA, "mod", init)` 得到 `body[0] = "pkgA.mod"`。唯一无 package 段的名字是 runtime 内置的 `builtin`（全局名，直接位于根表）。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
+**首层 = package 名（跨包唯一性）**：完整名恒为**规范 module 名**（[module.md](../module.md) §5.4：`package.name + "." + parts…`），故 trie 的第一层就是 package——`pkgA.mod` 与 `pkgB.mod` 落在两棵独立子树，同名叶段互不共享条目。`biu_import` 链因此**从 package 层起**：`biu_import(NULL, "pkgA", NULL)` 构造 package 段（目录型空白 module，因包根 module 恒无实现文件）→ `biu_import(pkgA, "mod", init)` 得到 `body[0] = "pkgA.mod"`。唯一无 package 段的名字是 runtime 内置的 `builtin`（全局名，直接位于根表）；其根条目受 `ctx->builtins` canonical 锚点约束，不能成为第二个 builtin 实例。实现位置：`src/biu_rt/module_cache.h` / `module_cache.c`（消费 `biu_hash_map` 现成 API，见 [hash_map.md](hash_map.md)）。
 
 **条目形状（全部条目统一）**：每条目值 = **长度 2 的 `biu_tuple`**：
 
@@ -214,7 +215,7 @@ bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base); // type 是
 3. **泛型函数描述对象未特化直接调用 → 报错**：spec_desc（`body[BIU_FUNC_SPEC_DESC_FIELD]`）非空且未先经 `biu_type_spec` → 报错「泛型函数描述对象未特化，须先经 biu_type_spec」；**类型特化的函数描述对象（`extendType == BIU_TYPE_SPEC_EXTEND_TYPE`）已支持**——`biu_call` 经 extendType 分派识别并惰性消解参数约束（函数描述对象布局见 [type_sys.md](../type_sys.md) §2；特化对象见 §7）。
 4. **类型检查已实现**：`biu_obj_is_type` / `biu_type_is_type` 已按类型系统规则实现（[type_sys.md](../type_sys.md) §16.1）；参数类型描述与返回值类型字段现按规则参与判定（参数约束逆变 / 返回类型协变见 [type_sys.md](../type_sys.md) §3）；**类型槽 NULL = `builtin.None`（严格），无约束显式用 Any**。
 5. **特化调用参数约束惰性消解**：特化函数调用逐参数经 `biu_resolve_param_constraint` 惰性消解约束（避免装配期未挂载持久临时对象）；未来可整表预填充 + 缓存。
-6. **`ctx->builtins` = builtin module 对象**：`runtime_ctx.builtins` 为 biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；锚点按名解析（[type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）；NULL = 未注册 → 保守降级。
+6. **`ctx->builtins` = canonical builtin module 对象**：`runtime_ctx.builtins` 为 biu_ptr（默认 NULL，init 入口填充为 builtin module 对象）；同一 ctx 的根 `builtin` import 复用该对象，不创建第二个 builtin；锚点按名解析（[type_sys.md](../type_sys.md) §16.2 / [builtin.md](../builtin.md) §4）；NULL = 未注册 → 保守降级。
 7. **错误状态**：`ctx->exception` 是唯一载体；旧错误写通用 Exception；不再有 `error` 哨兵。
 8. **运算符重载分派已实现、生成未实现**：`biu_call_op`（[type_sys.md](../type_sys.md) §5.2.2）承接「查 `__op_table` → 逆序匹配 → 类方法调用」整条链路；**比较协议求值已实现**——六个比较符经 ops 的 `biu_compare` 分派 `Compare` 并推导 `builtin.Bool.True`/`False`（`src/biu_rt/ops.h` §6）；`__op_table` / `op_impl_list` 的**构造与写入**属代码生成阶段（`src/biuc` 尚未产出），`builtin.Int` 自身的 `Compare` 实现与算术仍留后续（[bigint.md](bigint.md)）。
 

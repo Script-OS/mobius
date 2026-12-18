@@ -347,6 +347,7 @@ namespace
                 {"biu_bytes_new", reinterpret_cast<void *>(&biu_bytes_new)},
                 {"biu_scope_define", reinterpret_cast<void *>(&biu_scope_define)},
                 {"biu_scope_var_def", reinterpret_cast<void *>(&biu_scope_var_def)},
+                {"biu_scope_reserve", reinterpret_cast<void *>(&biu_scope_reserve)},
                 {"biu_frame_current", reinterpret_cast<void *>(&biu_frame_current)},
                 {"biu_frame_enter", reinterpret_cast<void *>(&biu_frame_enter)},
                 {"biu_frame_leave", reinterpret_cast<void *>(&biu_frame_leave)},

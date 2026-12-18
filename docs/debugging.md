@@ -82,7 +82,7 @@
 **交付能力**：
 
 - `biu build -g` 的 ELF 自包含函数/作用域/帧槽位/debug 槽 metadata；默认构建不包含；
-- 运行时通过只读 ABI 读取当前/父帧、自身 closure、定义点 closure（module init 帧按当前 module closure 实时解析）、closure 链与 `var_desc`，并读取用户 class 实例的数据成员；格式化 `None`、任意精度 `builtin.Int` 十进制、带转义的 `builtin.Str`，其他值回退到类型/地址摘要；
+- 运行时通过只读 ABI 读取当前/父帧、自身 closure、定义点 closure（module init 入口预分配完整模块 closure，调试槽仍实时解析当前 module closure）、closure 链与 `var_desc`，并读取用户 class 实例的数据成员；格式化 `None`、任意精度 `builtin.Int` 十进制、带转义的 `builtin.Str`，其他值回退到类型/地址摘要；
 - LLDB 插件命令：
   - `biu frames`：当前线程的语言层调用帧（过滤运行期 C 帧）；
   - `biu vars`：当前选中的 Mobius 帧在暂停源码位置的可见帧变量和 closure 链绑定；
@@ -108,8 +108,8 @@ $ lldb-20 ./demo
 **验证**：
 
 - 编译器：`CompileManager.DebugInspectionMetadata`（入口/依赖、嵌套作用域、默认关闭）与 `Cli.BuildDebugInspectionMetadata`（ELF 符号对照）；
-- 运行时：`test/debug_inspection_test.cpp` 的 `DebugInspection.*` 五个用例（上下文、帧/closures、module closure 实时解析、实例成员、格式化、无副作用）；
-- LLDB 端到端：`test/lldb_plugin_test.py`（CTest `lldb_plugin_test`）覆盖命令加载、局部/闭包/模块变量（含 module init 中后续追加的模块变量）、类实例成员（继承/`None`/函数值/方法排除/错误路径）、遮蔽、非活动作用域、外层所选帧、依赖 module metadata、默认构建/无进程/非 Mobius 帧错误路径。
+- 运行时：`test/debug_inspection_test.cpp` 的 `DebugInspection.*` 六个用例（上下文、帧/closures、module closure 实时解析、预分配模块 closure、实例成员、格式化、无副作用）；
+- LLDB 端到端：`test/lldb_plugin_test.py`（CTest `lldb_plugin_test`）覆盖命令加载、局部/闭包/模块变量（含预分配模块 closure、初始化前空槽隐藏与函数帧中的后置模块绑定）、类实例成员（继承/`None`/函数值/方法排除/错误路径）、遮蔽、非活动作用域、外层所选帧、依赖 module metadata、默认构建/无进程/非 Mobius 帧错误路径。
 
 阶段 2 仍然**不承诺**：
 

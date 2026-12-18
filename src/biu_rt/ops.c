@@ -850,6 +850,32 @@ biu_ptr biu_import(runtime_ctx *ctx, biu_ptr base_mod, biu_bytes *name, BIU_FN m
         }
     }
 
+    // 根 builtin 特例：ctx->builtins 是本 ctx 的 canonical builtin。已有合法锚点时
+    // 直接返回同一对象，绝不创建新 shell、执行 mod_init 或让缓存提供另一个实例；
+    // 非法锚点显式报错，避免在损坏状态下静默制造第二个 builtin。
+    if (base_mod == NULL && ops_bytes_eq_cstr((biu_ptr)name, "builtin") &&
+        ctx->builtins != NULL)
+    {
+        biu_ptr anchor = ctx->builtins;
+        if (((biu_object *)anchor)->head.type != GC_TYPE_OBJECT ||
+            !ops_is_module(anchor))
+        {
+            ops_error(ctx); // builtin 锚点不是合法 module
+            return NULL;
+        }
+        biu_bytes *anchorName = ops_module_name((biu_object *)anchor);
+        if (anchorName == NULL || !ops_bytes_eq_cstr((biu_ptr)anchorName, "builtin"))
+        {
+            ops_error(ctx); // 锚点 module 名非法
+            return NULL;
+        }
+        // moduleCache 只是索引：尽力把根 builtin 条目对齐到 canonical 实例；
+        // 缓存不可用或同步失败都不影响返回锚点。
+        if (ctx->moduleCache != NULL && ctx->callerFrame != NULL)
+            (void)biu_module_cache_put(ctx, (biu_object *)anchor);
+        return anchor;
+    }
+
     // 完整名 = base 名 + "." + name（base_mod NULL → 即 name）；新分配复制（非引用——
     // body[0] 长期持用，入参 name 归调用方）。baseName 在 base_mod == NULL 时为 NULL，
     // 长度与拷贝偏移须按 baseLen 折算（不得解引用 baseName）。
@@ -1148,11 +1174,69 @@ biu_bytes *biu_bytes_new(runtime_ctx *ctx, const char *data, size_t len, bool pi
     return bytes;
 }
 
+// ---- 模块变量环境预分配（ops.h §7）----
+//
+// 模块初始化入口在所有顶层定义/绑定之前调用：分配一个足以容纳预扫描全部模块槽位的
+// closure，后续定义只填空槽。这样顶层函数/类在定义点保存的 closure 指针不会随模块
+// 变量增加而失效；未初始化槽保持 NULL（不是 None 值，也不会伪造 var_desc）。
+bool biu_scope_reserve(runtime_ctx *ctx, biu_ptr module, size_t slots)
+{
+    if (ctx == NULL)
+        return false;
+    if (ctx->state == NULL)
+    {
+        ops_error(ctx);
+        return false;
+    }
+    if (module == NULL || ((biu_object *)module)->head.type != GC_TYPE_OBJECT || !ops_is_module(module))
+    {
+        ops_error(ctx); // 目标须为 module 对象
+        return false;
+    }
+    if (slots > SIZE_MAX - (size_t)BIU_CLOSURE_VAR_BASE)
+    {
+        ops_error(ctx); // 槽数溢出
+        return false;
+    }
+    const size_t desiredSize = (size_t)BIU_CLOSURE_VAR_BASE + slots;
+    biu_object *mod = (biu_object *)module;
+    biu_ptr oldPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+    biu_tuple *old = NULL;
+    if (oldPtr != NULL)
+    {
+        if (((biu_object *)oldPtr)->head.type != GC_TYPE_TUPLE)
+        {
+            ops_error(ctx); // 变量环境畸形
+            return false;
+        }
+        old = (biu_tuple *)oldPtr;
+        if (old->size >= desiredSize)
+            return true; // 容量足够：保持同一 closure（no-op）
+    }
+    if (old == NULL && slots == 0)
+        return true; // 没有模块变量槽、也没有既有环境：保持 body[1] 为空（既有布局）
+    biu_tuple *reserved = createGCTuple(ctx->state, /*pin=*/true, desiredSize);
+    if (reserved == NULL)
+    {
+        ops_error(ctx); // OOM
+        return false;
+    }
+    if (old != NULL)
+    {
+        // 保留父槽（value[0]）与已有变量槽（含空槽）；新容量尾部由 createGCTuple 清零。
+        for (size_t i = 0; i < old->size; i++)
+            reserved->value[i] = old->value[i];
+    }
+    object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)reserved, FIELD_TAG_COMMON);
+    unpinGCItem(reserved); // 已挂接到 module；env 由模块可达
+    return true;
+}
+
 // ---- 变量环境追加的公共实现（ops.h §7）----
 //
 // biu_scope_define（import 绑定）与 biu_scope_var_def（模块级 let / const）共用：
-// 校验目标 / 名字 / 同名冲突 → 重建更长的 closure 元组 → 追加新 var_desc → 挂回
-// module.body[1]。两者只在「类型槽来源 + 是否执行约束检查」上不同（checkType）。
+// 校验目标 / 名字 / 同名冲突 → 优先写第一个空槽；没有空槽时才重建更长的 closure 元组
+// 并追加新 var_desc。两者只在「类型槽来源 + 是否执行约束检查」上不同（checkType）。
 static bool ops_scope_append(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu_ptr type,
                              biu_ptr value, bool isConst, bool checkType)
 {
@@ -1202,26 +1286,25 @@ static bool ops_scope_append(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu
         old = (biu_tuple *)oldPtr;
     }
     const size_t oldSize = old != NULL ? old->size : 0;
-    // 新变量环境：旧元素逐个保留（槽位原样搬运，含已有 tag 与 value[0] 的父 closure），
-    // 末尾追加新 var_desc。closure 布局见 layout.h：value[0] = 父 closure、
-    // value[BIU_CLOSURE_VAR_BASE..] = var_desc —— 故变量追加位置恒 >= BIU_CLOSURE_VAR_BASE
-    //（旧环境缺失或过短时补到基准位，绝不写进父槽）。
-    const size_t baseSize = oldSize > (size_t)BIU_CLOSURE_VAR_BASE ? oldSize : (size_t)BIU_CLOSURE_VAR_BASE;
-    biu_tuple *vars = createGCTuple(ctx->state, /*pin=*/true, baseSize + 1);
-    if (vars == NULL)
+    // 先寻找预分配 closure 中的第一个空变量槽（父槽之后的 NULL / 未填槽）。
+    size_t emptySlot = SIZE_MAX;
+    if (old != NULL)
     {
-        ops_error(ctx); // OOM
-        return false;
+        for (size_t i = (size_t)BIU_CLOSURE_VAR_BASE; i < old->size; ++i)
+        {
+            if (biu_slot_ptr(old->value[i]) == NULL)
+            {
+                emptySlot = i;
+                break;
+            }
+        }
     }
     biu_tuple *vd = biu_var_create(ctx->state, /*pin=*/true);
     if (vd == NULL)
     {
-        unpinGCItem(vars);
         ops_error(ctx);
         return false;
     }
-    for (size_t i = 0; i < oldSize; i++)
-        vars->value[i] = old->value[i]; // 含 value[0]（父 closure）原样搬运
     // var_desc 三槽（layout.h）：名字写入即相互保活（layout.md §4）
     vd->value[BIU_VAR_NAME_FIELD] = name;
     // 类型约束槽：由调用方给出（变量定义 = 源码约束或生成代码显式填的 Any；import 绑定 =
@@ -1229,6 +1312,27 @@ static bool ops_scope_append(runtime_ctx *ctx, biu_ptr module, biu_ptr name, biu
     vd->value[BIU_VAR_TYPE_FIELD] = type;
     vd->value[BIU_VAR_VALUE_FIELD] =
         (biu_ptr)biu_field_create(value, isConst ? FIELD_TAG_CONST : FIELD_TAG_COMMON);
+    if (emptySlot != SIZE_MAX)
+    {
+        // 预分配的稳定 closure：原位填入，body[1] 指针不变（函数/类保存的引用继续有效）。
+        old->value[emptySlot] = (biu_ptr)vd;
+        unpinGCItem(vd);
+        return true;
+    }
+    // 没有空槽：保持旧的追加语义——旧元素逐个保留（含已有 tag 与 value[0] 的父 closure），
+    // 末尾追加新 var_desc。closure 布局见 layout.h：value[0] = 父 closure、
+    // value[BIU_CLOSURE_VAR_BASE..] = var_desc —— 故变量追加位置恒 >= BIU_CLOSURE_VAR_BASE
+    //（旧环境缺失或过短时补到基准位，绝不写进父槽）。
+    const size_t baseSize = oldSize > (size_t)BIU_CLOSURE_VAR_BASE ? oldSize : (size_t)BIU_CLOSURE_VAR_BASE;
+    biu_tuple *vars = createGCTuple(ctx->state, /*pin=*/true, baseSize + 1);
+    if (vars == NULL)
+    {
+        unpinGCItem(vd);
+        ops_error(ctx); // OOM
+        return false;
+    }
+    for (size_t i = 0; i < oldSize; i++)
+        vars->value[i] = old->value[i]; // 含 value[0]（父 closure）原样搬运
     vars->value[baseSize] = (biu_ptr)vd;
     object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON); // 挂接 → 模块可达
     unpinGCItem(vd);

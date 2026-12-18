@@ -97,7 +97,7 @@ builtin 中的对象按 §2 的一般对象布局承载（元类型对象自身�
 ## 4. 识别与访问机制
 
 - **类型种类的识别全面改用 extendType 分派**：8 个 `BIU_*_EXTEND_TYPE` 常量互异（FUNC=1 / CLASS=2 / TYPE_SPEC=3 / TYPE_VAR=4 / ENUM=5 / SYMBOL=6 / INTERFACE=7 / TYPE_EXP=8，定义于 `src/biu_rt/type_sys.h`），不依赖注册表。
-- **builtin 锚点**：余下需要按对象识别的锚点——`Any` / `TypeSpec` / `TypeExp` / `Interface` 为种类锚点，`Union` / `Intersection` 为 type_exp 的 kind 标记符号量——经 **`runtime_ctx.builtins`**（biu_ptr = builtin module 对象，**由 init 入口填充**，§5.1）在消费点解析（§3 变量表；var_desc 约定见 [runtime/layout.md](runtime/layout.md) §4）。两条解析路径（`type_sys.h`）：`biu_builtin_var_at(ctx, index)` 按 §3 的下标**直取**（生成代码用，O(1)）；`biu_builtin_var(ctx, name)` 按名解析（C 侧用：先查 `builtin_var_enum.h` 名字表得下标并核对该槽确实是这个名字，未命中再按名扫描 closure——因此锚点集可以比 27 个导出变量更宽）。`ctx->builtins == NULL` = 未注册 → 两条路径都返回 NULL、对应分支保守降级（[type_sys.md](type_sys.md) §16.1/§16.2、[runtime/call.md](runtime/call.md) §3）。
+- **builtin 锚点**：余下需要按对象识别的锚点——`Any` / `TypeSpec` / `TypeExp` / `Interface` 为种类锚点，`Union` / `Intersection` 为 type_exp 的 kind 标记符号量——经 **`runtime_ctx.builtins`**（biu_ptr = 本 ctx 的 canonical builtin module 对象，**由 init 入口填充**，§5.1；根 `builtin` import 只复用该对象，不创建或重新初始化第二个 builtin）在消费点解析（§3 变量表；var_desc 约定见 [runtime/layout.md](runtime/layout.md) §4）。两条解析路径（`type_sys.h`）：`biu_builtin_var_at(ctx, index)` 按 §3 的下标**直取**（生成代码用，O(1)）；`biu_builtin_var(ctx, name)` 按名解析（C 侧用：先查 `builtin_var_enum.h` 名字表得下标并核对该槽确实是这个名字，未命中再按名扫描 closure——因此锚点集可以比 27 个导出变量更宽）。`ctx->builtins == NULL` = 未注册 → 两条路径都返回 NULL、对应分支保守降级（[type_sys.md](type_sys.md) §16.1/§16.2、[runtime/call.md](runtime/call.md) §3）。
 - **Union / Intersection 为扩展点**：本模块当前**未定义** `Union` / `Intersection` 变量（§3 变量表无此对象）→ 解析为 NULL → type_exp 的 union / intersection 分支保守降级；未来定义后自动生效（测试经合成 module closure 同名变量覆盖该分支）。
 - **`biu_type_sys_builtins` 结构体已删除**：锚点迁移完成；解析辅助为 `biu_builtin_var`（§5.3；`type_sys.h` 公开声明，供类型系统内部与 `bigint.c` 的 `builtin.Int` 解析共用）。
 
@@ -119,9 +119,9 @@ builtin 按标准（[runtime/layout.md](runtime/layout.md) §6.2/§6.3）提供�
 - **builtin 内容对象**（§3 实体构造状态）：Class 自指（`type` → 自身）后，Any / Func / TypeSpec / TypeVar / Enum / Symbol / Interface / TypeExp / Module 共 9 个 class 对象（`type` → builtin.Class，成员索引表逐名填充或 NULL）；`builtin.Int` 为普通 class（唯一成员 `$impl`，成员索引表 1 项；`body[5]` 装零值预填充函数，见 [runtime/bigint.md](runtime/bigint.md)）；`builtin.Str` 为普通 class（5 个实例成员、6 个公开类成员 + 隐藏迭代器 class，见 [runtime/string.md](runtime/string.md)）；`builtin.Float` 为普通 class（唯一成员 `$impl` 8 字节；7 个运算符 / Convert 条目，见 [runtime/float.md](runtime/float.md)）；Bool 与 Operator 枚举对象（`type` → builtin.Enum——Bool 符号表 `[False, True]`；Operator 符号表 23 个运算符成员符号，序见 [grammar/exp.md](grammar/exp.md) §5）+ False / True 符号（`type` → builtin.Symbol，`body[1]` = Bool）；None 无实体对象（C NULL）；
 - `body[1]`（`BIU_MODULE_VARS_FIELD`）= closure 对象（模块实际变量环境）：`value[0]` = 父 closure（NULL = 链根）+ **27 个 var_desc 模块变量**（§3 变量表表序 None … Set，落在 `BIU_CLOSURE_VAR_BASE + 0..26`；var_desc 最小约定 `[name, value]` 见 [runtime/layout.md](runtime/layout.md) §4）；
 - `type` = **builtin.Module** 类型对象（§3 变量表中的 Module；[runtime/layout.md](runtime/layout.md) §6.1 旧约定「构造 builtin module 时 `type` 可能尚未填充」已随 builtin.Module 实体构造完成而解除）；
-- `ctx->builtins` = 本 module 对象（`(biu_ptr)mod`；builtin 锚点迁移，§4——runtime_ctx 构造时清零（默认 NULL），由本入口填充）。
+- `ctx->builtins` = 本 module 对象（`(biu_ptr)mod`；builtin 锚点迁移，§4——runtime_ctx 构造时清零（默认 NULL），由本入口填充；同一 ctx 中该锚点一旦建立，后续根 builtin import 复用，不再构造/初始化第二个 builtin）。
 
-> **运行期装配**：标准方式为经 `biu_import(ctx, NULL, "builtin", biu_module$init$builtin)` 根模块 import（`NULL` base = 根模块；`moduleCache` 缓存命中时返回既有实例、**不重复执行 init**），契约见 `src/biu_rt/ops.h` 与 [runtime/runtime.md](runtime/runtime.md) §2 ops 组件。
+> **运行期装配**：标准方式为经 `biu_import(ctx, NULL, "builtin", biu_module$init$builtin)` 根模块 import。已有合法 `ctx->builtins` 锚点时直接返回该 canonical 实例（不建 module shell、不执行 init；缓存可用时把根 `builtin` 条目对齐到该锚点）；尚无锚点时首次 import 构造并初始化一次，init 填入锚点，后续 import 复用；非空但非法锚点报错。契约见 `src/biu_rt/ops.h` 与 [runtime/runtime.md](runtime/runtime.md) §2 ops 组件。
 
 ### 5.2 宏入口 `biu_module$macro$builtin`
 
