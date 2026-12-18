@@ -13,7 +13,7 @@
 本接口是只读检查路径：
 
 - 读取当前/父帧、帧自身 closure、定义点 closure、closure 父链、变量槽与 `var_desc`；
-- 读取用户 class 实例的数据成员、读取变量原始值指针；
+- 读取用户 class 实例的数据成员、读取变量/成员原始值指针；
 - 格式化 `var_desc`/成员的名字、类型与值；
 - 不修改语言层状态、不设置 `ctx->exception`、不分配 GC 对象。
 
@@ -86,6 +86,7 @@ biu_debug_frame_enter(ctx, frame, callee, debugClosureSlot)
 | `biu_debug_member_name(value, index)` | 第 `index` 个数据成员名文本 |
 | `biu_debug_member_type(value, index)` | 第 `index` 个数据成员类型约束文本 |
 | `biu_debug_member_value(value, index)` | 第 `index` 个数据成员值文本 |
+| `biu_debug_member_value_ptr(value, index)` | 第 `index` 个数据成员归一化后的原始值指针；None/非法/越界/不支持 → NULL |
 
 **槽偏移约定**：帧相关 `slot` / `debugSlot` 参数都是「帧变量区偏移」（不含 `BIU_FRAME_VAR_BASE`）；函数内部再加固定头槽位。closure `index` 是变量区下标（不含父槽）。非法 frame/slot/closure 的读取返回 NULL，不置错；`biu_debug_frame_var_desc` 遇到未初始化槽返回 NULL。
 
@@ -112,6 +113,7 @@ biu_debug_frame_enter(ctx, frame, callee, debugClosureSlot)
 - 枚举顺序遵循合并后的成员索引表；mixin/继承字段按该表合并，同名约束由后出现者覆盖。
 - 成员名/类型/值的文本格式化复用 `biu_debug_var_*` 的规则（类型为 NULL 显示 `None`，值为 NULL 显示 `None`，其余值使用类型/地址 fallback）。
 - 非法/越界 index 返回空名、`?` 类型或 `<invalid member>`；不改变 `ctx->exception`、不分配 GC。`biu_debug_member_supported` 区分“用户 class 实例但无数据成员”（`count == 0`）与其他不支持值。
+- `biu_debug_member_value_ptr(value, index)` 复用同类成员过滤/解析并返回字段经 `biu_slot_ptr` 归一化后的原始值指针；字段值为 None、非法/越界 index 或非用户 class 实例返回 NULL。该接口用于在插件中递归展开嵌套 class 字段，不分配 GC、不改变 `ctx->exception`。
 
 ## 7. 测试
 
@@ -122,6 +124,7 @@ biu_debug_frame_enter(ctx, frame, callee, debugClosureSlot)
 - `DebugInspection.ModuleClosureIsLive`：module init 的 callee 保存后，无预分配的直接追加替换 `module.body[1]` 时仍读取到新 closure，不返回入口快照；
 - `DebugInspection.PreallocatedModuleClosure`：预分配的空槽保持未填、逐槽原位填入后定义点 closure 指针稳定，空槽不伪造 var_desc；
 - `DebugInspection.InstanceMemberReads`：用户 class 实例字段、mixin/继承合并、`None` 字段、函数值字段、方法/隐式 `__init__` 排除、内建 class 实例与 class/module/函数等非实例值、越界索引、原始值指针、无 GC 分配和异常保持；
+- `DebugInspection.MemberValuePtr`：嵌套用户 class 字段、`None` 字段、带 tag 的归一化值指针、越界/非法索引、非用户 class/class/module/内建值、无 GC 分配和异常保持；
 - `DebugInspection.VarDescFormatting`：大整数、Unicode 转义字符串、`None`、const 标签、未填哨兵、类型对象和 bytes fallback，并断言 GC 堆用量不增长。
 
 ## 8. 限制

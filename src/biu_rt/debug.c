@@ -800,3 +800,13 @@ const char *biu_debug_member_value(biu_ptr value, size_t index)
     debug_format_value(g_debug_ctx, memberValue, &g_value_buffer);
     return debug_buffer_result(&g_value_buffer);
 }
+
+biu_ptr biu_debug_member_value_ptr(biu_ptr value, size_t index)
+{
+    DebugMemberContext ctx;
+    biu_ptr memberValue = NULL;
+    if (!debug_member_context_init(value, &ctx) ||
+        !debug_find_data_member(&ctx, index, NULL, NULL, &memberValue))
+        return NULL;
+    return memberValue; // debug_find_data_member 已返回 biu_slot_ptr 归一化值
+}

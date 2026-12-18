@@ -68,6 +68,43 @@ name: type = value
 
 当前基础值格式：`None`、`builtin.Int` 的十进制（任意精度）和带引号的 `builtin.Str`（引号/反斜杠/控制字符转义）；其他值显示为 `<类型名 @ 地址>`。不专门解析 builtin 默认导出变量，也不支持完整表达式求值。用户 class 实例的字段通过 `biu members` / `biu print p.x` 查看；不支持实例方法、class 对象类成员、module 成员或多级路径（如 `p.child.x`），内建 class 实例的内部槽不开放。
 
+## Python 调试服务
+
+插件在加载后的 LLDB Python 进程中提供结构化调试服务，供 `script`、CodeLLDB Python 表达式或未来的 DAP/IDE 适配层调用。模块级版本号为 `DEBUGGER_SERVICE_VERSION = 1`，独立于 metadata 版本；现有 `biu` 命令也复用该服务。
+
+- `debug_frames()`：返回当前选中线程的语言帧列表，按 LLDB 调用栈由内向外排列。每项包含：
+  - `id`：当前 stop 内的帧句柄，传给 `debug_scopes`；
+  - `name`：Mobius 函数符号名；
+  - `source`：`{"name": 文件名, "path": 路径}`；
+  - `line`：源码行；
+  - `selected`：是否为当前选中的 LLDB 帧。
+  运行期 C 帧和调试器辅助帧不出现。
+- `debug_scopes(frame_id)`：返回指定语言帧的作用域列表，每项为 `{"name": "Locals" | "Closure", "variablesReference": <id>, "frameId": <id>}`。`Locals` 总是存在；存在未遮蔽的 closure 绑定时追加 `Closure`。同名变量按 Mobius 词法遮蔽规则解释，非活动作用域、未初始化槽位和 builtin 默认导出变量不出现。
+- `debug_variables(scope_reference)`：返回 `{"name", "type", "value", "variablesReference"}` 列表。`variablesReference == 0` 表示不可展开；只有包含数据成员的用户 class 实例返回非零子值引用。实例方法、隐式 `__init__` 和内建 class 内部槽不作为子值。
+- `debug_children(value_reference)`：返回一个用户 class 实例的数据成员子值，字段形状与 `debug_variables` 相同，子值 `name` 是成员名。嵌套 class 字段继续带非零 `variablesReference`，可按需递归展开；`None`、`Int`、`Str`、空 class、容器和函数等不提供子值。
+
+帧、作用域和值引用按 `(进程, stop id, 线程)` 隔离，只在产生它们的 stop 内有效。继续运行、切换线程或切换目标后，旧引用会抛出 `BiuError` 并报告引用已失效；新 stop 产生与旧 stop 隔离的新引用，同一 stop 内重复展开结果稳定。服务只暴露 stop 内句柄，不把原始运行时指针作为长期 ABI。
+
+纯 LLDB 调用示例（加载后模块名为 `biu_lldb`）：
+
+```text
+(lldb) command script import /path/to/tools/lldb/biu_lldb.py
+(lldb) breakpoint set --file demo.biu --line 8
+(lldb) run
+(lldb) script import biu_lldb
+(lldb) script print(biu_lldb.DEBUGGER_SERVICE_VERSION)
+(lldb) script print(biu_lldb.debug_frames())
+```
+
+CodeLLDB 可以在 launch 配置的 `initCommands` 中加载同一插件：
+
+```json
+"expressions": "python",
+"initCommands": ["command script import /path/to/tools/lldb/biu_lldb.py"]
+```
+
+CodeLLDB 的 `lldb.consoleMode` 默认为 `commands`，因此在这个默认模式下，Debug Console 中的 Python 表达式需要加 `?` 前缀，例如 `?__import__('biu_lldb').debug_frames()` 或 `?__import__('json').dumps(__import__('biu_lldb').debug_frames())`；`biu` 命令则直接输入。验证记录和原生 Variables/Scopes 的实际限制见 [docs/debugging-codelldb.md](../../docs/debugging-codelldb.md)。插件核心不导入 `codelldb` 包，纯 LLDB 与 CodeLLDB 均可加载。该服务目前不向 CodeLLDB 原生 Variables/Scopes 面板注入 Mobius 变量，也不提供 Mobius 表达式求值；`biu` 命令继续输出原有文本。
+
 ## 示例输出
 
 ```text
@@ -76,7 +113,6 @@ name: type = value
   #10 biu_module$init$.demo at demo.biu:10
 
 local_text: builtin.Any = "hi"
-copy: builtin.Any = 1
 captured: builtin.Any = 1
 g: builtin.Any = 1
 big: builtin.Any = 123456789012345678901234567890
@@ -100,8 +136,9 @@ big: builtin.Any = 123456789012345678901234567890
 - 局部变量、闭包变量、模块变量（含预分配 module closure、初始化前空槽隐藏与函数帧中的后置模块绑定）、大小整数、字符串、`None`、缺失变量；
 - 用户 class 实例数据成员：字段、mixin/继承合并、`None` 字段、函数值字段、方法与隐式 `__init__` 排除、空实例、非实例/成员缺失/多级路径错误；
 - 同名声遮蔽、嵌套作用域非活动变量被过滤；
-- 选中的外层 Mobius 帧；
+- 选中的外层 Mobius 帧（命令与 Python 服务两套路径）；
 - 无活动进程、非 Mobius 帧、默认构建无 metadata；
-- 入口 + 依赖 module 的 metadata 聚合。
+- 入口 + 依赖 module 的 metadata 聚合；
+- Python 服务：语言帧、Locals/Closure、变量集合与 `biu vars` 一致、作用域遮蔽、选中外层帧、嵌套用户 class 子值递归展开、方法/隐式 `__init__` 过滤、内建值无子值、同 stop 重复展开稳定、继续运行后帧/作用域/值引用失效以及新 stop 引用可继续使用。
 
 CTest 仅在配置时找到 Python 3 与 `lldb-20`/`lldb` 才注册 `lldb_plugin_test`。

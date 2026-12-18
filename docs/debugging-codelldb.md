@@ -1,0 +1,121 @@
+# CodeLLDB 可行性评估与加载验证
+
+> 状态：`add-debugger-service` 的评估与手工验证记录。结论是 CodeLLDB 可以作为 Mobius 原生调试的**执行控制与 DAP 宿主**，但它的原生 Variables/Scopes/Watch 不会自动成为 Mobius 语言变量视图。详见 [debugging.md](debugging.md) 的阶段 3 路线与 [tools/lldb/README.md](../tools/lldb/README.md) 的插件服务说明。
+
+## 1. 验证环境与配置
+
+- 验证日期：2026-12-18
+- VSCode：1.143.1（Linux x86_64）
+- CodeLLDB：`vadimcn.vscode-lldb` 1.12.1
+- 调试对象：`biu build demo.biu -g -o demo` 生成的原生可执行文件，使用 `test/lldb_plugin_test.py` 中同一类最小程序（`outer` / `inner` / `captured` / `local_text`）
+- 断点：VSCode 源文件断点 `demo.biu:8`（`return captured`）
+
+工作区 `.vscode/launch.json` 使用以下配置；验证时把插件路径替换成本机 `tools/lldb/biu_lldb.py` 的绝对路径：
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Mobius (CodeLLDB)",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/demo",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "terminal": "console",
+      "expressions": "python",
+      "initCommands": [
+        "command script import /path/to/tools/lldb/biu_lldb.py"
+      ]
+    }
+  ]
+}
+```
+
+`initCommands` 在调试器启动时加载 LLDB Python 插件；`expressions: "python"` 选择 Python 表达式求值器。CodeLLDB 的 `lldb.consoleMode` 默认为 `commands`，因此在这个默认模式下，Debug Console 里直接输入的是 LLDB 命令；要输入 Python 表达式，需要加 `?` 前缀。例如：
+
+```text
+biu frames
+biu vars
+biu print captured
+?__import__('biu_lldb').DEBUGGER_SERVICE_VERSION
+?__import__('json').dumps(__import__('biu_lldb').debug_frames())
+```
+
+本次验证通过临时 VSCode 探测扩展驱动真实 VSCode 窗口：在上述工作区设置源断点、启动 CodeLLDB，并在 stop 后通过调试器 DAP 请求和 Debug Console 执行这些命令、Python 服务及原生作用域查询。
+
+## 2. 验证结果
+
+### 2.1 断点与语言命令
+
+- 源码断点命中，DAP `stopped` 事件的 reason 为 `breakpoint`；
+- LLDB 顶层帧为 `biu_def$.demo$inner$0`，源码位置为 `demo.biu:8`；
+- Debug Console 执行 `biu frames` 能列出 `biu_def$.demo$inner$0`、`biu_def$.demo$outer$0`、`biu_module$init$.demo`，不包含运行期 C 帧；
+- `biu vars` 能列出 `local_text`、`captured`、模块绑定等可见变量；
+- `biu print captured` 返回 `captured: builtin.Any = 1`。
+
+因此，通过 `initCommands` 加载插件后，现有 `biu` 命令在 CodeLLDB 的调试器中可正常调用。
+
+### 2.2 结构化 Python 服务
+
+在 CodeLLDB 调试器 Python 环境中调用插件模块级服务：
+
+- `DEBUGGER_SERVICE_VERSION` 返回 `1`；
+- `debug_frames()` 返回 3 个 Mobius 语言帧，首项为选中的 `biu_def$.demo$inner$0`（`line = 8`）；
+- `debug_scopes(frame_id)` 返回 `Locals` 与 `Closure` 两个作用域；
+- `debug_variables(scope_ref)` 在 `Locals` 中返回 `local_text`，在 `Closure` 中返回 `captured`、模块绑定等；值与类型摘要与 `biu vars` 一致。
+
+服务不依赖 CodeLLDB 专属的 Python 包；插件核心只使用标准 Python 与 `lldb` 模块，纯 `lldb-20` 集成测试仍然通过。
+
+### 2.3 原生 Variables/Scopes/Watch 的实际行为
+
+在同一个 Mobius 源码断点上查询 CodeLLDB 的 DAP 原生 `scopes` 与 `variables`：
+
+| 原生作用域 | 实际内容 |
+|---|---|
+| `Local` | 空 |
+| `Static` | 空 |
+| `Global` | 空 |
+| `Registers` | 仅有 `General Purpose Registers`、`Floating Point Registers`、`Advanced Vector Extensions`、`Memory Protection Extensions` 等寄存器组 |
+
+没有出现 `local_text`、`captured` 或模块绑定。原生调用栈也仍显示 `biu_call_impl`、`biu_call`、`biu_invoke_impl`、`biu_invoke`、`run_module_impl` 等运行期 C 帧。
+
+原因是 Mobius 变量保存在运行时 `var_desc`、帧槽和 closure 中，阶段 2/3 的调试 metadata 明确不生成 DWARF variable/type DIE；CodeLLDB 的 Variables/Scopes/Watch 面板消费的是 LLDB 原生 frame variables/SBValue 与表达式求值结果。CodeLLDB 也没有公开的“向原生 Variables 面板注入任意第三方语言变量”的接口。
+
+因此：
+
+- 原生 Variables/Scopes 面板不能直接显示 Mobius 变量和 closure 作用域；
+- 原生 Watch/Evaluate 不能解析 `captured`、`p.x` 等 Mobius 表达式；
+- 在 `expressions: "python"` 模式下的 Python 表达式可以调用本插件服务（例如 `?__import__('biu_lldb').debug_frames()`），但这只是调用 Python 服务，不是 Mobius 表达式求值；
+- 原生调用栈不会自动过滤运行期 C 帧；语言帧视图由 `biu frames` 或本插件服务提供。
+
+## 3. 可行性结论
+
+**推荐部分**：CodeLLDB 可以作为执行控制/DAP 宿主，承担 launch/attach、源码断点、单步、原生调用栈、寄存器/内存查看、DAP 传输和 LLDB Python 插件加载。它通过 `initCommands` 加载 `biu_lldb.py` 后，现有 `biu` 命令和新的结构化 Python 服务都可调用。
+
+**不可行部分**：把 CodeLLDB 当作 Mobius 变量/作用域/表达式 UI 的现成实现不可行。原生 Variables/Scopes 为空不是配置遗漏，而是缺少原生变量物化/DWARF DI 与语言变量注入路径。若直接依赖原生面板，需要另行设计完整 DWARF 变量/类型/词法块 DI 或原生变量物化；否则应消费本插件的结构化服务，在 CodeLLDB webview、自定义 DAP 适配器或 VSCode 扩展中渲染语言视图。
+
+## 4. 本 change 提供的插件能力
+
+`add-debugger-service` 在插件侧增加了传输中立的结构化服务：
+
+- 语言帧：名称、源码位置、选中标记、stop 内帧句柄；
+- `Locals` / `Closure` 作用域与 Mobius 词法遮蔽；
+- 变量类型/值摘要和子值引用；
+- 用户 class 数据成员的按需递归展开；
+- 按进程/stop/线程隔离的引用生命周期，继续运行后旧引用失效；
+- 现有命令与服务的同源实现。
+
+这些能力是后续 UI/DAP 集成的输入，但本 change 不实现 VSCode 扩展、DAP 适配器、CodeLLDB webview、原生变量注入或 Mobius 表达式求值。
+
+## 5. 后续仍需的独立工作
+
+阶段 3 不应作为一个“完整 debugger”change 一次交付，后续至少需要以下独立工作：
+
+1. **Mobius 表达式求值**：解析并求值变量引用、成员路径、字面量、运算符与函数调用，供 Watch/Evaluate、条件断点或语言专用输入框使用；不能复用 CodeLLDB 的 C++/Python 求值器；
+2. **更完整的值树**：List/Dict/Set、字符串/迭代器、函数/闭包/class 对象、泛型类型参数等只读子值；
+3. **UI/适配层**：CodeLLDB Python webview 的停点刷新与语言面板，或自定义 DAP 适配器/VSCode 扩展；若坚持使用 CodeLLDB 原生 Variables 面板，则还需要原生变量物化/完整 DWARF DI 的独立设计；
+4. **可选的原生栈过滤/线程扩展**：当前 CodeLLDB 原生调用栈会显示运行期 C 帧；界面层若要过滤，应消费语言帧或实现自有栈视图。
+
+本评估的结论与验证输入对应 CodeLLDB 1.12.1 的本机行为；后续 CodeLLDB 版本或扩展 API 变化需要重新验证。

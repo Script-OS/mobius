@@ -1,6 +1,6 @@
 # 调试支持演进路线（LLDB + 原生 build 产物 + Python 插件）
 
-> 状态：**阶段 1、阶段 2 已实现**。阶段 1 已归档 OpenSpec change [add-build-debug-info](../openspec/changes/archive/2026-12-17-add-build-debug-info/proposal.md)；阶段 2 由 `add-lldb-variable-inspection` 实现，成员扩展由 `add-lldb-member-inspection` 实现（均为验收/归档前状态），阶段 3 规划中。
+> 状态：**阶段 1、阶段 2 已实现；阶段 3 已开始**。阶段 1 已归档 OpenSpec change [add-build-debug-info](../openspec/changes/archive/2026-12-17-add-build-debug-info/proposal.md)；阶段 2 由 [add-lldb-variable-inspection](../openspec/changes/archive/2026-12-18-add-lldb-variable-inspection/proposal.md) 实现，成员扩展由 [add-lldb-member-inspection](../openspec/changes/archive/2026-12-18-add-lldb-member-inspection/proposal.md) 实现；阶段 3 的首个插件侧基础 change `add-debugger-service` 提供结构化 Python 调试服务并完成 CodeLLDB 1.12.1 评估，后续工作按 [debugging-codelldb.md](debugging-codelldb.md) 拆分为多个独立 change。
 > 目标不是自研一个调试器，而是让标准 LLDB 调试 `biu build` 产物，并用 LLDB Python 扩展补足语言层变量查看。
 
 ## 1. 路线目标与边界
@@ -11,7 +11,7 @@
 |---|---|---|---|
 | 阶段 1 | 源码行断点与调用栈 | **已实现**：原生 build 产物中的 DWARF 行表、`biu build -g/--debug-info` | 变量 DIE、LLDB 插件、`run` JIT 调试 |
 | 阶段 2 | 最小运行时变量查看 | **已实现**：调试 metadata、运行时只读 ABI、LLDB Python `biu vars` / `biu print` / `biu frames`、基础值格式化 | 原生 `frame variable`、完整表达式求值、DAP |
-| 阶段 3 | 完整调试体验 | LLDB 原生变量/作用域/类型支持或语言插件、表达式求值、IDE/DAP 集成（规划中） | 自研调试协议与进程控制 |
+| 阶段 3 | 完整调试体验 | **进行中**：`add-debugger-service` 提供结构化 Python 调试服务并完成 CodeLLDB 1.12.1 评估；后续拆分为 Mobius 表达式求值、完整值树、UI/DAP 适配等独立 change | 自研调试协议与进程控制 |
 
 整体选择：
 
@@ -36,6 +36,7 @@
 - 插件不是完整表达式求值器，不能求值任意 Mobius 表达式、修改变量或调用函数；变量查看对象是当前选中的 Mobius 帧。
 - 成员查看只覆盖**用户 class 实例的数据成员（字段）**：不展开实例方法、class 对象类成员、module 成员、内建 class 实例内部槽位，也不支持多级成员路径。
 - 阶段 2 的 closure 链按函数/模块级绑定展示，不承诺嵌套 closure 的完整逐块活跃性；builtin 默认导出变量不进入变量列表。
+- CodeLLDB 1.12.1 评估确认：原生 Variables/Scopes/Watch 消费 LLDB 原生变量/表达式，不会显示 Mobius 帧、closure 或 `var_desc` 中的变量；原生调用栈也不会自动过滤运行期 C 帧。目前需要消费插件结构化服务，见 [debugging-codelldb.md](debugging-codelldb.md)。
 - 调试检查 ABI 的当前上下文按单线程模型使用进程级状态；`biu run` 的 JIT 路径不启用阶段 2 的 metadata/帧登记（JIT 调试仍不在本路线中）。
 
 ## 3. 阶段 1：行级构建调试信息（已实现）
@@ -108,8 +109,9 @@ $ lldb-20 ./demo
 **验证**：
 
 - 编译器：`CompileManager.DebugInspectionMetadata`（入口/依赖、嵌套作用域、默认关闭）与 `Cli.BuildDebugInspectionMetadata`（ELF 符号对照）；
-- 运行时：`test/debug_inspection_test.cpp` 的 `DebugInspection.*` 六个用例（上下文、帧/closures、module closure 实时解析、预分配模块 closure、实例成员、格式化、无副作用）；
-- LLDB 端到端：`test/lldb_plugin_test.py`（CTest `lldb_plugin_test`）覆盖命令加载、局部/闭包/模块变量（含预分配模块 closure、初始化前空槽隐藏与函数帧中的后置模块绑定）、类实例成员（继承/`None`/函数值/方法排除/错误路径）、遮蔽、非活动作用域、外层所选帧、依赖 module metadata、默认构建/无进程/非 Mobius 帧错误路径。
+- 运行时：`test/debug_inspection_test.cpp` 的 `DebugInspection.*` 七个用例（上下文、帧/closures、module closure 实时解析、预分配模块 closure、实例成员、成员值指针、格式化、无副作用）；
+- LLDB 端到端：`test/lldb_plugin_test.py`（CTest `lldb_plugin_test`）覆盖命令加载、局部/闭包/模块变量（含预分配模块 closure、初始化前空槽隐藏与函数帧中的后置模块绑定）、类实例成员（继承/`None`/函数值/方法排除/错误路径）、遮蔽、非活动作用域、外层所选帧、依赖 module metadata、默认构建/无进程/非 Mobius 帧错误路径，以及结构化 Python 服务的语言帧/作用域/变量/选中帧/嵌套 class 展开/旧引用失效；
+- CodeLLDB 手工验证：1.12.1 + VSCode 1.143.1 的 `initCommands` 加载、源码断点、`biu` 命令、Python 服务调用和原生 Variables/Scopes 限制记录在 [debugging-codelldb.md](debugging-codelldb.md)。
 
 阶段 2 仍然**不承诺**：
 
@@ -119,17 +121,20 @@ $ lldb-20 ./demo
 - 完整类型/泛型/闭包变量（特别是嵌套 block 的逐行 closure 活跃性）和 builtin 默认导出变量的全部边界；
 - `run` JIT 中的相同能力；DAP/IDE 集成属于阶段 3。
 
-## 5. 阶段 3：完整调试体验
+## 5. 阶段 3：完整调试体验（进行中，多 change）
 
 **目标**：让 Mobius 调试体验接近原生语言：原生变量面板、作用域、单步进入/跳过、表达式求值和 IDE 集成。
 
-可能的技术路线（实现前需要再次评估）：
+**已完成的第一步**：`add-debugger-service` 在 LLDB 插件中增加传输中立的 Python 调试服务（`debug_frames` / `debug_scopes` / `debug_variables` / `debug_children`、独立服务版本和 stop 内引用生命周期），新增只读成员值指针 ABI，并让现有 `biu` 命令复用同一服务。它还完成了 CodeLLDB 1.12.1 + VSCode 1.143.1 的 `initCommands` 加载与限制评估，记录在 [debugging-codelldb.md](debugging-codelldb.md)：CodeLLDB 可以作为执行控制/DAP 宿主，但其原生 Variables/Scopes/Watch 不会显示 Mobius 变量。
 
-- 生成完整的变量/类型/词法块 DWARF DI，配合 LLDB 原生变量和表达式能力；或
-- 保留自定义方式，提供 LLDB language plugin / DAP 适配器，并把 Mobius 表达式解释器接入调试器；
-- 若变量布局与 DWARF 可表达性冲突，可能需要调试专用代码生成模式，或评估独立的调试执行后端。
+**后续独立 change**：
 
-阶段 3 是独立的大工程，应拆成多个 change；不应把“完整 debugger”与阶段 1 的行表打包。
+1. **Mobius 表达式求值**：解析并求值变量引用、成员路径、字面量、运算符和函数调用，供 Watch/Evaluate、条件断点或语言专用输入框使用；不能复用 CodeLLDB 的 C++/Python 求值器；
+2. **完整值树**：List/Dict/Set、字符串/迭代器、函数/闭包/class 对象、泛型类型参数等只读子值；
+3. **UI/适配层**：CodeLLDB Python webview 的语言面板，或自定义 DAP 适配器/VSCode 扩展；若只接受 CodeLLDB 原生 Variables 面板，还需独立的原生变量物化/完整 DWARF DI change；
+4. **可选的原生栈过滤/线程扩展**：界面层消费语言帧或自有栈视图，避免直接显示运行期 C 帧。
+
+阶段 3 是独立的大工程，已拆分为上述多个 change，不再按“单个完整调试器 change”规划；每个 change 都应有独立 proposal、spec、验证和归档。
 
 ## 6. 关键决策
 
@@ -158,4 +163,5 @@ $ lldb-20 ./demo
 - **帧映射依赖调试帧登记与 LLDB 栈顺序一致**：生成函数在入口登记调试帧；若在帧登记前暂停、或使用与当前构建不匹配的 metadata，插件会报映射错误。阶段 3 若需要更强定位，可引入显式运行时帧 ID。
 - **closure 变量的逐行活跃性仍不完整**：阶段 2 的帧局部变量按源码作用域过滤，closure 链变量按函数/模块级绑定展示；嵌套 block 内捕获变量的逐行存活时间留待后续语义/调试能力完善。
 - **LLDB 版本差异**：插件只依赖稳定的 LLDB Python API 子集，当前以 `lldb-20` 做集成测试；不同 LLDB 版本需要扩展测试矩阵。
-- **未来若要完整 DWARF 变量 DI**：需要重新评估 GC 栈帧和槽位地址稳定性，阶段 3 前应单独做设计。
+- **CodeLLDB 原生 Variables/Scopes/Watch 不显示 Mobius 变量**：1.12.1 验证中原生 Local/Static/Global 作用域为空，原生调用栈仍含运行期 C 帧；界面层必须消费插件结构化服务或另行实现原生变量物化/完整 DI，见 [debugging-codelldb.md](debugging-codelldb.md)。
+- **未来若要完整 DWARF 变量 DI**：需要重新评估 GC 栈帧和槽位地址稳定性，并作为独立 change 设计。

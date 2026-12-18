@@ -8,6 +8,7 @@ asserts on the plugin's console output. It requires the plugin plus the LLDB
 that provides the embedded Python API (`import lldb`).
 """
 
+import json
 import os
 import shlex
 import subprocess
@@ -76,6 +77,17 @@ def import_plugin(plugin):
 
 def target(binary):
     return "target create %s" % shlex.quote(str(binary))
+
+
+def json_line(output, marker):
+    for line in output.splitlines():
+        if line.startswith(marker):
+            return json.loads(line[len(marker):].strip())
+    raise TestFailure("missing output marker %r:\n%s" % (marker, output))
+
+
+def script_exec(code):
+    return "script exec(%r, globals())" % code
 
 
 def write_core_program(directory):
@@ -470,6 +482,346 @@ def test_dependency_metadata(biu, lldb, plugin):
         check("y: builtin.Any = 3" in output, "dependency function local missing")
 
 
+def test_service_frames_scopes(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-service-frames-") as temp:
+        directory = Path(temp)
+        write_core_program(directory)
+        build(biu, directory, "demo.biu")
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file demo.biu --line 8",
+                "run",
+                "biu vars",
+                "script import biu_lldb, json; "
+                "fs=biu_lldb.debug_frames(); "
+                "sel=[f for f in fs if f[\"selected\"]][0]; "
+                "sc=biu_lldb.debug_scopes(sel[\"id\"]); "
+                "vs=[v for s in sc for v in biu_lldb.debug_variables(s[\"variablesReference\"])]; "
+                "print(\"SERVICE_FRAMES \" + json.dumps(fs)); "
+                "print(\"SERVICE_SCOPES \" + json.dumps(sc)); "
+                "print(\"SERVICE_VARS \" + json.dumps(vs)); "
+                "print(\"SERVICE_VERSION \" + json.dumps(biu_lldb.DEBUGGER_SERVICE_VERSION))",
+            ],
+        )
+        frames = json_line(output, "SERVICE_FRAMES ")
+        scopes = json_line(output, "SERVICE_SCOPES ")
+        variables = json_line(output, "SERVICE_VARS ")
+        version = json_line(output, "SERVICE_VERSION ")
+        check(
+            [frame["name"] for frame in frames] == [
+                "biu_def$.demo$inner$0",
+                "biu_def$.demo$outer$0",
+                "biu_module$init$.demo",
+            ],
+            "service language frames missing or contain runtime C frames",
+        )
+        check("biu_call" not in output, "service output leaked biu_call")
+        check("run_module_impl" not in output, "service output leaked run_module_impl")
+        check(frames[0]["selected"] is True, "inner frame is not selected")
+        check(frames[0]["source"]["name"] == "demo.biu", "frame source missing")
+        check(frames[0]["line"] == 8, "frame line missing")
+        check([scope["name"] for scope in scopes] == ["Locals", "Closure"],
+              "service scopes are not Locals/Closure")
+        check(all(scope["variablesReference"] > 0 for scope in scopes),
+              "scope reference is missing")
+        check(scopes[0]["frameId"] == frames[0]["id"], "scope frame id mismatch")
+        check(
+            [variable["name"] for variable in variables] == [
+                "local_text", "captured", "g", "big", "nothing", "outer",
+            ],
+            "service variable set differs from biu vars",
+        )
+        for variable in variables:
+            line = "%s: %s = %s" % (variable["name"], variable["type"], variable["value"])
+            check(line in output, "service variable differs from biu vars: %r" % line)
+        check(version == 1, "service version is not 1")
+        check("Traceback (most recent call last)" not in output,
+              "service query leaked a traceback")
+
+
+def test_service_selected_outer_frame(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-service-outer-") as temp:
+        directory = Path(temp)
+        write_core_program(directory)
+        build(biu, directory, "demo.biu")
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file demo.biu --line 8",
+                "run",
+                select_frame_command("outer"),
+                "script import biu_lldb, json; "
+                "fs=biu_lldb.debug_frames(); "
+                "sel=[f for f in fs if f[\"selected\"]][0]; "
+                "sc=biu_lldb.debug_scopes(sel[\"id\"]); "
+                "vs=[v for s in sc for v in biu_lldb.debug_variables(s[\"variablesReference\"])]; "
+                "print(\"SERVICE_OUTER_FRAME \" + json.dumps(sel)); "
+                "print(\"SERVICE_OUTER_VARS \" + json.dumps(vs))",
+            ],
+        )
+        frame = json_line(output, "SERVICE_OUTER_FRAME ")
+        variables = json_line(output, "SERVICE_OUTER_VARS ")
+        check("outer" in frame["name"], "outer frame was not selected by service")
+        names = [variable["name"] for variable in variables]
+        check("n" in names and "captured" in names,
+              "outer frame service variables missing")
+        check("local_text" not in names,
+              "inner frame local leaked into selected outer frame service")
+        check("Traceback (most recent call last)" not in output,
+              "selected outer frame service leaked a traceback")
+
+
+def test_service_scope_shadowing(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-service-scope-") as temp:
+        directory = Path(temp)
+        write(
+            directory / "demo.biu",
+            "let g: Any = 1\n"
+            "def f() -> Any:\n"
+            "    let g: Any = 2\n"
+            "    if True:\n"
+            "        let inner: Any = 3\n"
+            "        let y: Any = inner\n"
+            "    let z: Any = g\n"
+            "    return z\n"
+            "f()\n",
+        )
+        build(biu, directory, "demo.biu")
+        inside = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file demo.biu --line 6",
+                "run",
+                "script import biu_lldb, json; "
+                "fs=biu_lldb.debug_frames(); "
+                "sel=[f for f in fs if f[\"selected\"]][0]; "
+                "sc=biu_lldb.debug_scopes(sel[\"id\"]); "
+                "det=[[s[\"name\"], biu_lldb.debug_variables(s[\"variablesReference\"])] for s in sc]; "
+                "print(\"SERVICE_SCOPE \" + json.dumps(det))",
+            ],
+        )
+        scopes = dict(json_line(inside, "SERVICE_SCOPE "))
+        locals_by_name = {v["name"]: v for v in scopes["Locals"]}
+        closure_by_name = {v["name"]: v for v in scopes["Closure"]}
+        check(locals_by_name.get("g", {}).get("value") == "2",
+              "service did not resolve shadowing local g")
+        check(locals_by_name.get("inner", {}).get("value") == "3",
+              "service omitted nested scope variable inner")
+        check("g" not in closure_by_name and "inner" not in closure_by_name,
+              "shadowed names leaked into service Closure scope")
+
+        after = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file demo.biu --line 7",
+                "run",
+                "script import biu_lldb, json; "
+                "fs=biu_lldb.debug_frames(); "
+                "sel=[f for f in fs if f[\"selected\"]][0]; "
+                "sc=biu_lldb.debug_scopes(sel[\"id\"]); "
+                "det=[[s[\"name\"], biu_lldb.debug_variables(s[\"variablesReference\"])] for s in sc]; "
+                "print(\"SERVICE_SCOPE \" + json.dumps(det))",
+            ],
+        )
+        scopes = dict(json_line(after, "SERVICE_SCOPE "))
+        names = [v["name"] for v in scopes["Locals"]]
+        check("g" in names, "local g missing after nested scope")
+        check("inner" not in names, "inactive nested scope variable leaked into service")
+
+
+def test_service_class_children(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-service-class-") as temp:
+        directory = Path(temp)
+        write(
+            directory / "nested.biu",
+            "class Inner:\n"
+            "    let x: Int = 5\n"
+            "    let none: None = None\n"
+            "    def inner_method() -> Int:\n"
+            "        return 0\n"
+            "class Outer:\n"
+            "    let inner: Inner = Inner()\n"
+            "    let count: Int = 7\n"
+            "    let text: Str = \"hi\"\n"
+            "    def outer_method() -> Int:\n"
+            "        return 0\n"
+            "let o: Outer = Outer()\n"
+            "let n: Int = 3\n"
+            "o\n",
+        )
+        build(biu, directory, "nested.biu")
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file nested.biu --line 14",
+                "run",
+                "script import biu_lldb, json; "
+                "fs=biu_lldb.debug_frames(); "
+                "sel=[f for f in fs if f[\"selected\"]][0]; "
+                "sc=biu_lldb.debug_scopes(sel[\"id\"]); "
+                "vs=[v for s in sc for v in biu_lldb.debug_variables(s[\"variablesReference\"])]; "
+                "o=[v for v in vs if v[\"name\"]==\"o\"][0]; "
+                "n=[v for v in vs if v[\"name\"]==\"n\"][0]; "
+                "oc=biu_lldb.debug_children(o[\"variablesReference\"]); "
+                "inner=[v for v in oc if v[\"name\"]==\"inner\"][0]; "
+                "ic=biu_lldb.debug_children(inner[\"variablesReference\"]); "
+                "print(\"SERVICE_CLASS_VARS \" + json.dumps(vs)); "
+                "print(\"SERVICE_O \" + json.dumps(o)); "
+                "print(\"SERVICE_O_CHILDREN \" + json.dumps(oc)); "
+                "print(\"SERVICE_INNER \" + json.dumps(inner)); "
+                "print(\"SERVICE_INNER_CHILDREN \" + json.dumps(ic)); "
+                "print(\"SERVICE_N \" + json.dumps(n))",
+            ],
+        )
+        variables = json_line(output, "SERVICE_CLASS_VARS ")
+        outer = json_line(output, "SERVICE_O ")
+        outer_children = json_line(output, "SERVICE_O_CHILDREN ")
+        inner = json_line(output, "SERVICE_INNER ")
+        inner_children = json_line(output, "SERVICE_INNER_CHILDREN ")
+        number = json_line(output, "SERVICE_N ")
+        check(any(variable["name"] == "o" for variable in variables),
+              "class instance variable missing from service variables")
+        check(outer["variablesReference"] > 0, "outer class value is not expandable")
+        check("Outer" in outer["type"], "outer class type missing")
+        check(
+            [child["name"] for child in outer_children] == ["inner", "count", "text"],
+            "outer class children do not match data fields",
+        )
+        outer_by_name = {child["name"]: child for child in outer_children}
+        check(outer_by_name["inner"]["variablesReference"] > 0,
+              "nested class field is not expandable")
+        check(inner["variablesReference"] > 0, "nested class value reference missing")
+        check("Inner" in inner["type"], "nested class type missing")
+        check(
+            [child["name"] for child in inner_children] == ["x", "none"],
+            "nested class children do not match data fields",
+        )
+        check(
+            all(child["variablesReference"] == 0 for child in inner_children),
+            "scalar/None children should not be expandable",
+        )
+        check(
+            not any(child["name"] in ("inner_method", "outer_method", "__init__")
+                    for child in outer_children + inner_children),
+            "methods or implicit __init__ leaked into children",
+        )
+        check(number["variablesReference"] == 0, "builtin.Int should not be expandable")
+        check("Traceback (most recent call last)" not in output,
+              "class child service query leaked a traceback")
+
+
+def test_service_stale_references(biu, lldb, plugin):
+    with tempfile.TemporaryDirectory(prefix="biu-lldb-service-stale-") as temp:
+        directory = Path(temp)
+        write(
+            directory / "stale.biu",
+            "class Box:\n"
+            "    let value: Int = 1\n"
+            "    def method() -> Int:\n"
+            "        return 0\n"
+            "def handle(b: Box) -> Any:\n"
+            "    let x: Any = b\n"
+            "    return x\n"
+            "let box: Box = Box()\n"
+            "handle(box)\n"
+            "handle(box)\n",
+        )
+        build(biu, directory, "stale.biu")
+        first_script = (
+            "import biu_lldb, json; "
+            "fs=biu_lldb.debug_frames(); "
+            "sel=[f for f in fs if f[\"selected\"]][0]; "
+            "sc=biu_lldb.debug_scopes(sel[\"id\"]); "
+            "vs=[v for s in sc for v in biu_lldb.debug_variables(s[\"variablesReference\"])]; "
+            "b=[v for v in vs if v[\"name\"]==\"b\"][0]; "
+            "old_frame=fs[0][\"id\"]; old_scope=sc[0][\"variablesReference\"]; "
+            "old_ref=b[\"variablesReference\"]; "
+            "c1=biu_lldb.debug_children(old_ref); "
+            "c2=biu_lldb.debug_children(old_ref); "
+            "print(\"SERVICE_B \" + json.dumps(b)); "
+            "print(\"SERVICE_CHILDREN \" + json.dumps([c1, c2]))"
+        )
+        stale_code = (
+            "import biu_lldb\n"
+            "for label, call in (\n"
+            "    ('frame', lambda: biu_lldb.debug_scopes(old_frame)),\n"
+            "    ('scope', lambda: biu_lldb.debug_variables(old_scope)),\n"
+            "    ('value', lambda: biu_lldb.debug_children(old_ref)),\n"
+            "):\n"
+            "    try:\n"
+            "        call()\n"
+            "        print('SERVICE_STALE_' + label + ' no-error')\n"
+            "    except biu_lldb.BiuError as error:\n"
+            "        print('SERVICE_STALE_' + label + ' ' + str(error))\n"
+        )
+        second_script = (
+            "import biu_lldb, json; "
+            "fs=biu_lldb.debug_frames(); "
+            "sel=[f for f in fs if f[\"selected\"]][0]; "
+            "sc=biu_lldb.debug_scopes(sel[\"id\"]); "
+            "vs=[v for s in sc for v in biu_lldb.debug_variables(s[\"variablesReference\"])]; "
+            "b=[v for v in vs if v[\"name\"]==\"b\"][0]; "
+            "print(\"SERVICE_NEW_B \" + json.dumps(b)); "
+            "print(\"SERVICE_NEW_CHILDREN \" + json.dumps("
+            "biu_lldb.debug_children(b[\"variablesReference\"])))"
+        )
+        output = run_lldb(
+            lldb,
+            plugin,
+            directory,
+            [
+                target(directory / "debug"),
+                import_plugin(plugin),
+                "breakpoint set --file stale.biu --line 6",
+                "run",
+                "script " + first_script,
+                "continue",
+                script_exec(stale_code),
+                "script " + second_script,
+            ],
+        )
+        variable = json_line(output, "SERVICE_B ")
+        children = json_line(output, "SERVICE_CHILDREN ")
+        check(variable["variablesReference"] > 0, "class child reference missing")
+        check(children[0] == children[1],
+              "same-stop repeated child expansion is not stable")
+        for kind in ("frame", "scope", "value"):
+            check("SERVICE_STALE_%s no-error" % kind not in output,
+                  "stale %s reference was accepted" % kind)
+            check("SERVICE_STALE_%s " % kind in output,
+                  "missing stale %s reference diagnostic" % kind)
+        check("失效" in output, "stale reference error is unclear")
+        new_variable = json_line(output, "SERVICE_NEW_B ")
+        new_children = json_line(output, "SERVICE_NEW_CHILDREN ")
+        check(new_variable["variablesReference"] > 0,
+              "new stop class reference missing")
+        check([child["name"] for child in new_children] == ["value"],
+              "new stop child expansion failed")
+        check("Traceback (most recent call last)" not in output,
+              "stale reference query leaked a traceback")
+
+
 def main(argv):
     if len(argv) != 4:
         print("usage: lldb_plugin_test.py <biu> <lldb> <source-dir>", file=sys.stderr)
@@ -492,6 +844,11 @@ def main(argv):
         ("no process / non-Mobius frame", test_no_process_and_non_mobius_frame),
         ("default build error", test_default_build_has_no_metadata),
         ("dependency metadata", test_dependency_metadata),
+        ("service frames and scopes", test_service_frames_scopes),
+        ("service selected outer frame", test_service_selected_outer_frame),
+        ("service scope shadowing", test_service_scope_shadowing),
+        ("service class children", test_service_class_children),
+        ("service stale references", test_service_stale_references),
     ]
     for name, test in tests:
         print("== %s ==" % name, flush=True)

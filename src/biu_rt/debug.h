@@ -78,13 +78,16 @@ extern "C"
     //   数据成员为 class 合并成员索引表中的字段：字段有类型约束，或为约束为 None 的
     //   空槽；实例方法、隐式空 __init__ 不在其中。
     //   supported → 1/0；count → 数据成员数（unsupported 返回 0）；
-    //   name/type/value → 第 index 个数据成员的文本，非法/unsupported 返回空或安全占位。
+    //   name/type/value → 第 index 个数据成员的文本，非法/unsupported 返回空或安全占位；
+    //   value_ptr → 第 index 个数据成员归一化后的原始值指针（None → NULL，非法/
+    //   unsupported/越界 → NULL）。
     // 所有接口不分配 GC、不改变 ctx->exception；文本缓冲与 var_* 同类独立。
     int biu_debug_member_supported(biu_ptr value);
     size_t biu_debug_member_count(biu_ptr value);
     const char *biu_debug_member_name(biu_ptr value, size_t index);
     const char *biu_debug_member_type(biu_ptr value, size_t index);
     const char *biu_debug_member_value(biu_ptr value, size_t index);
+    biu_ptr biu_debug_member_value_ptr(biu_ptr value, size_t index);
 
 #ifdef __cplusplus
 }

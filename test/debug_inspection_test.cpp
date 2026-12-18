@@ -490,6 +490,69 @@ TEST_CASE("DebugInspection.InstanceMemberReads", "[debug-inspection]")
     fixture.ctx.exception = nullptr;
 }
 
+TEST_CASE("DebugInspection.MemberValuePtr", "[debug-inspection]")
+{
+    DebugInspectionFixture fixture;
+    biu_ptr intType = biu_builtin_var(&fixture.ctx, "Int");
+    REQUIRE(intType != nullptr);
+
+    // Outer.inner 是另一个用户 class 实例；none 是显式 None 字段。
+    std::vector<std::pair<const char *, biu_ptr>> innerMembers = {
+        {"__init__", nullptr},
+        {"x", intType},
+        {"none", nullptr},
+    };
+    biu_object *innerClass = fixture.makeClass("Inner", innerMembers);
+    std::vector<std::pair<const char *, biu_ptr>> outerMembers = {
+        {"__init__", nullptr},
+        {"inner", (biu_ptr)innerClass},
+        {"none", nullptr},
+        {"count", intType},
+    };
+    biu_object *outerClass = fixture.makeClass("Outer", outerMembers);
+    biu_object *innerInstance = fixture.instantiate(innerClass);
+    biu_object *outerInstance = fixture.instantiate(outerClass);
+
+    biu_ptr five = fixture.makeInt(5);
+    biu_ptr seven = fixture.makeInt(7);
+    auto setMember = [&](biu_object *instance, const char *name, biu_ptr value)
+    {
+        REQUIRE(biu_member_def(&fixture.ctx, (biu_ptr)instance,
+                               (biu_ptr)fixture.makeBytes(name), value, false));
+    };
+    setMember(innerInstance, "x", five);
+    setMember(innerInstance, "none", nullptr);
+    setMember(outerInstance, "inner", (biu_ptr)innerInstance);
+    setMember(outerInstance, "none", nullptr);
+    setMember(outerInstance, "count", seven);
+    // 值槽带 tag 时 value_ptr 仍返回归一化后的原始指针。
+    object_set_field(outerInstance, 3, (biu_ptr)seven, FIELD_TAG_CONST);
+    REQUIRE(fixture.ctx.exception == nullptr);
+
+    const biu_ptr marker = (biu_ptr)fixture.state->emptyTuple;
+    fixture.ctx.exception = marker;
+    const size_t usedBefore = fixture.gcHeapUsed();
+
+    CHECK(biu_debug_member_count((biu_ptr)outerInstance) == 3);
+    CHECK(biu_debug_member_value_ptr((biu_ptr)outerInstance, 0) == (biu_ptr)innerInstance);
+    CHECK(biu_debug_member_value_ptr((biu_ptr)outerInstance, 1) == nullptr);
+    CHECK(biu_debug_member_value_ptr((biu_ptr)outerInstance, 2) == seven);
+    CHECK(biu_debug_member_value_ptr((biu_ptr)innerInstance, 0) == five);
+    CHECK(biu_debug_member_value_ptr((biu_ptr)innerInstance, 1) == nullptr);
+
+    // 越界 / 非用户 class / 非法值
+    CHECK(biu_debug_member_value_ptr((biu_ptr)outerInstance, 3) == nullptr);
+    CHECK(biu_debug_member_value_ptr((biu_ptr)outerInstance, 999) == nullptr);
+    CHECK(biu_debug_member_value_ptr((biu_ptr)outerClass, 0) == nullptr);
+    CHECK(biu_debug_member_value_ptr((biu_ptr)fixture.builtinModule, 0) == nullptr);
+    CHECK(biu_debug_member_value_ptr(five, 0) == nullptr);
+    CHECK(biu_debug_member_value_ptr(nullptr, 0) == nullptr);
+
+    CHECK(fixture.ctx.exception == marker);
+    CHECK(fixture.gcHeapUsed() == usedBefore);
+    fixture.ctx.exception = nullptr;
+}
+
 TEST_CASE("DebugInspection.VarDescFormatting", "[debug-inspection]")
 {
     DebugInspectionFixture fixture;
