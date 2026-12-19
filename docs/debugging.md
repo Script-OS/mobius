@@ -1,6 +1,6 @@
 # 调试支持演进路线（LLDB + 原生 build 产物 + Python 插件）
 
-> 状态：**阶段 1、阶段 2 已实现；阶段 3 进行中**。阶段 1 已归档 OpenSpec change [add-build-debug-info](../openspec/changes/archive/2026-12-17-add-build-debug-info/proposal.md)；阶段 2 由 [add-lldb-variable-inspection](../openspec/changes/archive/2026-12-18-add-lldb-variable-inspection/proposal.md) 实现，成员扩展由 [add-lldb-member-inspection](../openspec/changes/archive/2026-12-18-add-lldb-member-inspection/proposal.md) 实现；阶段 3 的首个插件侧基础 change `add-debugger-service` 提供结构化 Python 调试服务并完成 CodeLLDB 1.12.1 评估，值树扩展 `add-debugger-value-tree` 在同一服务上增加通用只读值树与泛型实参显示。后续工作按 [debugging-codelldb.md](debugging-codelldb.md) 拆分为多个独立 change；VSCode 语言支持扩展由 `add-vscode-language-support` 在 `tools/vscode` 实现（见 [tools/vscode/README.md](../tools/vscode/README.md)），调试启动与调试面板仍为后续独立 change。
+> 状态：**阶段 1、阶段 2 已实现；阶段 3 进行中**。阶段 1 已归档 OpenSpec change [add-build-debug-info](../openspec/changes/archive/2026-12-17-add-build-debug-info/proposal.md)；阶段 2 由 [add-lldb-variable-inspection](../openspec/changes/archive/2026-12-18-add-lldb-variable-inspection/proposal.md) 实现，成员扩展由 [add-lldb-member-inspection](../openspec/changes/archive/2026-12-18-add-lldb-member-inspection/proposal.md) 实现；阶段 3 的首个插件侧基础 change `add-debugger-service` 提供结构化 Python 调试服务并完成 CodeLLDB 1.12.1 评估，值树扩展 `add-debugger-value-tree` 在同一服务上增加通用只读值树与泛型实参显示。后续工作按 [debugging-codelldb.md](debugging-codelldb.md) 拆分为多个独立 change；VSCode 语言支持由 `add-vscode-language-support` 实现，VSCode 调试入口/CodeLLDB 插件加载由 `add-vscode-debug-session` 实现（见 [tools/vscode/README.md](../tools/vscode/README.md)），自定义调试面板仍由 `add-vscode-debug-ui` 规划。
 > 目标不是自研一个调试器，而是让标准 LLDB 调试 `biu build` 产物，并用 LLDB Python 扩展补足语言层变量查看。
 
 ## 1. 路线目标与边界
@@ -129,12 +129,12 @@ $ lldb-20 ./demo
 
 **值树扩展**：`add-debugger-value-tree` 在同一服务上增加通用只读子值 ABI 与值树，覆盖 List/Dict/Set/Str、内建迭代器、函数/closure、class 对象和 type_spec；类型/值显示保留泛型实参，读取仍保持 stop 引用生命周期、只读无 GC 与 CodeLLDB 加载兼容性。`biu members` / `biu print p.x` 继续走 class-only 成员路径，结构化服务可提供更完整的子值树。
 
-**VSCode 语言支持扩展（调试前置）**：`add-vscode-language-support` 已提供 `tools/vscode` 扩展（语言 ID `mobius`、`.biu`、TextMate grammar/language configuration、`biu ls` 客户端、`mobius.compilerPath`、构建/运行/重启命令），并保持 CodeLLDB 为可选依赖。该 change 只覆盖语言功能：不加载 `biu_lldb.py`、不注册 CodeLLDB 调试 provider、不启动调试会话、不提供调试 UI。调试启动与调试面板分别由独立 change `add-vscode-debug-session` / `add-vscode-debug-ui` 规划。
+**VSCode 语言支持与调试入口**：`add-vscode-language-support` 提供 `tools/vscode` 扩展（语言 ID `mobius`、`.biu`、TextMate grammar/language configuration、`biu ls` 客户端、`mobius.compilerPath`、构建/运行/重启命令），语言支持保持 CodeLLDB 可选。`add-vscode-debug-session` 在同一扩展中增加 CodeLLDB `lldb` 配置 provider（`sourceLanguages` 含 `mobius` 时自动注入随包 `biu_lldb.py`、默认 `expressions: python`、保留用户 `initCommands`/`postRunCommands`/显式 `expressions`，非 Mobius 配置不变）、`mobius.lldb.pluginPath`、随包插件资源与 `Mobius: Debug Current File`（保存、`-g` 专用构建到扩展 storage、启动调试会话）。该调试入口复用 CodeLLDB 执行控制，不实现自定义 DAP、原生变量注入或调试 UI；自定义语言帧/值树面板仍由 `add-vscode-debug-ui` 规划。
 
 **后续独立 change**：
 
 1. **Mobius 表达式求值**：解析并求值变量引用、成员路径、字面量、运算符和函数调用，供 Watch/Evaluate、条件断点或语言专用输入框使用；不能复用 CodeLLDB 的 C++/Python 求值器；
-2. **UI/适配层**：在 `add-vscode-language-support` 建立的 VSCode 扩展基础上增加 CodeLLDB 调试启动与 CodeLLDB Python webview 语言面板（`add-vscode-debug-session` / `add-vscode-debug-ui` 规划范围），或自定义 DAP 适配器；若只接受 CodeLLDB 原生 Variables 面板，还需独立的原生变量物化/完整 DWARF DI change；
+2. **UI/适配层**：在现有 VSCode 扩展（`add-vscode-language-support` + `add-vscode-debug-session`）基础上增加 CodeLLDB Python webview 的停点刷新/语言面板（`add-vscode-debug-ui` 规划范围），或自定义 DAP 适配器；若只接受 CodeLLDB 原生 Variables 面板，还需独立的原生变量物化/完整 DWARF DI change；
 3. **可选的原生栈过滤/线程扩展**：界面层消费语言帧或自有栈视图，避免直接显示运行期 C 帧。
 
 阶段 3 是独立的大工程，已拆分为上述多个 change，不再按“单个完整调试器 change”规划；每个 change 都应有独立 proposal、spec、验证和归档。

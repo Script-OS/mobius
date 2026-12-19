@@ -1,6 +1,7 @@
 node_modules/
 out/
 dist/
+resources/lldb/biu_lldb.py
 *.vsix
 .vscode-test/
 npm-debug.log*

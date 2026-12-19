@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import {
     buildArgs,
     formatShellCommand,
+    isCompilerFailure,
     isMobiusFilePath,
     quoteShellArg,
     resolveCompilerPath,
@@ -31,6 +32,14 @@ test('working directory and file checks', () => {
 test('build and run arguments', () => {
     assert.deepEqual(buildArgs('/workspace/demo.biu'), ['build', '/workspace/demo.biu']);
     assert.deepEqual(runArgs('/workspace/demo.biu'), ['run', '/workspace/demo.biu']);
+});
+
+test('detects compiler failures from exit codes and spawn errors', () => {
+    assert.equal(isCompilerFailure({ exitCode: 0 }), false);
+    assert.equal(isCompilerFailure({ exitCode: 1 }), true);
+    assert.equal(isCompilerFailure({ exitCode: null }), true);
+    assert.equal(isCompilerFailure({ exitCode: 0, error: new Error('spawn failed') }), true);
+    assert.equal(isCompilerFailure({ exitCode: null, error: new Error('spawn failed') }), true);
 });
 
 test('POSIX shell quoting', () => {

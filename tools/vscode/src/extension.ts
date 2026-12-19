@@ -3,6 +3,7 @@ import { createLanguageClientFactory } from './client';
 import { registerMobiusCommands } from './commands';
 import { LanguageClientLifecycle, LifecyclePhase } from './core/lifecycle';
 import { COMPILER_PATH_SETTING } from './core/languageServer';
+import { registerMobiusDebugProvider } from './debugProvider';
 import { compilerBaseDirectory, configuredCompilerPath } from './vscodeConfig';
 import { errorMessage, showMobiusError } from './vscodeErrors';
 
@@ -27,6 +28,7 @@ export function activate(context: vscode.ExtensionContext): void {
     });
 
     registerMobiusCommands(context, buildOutput);
+    context.subscriptions.push(registerMobiusDebugProvider(context));
     context.subscriptions.push(
         vscode.commands.registerCommand('mobius.restartLanguageServer', async () => {
             await lifecycle.restart();

@@ -29,6 +29,15 @@ export function runArgs(filePath: string): string[] {
     return ['run', filePath];
 }
 
+export interface CompilerResultLike {
+    exitCode: number | null;
+    error?: unknown;
+}
+
+export function isCompilerFailure(result: CompilerResultLike): boolean {
+    return result.error !== undefined || result.exitCode !== 0;
+}
+
 export function quoteShellArg(value: string, platform: NodeJS.Platform = process.platform): string {
     if (platform === 'win32')
         return quoteWindowsArg(value);

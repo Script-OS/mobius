@@ -13,11 +13,13 @@ test('extension identity contributes Mobius language support and commands', () =
     const pkg = readJson<{
         displayName: string;
         engines: { vscode: string };
+        activationEvents: string[];
         contributes: {
             languages: Array<{ id: string; aliases: string[]; extensions: string[]; configuration: string }>;
             grammars: Array<{ language: string; scopeName: string; path: string }>;
             commands: Array<{ command: string; title: string }>;
             configuration: { properties: Record<string, { default?: string }> };
+            debuggers?: unknown[];
         };
         extensionDependencies?: string[];
     }>('package.json');
@@ -38,9 +40,14 @@ test('extension identity contributes Mobius language support and commands', () =
     const commandIds = pkg.contributes.commands.map((command) => command.command);
     assert.ok(commandIds.includes('mobius.buildCurrentFile'));
     assert.ok(commandIds.includes('mobius.runCurrentFile'));
+    assert.ok(commandIds.includes('mobius.debugCurrentFile'));
     assert.ok(commandIds.includes('mobius.restartLanguageServer'));
     assert.equal(pkg.contributes.configuration.properties['mobius.compilerPath'].default, 'biu');
+    assert.equal(pkg.contributes.configuration.properties['mobius.lldb.pluginPath'].default, '');
+    assert.ok(pkg.activationEvents.includes('onDebugResolve:lldb'));
+    assert.ok(pkg.activationEvents.includes('onCommand:mobius.debugCurrentFile'));
     assert.ok(!(pkg.extensionDependencies ?? []).includes('vadimcn.vscode-lldb'));
+    assert.equal(pkg.contributes.debuggers, undefined);
 });
 
 test('TextMate grammar covers Mobius lexical categories', () => {
