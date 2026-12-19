@@ -1,6 +1,6 @@
 # CodeLLDB 可行性评估与加载验证
 
-> 状态：`add-debugger-service` 的评估与手工验证记录；`add-debugger-value-tree` 在同一 Python 服务上扩展通用值树（自动化验证见 `test/lldb_plugin_test.py`，纯 `lldb-20`），不改变 CodeLLDB 原生 Variables/Scopes/Watch 的结论。结论是 CodeLLDB 可以作为 Mobius 原生调试的**执行控制与 DAP 宿主**，但它的原生 Variables/Scopes/Watch 不会自动成为 Mobius 语言变量视图。详见 [debugging.md](debugging.md) 的阶段 3 路线与 [tools/lldb/README.md](../tools/lldb/README.md) 的插件服务说明。
+> 状态：`add-debugger-service` 的评估与手工验证记录；`add-debugger-value-tree` 在同一 Python 服务上扩展通用值树（自动化验证见 `test/lldb_plugin_test.py`，纯 `lldb-20`），不改变 CodeLLDB 原生 Variables/Scopes/Watch 的结论。VSCode 语言支持扩展已由 `add-vscode-language-support` 提供（仅语言功能，不含调试启动/UI）；本评估关于 CodeLLDB 执行控制与原生变量面板的结论不变。详见 [debugging.md](debugging.md) 的阶段 3 路线、[tools/vscode/README.md](../tools/vscode/README.md) 的扩展说明与 [tools/lldb/README.md](../tools/lldb/README.md) 的插件服务说明。
 
 ## 1. 验证环境与配置
 
@@ -117,14 +117,14 @@ biu print captured
 - 类型/值显示包含实际的泛型实参，畸形/过深/循环类型有界降级；
 - 真实子值保留 stop 内引用，合成展示叶子无子值引用；`biu members` / `biu print p.x` 仍走 class-only 成员 ABI。
 
-这些能力是后续 UI/DAP 集成的输入；上述 change 均不实现 VSCode 扩展、DAP 适配器、CodeLLDB webview、原生变量注入或 Mobius 表达式求值。
+这些能力是后续 UI/DAP 集成的输入；上述调试服务 change 不实现 DAP 适配器、CodeLLDB webview、原生变量注入或 Mobius 表达式求值。VSCode 语言支持扩展由 `add-vscode-language-support` 提供（仅语言功能，不含调试启动/UI）；调试启动与调试面板仍分别属于 `add-vscode-debug-session` / `add-vscode-debug-ui` 的独立规划。
 
 ## 5. 后续仍需的独立工作
 
 阶段 3 不应作为一个“完整 debugger”change 一次交付，后续至少需要以下独立工作：
 
 1. **Mobius 表达式求值**：解析并求值变量引用、成员路径、字面量、运算符与函数调用，供 Watch/Evaluate、条件断点或语言专用输入框使用；不能复用 CodeLLDB 的 C++/Python 求值器；
-2. **UI/适配层**：CodeLLDB Python webview 的停点刷新与语言面板，或自定义 DAP 适配器/VSCode 扩展；若坚持使用 CodeLLDB 原生 Variables 面板，则还需要原生变量物化/完整 DWARF DI 的独立设计；
+2. **UI/适配层**：在 `add-vscode-language-support` 的 VSCode 语言支持扩展基础上增加 CodeLLDB 调试启动与 CodeLLDB Python webview 的停点刷新/语言面板（`add-vscode-debug-session` / `add-vscode-debug-ui` 规划范围），或自定义 DAP 适配器；若坚持使用 CodeLLDB 原生 Variables 面板，则还需要原生变量物化/完整 DWARF DI 的独立设计；
 3. **可选的原生栈过滤/线程扩展**：当前 CodeLLDB 原生调用栈会显示运行期 C 帧；界面层若要过滤，应消费语言帧或实现自有栈视图。
 
 本评估的结论与验证输入对应 CodeLLDB 1.12.1 的本机行为；后续 CodeLLDB 版本或扩展 API 变化需要重新验证。

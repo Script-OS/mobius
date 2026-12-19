@@ -1,0 +1,88 @@
+{
+  "name": "mobius-language",
+  "displayName": "Mobius",
+  "description": "Mobius language support for Visual Studio Code",
+  "publisher": "mobius",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.140.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "Mobius",
+    "mobius",
+    "biu"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:mobius",
+    "onCommand:mobius.buildCurrentFile",
+    "onCommand:mobius.runCurrentFile",
+    "onCommand:mobius.restartLanguageServer"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "mobius",
+        "aliases": [
+          "Mobius"
+        ],
+        "extensions": [
+          ".biu"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "mobius",
+        "scopeName": "source.mobius",
+        "path": "./syntaxes/mobius.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "mobius.buildCurrentFile",
+        "title": "Mobius: Build Current File"
+      },
+      {
+        "command": "mobius.runCurrentFile",
+        "title": "Mobius: Run Current File"
+      },
+      {
+        "command": "mobius.restartLanguageServer",
+        "title": "Mobius: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Mobius",
+      "properties": {
+        "mobius.compilerPath": {
+          "type": "string",
+          "default": "biu",
+          "scope": "window",
+          "description": "Mobius compiler (`biu`) executable path or command name.",
+          "markdownDescription": "Mobius 编译器（`biu`）的路径或命令名。可以是 PATH 中的命令名、绝对路径，或相对当前工作区的路径。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && node scripts/build.mjs",
+    "test": "tsc -p tsconfig.json && node --test out/test/*.test.js",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/vscode": "1.140.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}

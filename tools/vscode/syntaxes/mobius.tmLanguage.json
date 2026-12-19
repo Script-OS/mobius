@@ -1,0 +1,165 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Mobius",
+  "scopeName": "source.mobius",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#decorators" },
+    { "include": "#function-declarations" },
+    { "include": "#type-declarations" },
+    { "include": "#constants" },
+    { "include": "#builtin-types" },
+    { "include": "#builtin-functions" },
+    { "include": "#keywords" },
+    { "include": "#user-types" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.meta.mobius",
+          "match": "^\\s*#biu:.*$"
+        },
+        {
+          "name": "comment.line.number-sign.mobius",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.mobius",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.mobius",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.mobius",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.mobius",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.mobius",
+          "match": "(?:(?:\\d(?:_?\\d)*)\\.(?:\\d(?:_?\\d)*)?|\\.\\d(?:_?\\d)*)(?:[eE]-?\\d(?:_?\\d)*)?|\\d(?:_?\\d)*[eE]-?\\d(?:_?\\d)*"
+        },
+        {
+          "name": "constant.numeric.integer.mobius",
+          "match": "\\b(?:0|[1-9](?:_?\\d+)*)\\b"
+        }
+      ]
+    },
+    "decorators": {
+      "patterns": [
+        {
+          "match": "(@)([\\p{L}_][\\p{L}\\d_]*)",
+          "captures": {
+            "1": { "name": "punctuation.decorator.mobius" },
+            "2": { "name": "entity.name.function.decorator.mobius" }
+          }
+        }
+      ]
+    },
+    "function-declarations": {
+      "patterns": [
+        {
+          "match": "\\b(def)\\s+([\\p{L}_][\\p{L}\\d_]*)",
+          "captures": {
+            "1": { "name": "keyword.control.def.mobius" },
+            "2": { "name": "entity.name.function.mobius" }
+          }
+        }
+      ]
+    },
+    "type-declarations": {
+      "patterns": [
+        {
+          "match": "\\b(class|interface|enum)\\s+([\\p{L}_][\\p{L}\\d_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.mobius" },
+            "2": { "name": "entity.name.type.mobius" }
+          }
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.mobius",
+          "match": "\\b(?:None|True|False)\\b"
+        }
+      ]
+    },
+    "builtin-types": {
+      "patterns": [
+        {
+          "name": "support.type.builtin.mobius",
+          "match": "\\b(?:Any|Class|Func|TypeSpec|TypeVar|Enum|Symbol|Interface|TypeExp|Module|Bool|Operator|Int|Iterable|Iterator|Str|Float|List|Dict|Exception|Set)\\b"
+        }
+      ]
+    },
+    "builtin-functions": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.mobius",
+          "match": "\\b(?:classmethod|op|convert)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.mobius",
+          "match": "\\b(?:let|const|def|class|mixin|enum|interface|if|elif|else|while|for|in|block|break|continue|return|raise|try|except|finally|import|from|as|macro|pass|ref|not|is|and|xor|or|await|Self)\\b"
+        }
+      ]
+    },
+    "user-types": {
+      "patterns": [
+        {
+          "name": "support.type.mobius",
+          "match": "\\b[\\p{Lu}][\\p{L}\\d_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.mobius",
+          "match": "->|~>|<=|>=|==|!=|<<|>>|[+\\-*/%&|^~<>=:@]"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.mobius",
+          "match": "[,.;]"
+        },
+        {
+          "name": "punctuation.bracket.mobius",
+          "match": "[()\\[\\]{}]"
+        }
+      ]
+    }
+  }
+}

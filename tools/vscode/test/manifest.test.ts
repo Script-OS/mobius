@@ -1,0 +1,108 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+const EXTENSION_ROOT = path.resolve(__dirname, '..', '..');
+
+function readJson<T>(relativePath: string): T {
+    return JSON.parse(fs.readFileSync(path.join(EXTENSION_ROOT, relativePath), 'utf8')) as T;
+}
+
+test('extension identity contributes Mobius language support and commands', () => {
+    const pkg = readJson<{
+        displayName: string;
+        engines: { vscode: string };
+        contributes: {
+            languages: Array<{ id: string; aliases: string[]; extensions: string[]; configuration: string }>;
+            grammars: Array<{ language: string; scopeName: string; path: string }>;
+            commands: Array<{ command: string; title: string }>;
+            configuration: { properties: Record<string, { default?: string }> };
+        };
+        extensionDependencies?: string[];
+    }>('package.json');
+
+    assert.equal(pkg.displayName, 'Mobius');
+    assert.equal(pkg.engines.vscode, '^1.140.0');
+    const language = pkg.contributes.languages.find((candidate) => candidate.id === 'mobius');
+    assert.ok(language);
+    assert.ok(language.aliases.includes('Mobius'));
+    assert.ok(language.extensions.includes('.biu'));
+    assert.ok(fs.existsSync(path.join(EXTENSION_ROOT, language.configuration)));
+
+    const grammar = pkg.contributes.grammars.find((candidate) => candidate.language === 'mobius');
+    assert.ok(grammar);
+    assert.equal(grammar.scopeName, 'source.mobius');
+    assert.ok(fs.existsSync(path.join(EXTENSION_ROOT, grammar.path)));
+
+    const commandIds = pkg.contributes.commands.map((command) => command.command);
+    assert.ok(commandIds.includes('mobius.buildCurrentFile'));
+    assert.ok(commandIds.includes('mobius.runCurrentFile'));
+    assert.ok(commandIds.includes('mobius.restartLanguageServer'));
+    assert.equal(pkg.contributes.configuration.properties['mobius.compilerPath'].default, 'biu');
+    assert.ok(!(pkg.extensionDependencies ?? []).includes('vadimcn.vscode-lldb'));
+});
+
+test('TextMate grammar covers Mobius lexical categories', () => {
+    const grammar = readJson<{
+        name: string;
+        scopeName: string;
+        patterns: Array<{ include?: string }>;
+        repository: Record<string, { patterns: Array<{ name?: string; match?: string; captures?: Record<string, { name: string }> }> }>;
+    }>('syntaxes/mobius.tmLanguage.json');
+
+    assert.equal(grammar.name, 'Mobius');
+    assert.equal(grammar.scopeName, 'source.mobius');
+    assert.ok(grammar.patterns.some((pattern) => pattern.include === '#comments'));
+    assert.ok(grammar.patterns.some((pattern) => pattern.include === '#strings'));
+    assert.ok(grammar.patterns.some((pattern) => pattern.include === '#numbers'));
+    assert.ok(grammar.patterns.some((pattern) => pattern.include === '#decorators'));
+
+    assert.ok(grammar.repository.comments.patterns.some((pattern) => pattern.match === '#.*$'));
+    assert.equal(grammar.repository.strings.patterns.length, 2);
+    assert.ok(grammar.repository.strings.patterns.some((pattern) => pattern.name === 'string.quoted.double.mobius'));
+    assert.ok(grammar.repository.strings.patterns.some((pattern) => pattern.name === 'string.quoted.single.mobius'));
+
+    const keywords = grammar.repository.keywords.patterns[0].match ?? '';
+    for (const keyword of ['let', 'const', 'def', 'class', 'if', 'while', 'return', 'await', 'Self'])
+        assert.ok(keywords.includes(keyword), `keyword ${keyword} is missing`);
+
+    const constants = grammar.repository.constants.patterns[0].match ?? '';
+    assert.ok(constants.includes('None'));
+    assert.ok(constants.includes('True'));
+    assert.ok(constants.includes('False'));
+
+    const builtinTypes = grammar.repository['builtin-types'].patterns[0].match ?? '';
+    for (const type of ['Any', 'Int', 'Str', 'List', 'Dict', 'Set', 'Bool'])
+        assert.ok(builtinTypes.includes(type), `builtin type ${type} is missing`);
+
+    assert.equal(
+        grammar.repository['function-declarations'].patterns[0].captures?.['2'].name,
+        'entity.name.function.mobius'
+    );
+    assert.equal(
+        grammar.repository['type-declarations'].patterns[0].captures?.['2'].name,
+        'entity.name.type.mobius'
+    );
+    const operators = grammar.repository.operators.patterns[0].match ?? '';
+    assert.ok(operators.includes('->'));
+    assert.ok(operators.includes('!='));
+});
+
+test('language configuration supports Mobius comments, brackets and colon blocks', () => {
+    const config = readJson<{
+        comments: { lineComment: string };
+        brackets: string[][];
+        autoClosingPairs: Array<{ open: string; close: string }>;
+        indentationRules: { increaseIndentPattern: string; decreaseIndentPattern: string };
+        folding: { offSide: boolean };
+    }>('language-configuration.json');
+
+    assert.equal(config.comments.lineComment, '#');
+    assert.ok(config.brackets.some(([open, close]) => open === '[' && close === ']'));
+    assert.ok(config.autoClosingPairs.some((pair) => pair.open === '{' && pair.close === '}'));
+    assert.ok(new RegExp(config.indentationRules.increaseIndentPattern).test('def f():'));
+    assert.ok(!new RegExp(config.indentationRules.increaseIndentPattern).test('let x: Int = 1'));
+    assert.ok(new RegExp(config.indentationRules.decreaseIndentPattern).test('else:'));
+    assert.equal(config.folding.offSide, true);
+});
