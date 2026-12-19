@@ -239,7 +239,7 @@ $ biu run demo.biu --                # 空参数列表
 - **格式化**：`textDocument/formatting` 对已打开 `.biu` 文档的当前内存文本应用项目既有格式规则，不写磁盘；内容变化时返回覆盖全文的 `TextEdit`，无变化时返回空编辑列表。解析/格式化失败返回 LSP 请求错误，服务保持运行。
 - **临时编译与错误**：每次诊断编译使用独立系统临时目录并在成功/失败后清理；不在工作区生成 `.biu_cache`、ELF、对象或启动文件。编译、格式化和语义高亮处理错误不终止服务；CLI 参数错误、初始化失败或不可恢复 I/O 错误写 stderr 并以非零退出码结束。
 - **依赖**：服务依赖通过 CMake FetchContent 固定引入的 `lsp-framework` 2.0.0；框架自带 JSON 与生成的 LSP 类型，不加入 `nlohmann_json`。首次 CMake 配置需要获取依赖源码，锁定的版本/许可证与供应要求见 [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) §2。
-- **VSCode 客户端**：`add-vscode-language-support` 在 `tools/vscode` 提供 Mobius 扩展（语言 ID `mobius`、`.biu`），通过 `vscode-languageclient` 以 stdio 启动本节的 `biu ls`（服务不接受参数，客户端不追加额外参数），并把诊断、全文格式化和 full semantic tokens 接入编辑器；本地 TextMate grammar、language configuration、`mobius.compilerPath`、构建/运行与重启命令见 [tools/vscode/README.md](../tools/vscode/README.md)。扩展还通过 `add-vscode-debug-session` 提供 CodeLLDB 调试入口（自动加载随包 `biu_lldb.py`、`Mobius: Debug Current File`，见 [tools/vscode/README.md](../tools/vscode/README.md)）；自定义调试面板仍由后续 `add-vscode-debug-ui` 规划。
+- **VSCode 客户端**：`add-vscode-language-support` 在 `tools/vscode` 提供 Mobius 扩展（语言 ID `mobius`、`.biu`），通过 `vscode-languageclient` 以 stdio 启动本节的 `biu ls`（服务不接受参数，客户端不追加额外参数），并把诊断、全文格式化和 full semantic tokens 接入编辑器；本地 TextMate grammar、language configuration、`mobius.compilerPath`、构建/运行与重启命令见 [tools/vscode/README.md](../tools/vscode/README.md)。扩展还通过 `add-vscode-debug-session` 提供 CodeLLDB 调试入口（自动加载随包 `biu_lldb.py`、`Mobius: Debug Current File`），并通过 `add-vscode-debug-ui` 提供 CodeLLDB `Mobius` 语言调试视图（随包 `biu_codelldb_ui.py`/静态资源、`biu ui`、`mobius.debug.showLanguageView`；见 [tools/vscode/README.md](../tools/vscode/README.md)）。该视图不注入 CodeLLDB 原生 Variables/Scopes/Watch，也不是自定义 DAP 适配器。
 
 示例（编辑器配置中的命令）：
 

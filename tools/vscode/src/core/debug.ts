@@ -5,6 +5,9 @@ import * as path from 'node:path';
 export const CODELLDB_EXTENSION_ID = 'vadimcn.vscode-lldb';
 export const LLDB_PLUGIN_SETTING = 'mobius.lldb.pluginPath';
 export const MOBIUS_LANGUAGE_ID = 'mobius';
+export const DEBUG_UI_SCRIPT_NAME = 'biu_codelldb_ui.py';
+export const DEBUG_UI_HTML_NAME = 'biu_codelldb_ui.html';
+export const DEBUG_UI_JS_NAME = 'biu_codelldb_ui.js';
 
 export interface DebugConfigurationLike {
     [key: string]: unknown;
@@ -28,8 +31,12 @@ export function quoteLldbArgument(value: string): string {
     return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+export function scriptImportCommand(scriptPath: string): string {
+    return `command script import ${quoteLldbArgument(scriptPath)}`;
+}
+
 export function pluginImportCommand(pluginPath: string): string {
-    return `command script import ${quoteLldbArgument(pluginPath)}`;
+    return scriptImportCommand(pluginPath);
 }
 
 export function injectMobiusPlugin<T extends DebugConfigurationLike>(configuration: T,
@@ -53,6 +60,39 @@ function isMobiusPluginImport(command: string): boolean {
     return /command\s+script\s+import\b/.test(command) && command.includes('biu_lldb');
 }
 
+export function injectMobiusUi<T extends DebugConfigurationLike>(configuration: T,
+    uiScriptPath: string, showLanguageView: boolean): T {
+    if (!isMobiusDebugConfiguration(configuration))
+        return configuration;
+    const existingInit = configuration.initCommands;
+    if (existingInit !== undefined &&
+        (!Array.isArray(existingInit) || existingInit.some((command) => typeof command !== 'string')))
+        throw new Error('Mobius 调试配置的 initCommands 必须是字符串数组。');
+    const initCommands = existingInit === undefined ? [] : [...(existingInit as string[])];
+    if (!initCommands.some(isMobiusUiImport))
+        initCommands.push(scriptImportCommand(uiScriptPath));
+    const existingPost = configuration.postRunCommands;
+    if (existingPost !== undefined &&
+        (!Array.isArray(existingPost) || existingPost.some((command) => typeof command !== 'string')))
+        throw new Error('Mobius 调试配置的 postRunCommands 必须是字符串数组。');
+    const postRunCommands = existingPost === undefined ? [] : [...(existingPost as string[])];
+    if (showLanguageView && !postRunCommands.some(isBiuUiCommand))
+        postRunCommands.push('biu ui');
+    const result: DebugConfigurationLike = { ...configuration, initCommands };
+    if (existingPost !== undefined || showLanguageView)
+        result.postRunCommands = postRunCommands;
+    return result as T;
+}
+
+function isMobiusUiImport(command: string): boolean {
+    return /command\s+script\s+import\b/.test(command) &&
+        command.includes('biu_codelldb_ui');
+}
+
+function isBiuUiCommand(command: string): boolean {
+    return command.trim() === 'biu ui';
+}
+
 export function resolvePluginPath(configuredPath: string | undefined,
     bundledPluginPath: string, baseDirectory?: string): string {
     const configured = (configuredPath ?? '').trim();
@@ -63,16 +103,41 @@ export function resolvePluginPath(configuredPath: string | undefined,
     return path.resolve(baseDirectory ?? '.', configured);
 }
 
-export async function pluginFileIsReadable(pluginPath: string): Promise<boolean> {
+async function fileIsReadable(filePath: string): Promise<boolean> {
     try {
-        const stats = await fs.promises.stat(pluginPath);
+        const stats = await fs.promises.stat(filePath);
         if (!stats.isFile())
             return false;
-        await fs.promises.access(pluginPath, fs.constants.R_OK);
+        await fs.promises.access(filePath, fs.constants.R_OK);
         return true;
     } catch {
         return false;
     }
+}
+
+export async function pluginFileIsReadable(pluginPath: string): Promise<boolean> {
+    return fileIsReadable(pluginPath);
+}
+
+export async function filesAreReadable(filePaths: string[]): Promise<boolean> {
+    for (const filePath of filePaths) {
+        if (!await fileIsReadable(filePath))
+            return false;
+    }
+    return true;
+}
+
+export function debugUiResourcePaths(uiScriptPath: string): string[] {
+    const directory = path.dirname(uiScriptPath);
+    return [
+        uiScriptPath,
+        path.join(directory, DEBUG_UI_HTML_NAME),
+        path.join(directory, DEBUG_UI_JS_NAME)
+    ];
+}
+
+export async function debugUiResourcesAreReadable(uiScriptPath: string): Promise<boolean> {
+    return filesAreReadable(debugUiResourcePaths(uiScriptPath));
 }
 
 export function debugExecutableSuffix(platform: NodeJS.Platform = process.platform): string {

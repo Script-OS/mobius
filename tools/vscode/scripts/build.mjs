@@ -18,8 +18,16 @@ await esbuild.build({
     logLevel: 'info'
 });
 
-const pluginSource = path.join(repositoryRoot, 'tools', 'lldb', 'biu_lldb.py');
-const pluginDestination = path.join(extensionRoot, 'resources', 'lldb', 'biu_lldb.py');
-await mkdir(path.dirname(pluginDestination), { recursive: true });
-await copyFile(pluginSource, pluginDestination);
-console.log(`copied ${path.relative(extensionRoot, pluginDestination)}`);
+const resourceFiles = [
+    'biu_lldb.py',
+    'biu_codelldb_ui.py',
+    'biu_codelldb_ui.html',
+    'biu_codelldb_ui.js'
+];
+for (const resourceFile of resourceFiles) {
+    const source = path.join(repositoryRoot, 'tools', 'lldb', resourceFile);
+    const destination = path.join(extensionRoot, 'resources', 'lldb', resourceFile);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await copyFile(source, destination);
+    console.log(`copied ${path.relative(extensionRoot, destination)}`);
+}

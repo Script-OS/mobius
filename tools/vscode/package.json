@@ -81,6 +81,13 @@
           "scope": "window",
           "description": "Optional path to the Mobius LLDB Python plugin; empty uses the bundled copy.",
           "markdownDescription": "覆盖随扩展分发的 `biu_lldb.py` 路径。留空时使用扩展内置插件；相对路径按当前工作区根解析（没有工作区时按当前文件所在目录）。"
+        },
+        "mobius.debug.showLanguageView": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Automatically open the Mobius CodeLLDB language debug view when a Mobius debug session starts.",
+          "markdownDescription": "启动 Mobius 调试会话时自动打开 `Mobius` CodeLLDB 语言调试视图。关闭后仍会加载 UI 脚本，可在调试控制台执行 `biu ui` 手动打开或聚焦面板。"
         }
       }
     }

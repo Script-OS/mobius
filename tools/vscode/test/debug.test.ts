@@ -5,12 +5,18 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
     CODELLDB_EXTENSION_ID,
+    DEBUG_UI_HTML_NAME,
+    DEBUG_UI_JS_NAME,
+    DEBUG_UI_SCRIPT_NAME,
     type DebugConfigurationLike,
     createMobiusDebugConfiguration,
     debugBuildArgs,
     debugExecutableSuffix,
     debugOutputPath,
+    debugUiResourcePaths,
+    debugUiResourcesAreReadable,
     injectMobiusPlugin,
+    injectMobiusUi,
     isCodeLldbAvailable,
     isMobiusDebugConfiguration,
     pluginFileIsReadable,
@@ -144,4 +150,98 @@ test('missing CodeLLDB is detected through the extension lookup', () => {
     }), true);
     assert.equal(isCodeLldbAvailable(() => undefined), false);
     assert.deepEqual(requested, [CODELLDB_EXTENSION_ID]);
+});
+
+test('injects the debug UI and auto-opens it by default', () => {
+    const original = {
+        sourceLanguages: ['mobius'],
+        initCommands: ['# user init'],
+        postRunCommands: ['# user post'],
+        expressions: 'native',
+        program: '/tmp/demo',
+        cwd: '/tmp'
+    };
+    const withPlugin = injectMobiusPlugin(original, '/tmp/plugin dir/biu_lldb.py');
+    const withUi = injectMobiusUi(withPlugin, '/tmp/ui dir/biu_codelldb_ui.py', true);
+    assert.deepEqual(original.initCommands, ['# user init']);
+    assert.deepEqual(original.postRunCommands, ['# user post']);
+    assert.deepEqual(withPlugin.postRunCommands, ['# user post']);
+    assert.deepEqual(withUi.initCommands, [
+        '# user init',
+        'command script import "/tmp/plugin dir/biu_lldb.py"',
+        'command script import "/tmp/ui dir/biu_codelldb_ui.py"'
+    ]);
+    assert.deepEqual(withUi.postRunCommands, ['# user post', 'biu ui']);
+    assert.equal(withUi.expressions, 'native');
+    assert.equal(withUi.program, '/tmp/demo');
+    assert.equal(withUi.cwd, '/tmp');
+
+    const again = injectMobiusUi(withUi, '/tmp/ui dir/biu_codelldb_ui.py', true);
+    assert.deepEqual(again.initCommands, withUi.initCommands);
+    assert.deepEqual(again.postRunCommands, withUi.postRunCommands);
+});
+
+test('loads the debug UI without auto-open when disabled', () => {
+    const original = {
+        sourceLanguages: ['mobius'],
+        initCommands: ['command script import "/tmp/plugin/biu_lldb.py"'],
+        postRunCommands: ['# user post']
+    };
+    const injected = injectMobiusUi(original, '/tmp/ui/biu_codelldb_ui.py', false);
+    assert.deepEqual(injected.initCommands, [
+        ...original.initCommands,
+        'command script import "/tmp/ui/biu_codelldb_ui.py"'
+    ]);
+    assert.deepEqual(injected.postRunCommands, ['# user post']);
+
+    const withoutPost = injectMobiusUi<DebugConfigurationLike>(
+        { sourceLanguages: ['mobius'] },
+        '/tmp/ui/biu_codelldb_ui.py',
+        false
+    );
+    assert.equal(Object.prototype.hasOwnProperty.call(withoutPost, 'postRunCommands'), false);
+    assert.deepEqual(withoutPost.initCommands,
+        ['command script import "/tmp/ui/biu_codelldb_ui.py"']);
+});
+
+test('does not inject the debug UI into non-Mobius configurations', () => {
+    const original = {
+        sourceLanguages: ['cpp'],
+        initCommands: ['# cpp init'],
+        postRunCommands: ['# cpp post']
+    };
+    assert.equal(injectMobiusUi(original, '/tmp/ui/biu_codelldb_ui.py', true), original);
+});
+
+test('rejects non-string postRunCommands during UI injection', () => {
+    assert.throws(
+        () => injectMobiusUi({ sourceLanguages: ['mobius'], postRunCommands: [123] },
+            '/tmp/ui/biu_codelldb_ui.py', true),
+        /postRunCommands/
+    );
+});
+
+test('debug UI resources are a readable script/html/js set', async () => {
+    const script = '/extension/resources/lldb/' + DEBUG_UI_SCRIPT_NAME;
+    const paths = debugUiResourcePaths(script);
+    assert.deepEqual(paths, [
+        script,
+        path.join('/extension/resources/lldb', DEBUG_UI_HTML_NAME),
+        path.join('/extension/resources/lldb', DEBUG_UI_JS_NAME)
+    ]);
+
+    const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mobius ui '));
+    try {
+        const scriptPath = path.join(directory, DEBUG_UI_SCRIPT_NAME);
+        const htmlPath = path.join(directory, DEBUG_UI_HTML_NAME);
+        const jsPath = path.join(directory, DEBUG_UI_JS_NAME);
+        await fs.promises.writeFile(scriptPath, '# ui\n');
+        await fs.promises.writeFile(htmlPath, '<html></html>\n');
+        await fs.promises.writeFile(jsPath, '// ui\n');
+        assert.equal(await debugUiResourcesAreReadable(scriptPath), true);
+        await fs.promises.rm(jsPath);
+        assert.equal(await debugUiResourcesAreReadable(scriptPath), false);
+    } finally {
+        await fs.promises.rm(directory, { recursive: true, force: true });
+    }
 });

@@ -1,8 +1,13 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
+    DEBUG_UI_HTML_NAME,
+    DEBUG_UI_JS_NAME,
+    DEBUG_UI_SCRIPT_NAME,
     LLDB_PLUGIN_SETTING,
+    debugUiResourcesAreReadable,
     injectMobiusPlugin,
+    injectMobiusUi,
     isMobiusDebugConfiguration,
     pluginFileIsReadable,
     resolvePluginPath
@@ -18,7 +23,12 @@ export function registerMobiusDebugProvider(context: vscode.ExtensionContext): v
 }
 
 class MobiusDebugConfigurationProvider implements vscode.DebugConfigurationProvider {
-    constructor(private readonly context: vscode.ExtensionContext) { }
+    private readonly uiScriptPath: string;
+
+    constructor(private readonly context: vscode.ExtensionContext) {
+        this.uiScriptPath = context.asAbsolutePath(
+            path.join('resources', 'lldb', DEBUG_UI_SCRIPT_NAME));
+    }
 
     async resolveDebugConfiguration(folder: vscode.WorkspaceFolder | undefined,
         configuration: vscode.DebugConfiguration): Promise<vscode.DebugConfiguration | undefined> {
@@ -33,8 +43,19 @@ class MobiusDebugConfigurationProvider implements vscode.DebugConfigurationProvi
             );
             return undefined;
         }
+        if (!await debugUiResourcesAreReadable(this.uiScriptPath)) {
+            await showMobiusError(
+                `找不到 Mobius CodeLLDB 调试界面资源：${this.uiScriptPath}。` +
+                `需要同目录的 ${DEBUG_UI_SCRIPT_NAME}、${DEBUG_UI_HTML_NAME} 和 ${DEBUG_UI_JS_NAME}；` +
+                '请重新构建或重新安装扩展。'
+            );
+            return undefined;
+        }
+        const showLanguageView = vscode.workspace.getConfiguration('mobius')
+            .get<boolean>('debug.showLanguageView', true);
         try {
-            return injectMobiusPlugin(configuration, pluginPath) as vscode.DebugConfiguration;
+            const withPlugin = injectMobiusPlugin(configuration, pluginPath);
+            return injectMobiusUi(withPlugin, this.uiScriptPath, showLanguageView) as vscode.DebugConfiguration;
         } catch (error) {
             await showMobiusError(errorMessage(error));
             return undefined;

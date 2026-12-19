@@ -18,7 +18,7 @@ test('extension identity contributes Mobius language support and commands', () =
             languages: Array<{ id: string; aliases: string[]; extensions: string[]; configuration: string }>;
             grammars: Array<{ language: string; scopeName: string; path: string }>;
             commands: Array<{ command: string; title: string }>;
-            configuration: { properties: Record<string, { default?: string }> };
+            configuration: { properties: Record<string, { default?: string | boolean; type?: string }> };
             debuggers?: unknown[];
         };
         extensionDependencies?: string[];
@@ -44,10 +44,18 @@ test('extension identity contributes Mobius language support and commands', () =
     assert.ok(commandIds.includes('mobius.restartLanguageServer'));
     assert.equal(pkg.contributes.configuration.properties['mobius.compilerPath'].default, 'biu');
     assert.equal(pkg.contributes.configuration.properties['mobius.lldb.pluginPath'].default, '');
+    assert.equal(pkg.contributes.configuration.properties['mobius.debug.showLanguageView'].default, true);
+    assert.equal(pkg.contributes.configuration.properties['mobius.debug.showLanguageView'].type, 'boolean');
     assert.ok(pkg.activationEvents.includes('onDebugResolve:lldb'));
     assert.ok(pkg.activationEvents.includes('onCommand:mobius.debugCurrentFile'));
     assert.ok(!(pkg.extensionDependencies ?? []).includes('vadimcn.vscode-lldb'));
     assert.equal(pkg.contributes.debuggers, undefined);
+});
+
+test('debug UI source assets exist next to the LLDB plugin', () => {
+    const lldbRoot = path.resolve(EXTENSION_ROOT, '..', '..', 'tools', 'lldb');
+    for (const file of ['biu_codelldb_ui.py', 'biu_codelldb_ui.html', 'biu_codelldb_ui.js'])
+        assert.ok(fs.existsSync(path.join(lldbRoot, file)), `missing ${file}`);
 });
 
 test('TextMate grammar covers Mobius lexical categories', () => {

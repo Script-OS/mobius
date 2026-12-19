@@ -131,17 +131,25 @@ target_include_directories(mlir_gen_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(mlir_gen_test PRIVATE ${MLIR_LIBRARY} ${MLIR_LLVM_SYSTEM_LIBRARY})
 add_test(NAME mlir_gen_test COMMAND mlir_gen_test)
 
-# --- LLDB Python 插件集成测试（docs/debugging.md 阶段 2）---
-# 需要可用的 LLDB（优先 lldb-20）与 Python 3；缺少任意一个时该测试不注册。
+# --- Python 调试 UI 与 LLDB 插件集成测试（docs/debugging.md 阶段 3）---
+# UI 控制逻辑只需 Python 3；LLDB 插件命令测试还需要可用的 LLDB（优先 lldb-20）。
 find_package(Python3 COMPONENTS Interpreter QUIET)
 find_program(LLDB_EXECUTABLE NAMES lldb-20 lldb)
-if(Python3_Interpreter_FOUND AND LLDB_EXECUTABLE)
-  add_test(NAME lldb_plugin_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/lldb_plugin_test.py
-            $<TARGET_FILE:compiler> ${LLDB_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(lldb_plugin_test PROPERTIES TIMEOUT 240)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME vscode_debug_ui_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/vscode_debug_ui_test.py
+            ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(vscode_debug_ui_test PROPERTIES TIMEOUT 60)
+  if(LLDB_EXECUTABLE)
+    add_test(NAME lldb_plugin_test
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/lldb_plugin_test.py
+              $<TARGET_FILE:compiler> ${LLDB_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(lldb_plugin_test PROPERTIES TIMEOUT 240)
+  else()
+    message(STATUS "LLDB 未找到，跳过 lldb_plugin_test")
+  endif()
 else()
-  message(STATUS "LLDB/Python3 未找到，跳过 lldb_plugin_test")
+  message(STATUS "Python3 未找到，跳过 vscode_debug_ui_test 与 lldb_plugin_test")
 endif()
 
 set(CPACK_PROJECT_NAME ${PROJECT_NAME})
