@@ -1,11 +1,9 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
-    DEBUG_UI_HTML_NAME,
-    DEBUG_UI_JS_NAME,
     DEBUG_UI_SCRIPT_NAME,
     LLDB_PLUGIN_SETTING,
-    debugUiResourcesAreReadable,
+    debugUiScriptIsReadable,
     injectMobiusPlugin,
     injectMobiusUi,
     isMobiusDebugConfiguration,
@@ -43,19 +41,16 @@ class MobiusDebugConfigurationProvider implements vscode.DebugConfigurationProvi
             );
             return undefined;
         }
-        if (!await debugUiResourcesAreReadable(this.uiScriptPath)) {
+        if (!await debugUiScriptIsReadable(this.uiScriptPath)) {
             await showMobiusError(
-                `找不到 Mobius CodeLLDB 调试界面资源：${this.uiScriptPath}。` +
-                `需要同目录的 ${DEBUG_UI_SCRIPT_NAME}、${DEBUG_UI_HTML_NAME} 和 ${DEBUG_UI_JS_NAME}；` +
-                '请重新构建或重新安装扩展。'
+                `找不到 Mobius 调试桥接脚本：${this.uiScriptPath}。` +
+                `需要同目录的 ${DEBUG_UI_SCRIPT_NAME}；请重新构建或重新安装扩展。`
             );
             return undefined;
         }
-        const showLanguageView = vscode.workspace.getConfiguration('mobius')
-            .get<boolean>('debug.showLanguageView', true);
         try {
             const withPlugin = injectMobiusPlugin(configuration, pluginPath);
-            return injectMobiusUi(withPlugin, this.uiScriptPath, showLanguageView) as vscode.DebugConfiguration;
+            return injectMobiusUi(withPlugin, this.uiScriptPath) as vscode.DebugConfiguration;
         } catch (error) {
             await showMobiusError(errorMessage(error));
             return undefined;

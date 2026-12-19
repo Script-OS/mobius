@@ -9,7 +9,7 @@ function readJson<T>(relativePath: string): T {
     return JSON.parse(fs.readFileSync(path.join(EXTENSION_ROOT, relativePath), 'utf8')) as T;
 }
 
-test('extension identity contributes Mobius language support and commands', () => {
+test('extension identity contributes Mobius language support, debug view and commands', () => {
     const pkg = readJson<{
         displayName: string;
         engines: { vscode: string };
@@ -18,8 +18,10 @@ test('extension identity contributes Mobius language support and commands', () =
             languages: Array<{ id: string; aliases: string[]; extensions: string[]; configuration: string }>;
             breakpoints?: Array<{ language: string }>;
             grammars: Array<{ language: string; scopeName: string; path: string }>;
-            commands: Array<{ command: string; title: string }>;
-            configuration: { properties: Record<string, { default?: string | boolean; type?: string }> };
+            commands: Array<{ command: string; title: string; icon?: string }>;
+            views?: { debug?: Array<{ id: string; name: string; when?: string }> };
+            menus?: { 'view/title'?: Array<{ command: string; when?: string; group?: string }> };
+            configuration: { properties: Record<string, { default?: string | boolean; type?: string; description?: string; markdownDescription?: string }> };
             debuggers?: unknown[];
         };
         extensionDependencies?: string[];
@@ -45,20 +47,39 @@ test('extension identity contributes Mobius language support and commands', () =
     assert.ok(commandIds.includes('mobius.runCurrentFile'));
     assert.ok(commandIds.includes('mobius.debugCurrentFile'));
     assert.ok(commandIds.includes('mobius.restartLanguageServer'));
+    assert.ok(commandIds.includes('mobius.debug.showLanguageView'));
+    assert.ok(commandIds.includes('mobius.debug.refreshLanguageView'));
+
+    const languageView = pkg.contributes.views?.debug?.find((view) => view.id === 'mobius.debug.languageView');
+    assert.ok(languageView);
+    assert.equal(languageView.name, 'Mobius');
+    assert.equal(languageView.when, 'mobius.debug.sessionActive');
+    const refreshMenu = pkg.contributes.menus?.['view/title']?.find((entry) =>
+        entry.command === 'mobius.debug.refreshLanguageView');
+    assert.ok(refreshMenu);
+    assert.equal(refreshMenu.when, 'view == mobius.debug.languageView');
+    assert.equal(refreshMenu.group, 'navigation');
+
+    const showLanguageView = pkg.contributes.configuration.properties['mobius.debug.showLanguageView'];
+    assert.equal(showLanguageView.default, true);
+    assert.equal(showLanguageView.type, 'boolean');
+    assert.match(showLanguageView.description ?? '', /Run and Debug/);
+    assert.match(showLanguageView.markdownDescription ?? '', /Show Language View/);
     assert.equal(pkg.contributes.configuration.properties['mobius.compilerPath'].default, 'biu');
     assert.equal(pkg.contributes.configuration.properties['mobius.lldb.pluginPath'].default, '');
-    assert.equal(pkg.contributes.configuration.properties['mobius.debug.showLanguageView'].default, true);
-    assert.equal(pkg.contributes.configuration.properties['mobius.debug.showLanguageView'].type, 'boolean');
     assert.ok(pkg.activationEvents.includes('onDebugResolve:lldb'));
     assert.ok(pkg.activationEvents.includes('onCommand:mobius.debugCurrentFile'));
+    assert.ok(pkg.activationEvents.includes('onCommand:mobius.debug.showLanguageView'));
+    assert.ok(pkg.activationEvents.includes('onView:mobius.debug.languageView'));
     assert.ok(!(pkg.extensionDependencies ?? []).includes('vadimcn.vscode-lldb'));
     assert.equal(pkg.contributes.debuggers, undefined);
 });
 
-test('debug UI source assets exist next to the LLDB plugin', () => {
+test('debug UI bridge source exists next to the LLDB plugin', () => {
     const lldbRoot = path.resolve(EXTENSION_ROOT, '..', '..', 'tools', 'lldb');
-    for (const file of ['biu_codelldb_ui.py', 'biu_codelldb_ui.html', 'biu_codelldb_ui.js'])
-        assert.ok(fs.existsSync(path.join(lldbRoot, file)), `missing ${file}`);
+    assert.ok(fs.existsSync(path.join(lldbRoot, 'biu_codelldb_ui.py')));
+    for (const removed of ['biu_codelldb_ui.html', 'biu_codelldb_ui.js'])
+        assert.ok(!fs.existsSync(path.join(lldbRoot, removed)), `legacy asset ${removed} remains`);
 });
 
 test('TextMate grammar covers Mobius lexical categories', () => {

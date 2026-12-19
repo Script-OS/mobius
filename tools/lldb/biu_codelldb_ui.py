@@ -1,28 +1,24 @@
-"""CodeLLDB language debug view for Mobius.
+"""Read-only Python bridge for the Mobius VSCode language debug view.
 
 The module is loaded by CodeLLDB (through the VSCode extension) after
-``biu_lldb.py`` and registers the ``biu ui`` command.  It creates a CodeLLDB
-webview and shows the read-only language frames, scopes, variables and value
-tree returned by the structured ``biu_lldb`` service.
+``biu_lldb.py``.  The VSCode extension reads bridge state through CodeLLDB's
+DAP Python evaluation channel and renders it in its Run and Debug sidebar
+TreeView.  This module no longer creates a CodeLLDB webview or registers the
+legacy ``biu ui`` command.
 
-The bridge and host logic in this file are deliberately independent of the
-``lldb`` and ``codelldb`` modules.  Those imports live only in the runtime
-adapter classes, so the data/lifecycle logic can be tested with plain Python
-and fake services/webviews.
+The bridge and runtime adapters in this file are deliberately independent of
+the ``lldb`` and ``codelldb`` modules.  Those imports live only in the runtime
+adapter, so the data/lifecycle logic can be tested with plain Python and fake
+services/debuggers.
 """
 
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 EXPECTED_SERVICE_VERSION = 1
-WEBVIEW_TITLE = "Mobius"
-UI_HTML_NAME = "biu_codelldb_ui.html"
-UI_JS_NAME = "biu_codelldb_ui.js"
-UI_SCRIPT_PLACEHOLDER = "/*__BIU_UI_SCRIPT__*/"
 
-_HOSTS = {}
+_BRIDGES = {}
 
 
 def _text(value, fallback=""):
@@ -57,7 +53,7 @@ def _source(value):
 
 
 class DebugUiBridge:
-    """Convert the read-only LLDB service into webview state.
+    """Convert the read-only LLDB service into language debug view state.
 
     The bridge never imports lldb or codelldb.  It talks to the injected
     runtime (process state / stop key / service provider) and the service
@@ -85,7 +81,7 @@ class DebugUiBridge:
         try:
             if not isinstance(message, dict):
                 return self._finish(self._error_state(
-                    "调试面板消息格式无效。", clear_data=True))
+                    "调试视图消息格式无效。", clear_data=True))
             message_type = message.get("type")
             if message_type in ("ready", "refresh"):
                 return self.refresh()
@@ -96,10 +92,10 @@ class DebugUiBridge:
             if message_type == "collapse":
                 return self.collapse(message.get("valueReference"))
             return self._last_state
-        except Exception as error:  # keep the webview alive on unexpected data
+        except Exception as error:  # keep the bridge alive on unexpected data
             self._reset_all()
             return self._finish(self._error_state(
-                "处理 Mobius 调试面板消息失败：%s" % error, clear_data=True))
+                "处理 Mobius 调试视图消息失败：%s" % error, clear_data=True))
 
     def refresh(self):
         try:
@@ -445,138 +441,18 @@ class DebugUiBridge:
         self._reset_stop_state()
 
 
-class UiHost:
-    """Own one CodeLLDB webview and its bridge.
-
-    Creating the host does not create a webview.  ``open`` creates the webview
-    on first use, focuses/reuses it afterwards, and ``close`` releases it.  A
-    user closing the panel clears the host's webview reference through the
-    dispose event, allowing a later ``biu ui`` to create a fresh one.
-    """
-
-    def __init__(self, runtime, html, title=WEBVIEW_TITLE):
-        self._runtime = runtime
-        self._html = html
-        self._title = title
-        self._webview = None
-        self._bridge = None
-
-    @property
-    def is_open(self):
-        return self._webview is not None
-
-    def open(self):
-        if self._webview is not None:
-            self._webview.reveal()
-            self._post_refresh()
-            return
-        webview = self._runtime.create_webview(self._html, self._title)
-        self._webview = webview
-        self._bridge = DebugUiBridge(self._runtime.service, self._runtime)
-        webview.on_did_receive_message.add(
-            lambda message, target=webview: self._on_message(target, message))
-        webview.on_did_dispose.add(
-            lambda message=None, target=webview: self._on_dispose(target, message))
-        self._post_refresh()
-
-    def close(self):
-        webview = self._webview
-        self._webview = None
-        self._bridge = None
-        if webview is not None:
-            webview.dispose()
-
-    def _on_message(self, webview, message):
-        if self._webview is not webview or self._bridge is None:
-            return
-        try:
-            state = self._bridge.handle_message(message)
-        except Exception as error:  # defensive: a webview must never crash LLDB
-            state = self._fallback_error(
-                "处理 Mobius 调试面板消息失败：%s" % error)
-        webview.post_message(state)
-
-    def _on_dispose(self, webview, _message=None):
-        if self._webview is webview:
-            self._webview = None
-            self._bridge = None
-
-    def _post_refresh(self):
-        if self._webview is None or self._bridge is None:
-            return
-        try:
-            state = self._bridge.refresh()
-        except Exception as error:
-            state = self._fallback_error(
-                "刷新 Mobius 调试视图失败：%s" % error)
-        self._webview.post_message(state)
-
-    @staticmethod
-    def _fallback_error(message):
-        return {
-            "status": "error",
-            "message": message,
-            "fatal": False,
-            "frames": [],
-            "selectedFrameId": None,
-            "scopes": [],
-        }
-
-
-def run_ui_command(host, result):
-    """Run ``biu ui`` against a host and report failures through LLDB."""
-    try:
-        host.open()
-    except Exception as error:
-        result.SetError("biu: %s" % error)
-        return False
-    return True
-
-
-def load_webview_html(base_directory=None):
-    """Read the static HTML/JS assets and inline the script.
-
-    CodeLLDB's webview API has no resource-root/URI helper, so the small JS
-    resource is inlined into the HTML document at load time.  No network or
-    external script resources are used.
-    """
-    directory = Path(base_directory) if base_directory is not None else \
-        Path(__file__).resolve().parent
-    html = (directory / UI_HTML_NAME).read_text(encoding="utf-8")
-    script = (directory / UI_JS_NAME).read_text(encoding="utf-8")
-    script = script.replace("</script", "<\\/script")
-    if UI_SCRIPT_PLACEHOLDER in html:
-        html = html.replace(UI_SCRIPT_PLACEHOLDER, script)
-    else:
-        html = html.replace("</body>", "<script>\n%s\n</script>\n</body>" % script)
-    return html
-
-
 # ---- CodeLLDB / LLDB runtime adapters ---------------------------------------
 
 
 class CodeLldbRuntime:
     """Runtime adapter for a CodeLLDB debugger instance.
 
-    Only this class touches lldb and codelldb.  The bridge/host logic above
-    can be imported and tested without either module.
+    Only this class touches lldb.  The bridge logic above can be imported and
+    tested without either lldb or codelldb.
     """
 
     def __init__(self, debugger):
         self._debugger = debugger
-
-    def create_webview(self, html, title):
-        import codelldb
-
-        return codelldb.create_webview(
-            html=html,
-            title=title,
-            enable_scripts=True,
-            retain_context_when_hidden=True,
-            enable_find_widget=False,
-            preserve_focus=False,
-            preserve_orphaned=False,
-        )
 
     def service(self):
         module = sys.modules.get("biu_lldb")
@@ -634,7 +510,7 @@ class _LldbServiceAdapter:
         return self._module.debug_children(value_reference, self._debugger)
 
 
-# ---- LLDB command entry points ---------------------------------------------
+# ---- Extension bridge entry point ------------------------------------------
 
 
 def _debugger_key(debugger):
@@ -647,29 +523,24 @@ def _debugger_key(debugger):
     return id(debugger)
 
 
-def _host_for(debugger):
+def _bridge_for(debugger):
     key = _debugger_key(debugger)
-    host = _HOSTS.get(key)
-    if host is None:
-        host = UiHost(CodeLldbRuntime(debugger), load_webview_html())
-        _HOSTS[key] = host
-    return host
+    bridge = _BRIDGES.get(key)
+    if bridge is None:
+        runtime = CodeLldbRuntime(debugger)
+        bridge = DebugUiBridge(runtime.service, runtime)
+        _BRIDGES[key] = bridge
+    return bridge
 
 
-def cmd_ui(debugger, command, result, internal_dict):
-    if command.strip():
-        result.SetError("biu: 用法：biu ui")
-        return
-    try:
-        host = _host_for(debugger)
-    except Exception as error:
-        result.SetError("biu: %s" % error)
-        return
-    run_ui_command(host, result)
-
-
-def __lldb_init_module(debugger, internal_dict):
-    debugger.HandleCommand(
-        "command script add -o -f %s.cmd_ui -h 'Show the Mobius language debug view' biu ui"
-        % __name__
-    )
+def extension_message(message_type, frame_id=None, value_reference=None):
+    """Handle a read-only command from the VSCode language debug view."""
+    module = sys.modules.get("biu_lldb")
+    if module is None:
+        import biu_lldb as module
+    message = {"type": message_type}
+    if frame_id is not None:
+        message["frameId"] = frame_id
+    if value_reference is not None:
+        message["valueReference"] = value_reference
+    return _bridge_for(module.current_debugger()).handle_message(message)

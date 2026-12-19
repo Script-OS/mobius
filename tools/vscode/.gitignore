@@ -3,8 +3,6 @@ out/
 dist/
 resources/lldb/biu_lldb.py
 resources/lldb/biu_codelldb_ui.py
-resources/lldb/biu_codelldb_ui.html
-resources/lldb/biu_codelldb_ui.js
 *.vsix
 .vscode-test/
 npm-debug.log*

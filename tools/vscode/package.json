@@ -25,6 +25,9 @@
     "onCommand:mobius.runCurrentFile",
     "onCommand:mobius.restartLanguageServer",
     "onCommand:mobius.debugCurrentFile",
+    "onCommand:mobius.debug.showLanguageView",
+    "onCommand:mobius.debug.refreshLanguageView",
+    "onView:mobius.debug.languageView",
     "onDebugResolve:lldb"
   ],
   "contributes": {
@@ -45,6 +48,15 @@
         "language": "mobius"
       }
     ],
+    "views": {
+      "debug": [
+        {
+          "id": "mobius.debug.languageView",
+          "name": "Mobius",
+          "when": "mobius.debug.sessionActive"
+        }
+      ]
+    },
     "grammars": [
       {
         "language": "mobius",
@@ -68,8 +80,26 @@
       {
         "command": "mobius.restartLanguageServer",
         "title": "Mobius: Restart Language Server"
+      },
+      {
+        "command": "mobius.debug.showLanguageView",
+        "title": "Mobius: Show Language View"
+      },
+      {
+        "command": "mobius.debug.refreshLanguageView",
+        "title": "Mobius: Refresh Language View",
+        "icon": "$(refresh)"
       }
     ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "mobius.debug.refreshLanguageView",
+          "when": "view == mobius.debug.languageView",
+          "group": "navigation"
+        }
+      ]
+    },
     "configuration": {
       "title": "Mobius",
       "properties": {
@@ -91,8 +121,8 @@
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Automatically open the Mobius CodeLLDB language debug view when a Mobius debug session starts.",
-          "markdownDescription": "启动 Mobius 调试会话时自动打开 `Mobius` CodeLLDB 语言调试视图。关闭后仍会加载 UI 脚本，可在调试控制台执行 `biu ui` 手动打开或聚焦面板。"
+          "description": "Automatically show and focus the Mobius language view in the Run and Debug sidebar when a Mobius debug session starts.",
+          "markdownDescription": "启动 Mobius 调试会话时自动显示并聚焦 Run and Debug 侧栏中的 `Mobius` 语言调试视图。关闭后仍可通过 `Mobius: Show Language View` 命令或 Run and Debug 侧栏打开。"
         }
       }
     }

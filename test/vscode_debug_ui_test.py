@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pure-Python tests for tools/lldb/biu_codelldb_ui.py.
 
-The tests deliberately do not import lldb or codelldb.  They use fake debugger
-services and fake webviews to exercise the frame/scope/value-tree bridge, the
-webview lifecycle, the ``biu ui`` command wrapper and all state transitions.
+The tests deliberately do not import lldb or codelldb.  They use fake
+services, runtimes and debuggers to exercise the frame/scope/value-tree
+bridge, the ``extension_message`` entry point and all state transitions.
 """
 
 import copy
@@ -239,56 +239,20 @@ def make_new_stop_service():
     return service
 
 
-class FakeEvent:
-    def __init__(self):
-        self.handlers = []
+class FakeBiuLldb:
+    def __init__(self, debugger):
+        self.debugger = debugger
 
-    def add(self, handler):
-        self.handlers.append(handler)
-
-    def emit(self, *args):
-        for handler in list(self.handlers):
-            handler(*args)
-
-
-class FakeWebview:
-    def __init__(self, html, title):
-        self.html = html
-        self.title = title
-        self.on_did_receive_message = FakeEvent()
-        self.on_did_dispose = FakeEvent()
-        self.messages = []
-        self.reveal_count = 0
-        self.dispose_count = 0
-
-    def reveal(self, *args, **kwargs):
-        self.reveal_count += 1
-
-    def post_message(self, message):
-        self.messages.append(message)
-
-    def dispose(self):
-        self.dispose_count += 1
-
-
-class FakeResult:
-    def __init__(self):
-        self.errors = []
-
-    def SetError(self, message):
-        self.errors.append(message)
+    def current_debugger(self):
+        return self.debugger
 
 
 class FakeDebugger:
     def __init__(self, debugger_id=7):
         self._id = debugger_id
-        self.commands = []
 
     def GetID(self):
         return self._id
-
-    def HandleCommand(self, command):
-        self.commands.append(command)
 
 
 class FakeRuntime:
@@ -300,8 +264,6 @@ class FakeRuntime:
         self.key_value = key
         self.process_state_calls = 0
         self.stop_key_calls = 0
-        self.create_error = None
-        self.webviews = []
 
     def service(self):
         self.service_calls += 1
@@ -316,13 +278,6 @@ class FakeRuntime:
     def stop_key(self):
         self.stop_key_calls += 1
         return self.key_value
-
-    def create_webview(self, html, title):
-        if self.create_error is not None:
-            raise self.create_error
-        webview = FakeWebview(html, title)
-        self.webviews.append(webview)
-        return webview
 
 
 class FakeService:
@@ -391,111 +346,111 @@ def child_named(item, name):
 def test_module_does_not_require_debugger_modules(ui):
     check("lldb" not in sys.modules, "importing the UI module imported lldb")
     check("codelldb" not in sys.modules, "importing the UI module imported codelldb")
+    check("biu_lldb" not in sys.modules, "importing the UI module imported biu_lldb")
+    for removed in ("UiHost", "run_ui_command", "load_webview_html", "cmd_ui",
+                    "__lldb_init_module", "UI_HTML_NAME", "UI_JS_NAME"):
+        check(not hasattr(ui, removed), "legacy webview API %s remains" % removed)
 
 
-def test_webview_assets_are_self_contained(ui):
-    html = ui.load_webview_html()
-    check(ui.UI_SCRIPT_PLACEHOLDER not in html, "script placeholder was not removed")
-    check("acquireVsCodeApi" in html, "webview script was not inlined")
-    check("id=\"frames\"" in html and "id=\"scopes\"" in html,
-          "webview panels are missing")
-    check("<title>Mobius</title>" in html, "webview title is missing")
-    check("default-src 'none'" in html, "webview CSP is missing")
-    for forbidden in ("http://", "https://", "<link", "src=\""):
-        check(forbidden not in html, "webview contains external resource marker %r" % forbidden)
-    script = (Path(ui.__file__).resolve().parent / ui.UI_JS_NAME).read_text(encoding="utf-8")
-    check("fetch(" not in script and "XMLHttpRequest" not in script,
-          "webview script uses network APIs")
-
-
-def test_command_registration_and_error_paths(ui):
-    debugger = FakeDebugger(42)
-    ui.__lldb_init_module(debugger, {})
-    check(any("biu ui" in command and "cmd_ui" in command
-              for command in debugger.commands),
-          "biu ui command was not registered: %r" % debugger.commands)
-
-    result = FakeResult()
-    ui.cmd_ui(debugger, "unexpected", result, {})
-    check(result.errors and "用法" in result.errors[-1],
-          "biu ui accepted unexpected command arguments")
-
-    class RaisingHost:
-        def open(self):
-            raise RuntimeError("webview factory failed")
-
-    result = FakeResult()
-    check(ui.run_ui_command(RaisingHost(), result) is False,
-          "run_ui_command did not report a failure")
-    check(result.errors and result.errors[-1].startswith("biu: "),
-          "run_ui_command did not set an LLDB error")
-
-
-def test_host_lifecycle_and_message_flow(ui):
-    service = make_fixture_service()
-    runtime = FakeRuntime(service)
-    host = ui.UiHost(runtime, "<html><body>Mobius</body></html>", title="Mobius")
-    result = FakeResult()
-    check(ui.run_ui_command(host, result) is True, "biu ui command failed")
-    check(len(runtime.webviews) == 1, "webview was not created")
-    webview = runtime.webviews[0]
-    check(webview.title == "Mobius", "webview title mismatch")
-    check("Mobius" in webview.html, "webview HTML mismatch")
-    check(host.is_open, "host is not open after biu ui")
-    check(webview.messages and webview.messages[-1]["status"] == "stopped",
-          "initial webview state was not posted")
-
-    host.open()
-    check(len(runtime.webviews) == 1, "biu ui created a duplicate webview")
-    check(webview.reveal_count == 1, "existing webview was not revealed")
-
-    previous_messages = len(webview.messages)
-    webview.on_did_receive_message.emit({"type": "refresh"})
-    check(len(webview.messages) > previous_messages,
-          "refresh message did not post a state")
-    check(webview.messages[-1]["status"] == "stopped",
-          "refresh state is not stopped")
-
-    webview.on_did_receive_message.emit({"type": "expand", "valueReference": 1001})
-    variables = scope_named(webview.messages[-1], "Locals")["variables"]
-    xs = next(variable for variable in variables if variable["name"] == "xs")
-    check(xs.get("expanded") is True, "expand message did not expand xs")
-    check([child["name"] for child in xs.get("children", [])] == ["[0]", "[1]", "[2]"],
-          "expand message returned wrong children")
-    webview.on_did_receive_message.emit({"type": "collapse", "valueReference": 1001})
-    variables = scope_named(webview.messages[-1], "Locals")["variables"]
-    xs = next(variable for variable in variables if variable["name"] == "xs")
-    check(xs.get("expanded") is False, "collapse message did not collapse xs")
-
-    webview.on_did_dispose.emit(None)
-    check(not host.is_open, "dispose callback did not clear the host")
-
-    host.open()
-    check(len(runtime.webviews) == 2, "reopening did not create a new webview")
-    new_webview = runtime.webviews[1]
-    new_messages = len(new_webview.messages)
-    webview.on_did_receive_message.emit({"type": "refresh"})
-    check(len(new_webview.messages) == new_messages,
-          "message from a disposed webview reached the new webview")
-
-    host.close()
-    check(new_webview.dispose_count == 1, "close did not dispose the webview")
-    check(not host.is_open, "host remained open after close")
-
-
-def test_command_uses_registered_host(ui):
-    service = make_fixture_service()
-    runtime = FakeRuntime(service)
-    host = ui.UiHost(runtime, "<html></html>")
-    debugger = FakeDebugger(99)
-    ui._HOSTS[99] = host
+def run_with_extension_bridge(ui, biu_module, runtime_factory, callback):
+    previous_module = sys.modules.get("biu_lldb")
+    previous_runtime = ui.CodeLldbRuntime
+    previous_bridges = dict(ui._BRIDGES)
+    ui._BRIDGES.clear()
+    sys.modules["biu_lldb"] = biu_module
+    ui.CodeLldbRuntime = runtime_factory
     try:
-        result = FakeResult()
-        ui.cmd_ui(debugger, "", result, {})
-        check(not result.errors, "cmd_ui reported an error: %r" % result.errors)
-        check(len(runtime.webviews) == 1, "cmd_ui did not open the webview")
+        return callback()
     finally:
-        ui._HOSTS.pop(99, None)
+        ui.CodeLldbRuntime = previous_runtime
+        ui._BRIDGES.clear()
+        ui._BRIDGES.update(previous_bridges)
+        if previous_module is None:
+            sys.modules.pop("biu_lldb", None)
+        else:
+            sys.modules["biu_lldb"] = previous_module
+
+
+def test_extension_message_commands_and_debugger_isolation(ui):
+    service_inner = make_fixture_service()
+    runtime_inner = FakeRuntime(service_inner, key=("pid", 1, 1))
+    service_second = make_new_stop_service()
+    runtime_second = FakeRuntime(service_second, key=("pid", 2, 1))
+    debugger_inner = FakeDebugger(1)
+    debugger_second = FakeDebugger(2)
+    runtimes = {1: runtime_inner, 2: runtime_second}
+    biu_module = FakeBiuLldb(debugger_inner)
+
+    def scenario():
+        state = ui.extension_message("refresh")
+        check(state["status"] == "stopped", "extension refresh is not stopped")
+        check([frame["name"] for frame in state["frames"]][:2] == [
+            "biu_def$.demo$inner$0",
+            "biu_def$.demo$outer$0",
+        ], "extension refresh returned wrong frames")
+
+        state = ui.extension_message("expand", value_reference=1001)
+        xs = variable_named(scope_named(state, "Locals"), "xs")
+        check(xs.get("expanded") is True, "extension expand did not expand xs")
+        check([child["name"] for child in xs.get("children", [])] == ["[0]", "[1]", "[2]"],
+              "extension expand returned wrong children")
+
+        state = ui.extension_message("collapse", value_reference=1001)
+        xs = variable_named(scope_named(state, "Locals"), "xs")
+        check(xs.get("expanded") is False, "extension collapse did not collapse xs")
+
+        state = ui.extension_message("selectFrame", frame_id=2)
+        check(state["selectedFrameId"] == 2, "extension selectFrame failed")
+        check(scope_named(state, "Locals")["variables"][0]["name"] == "n",
+              "extension selectFrame did not load outer scopes")
+
+        biu_module.debugger = debugger_second
+        state = ui.extension_message("refresh")
+        check([frame["name"] for frame in state["frames"]] == [
+            "biu_def$.demo$second$0",
+        ], "second debugger did not get its own bridge")
+        check(len(ui._BRIDGES) == 2, "bridges were not isolated per debugger")
+
+        biu_module.debugger = debugger_inner
+        state = ui.extension_message("refresh")
+        check(state["selectedFrameId"] == 2,
+              "first debugger bridge state was clobbered by the second")
+        return True
+
+    check(run_with_extension_bridge(ui, biu_module,
+                                    lambda debugger: runtimes[debugger.GetID()],
+                                    scenario),
+          "extension bridge scenario failed")
+
+
+def test_extension_message_service_errors(ui):
+    service = make_fixture_service()
+    runtime = FakeRuntime(service)
+    debugger = FakeDebugger(3)
+    biu_module = FakeBiuLldb(debugger)
+
+    def scenario():
+        state = ui.extension_message("refresh")
+        check(state["status"] == "stopped", "extension refresh is not stopped")
+        service.DEBUGGER_SERVICE_VERSION = 2
+        state = ui.extension_message("refresh")
+        check(state["status"] == "error" and state["fatal"] is True,
+              "extension version mismatch was not fatal")
+        check(state["frames"] == [] and state["scopes"] == [],
+              "extension version mismatch kept data")
+        service.DEBUGGER_SERVICE_VERSION = 1
+        runtime.service_error = RuntimeError("import failed")
+        state = ui.extension_message("refresh")
+        check(state["status"] == "error" and state["fatal"] is True,
+              "extension service failure was not fatal")
+        check("import failed" in state["message"],
+              "extension service failure lost detail")
+        return True
+
+    check(run_with_extension_bridge(ui, biu_module,
+                                    lambda debugger: runtime,
+                                    scenario),
+          "extension error scenario failed")
 
 
 def test_bridge_frames_scopes_and_outer_selection(ui):
@@ -837,14 +792,10 @@ def run_tests(module):
     tests = [
         ("module imports need no debugger modules",
          lambda: test_module_does_not_require_debugger_modules(module)),
-        ("static webview assets are self-contained",
-         lambda: test_webview_assets_are_self_contained(module)),
-        ("biu ui command registration and error paths",
-         lambda: test_command_registration_and_error_paths(module)),
-        ("webview lifecycle and message flow",
-         lambda: test_host_lifecycle_and_message_flow(module)),
-        ("biu ui uses the registered host",
-         lambda: test_command_uses_registered_host(module)),
+        ("extension_message commands and per-debugger isolation",
+         lambda: test_extension_message_commands_and_debugger_isolation(module)),
+        ("extension_message service version and errors",
+         lambda: test_extension_message_service_errors(module)),
         ("language frames, scopes and outer-frame selection",
          lambda: test_bridge_frames_scopes_and_outer_selection(module)),
         ("value tree containers and iterators",

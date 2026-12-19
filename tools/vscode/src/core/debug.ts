@@ -6,8 +6,7 @@ export const CODELLDB_EXTENSION_ID = 'vadimcn.vscode-lldb';
 export const LLDB_PLUGIN_SETTING = 'mobius.lldb.pluginPath';
 export const MOBIUS_LANGUAGE_ID = 'mobius';
 export const DEBUG_UI_SCRIPT_NAME = 'biu_codelldb_ui.py';
-export const DEBUG_UI_HTML_NAME = 'biu_codelldb_ui.html';
-export const DEBUG_UI_JS_NAME = 'biu_codelldb_ui.js';
+export const DEBUG_STRING_SUMMARY_COMMAND = 'settings set target.max-string-summary-length 100000';
 
 export interface DebugConfigurationLike {
     [key: string]: unknown;
@@ -61,7 +60,7 @@ function isMobiusPluginImport(command: string): boolean {
 }
 
 export function injectMobiusUi<T extends DebugConfigurationLike>(configuration: T,
-    uiScriptPath: string, showLanguageView: boolean): T {
+    uiScriptPath: string): T {
     if (!isMobiusDebugConfiguration(configuration))
         return configuration;
     const existingInit = configuration.initCommands;
@@ -71,26 +70,14 @@ export function injectMobiusUi<T extends DebugConfigurationLike>(configuration: 
     const initCommands = existingInit === undefined ? [] : [...(existingInit as string[])];
     if (!initCommands.some(isMobiusUiImport))
         initCommands.push(scriptImportCommand(uiScriptPath));
-    const existingPost = configuration.postRunCommands;
-    if (existingPost !== undefined &&
-        (!Array.isArray(existingPost) || existingPost.some((command) => typeof command !== 'string')))
-        throw new Error('Mobius 调试配置的 postRunCommands 必须是字符串数组。');
-    const postRunCommands = existingPost === undefined ? [] : [...(existingPost as string[])];
-    if (showLanguageView && !postRunCommands.some(isBiuUiCommand))
-        postRunCommands.push('biu ui');
-    const result: DebugConfigurationLike = { ...configuration, initCommands };
-    if (existingPost !== undefined || showLanguageView)
-        result.postRunCommands = postRunCommands;
-    return result as T;
+    if (!initCommands.some((command) => command.trim() === DEBUG_STRING_SUMMARY_COMMAND))
+        initCommands.push(DEBUG_STRING_SUMMARY_COMMAND);
+    return { ...configuration, initCommands } as T;
 }
 
 function isMobiusUiImport(command: string): boolean {
     return /command\s+script\s+import\b/.test(command) &&
         command.includes('biu_codelldb_ui');
-}
-
-function isBiuUiCommand(command: string): boolean {
-    return command.trim() === 'biu ui';
 }
 
 export function resolvePluginPath(configuredPath: string | undefined,
@@ -119,25 +106,8 @@ export async function pluginFileIsReadable(pluginPath: string): Promise<boolean>
     return fileIsReadable(pluginPath);
 }
 
-export async function filesAreReadable(filePaths: string[]): Promise<boolean> {
-    for (const filePath of filePaths) {
-        if (!await fileIsReadable(filePath))
-            return false;
-    }
-    return true;
-}
-
-export function debugUiResourcePaths(uiScriptPath: string): string[] {
-    const directory = path.dirname(uiScriptPath);
-    return [
-        uiScriptPath,
-        path.join(directory, DEBUG_UI_HTML_NAME),
-        path.join(directory, DEBUG_UI_JS_NAME)
-    ];
-}
-
-export async function debugUiResourcesAreReadable(uiScriptPath: string): Promise<boolean> {
-    return filesAreReadable(debugUiResourcePaths(uiScriptPath));
+export async function debugUiScriptIsReadable(uiScriptPath: string): Promise<boolean> {
+    return fileIsReadable(uiScriptPath);
 }
 
 export function debugExecutableSuffix(platform: NodeJS.Platform = process.platform): string {

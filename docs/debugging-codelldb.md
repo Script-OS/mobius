@@ -1,6 +1,6 @@
 # CodeLLDB 可行性评估与加载验证
 
-> 状态：`add-debugger-service` 的评估与手工验证记录；`add-debugger-value-tree` 在同一 Python 服务上扩展通用值树（自动化验证见 `test/lldb_plugin_test.py`，纯 `lldb-20`），不改变 CodeLLDB 原生 Variables/Scopes/Watch 的结论。VSCode 语言支持由 `add-vscode-language-support` 提供；VSCode 调试入口、CodeLLDB 配置 provider 与插件自动加载由 `add-vscode-debug-session` 提供；CodeLLDB `Mobius` 语言调试视图由 `add-vscode-debug-ui` 提供。本评估关于 CodeLLDB 执行控制与原生变量面板的结论不变。详见 [debugging.md](debugging.md) 的阶段 3 路线、[tools/vscode/README.md](../tools/vscode/README.md) 的扩展说明与 [tools/lldb/README.md](../tools/lldb/README.md) 的插件服务说明。
+> 状态：`add-debugger-service` 的评估与手工验证记录；`add-debugger-value-tree` 在同一 Python 服务上扩展通用值树（自动化验证见 `test/lldb_plugin_test.py`，纯 `lldb-20`），不改变 CodeLLDB 原生 Variables/Scopes/Watch 的结论。VSCode 语言支持由 `add-vscode-language-support` 提供；VSCode 调试入口、CodeLLDB 配置 provider 与插件自动加载由 `add-vscode-debug-session` 提供；语言调试视图最初由 `add-vscode-debug-ui` 以 CodeLLDB webview 提供，随后由 `move-vscode-debug-ui-to-sidebar` 迁移为 Run and Debug 侧栏原生 TreeView，旧 `biu ui` 命令和编辑器 webview 已移除。本评估关于 CodeLLDB 执行控制与原生变量面板的结论不变。详见 [debugging.md](debugging.md) 的阶段 3 路线、[tools/vscode/README.md](../tools/vscode/README.md) 的扩展说明与 [tools/lldb/README.md](../tools/lldb/README.md) 的插件服务说明。
 
 ## 1. 验证环境与配置
 
@@ -91,39 +91,38 @@ biu print captured
 - 原生 Watch/Evaluate 不能解析 `captured`、`p.x` 等 Mobius 表达式；
 - 在 `expressions: "python"` 模式下的 Python 表达式可以调用本插件服务（例如 `?__import__('biu_lldb').debug_frames()`），但这只是调用 Python 服务，不是 Mobius 表达式求值；
 - 原生调用栈不会自动过滤运行期 C 帧；语言帧视图由 `biu frames` 或本插件服务提供；
-- 服务的通用值树可以返回容器/字符串/迭代器/函数/closure/class/type_spec 子值，但这些结果只存在于 LLDB Python 服务的返回值中，不会自动注入 CodeLLDB 原生 Variables/Scopes/Watch 面板；需要由 webview、自定义 DAP 适配器或 VSCode 扩展消费服务输出。
+- 服务的通用值树可以返回容器/字符串/迭代器/函数/closure/class/type_spec 子值，但这些结果只存在于 LLDB Python 服务的返回值中，不会自动注入 CodeLLDB 原生 Variables/Scopes/Watch 面板；需要由 VSCode 扩展等 UI 消费服务输出（当前为 Run and Debug 侧栏原生 TreeView），自定义 DAP 适配器仍是可选的后续方向。
 
 ### 2.4 VSCode 扩展自动集成
 
 `add-vscode-debug-session` 在现有 `tools/vscode` 扩展中把上述插件加载与调试启动接起来：
 
-- 扩展 manifest 为 `mobius` 贡献 `breakpoints` 语言类型，允许在启动调试前从 `.biu` 编辑器设置/取消源码断点；为 CodeLLDB 的 `lldb` 类型注册配置 provider；`sourceLanguages` 包含 `mobius` 时自动向 `initCommands` 追加 `command script import`（先 `biu_lldb.py`，再 `biu_codelldb_ui.py`），目标路径来自随包 `resources/lldb/`，并检测已有导入以避免重复；默认 `expressions: python`，保留用户 `initCommands`/`postRunCommands` 和显式 `expressions`，非 Mobius 配置不变。默认在 `postRunCommands` 追加 `biu ui`，由 `mobius.debug.showLanguageView` 控制自动打开，关闭时仍加载 UI 脚本。
-- 构建脚本从 `tools/lldb/` 复制 `biu_lldb.py`、`biu_codelldb_ui.py`、`biu_codelldb_ui.html` 和 `biu_codelldb_ui.js` 并纳入 VSIX；`mobius.lldb.pluginPath` 可以覆盖 LLDB 插件路径，插件和 UI 资源缺失/不可读时在启动前报错。
+- 扩展 manifest 为 `mobius` 贡献 `breakpoints` 语言类型，允许在启动调试前从 `.biu` 编辑器设置/取消源码断点；为 CodeLLDB 的 `lldb` 类型注册配置 provider；`sourceLanguages` 包含 `mobius` 时自动向 `initCommands` 追加 `command script import`（先 `biu_lldb.py`，再 `biu_codelldb_ui.py`）和 `settings set target.max-string-summary-length 100000`，目标路径来自随包 `resources/lldb/`，并检测已有导入以避免重复；默认 `expressions: python`，保留用户 `initCommands`/`postRunCommands` 和显式 `expressions`，非 Mobius 配置不变。不再向 `postRunCommands` 追加 `biu ui`；`mobius.debug.showLanguageView` 由侧栏视图管理器在会话启动时读取。
+- 构建脚本从 `tools/lldb/` 复制 `biu_lldb.py` 和 `biu_codelldb_ui.py` 并纳入 VSIX，不再复制 HTML/JS 静态资源；`mobius.lldb.pluginPath` 可以覆盖 LLDB 插件路径，插件/桥接脚本缺失或不可读时在启动前报错。
 - `Mobius: Debug Current File` 保存当前 `.biu`，检查 CodeLLDB/插件/编译器，执行 `biu build <file> -g -o <storage>/debug/<hash>/<stem>`，并在普通构建输出之外启动 `lldb` launch 会话。
 - 在 VSCode 1.143.1 + CodeLLDB 1.12.1 下验证：`onDebugResolve:lldb` 能激活扩展并注册 provider；断点停在 `demo.biu:8`；`biu frames`/`biu vars` 与 Python 服务（`DEBUGGER_SERVICE_VERSION=1`、`debug_frames()`）可用；普通构建输出未被覆盖；手动配置的自定义 `initCommands` 与 `expressions: native` 被保留；带空格的插件覆盖路径能加载；非 Mobius 配置不加载插件；编译失败、插件路径无效和缺少 CodeLLDB 时不启动调试会话。
-- 调试入口本身不实现自定义 DAP、原生 Variables/Scopes 注入或 Mobius 表达式求值；独立的 `Mobius` webview 语言视图由 `add-vscode-debug-ui` 提供。
+- 调试入口本身不实现自定义 DAP、原生 Variables/Scopes 注入或 Mobius 表达式求值；Run and Debug 侧栏语言视图由 `move-vscode-debug-ui-to-sidebar` 提供（见 2.5）。
 
-### 2.5 CodeLLDB 语言调试视图
+### 2.5 VSCode 侧栏语言调试视图
 
-`add-vscode-debug-ui` 在插件服务之上增加独立的 CodeLLDB webview 语言视图：
+`move-vscode-debug-ui-to-sidebar` 将原先的 CodeLLDB webview 替换为 Run and Debug 侧栏中的原生 TreeView：
 
-- UI 模块 `tools/lldb/biu_codelldb_ui.py` 与静态资源 `biu_codelldb_ui.html` / `biu_codelldb_ui.js` 随扩展分发；provider 按顺序加载插件与 UI 模块，`mobius.debug.showLanguageView` 默认开启并在 `postRunCommands` 追加 `biu ui`，关闭时仍加载 UI 脚本。
-- `biu ui` 创建/聚焦标题为 `Mobius` 的 webview；同一调试会话重复执行会复用已有面板，关闭后可重新创建。
-- Webview 只负责渲染与交互，消息（`refresh` / `selectFrame` / `expand` / `collapse`）由 Python bridge 处理；bridge 只调用 `debug_frames` / `debug_scopes` / `debug_variables` / `debug_children`，只读查询服务版本并在版本不匹配/服务缺失时停止调试数据查询。
-- 视图显示服务返回的语言帧（`debug_frames` 已省略运行期 C 帧）、源码位置与面板内选中标记；选择外层语言帧显示该帧的 `Locals` / `Closure` 与变量。面板选择不改变 LLDB 当前选中帧，`biu` 命令仍作用于 LLDB 选中帧。
-- 值树按需展开 List/Dict/Set/Str、迭代器、函数/closure、class 对象/实例和 `type_spec`；合成展示叶子（字符串字符、class mixin、type_spec raw/typeArg）不提供展开引用。同一 stop 内保留展开状态，新 stop 清除旧引用和展开状态。
-- Webview JS 在可见时约 750ms 执行一次刷新并提供手动刷新按钮；目标运行中、无目标/进程、无 Mobius 帧、服务版本不匹配或查询失败时显示明确状态/错误，不把旧数据静默显示成新值。刷新失败后可手动重试恢复。
-- 原生 CodeLLDB Variables/Scopes/Watch、原生调用栈和纯 LLDB 的 `biu_lldb.py` 行为保持不变；该 webview 不是原生面板注入，不是自定义 DAP 适配器，不执行 Mobius 表达式求值或变量写入。
+- 扩展 manifest 在 `views.debug` 中贡献 `mobius.debug.languageView`（标题 `Mobius`），并提供 `Mobius: Show Language View`、`Mobius: Refresh Language View` 命令和视图标题刷新按钮。视图只在活动 Mobius 调试会话期间显示；会话识别同时检查 `sourceLanguages` 和 provider 注入的 `biu_codelldb_ui.py` import（实测 VSCode 会话配置可能不保留 `sourceLanguages`）。
+- `mobius.debug.showLanguageView` 默认开启，控制会话启动时是否自动显示并聚焦视图；关闭后视图仍可在侧栏使用，`Mobius: Show Language View` 可显示/聚焦。关闭自动打开时启动调试不会自动抢占编辑器焦点。
+- `biu_codelldb_ui.py` 改为只读桥接：不再注册 `biu ui`，不再读取 HTML/JS，也没有 webview host。扩展通过 CodeLLDB DAP `evaluate` 的显式 `/py` 前缀调用 `extension_message`（`refresh` / `selectFrame` / `expand` / `collapse`）；使用 `DebugAdapterTracker` 观察 stop/continue，不轮询、不依赖内部 `_pythonMessage` 事件。
+- Mobius 配置的 `initCommands` 追加 `settings set target.max-string-summary-length 100000`，避免 LLDB 默认 1024 字符的字符串摘要限制截断完整的桥接状态 JSON。
+- 视图以原生 TreeView、ThemeIcon/主题呈现语言帧（源码位置与当前选中标记）、`Locals` / `Closure` 和外层帧选择；值树按需展开 List/Dict/Set/Str、迭代器、函数/closure、class 对象/实例和 `type_spec`。同一 stop 内保留展开状态，新 stop 清除旧引用和展开状态；目标运行中、无 Mobius 帧、服务版本不匹配或查询失败时显示明确状态/错误，可用刷新命令重试。
+- 视图只读，不执行 Mobius 表达式求值、不写变量、不注入 CodeLLDB 原生 Variables/Scopes/Watch，也不是自定义 DAP 适配器；原生调用栈、原生 Variables/Scopes/Watch 和纯 LLDB 的 `biu_lldb.py` 行为保持不变。旧 `biu ui` 命令和编辑器区 webview 已移除。
 
-自动化验证：`test/vscode_debug_ui_test.py`（12 个纯 Python 用例，不导入 `lldb`/`codelldb`）覆盖 `biu ui` 命令注册、webview 创建/聚焦/复用/释放、帧与作用域、外层帧选择、按需值树与子值顺序、stop 生命周期、运行/无目标/无帧/查询错误、服务版本和资源加载；CTest 在 Python 3 可用时注册 `vscode_debug_ui_test`。`tools/vscode/test` 的 Node 测试覆盖 UI 脚本/静态资源注入、`mobius.debug.showLanguageView` 开关和非 Mobius 配置边界。
+自动化验证：`test/vscode_debug_ui_test.py`（10 个纯 Python 用例，不导入 `lldb`/`codelldb`）覆盖桥接数据/生命周期与 `extension_message` 的 refresh、帧选择、展开/折叠、服务版本/错误及按 debugger 隔离；CTest 在 Python 3 可用时注册 `vscode_debug_ui_test`。`tools/vscode/test` 的 Node 测试（当前合计 42 用例）覆盖 manifest 视图/命令、桥接脚本和字符串摘要设置注入、无 `biu ui` 注入、`/py` 表达式构造/响应解析、树节点映射以及原有语言/调试/LSP 测试。
 
-手工验证（VSCode 1.143.1 + CodeLLDB 1.12.1）：自动打开 `Mobius` 面板；嵌套的 `inner` / `outer` / module init 语言帧与隐藏 C 帧；选择外层帧查看 Locals/Closure；按需展开 List/Dict/Set/Str、迭代器、函数/closure、class 对象/实例与 `type_spec`；继续到下一 stop 后旧展开清除并显示新帧/作用域；`biu ui` 关闭后重开与重复执行复用；关闭自动打开后不自动出现、可手动 `biu ui`；非 Mobius 会话不出现面板；CodeLLDB 原生 Variables/Scopes 保持既有显示（Local/Static/Global/Registers），原生调用栈仍显示运行期 C 帧。
+手工验证（VSCode 1.143.1 + CodeLLDB 1.12.1）：从 Explorer 侧栏启动会话时自动切换并聚焦 `Mobius` 视图；原生 TreeView 的语言帧、源码位置、选中标记、外层帧选择与 `Locals`/`Closure`；按需展开 List/Str/迭代器/class/type_spec/函数（其余类型由 Python 桥接测试覆盖），运行中显示非暂停状态，新 stop 后旧展开与旧值清除；无 Mobius 帧、查询错误、服务版本不匹配时显示状态，刷新可恢复；隐藏视图后 `Mobius: Show Language View` 重新显示并聚焦；关闭自动打开后不自动聚焦但可手动打开；非 Mobius 配置不显示视图；`biu ui` 返回未知子命令；保留显式 `expressions: native` 的手动 launch 配置仍可通过 `/py` 读取数据；原生 Variables/Scopes 与调用栈保持既有显示。
 
 ## 3. 可行性结论
 
 **推荐部分**：CodeLLDB 可以作为执行控制/DAP 宿主，承担 launch/attach、源码断点、单步、原生调用栈、寄存器/内存查看、DAP 传输和 LLDB Python 插件加载。它通过 `initCommands` 加载 `biu_lldb.py` 后，现有 `biu` 命令和新的结构化 Python 服务都可调用。
 
-**不可行部分**：把 CodeLLDB 当作 Mobius 变量/作用域/表达式 UI 的现成实现不可行。原生 Variables/Scopes 为空不是配置遗漏，而是缺少原生变量物化/DWARF DI 与语言变量注入路径。若直接依赖原生面板，需要另行设计完整 DWARF 变量/类型/词法块 DI 或原生变量物化；否则应消费本插件的结构化服务，在 CodeLLDB webview、自定义 DAP 适配器或 VSCode 扩展中渲染语言视图。
+**不可行部分**：把 CodeLLDB 当作 Mobius 变量/作用域/表达式 UI 的现成实现不可行。原生 Variables/Scopes 为空不是配置遗漏，而是缺少原生变量物化/DWARF DI 与语言变量注入路径。若直接依赖原生面板，需要另行设计完整 DWARF 变量/类型/词法块 DI 或原生变量物化；否则应消费本插件的结构化服务，在 VSCode 扩展侧栏（当前实现）或自定义 DAP 适配器中渲染语言视图。
 
 ## 4. 插件侧已提供的能力
 
@@ -143,14 +142,14 @@ biu print captured
 - 类型/值显示包含实际的泛型实参，畸形/过深/循环类型有界降级；
 - 真实子值保留 stop 内引用，合成展示叶子无子值引用；`biu members` / `biu print p.x` 仍走 class-only 成员 ABI。
 
-这些能力是后续 UI/DAP 集成的输入；上述调试服务 change 不实现 DAP 适配器、原生变量注入或 Mobius 表达式求值。VSCode 语言支持由 `add-vscode-language-support` 提供；VSCode 调试入口、插件自动加载与 `Mobius: Debug Current File` 由 `add-vscode-debug-session` 提供；`add-vscode-debug-ui` 在独立的 CodeLLDB webview 中消费同一服务呈现 `Mobius` 语言视图，不注入原生 CodeLLDB 面板。
+这些能力是后续 UI/DAP 集成的输入；上述调试服务 change 不实现 DAP 适配器、原生变量注入或 Mobius 表达式求值。VSCode 语言支持由 `add-vscode-language-support` 提供；VSCode 调试入口、插件自动加载与 `Mobius: Debug Current File` 由 `add-vscode-debug-session` 提供；`move-vscode-debug-ui-to-sidebar` 通过 VSCode 扩展在 Run and Debug 侧栏原生 TreeView 中消费同一服务（`biu_codelldb_ui.py` 只读桥接），不注入原生 CodeLLDB 面板。
 
 ## 5. 后续仍需的独立工作
 
 阶段 3 不应作为一个“完整 debugger”change 一次交付，后续至少需要以下独立工作：
 
 1. **Mobius 表达式求值**：解析并求值变量引用、成员路径、字面量、运算符与函数调用，供 Watch/Evaluate、条件断点或语言专用输入框使用；不能复用 CodeLLDB 的 C++/Python 求值器；
-2. **原生面板注入/自定义 DAP（可选后续）**：`add-vscode-debug-ui` 已实现 CodeLLDB webview 的 `Mobius` 语言面板；若坚持使用 CodeLLDB 原生 Variables 面板，则还需要原生变量物化/完整 DWARF DI 的独立设计，自定义 DAP 适配器也仍可作为独立后续方向；
+2. **原生面板注入/自定义 DAP（可选后续）**：当前已由 Run and Debug 侧栏原生 TreeView 提供 `Mobius` 语言视图；若进一步要求 Mobius 数据进入 CodeLLDB 原生 Variables/Scopes/Watch，仍需原生变量物化/完整 DWARF DI 的独立设计，自定义 DAP 适配器也仍可作为独立后续方向；
 3. **可选的原生栈过滤/线程扩展**：当前 CodeLLDB 原生调用栈会显示运行期 C 帧；界面层若要过滤，应消费语言帧或实现自有栈视图。
 
 本评估的结论与验证输入对应 CodeLLDB 1.12.1 的本机行为；后续 CodeLLDB 版本或扩展 API 变化需要重新验证。

@@ -20,9 +20,7 @@ await esbuild.build({
 
 const resourceFiles = [
     'biu_lldb.py',
-    'biu_codelldb_ui.py',
-    'biu_codelldb_ui.html',
-    'biu_codelldb_ui.js'
+    'biu_codelldb_ui.py'
 ];
 for (const resourceFile of resourceFiles) {
     const source = path.join(repositoryRoot, 'tools', 'lldb', resourceFile);

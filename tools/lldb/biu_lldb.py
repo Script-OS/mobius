@@ -722,6 +722,11 @@ def _api_debugger(debugger=None):
     return _PLUGIN_DEBUGGER
 
 
+def current_debugger(debugger=None):
+    """Return the debugger bound to this plugin for read-only queries."""
+    return _api_debugger(debugger)
+
+
 def _get_service():
     global _SERVICE
     if _SERVICE is None:
