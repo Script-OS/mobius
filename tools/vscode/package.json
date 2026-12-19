@@ -40,6 +40,11 @@
         "configuration": "./language-configuration.json"
       }
     ],
+    "breakpoints": [
+      {
+        "language": "mobius"
+      }
+    ],
     "grammars": [
       {
         "language": "mobius",

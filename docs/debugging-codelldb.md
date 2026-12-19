@@ -97,7 +97,7 @@ biu print captured
 
 `add-vscode-debug-session` 在现有 `tools/vscode` 扩展中把上述插件加载与调试启动接起来：
 
-- 为 CodeLLDB 的 `lldb` 类型注册配置 provider；`sourceLanguages` 包含 `mobius` 时自动向 `initCommands` 追加 `command script import`（先 `biu_lldb.py`，再 `biu_codelldb_ui.py`），目标路径来自随包 `resources/lldb/`，并检测已有导入以避免重复；默认 `expressions: python`，保留用户 `initCommands`/`postRunCommands` 和显式 `expressions`，非 Mobius 配置不变。默认在 `postRunCommands` 追加 `biu ui`，由 `mobius.debug.showLanguageView` 控制自动打开，关闭时仍加载 UI 脚本。
+- 扩展 manifest 为 `mobius` 贡献 `breakpoints` 语言类型，允许在启动调试前从 `.biu` 编辑器设置/取消源码断点；为 CodeLLDB 的 `lldb` 类型注册配置 provider；`sourceLanguages` 包含 `mobius` 时自动向 `initCommands` 追加 `command script import`（先 `biu_lldb.py`，再 `biu_codelldb_ui.py`），目标路径来自随包 `resources/lldb/`，并检测已有导入以避免重复；默认 `expressions: python`，保留用户 `initCommands`/`postRunCommands` 和显式 `expressions`，非 Mobius 配置不变。默认在 `postRunCommands` 追加 `biu ui`，由 `mobius.debug.showLanguageView` 控制自动打开，关闭时仍加载 UI 脚本。
 - 构建脚本从 `tools/lldb/` 复制 `biu_lldb.py`、`biu_codelldb_ui.py`、`biu_codelldb_ui.html` 和 `biu_codelldb_ui.js` 并纳入 VSIX；`mobius.lldb.pluginPath` 可以覆盖 LLDB 插件路径，插件和 UI 资源缺失/不可读时在启动前报错。
 - `Mobius: Debug Current File` 保存当前 `.biu`，检查 CodeLLDB/插件/编译器，执行 `biu build <file> -g -o <storage>/debug/<hash>/<stem>`，并在普通构建输出之外启动 `lldb` launch 会话。
 - 在 VSCode 1.143.1 + CodeLLDB 1.12.1 下验证：`onDebugResolve:lldb` 能激活扩展并注册 provider；断点停在 `demo.biu:8`；`biu frames`/`biu vars` 与 Python 服务（`DEBUGGER_SERVICE_VERSION=1`、`debug_frames()`）可用；普通构建输出未被覆盖；手动配置的自定义 `initCommands` 与 `expressions: native` 被保留；带空格的插件覆盖路径能加载；非 Mobius 配置不加载插件；编译失败、插件路径无效和缺少 CodeLLDB 时不启动调试会话。

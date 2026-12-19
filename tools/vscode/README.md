@@ -16,6 +16,7 @@
 
 ### 调试入口
 
+- 扩展 manifest 为 `mobius` 语言贡献 `breakpoints` 语言类型，因此**无需先启动调试**即可在 `.biu` 编辑器的行号槽或使用 `F9` 设置/取消源码断点；启动 `Mobius: Debug Current File` 或手动 `lldb` launch 配置时这些断点会被使用。
 - 为 CodeLLDB 的 `lldb` 调试类型注册配置 provider：`sourceLanguages` 包含 `mobius` 时自动向 `initCommands` 追加随包分发的 `resources/lldb/biu_lldb.py` 与 `resources/lldb/biu_codelldb_ui.py`，并在未显式配置时设置 `expressions: "python"`；保留用户已有的 `initCommands`、`postRunCommands` 和显式 `expressions`，非 Mobius 配置不变。
 - 同一 provider 在 `mobius.debug.showLanguageView` 开启（默认）时向 `postRunCommands` 追加 `biu ui`；关闭时仍加载 UI 脚本，可在 Debug Console 手动执行 `biu ui`。
 - `Mobius: Debug Current File`：保存当前 `.biu` 文件，使用配置的 `biu` 执行 `biu build <file> -g -o <debug-output>`，确认 CodeLLDB 与 LLDB 插件可用，然后启动 CodeLLDB 的 `lldb` launch 会话。
@@ -205,7 +206,7 @@ def outer(n: Any) -> Any:
 outer(g)
 ```
 
-1. 在程序第 8 行（`return captured`）设置断点；先执行一次普通构建生成普通输出，再执行 `Mobius: Debug Current File`。
+1. 在启动调试前，用编辑器的行号槽或 `F9` 在程序第 8 行（`return captured`）设置源码断点；先执行一次普通构建生成普通输出，再执行 `Mobius: Debug Current File`。
 2. 确认调试会话停止在断点，且普通构建输出未被覆盖；调试会话使用扩展 storage 中的独立输出。
 3. 在 Debug Console 执行 `biu frames`、`biu vars`、`biu print captured` / `biu print local_text`，确认语言帧、作用域和变量来自 Mobius 调试点。
 4. 执行 `?__import__('biu_lldb').DEBUGGER_SERVICE_VERSION` 和 `?__import__('json').dumps(__import__('biu_lldb').debug_frames())`，确认 Python 服务可用。

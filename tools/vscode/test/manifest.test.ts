@@ -16,6 +16,7 @@ test('extension identity contributes Mobius language support and commands', () =
         activationEvents: string[];
         contributes: {
             languages: Array<{ id: string; aliases: string[]; extensions: string[]; configuration: string }>;
+            breakpoints?: Array<{ language: string }>;
             grammars: Array<{ language: string; scopeName: string; path: string }>;
             commands: Array<{ command: string; title: string }>;
             configuration: { properties: Record<string, { default?: string | boolean; type?: string }> };
@@ -31,6 +32,8 @@ test('extension identity contributes Mobius language support and commands', () =
     assert.ok(language.aliases.includes('Mobius'));
     assert.ok(language.extensions.includes('.biu'));
     assert.ok(fs.existsSync(path.join(EXTENSION_ROOT, language.configuration)));
+    assert.ok(pkg.contributes.breakpoints?.some((entry) => entry.language === 'mobius'),
+        'mobius must be contributed as a breakpoint language');
 
     const grammar = pkg.contributes.grammars.find((candidate) => candidate.language === 'mobius');
     assert.ok(grammar);
