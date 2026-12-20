@@ -38,6 +38,12 @@ export function isCompilerFailure(result: CompilerResultLike): boolean {
     return result.error !== undefined || result.exitCode !== 0;
 }
 
+export function compilerFailureDetail(result: CompilerResultLike): string {
+    if (result.error !== undefined)
+        return result.error instanceof Error ? result.error.message : String(result.error);
+    return `退出码 ${result.exitCode === null ? '未知' : result.exitCode}`;
+}
+
 export function quoteShellArg(value: string, platform: NodeJS.Platform = process.platform): string {
     if (platform === 'win32')
         return quoteWindowsArg(value);

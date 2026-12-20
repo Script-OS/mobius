@@ -68,6 +68,10 @@ test('extension identity contributes Mobius language support, debug view and com
     assert.equal(pkg.contributes.configuration.properties['mobius.compilerPath'].default, 'biu');
     assert.equal(pkg.contributes.configuration.properties['mobius.lldb.pluginPath'].default, '');
     assert.ok(pkg.activationEvents.includes('onDebugResolve:lldb'));
+    assert.ok(pkg.activationEvents.includes('onCommand:debug.addConfiguration'));
+    assert.ok(!pkg.activationEvents.includes('onDebugInitialConfigurations'));
+    assert.ok(!pkg.activationEvents.includes('onLanguage:jsonc'));
+    assert.ok(!pkg.activationEvents.some((event) => event.startsWith('workspaceContains:')));
     assert.ok(pkg.activationEvents.includes('onCommand:mobius.debugCurrentFile'));
     assert.ok(pkg.activationEvents.includes('onCommand:mobius.debug.showLanguageView'));
     assert.ok(pkg.activationEvents.includes('onView:mobius.debug.languageView'));

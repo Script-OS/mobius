@@ -68,7 +68,7 @@ code --extensionDevelopmentPath="$PWD"
 }
 ```
 
-- `mobius.compilerPath`：绝对路径直接使用；含路径分隔符的相对路径按当前工作区根解析；否则作为 PATH 中的命令名。修改后语言服务器自动重启。
+- `mobius.compilerPath`：绝对路径直接使用；含路径分隔符的相对路径按当前工作区根解析；否则作为 PATH 中的命令名。修改后在当前有 Mobius 文档打开时自动重启语言服务器；没有时不会自动启动。
 - `mobius.lldb.pluginPath`：留空时使用扩展内置的 `resources/lldb/biu_lldb.py`；绝对路径直接使用；相对路径按当前工作区根解析（没有工作区时按当前文件所在目录）。插件路径不存在或不可读时，调试启动前会显示包含路径的错误。
 - `mobius.debug.showLanguageView`：默认 `true`，启动 Mobius 调试会话时自动显示并聚焦 Run and Debug 侧栏中的 `Mobius` 视图；设为 `false` 后仍加载桥接脚本，可用 `Mobius: Show Language View` 命令或从 Run and Debug 侧栏打开。
 
@@ -76,13 +76,13 @@ code --extensionDevelopmentPath="$PWD"
 
 ## 语言服务器
 
-扩展在激活时为 `.biu` 文件连接 `biu ls`。语言服务器使用标准输入/输出，工作目录为工作区根；客户端文档选择器绑定文件 scheme 和 `mobius` 语言 ID。`biu ls` 不接受参数，客户端不追加额外参数。
+扩展按需连接 `biu ls`：激活时如果已有 `.biu` 文档会立即启动，否则等待首个 `.biu` 文档打开时启动。仅打开或编辑 `launch.json`（包括使用 Add Configuration）不会启动语言服务器。语言服务器使用标准输入/输出，工作目录为工作区根；客户端文档选择器绑定文件 scheme 和 `mobius` 语言 ID。`biu ls` 不接受参数，客户端不追加额外参数。
 
 - 诊断随未保存文档的当前文本更新。
 - `Format Document` 使用服务器返回的整文档格式化结果。
 - 语义高亮使用服务器提供的 full semantic tokens。
 - 服务器输出进入 **Mobius Language Server** 输出通道。
-- 启动失败、不可执行文件或服务器异常退出会在通知中显示错误；修正设置后会自动重启，或者执行 `Mobius: Restart Language Server`。
+- 启动失败、不可执行文件或服务器异常退出会在通知中显示错误；修正设置后，在当前有 Mobius 文档打开时会自动重启，或者执行 `Mobius: Restart Language Server`（没有 `.biu` 文档时也可显式启动）。
 - 语言服务器首版只支持单个工作区根；当前实现固定使用第一个工作区文件夹。多根工作区会记录一条输出通道提示。
 
 ## 构建与运行
@@ -107,6 +107,45 @@ code --extensionDevelopmentPath="$PWD"
 5. 调试构建产物位于扩展 storage 的 `debug/<哈希>/` 目录，不覆盖普通构建产物；每次执行都会重新构建。
 
 任一步骤失败都会在启动前得到错误提示：缺少 CodeLLDB、插件路径无效、当前文件不是 `.biu`、保存失败、编译器缺失或 `biu build -g` 失败都不会启动调试会话。编译输出与完整错误文本进入 **Mobius** 输出通道。
+
+### launch.json 调试模板
+
+扩展提供 `Mobius: Debug File` 与 `Mobius: Debug Package` 两套 `launch.json` 模板，使用 CodeLLDB 已有的 `lldb` 字段，不需要用户填写 `initCommands` 或 `expressions`；provider 会按现有规则注入 LLDB 插件、桥接脚本并补全默认表达式求值器。
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Mobius: Debug File",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${file}",
+      "cwd": "${workspaceFolder}",
+      "sourceLanguages": ["mobius"]
+    },
+    {
+      "name": "Mobius: Debug Package",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}",
+      "cwd": "${workspaceFolder}",
+      "sourceLanguages": ["mobius"]
+    }
+  ]
+}
+```
+
+模板中的 `program` 表示 Mobius 调试构建入口，不是最终可执行文件：File 模板使用当前活动的 `.biu` 文件，Package 模板使用当前工作区根目录的目录 module。Package 入口目录必须包含同名 `.biu` 实现（例如目录 `pkg/` 需要 `pkg/pkg.biu`）；只有 `package.yaml` 的包根不能直接作为构建入口。启动时 provider 会先执行带 `-g` 的构建，再把 `program` 替换为扩展 storage 中的调试产物。构建使用配置的 `mobius.compilerPath`；入口 `.biu` 文档已打开时会在构建前保存（Package 入口保存其同名实现文件，若已打开）。入口不存在、Package 缺少同名实现、编译器不可用或构建失败时，扩展会在启动前显示错误并中止，不会使用旧产物。若手动 Mobius 配置的 `program` 已经指向已有可执行文件，provider 不触发构建，按普通 `lldb` 配置交给 CodeLLDB。
+
+创建初始 `launch.json` 时，选择 CodeLLDB 只生成 CodeLLDB 自己的启动配置；扩展不再提供 Mobius File/Package 初始选择或追加 Mobius 配置。
+
+Mobius 模板通过以下补全条目直接添加（Add Configuration 与普通 `launch.json` 补全行为一致）：
+
+- 在 `launch.json` 的 `configurations` 数组中触发补全，会直接出现 `Mobius: Debug File` 与 `Mobius: Debug Package` 两个条目。补全在扩展已激活时可用（例如打开 `.biu` 文件）。
+- 使用 `launch.json` 的 **Add Configuration** 按钮。该按钮触发同一 JSON suggestion；扩展通过 `onCommand:debug.addConfiguration` 激活，因此即使此前只打开 `launch.json`、没有打开 `.biu` 文件，suggestions 中也会直接出现这两个模板条目。
+
+选择任一模板条目后扩展会直接把对应模板作为合法 JSONC 配置插入当前数组，不再显示 File/Package 选择器；取消选择不会修改文件。补全列表不再提供聚合的 `Mobius` 条目。扩展未新增 `onLanguage:jsonc` 或 `workspaceContains` 宽泛激活，不新增用户可见命令，也不修改 CodeLLDB 的 `lldb` snippets/dynamic provider。
 
 ### 手动 launch.json 配置
 

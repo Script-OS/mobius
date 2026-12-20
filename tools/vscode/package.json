@@ -21,6 +21,7 @@
   "main": "./dist/extension.js",
   "activationEvents": [
     "onLanguage:mobius",
+    "onCommand:debug.addConfiguration",
     "onCommand:mobius.buildCurrentFile",
     "onCommand:mobius.runCurrentFile",
     "onCommand:mobius.restartLanguageServer",
@@ -134,6 +135,7 @@
     "package": "npm run build && vsce package --no-dependencies --allow-missing-repository"
   },
   "dependencies": {
+    "jsonc-parser": "^3.3.1",
     "vscode-languageclient": "^12.0.0"
   },
   "devDependencies": {

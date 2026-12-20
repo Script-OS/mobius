@@ -11,6 +11,7 @@ await esbuild.build({
     bundle: true,
     format: 'cjs',
     platform: 'node',
+    mainFields: ['module', 'main'],
     target: 'node20',
     outfile: path.join(extensionRoot, 'dist', 'extension.js'),
     external: ['vscode'],

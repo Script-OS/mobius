@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as path from 'node:path';
 import {
     buildArgs,
+    compilerFailureDetail,
     formatShellCommand,
     isCompilerFailure,
     isMobiusFilePath,
@@ -40,6 +41,15 @@ test('detects compiler failures from exit codes and spawn errors', () => {
     assert.equal(isCompilerFailure({ exitCode: null }), true);
     assert.equal(isCompilerFailure({ exitCode: 0, error: new Error('spawn failed') }), true);
     assert.equal(isCompilerFailure({ exitCode: null, error: new Error('spawn failed') }), true);
+});
+
+test('describes compiler failures from exit codes and spawn errors', () => {
+    assert.equal(compilerFailureDetail({ exitCode: 1 }), '退出码 1');
+    assert.equal(compilerFailureDetail({ exitCode: null }), '退出码 未知');
+    assert.equal(compilerFailureDetail({ exitCode: null, error: new Error('spawn failed') }),
+        'spawn failed');
+    assert.equal(compilerFailureDetail({ exitCode: null, error: 'string error' }),
+        'string error');
 });
 
 test('POSIX shell quoting', () => {

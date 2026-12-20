@@ -1,6 +1,7 @@
 #include "native_backend.hpp"
 
 #include "mlir_util.hpp" // irMangleModuleName
+#include "runtime_paths.hpp"
 
 #include <lsp/json/json.h> // 调试检查 metadata 聚合
 
@@ -50,14 +51,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
-
-#ifndef BIU_RT_INCLUDE_DIR
-#error "BIU_RT_INCLUDE_DIR 未定义（CMake 应注入运行时头文件目录）"
-#endif
-
-#ifndef BIU_RT_LIBRARY_DIR
-#error "BIU_RT_LIBRARY_DIR 未定义（CMake 应注入 libbiu_rt.so 目录）"
-#endif
 
 namespace biuc
 {
@@ -289,10 +282,9 @@ void linkNativeExecutable(const std::vector<NativeModule> &modules,
         throw std::runtime_error("原生链接：没有可链接的 module");
     if (output.empty())
         throw std::runtime_error("原生链接：输出路径为空");
-    const std::filesystem::path runtimeDir = BIU_RT_LIBRARY_DIR;
-    const std::filesystem::path includeDir = BIU_RT_INCLUDE_DIR;
-    if (!std::filesystem::is_regular_file(runtimeDir / "libbiu_rt.so"))
-        throw std::runtime_error("原生链接：找不到运行时库 " + (runtimeDir / "libbiu_rt.so").string());
+    const RuntimePaths runtimePaths = currentRuntimePaths();
+    const std::filesystem::path runtimeDir = runtimePaths.libraryDir;
+    const std::filesystem::path includeDir = runtimePaths.includeDir;
 
     std::error_code ec;
     const std::filesystem::path objectsDir = cacheDir / "objects";

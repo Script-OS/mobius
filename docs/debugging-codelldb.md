@@ -1,6 +1,6 @@
 # CodeLLDB 可行性评估与加载验证
 
-> 状态：`add-debugger-service` 的评估与手工验证记录；`add-debugger-value-tree` 在同一 Python 服务上扩展通用值树（自动化验证见 `test/lldb_plugin_test.py`，纯 `lldb-20`），不改变 CodeLLDB 原生 Variables/Scopes/Watch 的结论。VSCode 语言支持由 `add-vscode-language-support` 提供；VSCode 调试入口、CodeLLDB 配置 provider 与插件自动加载由 `add-vscode-debug-session` 提供；语言调试视图最初由 `add-vscode-debug-ui` 以 CodeLLDB webview 提供，随后由 `move-vscode-debug-ui-to-sidebar` 迁移为 Run and Debug 侧栏原生 TreeView，旧 `biu ui` 命令和编辑器 webview 已移除。本评估关于 CodeLLDB 执行控制与原生变量面板的结论不变。详见 [debugging.md](debugging.md) 的阶段 3 路线、[tools/vscode/README.md](../tools/vscode/README.md) 的扩展说明与 [tools/lldb/README.md](../tools/lldb/README.md) 的插件服务说明。
+> 状态：`add-debugger-service` 的评估与手工验证记录；`add-debugger-value-tree` 在同一 Python 服务上扩展通用值树（自动化验证见 `test/lldb_plugin_test.py`，纯 `lldb-20`），不改变 CodeLLDB 原生 Variables/Scopes/Watch 的结论。VSCode 语言支持由 `add-vscode-language-support` 提供；VSCode 调试入口、CodeLLDB 配置 provider 与插件自动加载由 `add-vscode-debug-session` 提供；语言调试视图最初由 `add-vscode-debug-ui` 以 CodeLLDB webview 提供，随后由 `move-vscode-debug-ui-to-sidebar` 迁移为 Run and Debug 侧栏原生 TreeView，旧 `biu ui` 命令和编辑器 webview 已移除；`add-vscode-launch-templates` 增加 `Mobius: Debug File` / `Mobius: Debug Package` launch.json 模板，并在模板启动前自动执行 `-g` 调试构建。本评估关于 CodeLLDB 执行控制与原生变量面板的结论不变。详见 [debugging.md](debugging.md) 的阶段 3 路线、[tools/vscode/README.md](../tools/vscode/README.md) 的扩展说明与 [tools/lldb/README.md](../tools/lldb/README.md) 的插件服务说明。
 
 ## 1. 验证环境与配置
 
@@ -114,9 +114,32 @@ biu print captured
 - 视图以原生 TreeView、ThemeIcon/主题呈现语言帧（源码位置与当前选中标记）、`Locals` / `Closure` 和外层帧选择；值树按需展开 List/Dict/Set/Str、迭代器、函数/closure、class 对象/实例和 `type_spec`。同一 stop 内保留展开状态，新 stop 清除旧引用和展开状态；目标运行中、无 Mobius 帧、服务版本不匹配或查询失败时显示明确状态/错误，可用刷新命令重试。
 - 视图只读，不执行 Mobius 表达式求值、不写变量、不注入 CodeLLDB 原生 Variables/Scopes/Watch，也不是自定义 DAP 适配器；原生调用栈、原生 Variables/Scopes/Watch 和纯 LLDB 的 `biu_lldb.py` 行为保持不变。旧 `biu ui` 命令和编辑器区 webview 已移除。
 
-自动化验证：`test/vscode_debug_ui_test.py`（10 个纯 Python 用例，不导入 `lldb`/`codelldb`）覆盖桥接数据/生命周期与 `extension_message` 的 refresh、帧选择、展开/折叠、服务版本/错误及按 debugger 隔离；CTest 在 Python 3 可用时注册 `vscode_debug_ui_test`。`tools/vscode/test` 的 Node 测试（当前合计 42 用例）覆盖 manifest 视图/命令、桥接脚本和字符串摘要设置注入、无 `biu ui` 注入、`/py` 表达式构造/响应解析、树节点映射以及原有语言/调试/LSP 测试。
+自动化验证：`test/vscode_debug_ui_test.py`（10 个纯 Python 用例，不导入 `lldb`/`codelldb`）覆盖桥接数据/生命周期与 `extension_message` 的 refresh、帧选择、展开/折叠、服务版本/错误及按 debugger 隔离；CTest 在 Python 3 可用时注册 `vscode_debug_ui_test`。`tools/vscode/test` 的 Node 测试（当前合计 58 用例）覆盖 manifest 视图/命令、桥接脚本和字符串摘要设置注入、无 `biu ui` 注入、`/py` 表达式构造/响应解析、树节点映射以及原有语言/调试/LSP 测试。
 
 手工验证（VSCode 1.143.1 + CodeLLDB 1.12.1）：从 Explorer 侧栏启动会话时自动切换并聚焦 `Mobius` 视图；原生 TreeView 的语言帧、源码位置、选中标记、外层帧选择与 `Locals`/`Closure`；按需展开 List/Str/迭代器/class/type_spec/函数（其余类型由 Python 桥接测试覆盖），运行中显示非暂停状态，新 stop 后旧展开与旧值清除；无 Mobius 帧、查询错误、服务版本不匹配时显示状态，刷新可恢复；隐藏视图后 `Mobius: Show Language View` 重新显示并聚焦；关闭自动打开后不自动聚焦但可手动打开；非 Mobius 配置不显示视图；`biu ui` 返回未知子命令；保留显式 `expressions: native` 的手动 launch 配置仍可通过 `/py` 读取数据；原生 Variables/Scopes 与调用栈保持既有显示。
+
+### 2.6 VSCode 调试 launch 模板与自动构建
+
+`add-vscode-launch-templates` 在扩展中提供 `Mobius: Debug File` / `Mobius: Debug Package` 两套 launch.json 模板，并让模板入口在启动前自动构建：
+
+- File 模板使用 `program: "${file}"`，Package 模板使用 `program: "${workspaceFolder}"`；两者使用 `type: "lldb"`、`request: "launch"`、`sourceLanguages: ["mobius"]`、`cwd: "${workspaceFolder}"`，不要求用户手写 LLDB 插件/桥接 `initCommands`。
+- 扩展在变量替换后、CodeLLDB 启动前识别 `.biu` 文件或目录 module，执行 `biu build <入口> -g -o <storage debug output>`，并用生成的调试可执行文件替换 `program`；调试产物仍位于扩展 storage。
+- 入口 `.biu` 文档（Package 为同名实现文件）已打开时会在构建前保存。Package 入口目录必须包含同名 `.biu` 实现；入口无效、编译器不可用或构建失败时会在启动前报错并中止，不使用旧产物。已指向已有可执行文件的手动 Mobius 配置不触发构建。
+- 创建初始 `launch.json` 时选择 CodeLLDB 只生成 CodeLLDB 自己的启动配置；扩展不提供 Mobius initial 模板选择或追加 Mobius 配置。Mobius 模板通过 Add Configuration 按钮或 `launch.json` JSON 补全添加。
+- `launch.json` 的 Add Configuration 按钮会触发 `configurations` 数组内的 JSON suggestion；扩展通过 `onCommand:debug.addConfiguration` 激活，即使此前只打开 `launch.json`，suggestions 中也会直接出现 `Mobius: Debug File` 与 `Mobius: Debug Package` 两个条目，选择后直接插入，不再显示 File/Package 选择器。普通 Ctrl+Space 补全同样直接显示这两个条目且仍需扩展已激活；未新增 `onLanguage:jsonc` 或 `workspaceContains` 宽泛激活，也不修改 CodeLLDB snippets/dynamic provider。
+- 既有 `Mobius: Debug Current File`、非 Mobius `lldb` 配置、LLDB 插件/桥接、侧栏语言视图和 CodeLLDB 原生面板保持不变。
+
+手工验证（VSCode 1.143.1 + CodeLLDB 1.12.1）：新建 `launch.json` 并选择 CodeLLDB 时只生成一个 CodeLLDB 启动配置，扩展不弹出 File/Package 选择；Add Configuration 冷启动与普通 `launch.json` 补全都直接出现 `Mobius: Debug File` 与 `Mobius: Debug Package` 两个条目；选择后直接插入配置并保留已有配置/注释，不显示 File/Package 选择器，取消不修改文档。CodeLLDB 自带条目仍并列，非 Mobius 工作区不出现 Mobius。File 模板在 `debug.saveBeforeStart: never` 下自动保存未保存的 `.biu`，命中断点并显示侧栏语言帧；Package 模板构建目录 module 后同样命中断点。编译错误、缺失编译器和删除同名 Package 实现时均在启动前报错并中止，错误文本进入 `Mobius` 输出通道；编译器路径缺失时已有预构建可执行文件仍能命中断点，手动配置不触发构建；非 Mobius 配置不显示 Mobius 视图，原生面板、侧栏视图和 `Mobius: Debug Current File` 保持正常。
+
+### 2.7 语言服务器按需启动
+
+`enable-vscode-add-configuration-templates` 将 Mobius 语言服务器改为按需启动：
+
+- 激活时仅在已有 `.biu` 文档时连接 `biu ls`；否则监听文本打开事件，在首个 `.biu` 文档打开时启动。
+- 仅打开 `launch.json`、使用 Add Configuration、打开调试视图或解析调试配置不会启动语言服务器；`mobius.compilerPath` 或工作区目录变化仅在当前有 `.biu` 文档时自动重启。
+- `Mobius: Restart Language Server` 在没有 `.biu` 文档时也可显式启动或重启。
+
+手工验证（VSCode 1.143.1 + CodeLLDB 1.12.1）：在只打开 `launch.json` 的冷启动窗口中触发 Add Configuration，扩展按 `onCommand:debug.addConfiguration` 激活，Process Explorer 中未出现 `biu ls`；随后打开 `.biu`，Process Explorer 中出现 `biu ls`。同一冷启动窗口中 Add Configuration suggestions 直接包含 `Mobius: Debug File`、`Mobius: Debug Package` 与 CodeLLDB 自带条目；非 Mobius 工作区不出现 Mobius。另在只打开 `launch.json` 的窗口中执行 `Mobius: Restart Language Server`，`biu ls` 正常出现；直接打开 `.biu` 触发 `onLanguage:mobius` 激活时也能立即启动语言服务器。
 
 ## 3. 可行性结论
 

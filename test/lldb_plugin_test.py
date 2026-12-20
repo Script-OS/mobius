@@ -330,7 +330,8 @@ def test_no_process_and_non_mobius_frame(biu, lldb, plugin):
                 import_plugin(plugin),
                 "breakpoint set --file demo.biu --line 8",
                 "run",
-                select_frame_command("run_module_impl"),
+                # 选择导出符号：静态 run_module_impl 在 Release（-O3）下会被内联，不再有独立帧。
+                select_frame_command("biu_runtime_run_module_with_args"),
                 "biu vars",
             ],
         )

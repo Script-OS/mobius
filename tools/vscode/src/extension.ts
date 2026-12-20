@@ -3,8 +3,13 @@ import { createLanguageClientFactory } from './client';
 import { registerMobiusCommands } from './commands';
 import { LanguageClientLifecycle, LifecyclePhase } from './core/lifecycle';
 import { COMPILER_PATH_SETTING } from './core/languageServer';
+import { isMobiusDocument } from './core/document';
 import { registerMobiusDebugProvider } from './debugProvider';
 import { registerMobiusDebugView } from './debugView';
+import {
+    createMobiusWorkspaceAvailability,
+    registerMobiusLaunchTemplates
+} from './launchTemplates';
 import { compilerBaseDirectory, configuredCompilerPath } from './vscodeConfig';
 import { errorMessage, showMobiusError } from './vscodeErrors';
 
@@ -28,8 +33,10 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     });
 
+    const workspaceAvailability = createMobiusWorkspaceAvailability(context);
     registerMobiusCommands(context, buildOutput);
-    context.subscriptions.push(registerMobiusDebugProvider(context));
+    context.subscriptions.push(registerMobiusDebugProvider(context, buildOutput));
+    registerMobiusLaunchTemplates(context, workspaceAvailability);
     context.subscriptions.push(registerMobiusDebugView());
     context.subscriptions.push(
         vscode.commands.registerCommand('mobius.restartLanguageServer', async () => {
@@ -37,17 +44,26 @@ export function activate(context: vscode.ExtensionContext): void {
         })
     );
 
+    const hasOpenMobiusDocument = (): boolean =>
+        vscode.workspace.textDocuments.some(isMobiusDocument);
+
     context.subscriptions.push(
+        vscode.workspace.onDidOpenTextDocument((document) => {
+            if (isMobiusDocument(document))
+                void lifecycle.start();
+        }),
         vscode.workspace.onDidChangeConfiguration((event) => {
-            if (event.affectsConfiguration(COMPILER_PATH_SETTING))
+            if (event.affectsConfiguration(COMPILER_PATH_SETTING) && hasOpenMobiusDocument())
                 void lifecycle.restart();
         }),
         vscode.workspace.onDidChangeWorkspaceFolders(() => {
-            void lifecycle.restart();
+            if (hasOpenMobiusDocument())
+                void lifecycle.restart();
         })
     );
 
-    void lifecycle.start();
+    if (hasOpenMobiusDocument())
+        void lifecycle.start();
 }
 
 function reportLifecycleError(phase: LifecyclePhase, error: unknown,

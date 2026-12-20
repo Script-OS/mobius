@@ -1,10 +1,9 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { runCompiler } from './build';
 import { saveDocumentForCommand } from './core/command';
 import {
     buildArgs,
+    compilerFailureDetail,
     formatShellCommand,
     isCompilerFailure,
     runArgs
@@ -13,13 +12,13 @@ import {
     CODELLDB_EXTENSION_ID,
     LLDB_PLUGIN_SETTING,
     createMobiusDebugConfiguration,
-    debugBuildArgs,
-    debugOutputPath,
     isCodeLldbAvailable,
     pluginFileIsReadable
 } from './core/debug';
+import { type MobiusDebugEntry } from './core/debugEntry';
 import { isMobiusDocument } from './core/document';
 import { resolveExecutable } from './core/executable';
+import { buildMobiusDebugEntry } from './debugBuild';
 import { resolveConfiguredPluginPath } from './debugProvider';
 import { documentContext } from './vscodeConfig';
 import { errorMessage, showMobiusError } from './vscodeErrors';
@@ -67,7 +66,7 @@ async function buildCurrentFile(buildOutputChannel: vscode.OutputChannel): Promi
     );
     if (isCompilerFailure(result)) {
         await showMobiusError(
-            `构建失败（${buildFailureDetail(result)}）。请查看“Mobius”输出通道。`);
+            `构建失败（${compilerFailureDetail(result)}）。请查看“Mobius”输出通道。`);
     }
 }
 
@@ -113,28 +112,28 @@ async function debugCurrentFile(extensionContext: vscode.ExtensionContext,
         );
         return;
     }
-    const compiler = await resolveCompilerOrReport(context.compilerPath, context.cwd);
-    if (compiler === undefined)
-        return;
     const storageRoot = extensionContext.storageUri?.fsPath ??
         extensionContext.globalStorageUri.fsPath;
-    const program = debugOutputPath(storageRoot, document.uri.fsPath);
-    await fs.promises.mkdir(path.dirname(program), { recursive: true });
-    buildOutputChannel.show(true);
-    const result = await runCompiler(
-        compiler,
-        debugBuildArgs(document.uri.fsPath, program),
-        context.cwd,
-        buildOutputChannel
-    );
-    if (isCompilerFailure(result)) {
-        await showMobiusError(
-            `调试构建失败（${buildFailureDetail(result)}）。请查看“Mobius”输出通道。`);
+    const entry: MobiusDebugEntry = {
+        kind: 'file',
+        path: document.uri.fsPath,
+        exists: true
+    };
+    const build = await buildMobiusDebugEntry({
+        storageRoot,
+        entry,
+        cwd: context.cwd,
+        compilerPath: context.compilerPath,
+        outputChannel: buildOutputChannel
+    });
+    if (!build.ok) {
+        await showMobiusError(build.message,
+            build.openSettings ? { openSettings: build.openSettings } : {});
         return;
     }
     const started = await vscode.debug.startDebugging(
         vscode.workspace.getWorkspaceFolder(document.uri),
-        createMobiusDebugConfiguration(program, context.cwd) as vscode.DebugConfiguration
+        createMobiusDebugConfiguration(build.program, context.cwd) as vscode.DebugConfiguration
     );
     if (!started)
         await showMobiusError(
@@ -149,12 +148,6 @@ function requireActiveMobiusDocument(): vscode.TextDocument {
     if (!isMobiusDocument(document))
         throw new Error('当前文档不是 Mobius 的 .biu 文件。');
     return document;
-}
-
-function buildFailureDetail(result: { exitCode: number | null; error?: unknown }): string {
-    if (result.error !== undefined)
-        return errorMessage(result.error);
-    return `退出码 ${result.exitCode === null ? '未知' : result.exitCode}`;
 }
 
 async function resolveCompilerOrReport(compilerPath: string,

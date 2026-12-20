@@ -10,20 +10,28 @@ import {
     pluginFileIsReadable,
     resolvePluginPath
 } from './core/debug';
-import { compilerBaseDirectory, firstWorkspaceRoot } from './vscodeConfig';
+import { prepareMobiusDebugConfiguration } from './core/debugEntry';
+import { buildMobiusDebugEntry } from './debugBuild';
+import {
+    compilerBaseDirectory,
+    configuredCompilerPath,
+    firstWorkspaceRoot
+} from './vscodeConfig';
 import { errorMessage, showMobiusError } from './vscodeErrors';
 
-export function registerMobiusDebugProvider(context: vscode.ExtensionContext): vscode.Disposable {
+export function registerMobiusDebugProvider(context: vscode.ExtensionContext,
+    buildOutputChannel: vscode.OutputChannel): vscode.Disposable {
     return vscode.debug.registerDebugConfigurationProvider(
         'lldb',
-        new MobiusDebugConfigurationProvider(context)
+        new MobiusDebugConfigurationProvider(context, buildOutputChannel)
     );
 }
 
 class MobiusDebugConfigurationProvider implements vscode.DebugConfigurationProvider {
     private readonly uiScriptPath: string;
 
-    constructor(private readonly context: vscode.ExtensionContext) {
+    constructor(private readonly context: vscode.ExtensionContext,
+        private readonly buildOutputChannel: vscode.OutputChannel) {
         this.uiScriptPath = context.asAbsolutePath(
             path.join('resources', 'lldb', DEBUG_UI_SCRIPT_NAME));
     }
@@ -56,6 +64,50 @@ class MobiusDebugConfigurationProvider implements vscode.DebugConfigurationProvi
             return undefined;
         }
     }
+
+    async resolveDebugConfigurationWithSubstitutedVariables(
+        folder: vscode.WorkspaceFolder | undefined,
+        configuration: vscode.DebugConfiguration,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.DebugConfiguration | undefined> {
+        if (!isMobiusDebugConfiguration(configuration))
+            return configuration;
+        if (token?.isCancellationRequested)
+            return undefined;
+
+        const cwd = debugWorkingDirectory(folder, configuration.cwd);
+        const storageRoot = this.context.storageUri?.fsPath ??
+            this.context.globalStorageUri.fsPath;
+        const preparation = await prepareMobiusDebugConfiguration(configuration, {
+            baseDirectory: cwd,
+            buildEntry: async (entry) => buildMobiusDebugEntry({
+                storageRoot,
+                entry,
+                cwd,
+                compilerPath: configuredCompilerPath(cwd),
+                outputChannel: this.buildOutputChannel
+            })
+        });
+        if (preparation.kind === 'failed') {
+            await showMobiusError(preparation.message,
+                preparation.openSettings ? { openSettings: preparation.openSettings } : {});
+            return undefined;
+        }
+        if (token?.isCancellationRequested)
+            return undefined;
+        return preparation.configuration as vscode.DebugConfiguration;
+    }
+}
+
+function debugWorkingDirectory(folder: vscode.WorkspaceFolder | undefined,
+    configuredCwd: unknown): string {
+    const base = folder?.uri.fsPath ?? firstWorkspaceRoot() ??
+        compilerBaseDirectory() ?? process.cwd();
+    if (typeof configuredCwd === 'string' && configuredCwd.trim().length > 0)
+        return path.isAbsolute(configuredCwd)
+            ? configuredCwd
+            : path.resolve(base, configuredCwd);
+    return base;
 }
 
 export function resolveConfiguredPluginPath(context: vscode.ExtensionContext,

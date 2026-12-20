@@ -663,7 +663,13 @@ namespace biuc
                                    mlir::ValueRange args, mlir::Location loc)
     {
         mlir::MLIRContext *ctx = builder.getContext();
-        mlir::TypeRange results = resultType ? mlir::TypeRange{resultType} : mlir::TypeRange{};
+        // TypeRange 持有类型数组的指针：不能用 mlir::TypeRange{resultType} 的
+        // initializer_list 临时量初始化一个跨语句存活的局部变量（临时量在语句末销毁，
+        // 优化构建会留下悬空类型，导致生成 !builtin<> / 未注册操作）。
+        mlir::Type resultTypes[1] = {resultType};
+        mlir::TypeRange results = resultType
+                                      ? mlir::TypeRange(llvm::ArrayRef<mlir::Type>(resultTypes, 1))
+                                      : mlir::TypeRange{};
         auto call = builder.create<mlir::LLVM::CallOp>(loc, results, mlir::FlatSymbolRefAttr::get(ctx, callee), args);
         return resultType ? call.getResult() : mlir::Value{};
     }

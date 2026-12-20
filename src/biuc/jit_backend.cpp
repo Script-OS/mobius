@@ -2,6 +2,7 @@
 
 #include "mlir_util.hpp" // irMangleModuleName
 #include "runtime.h"     // biu_runtime_run_module_with_args
+#include "runtime_paths.hpp"
 
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMPass.h"
@@ -32,10 +33,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#ifndef BIU_RT_LIBRARY_DIR
-#error "BIU_RT_LIBRARY_DIR 未定义（CMake 应注入运行时库目录）"
-#endif
 
 namespace biuc
 {
@@ -94,9 +91,7 @@ int runJitModules(const std::vector<NativeModule> &modules,
         throw std::runtime_error("JIT：没有可执行的 module");
 
     const std::filesystem::path runtimeLibrary =
-        std::filesystem::path(BIU_RT_LIBRARY_DIR) / "libbiu_rt.so";
-    if (!std::filesystem::is_regular_file(runtimeLibrary))
-        throw std::runtime_error("JIT：找不到运行时库：" + runtimeLibrary.string());
+        currentRuntimePaths().libraryDir / "libbiu_rt.so";
 
     ensureJitTarget();
 

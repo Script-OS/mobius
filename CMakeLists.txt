@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.30.0)
 project(mobius VERSION 0.1.0)
 
+include(GNUInstallDirs)
+
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_CXX_STANDARD 20)
 
@@ -85,9 +87,33 @@ set_target_properties(biu_rt PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${P
 # runtime.h / startup.h include 目录，以及 libbiu_rt.so 的链接/rpath 目录。
 target_compile_definitions(biuc_core PRIVATE
   BIU_RT_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt"
-  BIU_RT_LIBRARY_DIR="$<TARGET_FILE_DIR:biu_rt>")
+  BIU_RT_LIBRARY_DIR="$<TARGET_FILE_DIR:biu_rt>"
+  BIU_BUILD_TREE_ROOT="${CMAKE_CURRENT_BINARY_DIR}"
+  BIU_INSTALL_PREFIX="${CMAKE_INSTALL_PREFIX}"
+  BIU_INSTALL_BINDIR="${CMAKE_INSTALL_BINDIR}"
+  BIU_INSTALL_INCLUDEDIR="${CMAKE_INSTALL_INCLUDEDIR}"
+  BIU_INSTALL_LIBDIR="${CMAKE_INSTALL_LIBDIR}")
 add_dependencies(compiler biu_rt)
 target_link_libraries(compiler PRIVATE biu_rt)  # JIT 运行后端直接调用 libbiu_rt 的启动/运行时 API
+
+# --- 安装（docs/packaging.md）---
+# 只安装用户运行 biu 及其生成程序所需的内容：编译器、版本化 runtime 库和
+# 生成原生启动代码所需的两个头文件。测试目标、测试辅助文件和源码不进入安装树。
+install(TARGETS compiler RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS biu_rt LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt/startup.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt/runtime.h
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mobius)
+
+# 安装后的 biu 需要找到同 prefix 的 libbiu_rt.so.0，以及不在 ldconfig 中的
+# MLIR/LLVM 运行时目录（当前为 /usr/lib/llvm-20/lib）。不修改系统 ld.so 配置。
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+  set_target_properties(compiler PROPERTIES INSTALL_RPATH "${CMAKE_INSTALL_LIBDIR}")
+else()
+  set_target_properties(compiler PROPERTIES INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+endif()
+set_target_properties(compiler PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
 
 # --- tests ---
 # 测试默认并行：CMAKE_CTEST_ARGUMENTS（CMake ≥ 3.17）会附加到生成的 test / RUN_TESTS 目标，
@@ -154,4 +180,5 @@ endif()
 
 set(CPACK_PROJECT_NAME ${PROJECT_NAME})
 set(CPACK_PROJECT_VERSION ${PROJECT_VERSION})
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/MobiusPackaging.cmake)
 include(CPack)
