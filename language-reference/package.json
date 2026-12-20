@@ -1,0 +1,13 @@
+{
+  "name": "mobius-language-reference",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mobius 语言参考的 mdBook 与 Pagefind 构建配置",
+  "license": "MIT",
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "pagefind": "1.6.0"
+  }
+}

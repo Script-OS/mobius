@@ -1,0 +1,7 @@
+[book]
+title = "Mobius 语言参考"
+language = "zh-CN"
+src = "src"
+
+[output.html.search]
+enable = false

@@ -1,0 +1,17 @@
+<!-- Pagefind Component UI：替代 mdBook 内置搜索，使用站点相对资源路径。 -->
+<link rel="stylesheet" href="{{ path_to_root }}pagefind/pagefind-component-ui.css">
+<script type="module" src="{{ path_to_root }}pagefind/pagefind-component-ui.js"></script>
+<script>
+    window.addEventListener("DOMContentLoaded", function () {
+        var leftButtons = document.querySelector(".left-buttons");
+        if (!leftButtons) return;
+        var trigger = document.createElement("pagefind-modal-trigger");
+        trigger.setAttribute("instance", "mobius-reference");
+        trigger.setAttribute("placeholder", "搜索");
+        var modal = document.createElement("pagefind-modal");
+        modal.setAttribute("instance", "mobius-reference");
+        modal.setAttribute("reset-on-close", "");
+        leftButtons.appendChild(trigger);
+        document.body.appendChild(modal);
+    });
+</script>
