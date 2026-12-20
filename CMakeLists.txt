@@ -97,14 +97,17 @@ add_dependencies(compiler biu_rt)
 target_link_libraries(compiler PRIVATE biu_rt)  # JIT 运行后端直接调用 libbiu_rt 的启动/运行时 API
 
 # --- 安装（docs/packaging.md）---
-# 只安装用户运行 biu 及其生成程序所需的内容：编译器、版本化 runtime 库和
-# 生成原生启动代码所需的两个头文件。测试目标、测试辅助文件和源码不进入安装树。
+# 安装用户运行 biu、生成原生程序以及分发项目许可证所需的内容：编译器、版本化
+# runtime 库、启动头文件和许可证版权文件。测试目标、测试辅助文件和源码不进入安装树。
 install(TARGETS compiler RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(TARGETS biu_rt LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt/startup.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/biu_rt/runtime.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mobius)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE
+  DESTINATION ${CMAKE_INSTALL_DOCDIR}
+  RENAME copyright)
 
 # 安装后的 biu 需要找到同 prefix 的 libbiu_rt.so.0，以及不在 ldconfig 中的
 # MLIR/LLVM 运行时目录（当前为 /usr/lib/llvm-20/lib）。不修改系统 ld.so 配置。

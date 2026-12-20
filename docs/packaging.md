@@ -1,8 +1,8 @@
 # Mobius 安装与打包
 
-本文档描述 Mobius 核心编译器与运行时的安装、暂存和 Debian 打包流程。当前目标平台为 **Ubuntu 22.04 amd64**；包内容限定为 `biu`、`libbiu_rt` 及生成原生程序所需的 runtime 头文件。VSCode 扩展、VSIX、LLDB 插件和 CodeLLDB 继续独立分发，不进入 Debian 包。
+本文档描述 Mobius 核心编译器与运行时的安装、暂存和 Debian 打包流程。当前目标平台为 **Ubuntu 22.04 amd64**；包内容限定为 `biu`、`libbiu_rt`、生成原生程序所需的 runtime 头文件，以及项目许可证文件。VSCode 扩展、VSIX、LLDB 插件和 CodeLLDB 继续独立分发，不进入 Debian 包。
 
-仓库当前没有 `LICENSE` 文件；本文档和打包配置不会伪造许可证声明，面向公开分发时的许可证选择属于后续独立决定。
+项目采用 MIT License，版权声明为 `Copyright (c) 2026 Script-OS`（见仓库根目录 [LICENSE](../LICENSE)）。CMake 安装树和 Debian 包都以 `copyright` 文件分发该许可证文本。
 
 ## 1. 前置条件
 
@@ -45,9 +45,10 @@ DESTDIR=/tmp/mobius-stage cmake --install build-release --prefix /usr
 <prefix>/<libdir>/libbiu_rt.so               -> libbiu_rt.so.<soversion>
 <prefix>/<includedir>/mobius/startup.h
 <prefix>/<includedir>/mobius/runtime.h
+<prefix>/share/doc/mobius/copyright
 ```
 
-`libbiu_rt.so` 链接名保留在安装树中，因为 `biu build` 以 `-lbiu_rt` 链接用户生成的原生程序，JIT 也按该名称加载运行时库。安装规则不包含 `unit_test`、测试辅助程序、源码树、VSCode 扩展或 LLDB 资源。
+`libbiu_rt.so` 链接名保留在安装树中，因为 `biu build` 以 `-lbiu_rt` 链接用户生成的原生程序，JIT 也按该名称加载运行时库。`share/doc/mobius/copyright` 与仓库根 `LICENSE` 内容一致。安装规则不包含 `unit_test`、测试辅助程序、源码树、VSCode 扩展或 LLDB 资源。
 
 ## 3. 安装后的运行时自包含
 
@@ -75,11 +76,12 @@ printf 'pass\n' > "$work/demo.biu"
 
 ```bash
 find "$prefix" -maxdepth 4 \( -type f -o -type l \) -printf '%P %y %l\n' | sort
+cmp LICENSE "$prefix/share/doc/mobius/copyright"
 readelf -d "$prefix/bin/biu" | grep -E 'RUNPATH|RPATH|NEEDED'
 ldd "$work/demo" | grep biu_rt
 ```
 
-预期 `find` 只列出 `bin/biu`、`lib` 下的 runtime 库及链接名、`include/mobius` 下的两个头文件；`biu` 的 RUNPATH 包含 `$ORIGIN/../lib`（或对应 libdir）和 MLIR 目录；生成的可执行文件加载安装 prefix 下的 `libbiu_rt`。
+预期 `find` 列出 `bin/biu`、`lib` 下的 runtime 库及链接名、`include/mobius` 下的两个头文件，以及 `share/doc/mobius/copyright`；`cmp` 成功；`biu` 的 RUNPATH 包含 `$ORIGIN/../lib`（或对应 libdir）和 MLIR 目录；生成的可执行文件加载安装 prefix 下的 `libbiu_rt`。
 
 ## 5. Debian 包
 
@@ -99,9 +101,10 @@ CPack 默认生成器已设为 `DEB`，包文件使用 Debian 标准命名；当
 /usr/lib/libbiu_rt.so
 /usr/include/mobius/startup.h
 /usr/include/mobius/runtime.h
+/usr/share/doc/mobius/copyright
 ```
 
-依赖由 `dpkg-shlibdeps` 自动生成，并显式包含 `gcc`、`libc6-dev`、`libmimalloc2.0` 和 `libllvm20`。最终 `Depends` 包含 LLVM/MLIR 20 包（`libllvm20`、`libmlir-20`）、runtime 共享库（如 `libatomic1`、`libc6`、`libgcc-s1`、`libgmp10`、`libpcre2-8-0`、`libstdc++6`、`libyaml-cpp0.7`）以及上述 C 工具链/libc 开发文件；不依赖 VSCode 或 CodeLLDB。包内不包含测试程序、源码、VSCode/LLDB 资源，也不包含 LICENSE 或版权文件，避免在缺少项目许可证时作出错误声明。
+依赖由 `dpkg-shlibdeps` 自动生成，并显式包含 `gcc`、`libc6-dev`、`libmimalloc2.0` 和 `libllvm20`。最终 `Depends` 包含 LLVM/MLIR 20 包（`libllvm20`、`libmlir-20`）、runtime 共享库（如 `libatomic1`、`libc6`、`libgcc-s1`、`libgmp10`、`libpcre2-8-0`、`libstdc++6`、`libyaml-cpp0.7`）以及上述 C 工具链/libc 开发文件；不依赖 VSCode 或 CodeLLDB。包内包含 `/usr/share/doc/mobius/copyright`，其内容是仓库根 `LICENSE`（MIT License，`Copyright (c) 2026 Script-OS`）；不包含测试程序、源码或 VSCode/LLDB 资源。CPack 的许可证资源指向该仓库 `LICENSE`，不使用 CMake 通用许可证。
 
 检查包元数据、依赖和内容：
 
@@ -123,5 +126,6 @@ biu --version
 ```bash
 root=$(mktemp -d)
 dpkg-deb -x build-release/mobius_0.1.0_amd64.deb "$root"
+cmp LICENSE "$root/usr/share/doc/mobius/copyright"
 "$root/usr/bin/biu" --version
 ```

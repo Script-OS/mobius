@@ -135,4 +135,4 @@
 
 | 事项 | 状态 | 位置引用 | 说明 |
 |---|---|---|---|
-| CMake 安装与 Debian 包 | **已实现**（`add-cmake-install-and-deb-package`） | [packaging.md](packaging.md) | 按 `GNUInstallDirs` 安装 `biu`、版本化 `libbiu_rt` 及 `startup.h`/`runtime.h`，安装后的 `biu` 按可执行文件位置解析安装前缀并保留 `$ORIGIN` 与 MLIR 运行时 RPATH；CPack `DEB` 生成 Ubuntu 22.04 amd64 的 `mobius` 包，依赖由 `dpkg-shlibdeps` 加显式 `gcc`/`libc6-dev`/`libmimalloc2.0`/`libllvm20` 声明；修复 Release 构建下 `irCallTyped` 的 `TypeRange` 临时量悬空导致的无效 MLIR，并调整 `lldb_plugin_test` 的非 Mobius 帧选择，Release/Debug 全量 CTest 997/997 通过；不包含 VSCode/LLDB 资源或 LICENSE |
+| CMake 安装与 Debian 包 | **已实现**（`add-cmake-install-and-deb-package`、`include-license-in-deb-package`） | [packaging.md](packaging.md) | 按 `GNUInstallDirs` 安装 `biu`、版本化 `libbiu_rt` 及 `startup.h`/`runtime.h`，安装后的 `biu` 按可执行文件位置解析安装前缀并保留 `$ORIGIN` 与 MLIR 运行时 RPATH；CPack `DEB` 生成 Ubuntu 22.04 amd64 的 `mobius` 包，依赖由 `dpkg-shlibdeps` 加显式 `gcc`/`libc6-dev`/`libmimalloc2.0`/`libllvm20` 声明；修复 Release 构建下 `irCallTyped` 的 `TypeRange` 临时量悬空导致的无效 MLIR，并调整 `lldb_plugin_test` 的非 Mobius 帧选择，Release/Debug 全量 CTest 997/997 通过；安装树和包内包含 `/usr/share/doc/mobius/copyright`（MIT License，`Copyright (c) 2026 Script-OS`），不包含 VSCode/LLDB 资源 |
