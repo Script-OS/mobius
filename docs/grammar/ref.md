@@ -23,14 +23,15 @@ refExp = Keyword("ref") + Symbol("(") + commonExp + (Symbol(",") + commonExp)? +
 实现：`src/biuc/ref.hpp` 的 `makeRefExp(commonExp, keywords)`（返回
 `SelectNode{ refCall, commonExp }`，并把 `ref` 插入 keywordSet）。
 
-### 1.1 与 `letStmt` / `constStmt` 的接线
+### 1.1 与 `letStmt` / `constStmt` / `returnStmt` 的接线
 
 `refExp` 本体**不含** `commonExp` 回退分支；回退放在**槽位**上：
 
-| 语句 | 初始化槽 |
+| 语句 | 初始化 / 取值槽 |
 |---|---|
 | `letStmt` | `refExp / commonExp` |
 | `constStmt` | `refExp / commonExp` |
+| `returnStmt` | `refExp / commonExp`（[return.md](return.md) §2） |
 
 `/` = 选择（`SelectNode`，第一分支优先）。两条分支互斥且与顺序无关：`refExp` 必以关键字
 `ref` 起首，`commonExp` 的原子表里没有它。因此 `let a: Int = 1` 与 `let r: Any = ref(a, b)`
@@ -44,7 +45,8 @@ refExp = Keyword("ref") + Symbol("(") + commonExp + (Symbol(",") + commonExp)? +
 | 形式 | 含义 |
 |---|---|
 | `ref(getter, setter)` | 新建 `biu_ref` 对象，两个成员分别存放两个表达式的求值结果 |
-| `ref(x)` | **保持 ref 结构**：把 `x` 按「不解 ref」的方式求值，结果必须确实是一个 `biu_ref`，否则**运行时报错**；结果就是那个 ref（不新建对象） |
+| `ref(x)` | **保持 ref 结构**（`x` 不是成员访问）：把 `x` 按「不解 ref」的方式求值，结果必须确实是一个 `biu_ref`，否则**运行时报错**；结果就是那个 ref（不新建对象） |
+| `ref(a.b)` | **成员引用**：目标对象 `a` 只求值一次，构造新的 `biu_ref`；getter 读取成员 `b` 的当前值，setter 按成员写入规则写回（§2.2） |
 
 ### 2.1 不变量：getter 不得返回 ref
 
@@ -55,6 +57,32 @@ refExp = Keyword("ref") + Symbol("(") + commonExp + (Symbol(",") + commonExp)? +
 > （`docs/grammar/ref.md` §6、`ops.h` §10）。
 
 `NULL`（`builtin.None`）是**合法**结果——None 不是 ref。
+
+### 2.2 成员引用
+
+`ref(a.b)` 的目标对象表达式 `a` 只求值一次，成员名 `b` 取源码标识符。结果是一个新的普通
+`biu_ref`，对象布局和默认解 ref 规则不变。getter 调用 `biu_get(ctx, a, "b")` 读取成员当前值；
+setter 调用 `biu_set(ctx, a, "b", value)` 写回，因此 `const`、类型约束、module / 类型对象只读、
+接口视图规则都沿用普通成员访问 / 写入路径。
+
+目标对象和成员名保存在 getter/setter 共享闭包中；只要 ref 存活，目标对象保持可达。目标是
+接口视图时原样捕获，不解包为数据对象。成员引用不改变 `ref(variable)`、`ref(f())` 和
+`ref(getter, setter)` 的既有语义，也不新增解引用语法。
+
+示例：
+
+```biu
+class Box:
+    let value: Int = 1
+
+let box: Any = Box()
+let r: Any = ref(box.value)
+let before: Int = r
+box.value = 2
+let after: Int = r
+```
+
+`before` 为 `1`，`after` 为 `2`。
 
 ## 3. AST 形状与规整
 
@@ -79,6 +107,8 @@ refSeq: SeqNode [ Token(ref), Token("("), <getter AST>, <逗号组>, Token(")") 
 - 逐节点递归，风格与 `normalizeCommonExpVarLike` 一致（`exp.hpp`）。
 - 调用点：`var.hpp` 的 `varMakeExprNode`（`$IR/var_type` / `$IR/var_init` 载荷构造），在
   `normalizeCommonExpVarLike` 之后。
+- 成员目标仍在同一 `Ref` 节点中：`subNodes = [Member]`；`Member` 自身保留目标与成员名，不在
+  规整期改写。
 
 **为什么用 `subId` 而不是新 `$IR` 规则**：`irLowerExp` 只接受 `builtin/expression-stmt` +
 `subId` 分派，`Ref` 是表达式节点，沿用同一表示后 `irGenTable` 仍是 14 项，无需新规则。
@@ -88,14 +118,14 @@ refSeq: SeqNode [ Token(ref), Token("("), <getter AST>, <逗号组>, Token(")") 
 
 ## 4. 代码生成
 
-`mlir_exp.hpp` 的 `irLowerRef`（表项 `{CommonExpId::Ref, "Ref", …, &irLowerRef}`，节点表 35 → 36）。
+`mlir_exp.hpp` 的 `irLowerRef`（表项 `{CommonExpId::Ref, "Ref", …, &irLowerRef}`，节点表 41 项）。
 
 ### 4.1 两种形态
 
 | 形式 | 生成序列 | 结果槽 |
 |---|---|---|
 | **2 参数** | getter → 槽 d；setter → 槽 d+1；`biu_ref_new(ctx, read d, read d+1)` 覆写 d；`pop d+1` | d |
-| **1 参数** | 内层表达式按 **keep-ref** 求值 → 槽 d；`biu_ref_check(ctx, read d)` 覆写 d | d |
+| **1 参数** | 内层表达式按 **keep-ref** 求值 → 槽 d；`Member` 在该路径调用 `biu_member_ref_new` 新建成员引用；其它形态经 `biu_ref_check(ctx, read d)` 校验 → 覆写 d | d |
 
 `subNodes.size()` 只能是 1 或 2，其它 → 编译期报错（防御）。
 
@@ -109,20 +139,21 @@ refSeq: SeqNode [ Token(ref), Token("("), <getter AST>, <逗号组>, Token(")") 
 | `Var` | `irLowerVar` —— 槽原语本就返回裸值，**不加** `biu_ref_resolve` |
 | `Ref` | 本身就是 ref |
 | `FuncCall` | `biu_invoke_keep_ref`（不解 ref） |
-| `Member`（`a.b`） | **编译期报错**：「ref(...) 的内层表达式不能是成员访问」——见下 |
+| `Member`（`a.b`） | 目标对象 `a` 求值一次 → `biu_member_ref_new(ctx, target, name)`；运行期 getter/setter 复用成员读写（§2.2） |
 | 其它（`Int` / 二元 / `Index` / `TypeSpec` …） | **编译期报错**：「refExp 的内层表达式必须可能产出 ref」 |
 
-即允许的内层形态是 **4 类**：`Var` / `Ref` / `括弧` / `FuncCall`。
+即允许的内层形态是 **5 类**：`Var` / `Ref` / `括弧` / `FuncCall` / `Member`。
 
-**为什么成员访问不行**：成员读只有 `biu_get` 一个入口，而它**默认解 ref 且不可撤销**；
+**为什么成员引用走新构造器**：成员读只有 `biu_get` 一个入口，而它**默认解 ref 且不可撤销**；
 同时成员槽里不可能存在 ref——写成员槽的唯一入口 `biu_set` 对 `FIELD_TAG_REF` 槽**保守拒绝**
-（"REF 语义未实现"），全仓没有任何代码写入该标签（代码生成确实会发射 `biu_set`——赋值语句
-的成员通路，见 [assign.md](assign.md) §3.2——但槽 tag 检查在它之前）。运行期因此**不提供**
-`biu_get_keep_ref`（见 §6），「保持成员的 ref」在本语言里没有正当语义。形态检查**先于**子节点降级（同 `irLowerIndex` 的惯例），所以错误不取决于
-base 是否可见。
+（"REF 语义未实现"），全仓没有任何代码写入该标签。`ref(a.b)` 因此不试图「保持成员读」，
+而是在编译期识别 `Member` 形态，调用 `biu_member_ref_new` 新建一个带捕获闭包的普通 ref。
+getter/setter 仍然分别调用 `biu_get` / `biu_set`，复用所有成员规律；运行期不需要
+`biu_get_keep_ref`（见 §6），成员槽的 tag 规则也不变。
 
 实现上 `irLowerFuncCall` 拆成 `Impl(…, bool keepRef)` + 两参包装：表项签名必须保持
-`size_t(*)(IrGenState&, IrExpStack&, const AST&)`；`irLowerMember` 不需要——它只有一条路径。
+`size_t(*)(IrGenState&, IrExpStack&, const AST&)`；`irLowerMember` 继续负责普通成员读的
+单一路径，keep-ref 的 `Member` 分支直接构造成员引用。
 
 ### 4.3 `Var` 读默认解 ref
 
@@ -142,17 +173,18 @@ if (id == CommonExpId::Var)   // 且 keepRef == false
 | 形式 | 峰值 |
 |---|---|
 | 2 参数 | `max(peak(getter), 1 + peak(setter))` |
-| 1 参数 | `peak(getter)`（`biu_ref_check` 在同槽覆写，不额外占槽） |
+| 1 参数 | `peak(内层表达式)`（成员引用的构造器与 `biu_ref_check` 都在同槽覆写，不额外占槽） |
 
 帧容量公式不变：`BIU_FRAME_VAR_BASE + 语句峰值（+ 帧变量）`。
 
 ## 5. 运行期原语（`ops.h` §10）
 
-五条原语：构造 / 解 ref / 保持 ref 校验，以及两个「不解 ref」变体。
+六条原语：构造 / 成员引用构造 / 解 ref / 保持 ref 校验，以及两个「不解 ref」变体。
 
 | 原语 | 契约 |
 |---|---|
 | `biu_ref_new(ctx, getter, setter)` | 新建 `GC_TYPE_REF`；`setter` 可为 `NULL`；`pin=false`（调用方立即存帧槽保活，与 `biu_tuple_new` 同纪律） |
+| `biu_member_ref_new(ctx, obj, name)` | 捕获目标对象与成员名，构造普通 `biu_ref`；getter 调 `biu_get(ctx, obj, name)`，setter 调 `biu_set(ctx, obj, name, value)`；目标对象与成员名由 getter/setter 共享闭包保持可达；`pin=false`（调用方立即存帧槽保活） |
 | `biu_ref_resolve(ctx, value)` | 非 ref → **原样返回**（幂等）；ref → 以空实参调用 getter 并返回结果。getter 为 `NULL` / 调用失败 / **结果是 ref** → 置错 + `NULL`。结果为 `NULL`（None）合法 |
 | `biu_ref_check(ctx, value)` | 必须是 `GC_TYPE_REF`，否则置错 + `NULL`；命中则原样返回 |
 | `biu_call_keep_ref(ctx, callee, args, kwargs)` | 同 `biu_call`，但**不解 ref**（`biu_ref_resolve` 调 getter 用它；`ref(f())` 也用） |
@@ -184,8 +216,9 @@ setter 的返回值不参与赋值语义，若恰为 ref 不该顺带触发一�
 | `Var` 节点求值（生成侧） | 槽值经 `biu_ref_resolve` |
 
 **「保持 ref」通道**只有一条：`refExp` 的单参数形式 `ref(x)`。它把内层表达式换成
-`*_keep_ref` 变体求值（§4.2），再经 `biu_ref_check` 校验——因此内层只允许 4 类形态
-（`Var` / `Ref` / `括弧` / `FuncCall`）。
+`*_keep_ref` 变体求值（§4.2），再经 `biu_ref_check` 校验——因此内层只允许 5 类形态
+（`Var` / `Ref` / `括弧` / `FuncCall` / `Member`）；其中 `Member` 走成员引用构造器，
+不把成员读本身当作保持 ref。
 
 **刻意没有 `biu_get_keep_ref`**（成员读的「保持 ref」变体）：
 
@@ -193,12 +226,10 @@ setter 的返回值不参与赋值语义，若恰为 ref 不该顺带触发一�
 2. 成员槽里**不可能存在 ref**——写成员槽的唯一入口 `biu_set` 对 `FIELD_TAG_REF` 槽保守拒绝
    （"REF 语义未实现"），全仓没有任何代码写入该标签（赋值语句的成员通路会发射 `biu_set`，
    见 [assign.md](assign.md) §3.2，但槽 tag 检查先于写入）；
-3. ref 只可能来自 `ref(...)`，而它只能出现在 `let` / `const` 的初始化槽 → ref 只落进
-   **变量槽**（`var_desc` 第 3 槽）；变量读走槽原语（本就裸值）+ 生成侧 `biu_ref_resolve`，
-   **从不经过 `biu_get`**。
+3. ref 只可能来自 `ref(...)`；成员引用则由 `biu_member_ref_new` 新建 ref，getter/setter 分别
+   经 `biu_get` / `biu_set`，不需要「保持成员读」路径。
 
-所以这条路径本就不可能产出 ref，"保持成员的 ref"没有正当语义；`ref(a.b)` 因此是
-**编译期错误**（§4.2/§8），运行期也不必为此多一个 API。
+所以成员引用不复用 `biu_get` 的保持 ref 语义，运行期也不必为此增加 `biu_get_keep_ref`。
 
 错误传播遵循 runtime 既有纪律（`ops` 入口清错，`ops.h` §9）：本轮的「运行时报错」指的是
 **该原语置位 `ctx->error` 并返回 `NULL`**；跨语句的异常传播语义仍是后续轮次。
@@ -217,10 +248,9 @@ setter 的返回值不参与赋值语义，若恰为 ref 不该顺带触发一�
 
 | 边界 | 现状 |
 |---|---|
-| `refExp` 只接在 `let` / `const` 的初始化槽 | `ref(x) + 1`、`f(ref(x))`、`a[ref(b)]` 目前**解析期失败**（组件不在 `commonExp` 里） |
+| `refExp` 只接在既有表达式位置（`let` / `const` 初始化、`return` 取值槽） | 不进入 `commonExp`；`ref(x) + 1`、`f(ref(x))`、`a[ref(b)]` 目前**解析期失败** |
 | `ref(...)` 的参数位置是 `commonExp` | 嵌套 `ref(ref(a), b)` 目前**解析期失败** |
-| 1 参数形式的「保持」只覆盖 4 类内层形态（`Var` / `Ref` / `括弧` / `FuncCall`） | 其它形态**编译期**报错（§4.2），不静默降级 |
-| 成员访问不能保持 ref：`ref(a.b)` | **编译期报错**「不能是成员访问」——成员读默认解 ref 且不可撤销，成员槽也无 ref 来源（§4.2/§6） |
+| 1 参数形式只覆盖 5 类内层形态（`Var` / `Ref` / `括弧` / `FuncCall` / `Member`） | 其它形态**编译期**报错（§4.2），不静默降级 |
 | 经 setter 赋值只走「目标本身求值出 ref」这条路 | 赋值语句的 `Var` 目标是**覆盖变量**（不调 setter），见 [assign.md](assign.md) §3.1/§3.3 |
 | 异常传播 | 见 §6 末尾 |
 
@@ -240,8 +270,9 @@ let n: Any = 42
 
 | 测试 | 覆盖 |
 |---|---|
-| `test/ref_test.cpp`（`[ref]`） | 文法两形态与错误路径、AST 规整、与 `let`/`const` 接线、非目标守卫 |
-| `test/ops_test.cpp`（`[ops][ref]`） | 五条原语的契约：解 ref 幂等 / getter 结果不得为 ref / `*_keep_ref` 裸返回 / `biu_get` 对变量槽里的 ref 解 ref |
-| `test/exp_lowering_test.cpp`（`[ExpLowering][ref]`） | MLIR 结构（`biu_ref_new` / `biu_ref_check` / `biu_ref_resolve` / 帧容量）、`ref(a.b)` 编译期拒绝、JIT 端到端（存储形态用测试侧 `var_desc` 裸读断言） |
+| `test/ref_test.cpp`（`[ref]`） | 文法两形态与错误路径、AST 规整、成员目标、与 `let`/`const`/`return` 接线、非目标守卫 |
+| `test/ops_test.cpp`（`[ops][ref]`） | 六条原语的契约：解 ref 幂等 / getter 结果不得为 ref / `*_keep_ref` 裸返回 / 成员引用 getter 当前值、setter 写回、只读/类型约束拒绝与 GC 存活 |
+| `test/exp_lowering_test.cpp`（`[ExpLowering][ref]`） | MLIR 结构（`biu_ref_new` / `biu_member_ref_new` / `biu_ref_check` / `biu_ref_resolve` / 帧容量）、成员目标单次求值、JIT 端到端（存储形态用测试侧 `var_desc` 裸读断言） |
+| `test/jit_run_test.cpp` | 成员引用端到端：源级 getter/setter、经返回 ref 的赋值写回 |
 | `test/var_test.cpp`（`[var][ref]`） | `$IR/var_init` 载荷里的 `Ref` 节点 vs 回退分支 |
 | `test/exp_lowering_test.cpp`（`[ExpLowering][assign]`） | setter 的调用点：目标按 keep-ref 求值后 `biu_ref_assign` 调用 setter 并收到右值；非 ref 目标 → 运行期拒绝 |

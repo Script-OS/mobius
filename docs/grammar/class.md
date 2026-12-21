@@ -14,6 +14,7 @@ macro block classBlock + defStmt
 macro block classBlock + enumStmt
 macro block classBlock + interfaceStmt
 macro block classBlock + mixinStmt
+macro block classBlock + pass
 macro block classBlock + classStmt
 
 macro stmt  mixinStmt None Keyword("mixin") + Symbol('(')
@@ -29,9 +30,14 @@ macro classStmt classBlock Keyword("class") + Identifier() + typeArgList(0, 1)
 
 * **`classBlock` 是专用块**：它的 `subRules` **复用** `commonBlock` 里已注册的
   `letStmt` / `constStmt` / `defStmt` / `enumStmt` / `interfaceStmt` 规则对象（同一个
-  `shared_ptr`），再追加 `mixinStmt` 与 `classStmt`（自递归 → 类可嵌套）。
+  `shared_ptr`），再追加 `mixinStmt`、`pass` 与 `classStmt`（自递归 → 类可嵌套）。
   类体成员的文法与模块级**完全一致**，两处不会漂移。
-* `classBlock` **不装配** expression-stmt ⇒ 类体里的普通语句在解析期即 `block parse failed.`。
+* 类体允许 `pass` 作为**无操作占位**：解析期它满足“类体至少一条语句”的要求；`SemanticCheck`
+  的成员抽取（mixin 首条检查 / 重名检查）、`BlockCategory` 分组前的过滤和 IR 成员列表都
+  忽略它。分组前移除 `pass` 保证它不会隔断装饰器与被装饰定义。只有 `pass` 的类等价于空类；
+  `class C:` 这种完全没有语句的类体仍在解析期 `block parse failed.`。
+* `classBlock` **不装配** expression-stmt ⇒ 类体里的普通表达式语句（`pass` 除外）在解析期即
+  `block parse failed.`。
 * 类体的 `BlockCategory` 分组与 `commonBlock` 共用同一实现，**分组节点仍产出
   `builtin/commonBlock`**（`subId` = 分组编号），因此 category 1 的出口
   （装饰器组装 / `$IR/def` / `$IR/enum` / `$IR/interface` / `$IR/class`）对类体一视同仁。
@@ -43,6 +49,7 @@ macro classStmt classBlock Keyword("class") + Identifier() + typeArgList(0, 1)
 
 `mixin(...)` 在类体中**至多出现一次，且必须是第一条**。该约束在 `SemanticCheck`
 阶段检查（早于 `BlockCategory`，此时类体子节点还是原始语句）；违反 → 编译期报错。
+`pass` 是无操作占位，不参与成员顺序：`pass` 排在 `mixin` 前不构成“mixin 之前已有其它语句”。
 
 `mixin` 的实参必须是**位置式**表达式。产生式用的是 `namedValue`
 （`Identifier '=' commonExp` / `commonExp`），因此 `mixin(a = 1)` 能解析，但语义层拒绝
@@ -67,7 +74,7 @@ $IR/class
 | `irClassNameOf` | 类名 |
 | `irClassSpecParamsOf` | 类型特化参数（`$IR/def_param`，`subId 0`，源码顺序） |
 | `irClassMixinArgsOf` | `mixin` 实参表达式（源码顺序） |
-| `irClassMembersOf` | 类体成员（排除三个载荷节点，源码顺序） |
+| `irClassMembersOf` | 类体成员（排除三个载荷节点与无操作 `pass`，源码顺序） |
 | `irIsClassmethodMarked` | 成员是否带类方法标记（`$IR/decorated.subId >= 1`） |
 
 `irGenTable` 因此 **48 → 52**：`$IR/class` → 生成器；
@@ -185,18 +192,22 @@ void biu_op_impl_add(runtime_ctx *ctx, biu_ptr cls, size_t index, biu_ptr fn);
 
 ## 5. 代码生成
 
-`irGenerateClass`（`src/biuc/mlir_gen.hpp`）在**定义点**构造类对象，分七步：
+`irGenerateClass`（`src/biuc/mlir_gen.hpp`）在**定义点**构造类对象，分八步：
 
-1. 求值类名、`spec_desc`（`$IR/class_spec` 的 `$IR/def_param` 表：名 / 约束 / 默认 thunk，无则 NULL；写入 class `body[2]`）、
-   `mixins`（逐实参求值 → 元组，无则 NULL）。
-2. 组装**成员索引表**：第 0 项 `__init__`，其后按源码顺序为 `let` / `const` / 实例方法。
-3. 组装**类成员索引表**：类方法 + 嵌套 `enum` / `interface` / `class`。
-4. 合成**成员预填充函数** `BIU_FN (ctx, callee, args)`：`inst = biu_arg_at(ctx, args, 0)`，
-   按源码顺序对每个实例成员求值并 `biu_member_def(ctx, inst, 名, 值, isConst)`。
-5. `biu_class_new(...)` → 类对象。
-6. 写类成员：类方法经装饰链后、嵌套类型直接写入类对象（`isConst = true`）。
-7. 以**类名**把类对象绑为 **const**（模块 closure / 函数 closure / 栈帧三落点），
-   接入既有 `DeferredBind` ⇒ `@dec class C` 自动可用。
+1. 求值类名、`spec_desc`（`$IR/class_spec` 的 `$IR/def_param` 表：名 / 约束 / 默认 thunk，无则 NULL；写入 class `body[2]`）；
+   随后把本类类型参数名绑定为命名 `type_var` 占位符。
+2. 求值 `mixins`（逐实参求值 → 元组，无则 NULL；实参里的类型参数占位符按类环境消解）。
+3. 组装**成员索引表**：第 0 项 `__init__`，其后按源码顺序为 `let` / `const` / 实例方法；成员约束保存类类型参数占位符。
+4. 组装**类成员索引表**：类方法 + 嵌套 `enum` / `interface` / `class`。
+5. 合成**成员预填充函数** `BIU_FN (ctx, callee, args)`：`inst = biu_arg_at(ctx, args, 0)`，
+   按源码顺序对每个实例成员求值并 `biu_member_def(ctx, inst, 名, 值, isConst)`；预填充体入口物化实际类类型参数。
+6. `biu_class_new(...)` → 类对象。
+7. 写类成员：类方法经装饰链后、嵌套类型直接写入类对象（`isConst = true`）；类成员的声明点 / 方法体按实际类类型参数生成。
+8. 以**类名**把类对象绑为 **const**（模块 closure / 函数 closure / 栈帧三落点），
+   接入既有 `DeferredBind` ⇒ `@dec class C` 自动可用。绑定前先弹出类类型参数占位符块，
+   函数作用域内的类名因此落在外层作用域。类定义本身被装饰时，类成员生成
+   期间临时清空外层 `DeferredBind`，成员在定义点写入当前类，类名在成员完成后按装饰链
+   结果绑定；因此 class 装饰器与类体成员装饰器可以同时存在。
 
 ### 5.1 帧槽规划
 
@@ -207,13 +218,16 @@ void biu_op_impl_add(runtime_ctx *ctx, biu_ptr cls, size_t index, biu_ptr fn);
 | 2 | 类成员索引表 |
 | 3 | `mixins` 元组 |
 | 4 | 类对象 |
-| 5 | 成员约束 / `mixin` 实参的**求值基址** |
+| 5 | 类型特化参数表 |
+| 6 | 成员约束 / `mixin` 实参的**求值基址**（也复用为成员名暂存槽） |
 
-另**恒占 1 个成员名暂存槽**（`state.memberScratch`，由 `irDirectVarDefCountOfBlock`
-计入），用于写类成员前先落一个成员名 `biu_bytes`（GC 保护）。
+成员名暂存复用槽 6 的求值栈槽（`state.memberScratch = kBase`），**不是**额外帧变量。
+类定义帧的帧变量容量按 `irDecoratorTempCountOfBlock` 计入类成员（含嵌套 class）的运行期
+装饰链临时槽；实例成员的装饰链在独立预填充函数帧中统计。
 
-预填充函数是**独立合成的 `llvm.func`**，有自己的帧；其求值栈峰值在
-`irGenerateClass` 内部按成员表达式单独估算，不占外层帧槽。
+预填充函数是**独立合成的 `llvm.func`**，有自己的帧；其求值栈峰值按实例成员的变量类型 /
+初始化表达式、方法定义与装饰器表达式的峰值估算，帧变量额外区域按实例成员运行期装饰链
+临时槽数（至少保留 1 个成员名暂存槽）分配。
 
 ### 5.2 定向模式
 
@@ -229,6 +243,30 @@ mlir::Value memberOwner;   // 非空 → 类成员写  biu_member_def(ctx, membe
 （成员名不是外层作用域的变量），因此也不会污染外层编译期作用域。
 默认皆空 ⇒ 既有行为逐字不变。
 
+### 5.3 类型参数环境
+
+* **声明点占位符**：类定义点在 `spec_desc` 求值后，把本类类型参数名绑定为命名
+  `type_var` 占位符（`biu_named_type_var`），供成员索引表约束、方法签名、类成员约束与
+  `mixin` 实参保存。占位符 pin 到类对象完成成员 / 类名绑定；占位符块在绑定类名或类成员
+  落点**之前**弹出，类名因此在外层作用域可见。
+* **实例侧取值**：预填充体、实例方法与 `__init__` 是独立函数边界；入口从当前实例 / 类
+  上下文经 `biu_class_type_arg` 读取实际类类型实参，绑定为 const 局部变量。字段 / 成员
+  约束、方法参数 / 返回约束与函数体内的 `T` 因此都指向实际类型。
+* **类方法 / `@op` 侧取值**：类方法 / `@op` 实现的函数对象由 `self_type` 槽携带所属类
+  特化（`biu_get` 访问 `C{Int}.m` 时派生函数对象并把 `self_type` 设为 `C{Int}`，不会退成
+  raw class）。调用时经 `biu_callee_self_context`（`self_type` 优先，否则 `self`）取当前
+  类上下文，再读实际类型实参。`@op` / Convert 分派同样按承载类的特化身份派生上下文；
+  只有承载侧是 `type_spec` 时才派生，raw class / 旧条目直接复用共享函数对象（不改写
+  self 槽）。
+* **查找顺序与只读**：方法自身类型参数优先于外层类类型参数，同名时遮蔽；方法体 /
+  类方法 / `@op` / 实例方法内的嵌套函数按普通 closure 捕获实际类类型参数，不按调用点
+  重新特化。类型参数名在类体 / 方法体中只读，赋值是生成期错误（`不能给 const 变量赋值`）。
+  `mixin` 实参和成员约束中的占位符按「函数自身 → 外层类」两层环境消解
+  （[def.md](def.md) §6.1 与 [type_sys.md](../type_sys.md) §8.3）。
+* **默认值**：类类型参数默认表达式继续走既有 `spec_desc` 默认槽惰性求值，可捕获定义点
+  外层局部；方法类型参数默认表达式还可读取外层类类型参数。同一类声明的类型参数默认
+  表达式仍不能引用该声明自身的类型参数（§9）。
+
 ## 6. `classmethod`
 
 * `builtin.classmethod` 是 builtin 导出的**符号量对象**（`type → builtin.Symbol`），
@@ -242,11 +280,12 @@ mlir::Value memberOwner;   // 非空 → 类成员写  biu_member_def(ctx, membe
 * 若摘除后**一个装饰器都不剩**，仍产出 `$IR/decorated`（`subId = 1`、0 个装饰器子节点）；
   `irGenerateDecorated` 对 `subId >= 1 && decorators.empty()` 不报错，直接产出定义对象并绑定。
 * 类方法：写入**类成员**部分与类成员索引表；**不**进成员索引表、**不**被预填充函数处理。
-* **类方法没有实例 self、但有 Self 上下文**：它不经过实例预填充，函数对象的
+* **类方法没有绑定的实例 self 槽（小写 self 读取得到 `None`）、但有 Self 上下文**：它不经过实例预填充，函数对象的
   `BIU_FUNC_OBJ_SELF_FIELD` 保持 NULL；写类成员时把
   `BIU_FUNC_OBJ_SELF_TYPE_FIELD` 绑为所属 class（`biu_func_obj_bind_self_type`）。
   因此类方法的参数 / 返回约束中的 `Self` 仍解析为所在类。实例方法则在预填充时挂上
-  实例（`body[0]`），`Self` 从实例推导（§7）。
+  实例（`body[0]`），`Self` 从实例推导（§7）。方法体内的 `Self` 表达式通过同一 Self
+  上下文解析为当前原始 class；声明点约束仍保存占位符。
 
 ### 6.1 语义约束
 
@@ -262,6 +301,8 @@ mlir::Value memberOwner;   // 非空 → 类成员写  biu_member_def(ctx, membe
 
 `@classmethod @dec def m()`：`classmethod` 被摘除，`dec` 照常参与运行期装饰链，
 结果仍按「类成员」落点写入（装饰链在定义点求值，落点由编译期标记决定）。
+`@dec @classmethod def m()` 同样可用：标记不管出现在链的哪一层都会被摘除，剩余运行期链
+顺序不变；装饰后的函数对象仍绑定为类成员，参数 / 返回约束中的 `Self` 仍解析为所属类。
 
 `@op(...)` 同理：它同样不参与运行期链，可与 `@classmethod` 叠加（标记幂等），
 落点恒为类成员（§6.3）。
@@ -370,7 +411,7 @@ biu_member_def(inst, "__init__", initFn)          // 写实例槽（非 const，
 `biu_func_obj_bind_self_type` 把 `body[1]` 绑为所属 class，因此参数 / 返回约束中的
 `Self` 解析为所在类。
 注意这是「self 绑定在**函数对象**上」而非调用期绑定：`let f = p.m` 之后 `f()` 仍带 `p` 的
-self；且 `p.m()` 目前**不会**把实例作为隐式实参传给方法体（调用约定未改，见 §9）。
+self；方法体通过小写关键字 `self` 读取该槽，而不是通过隐式形参接收。`p.m()` 仍**不会**把实例作为隐式实参传给方法体，调用约定和参数表不变。类方法、`@op` 实现、普通函数和嵌套函数的该槽为 NULL，因此这些函数体中的 `self` 读取为 `None`。
 
 **未定义 `__init__` 时**：成员索引表第 0 项仍是 `__init__`（满足 §5.3 的格式要求），
 但预填充函数不写该槽 ⇒ 实例槽为 NULL ⇒ `biu_new` 读到 NULL 即跳过，
@@ -404,7 +445,7 @@ class Derived:
 **运行期**（`biu_super`）：
 
 1. `self = biu_func_obj_self_source(callee)`，且必须是**普通实例**（其 `type` 是 class）——
-   模块级 / `@classmethod` / 嵌套函数里没有实例 self，直接置错；
+   模块级 / `@classmethod` / 嵌套函数里没有实例接收者（小写 `self` 读取为 `None`），直接置错；
 2. 目标类型须为 class 或 raw 为 class 的 type_spec；
 3. 在目标类的**类成员索引表**（`body[7]`）按名 `__init__` 取**原型**函数对象；
 4. **临时派生**：`biu_func_obj_derive(proto, self)` —— 共享描述对象、只写 `body[0]`，
@@ -425,7 +466,7 @@ class Derived:
 | `mixin(...)` 只接受位置实参 | `SemanticCheck` |
 | 类体成员重名 | `SemanticCheck` |
 | 类名与同块 `def` / `enum` / `interface` / `let` / `const` / `class` 查重 | `SemanticCheck` |
-| 类体出现非成员语句 | 解析期（`block parse failed.`） |
+| 类体出现非成员语句（`pass` 除外） | 解析期（`block parse failed.`） |
 | `@classmethod` 误用（非 `def` / `__init__`） | `SyntaxConvert`（分组出口） |
 | `@op` 误用（非 `def` / `__init__` / 实参非法 / arity / 无 `Self` 约束 / 重复） | `SyntaxConvert`（分组出口） |
 | `@op` 用在类体之外 | 生成期（`irGenerateDecorated`） |
@@ -434,8 +475,8 @@ class Derived:
 
 ## 9. 非目标与已知限制
 
-* **泛型类的类型参数在成员体中的使用**：class `spec_desc`（名 / 约束 / 默认值工厂）与 `C{Int}` / `C{}` 已接通；类体成员中的 `T` 仍受“类型参数不在定义点作用域”限制，未实现按成员约束的完整消解。
-* **类型参数默认值**：`class C{T: Any = Int}` 的默认值 thunk 在特化时求值；裸 `C()` 被 `biu_new` 拒绝，必须写 `C{}` / `C{...}`；无类型参数列表的普通 class `C()` 保持合法。
+* **类型参数在声明体内的位置**：类类型参数已可用于成员约束、方法 / 类方法 / `@op` 的参数与返回约束、类体 / 方法体 / 嵌套函数；类定义点的 `mixin` 实参与成员约束按两层环境消解。仍不支持的是**类型参数自身的约束**引用该声明 / 类的类型参数，以及**同一类声明的类型参数默认表达式**引用该类自身的类型参数（默认值 thunk 在声明点生成，`spec_desc` 默认槽没有部分实参协议）。
+* **类型参数默认值**：`class C{T: Any = Int}` 的默认值 thunk 在特化时求值；`C{Int}` / `C{}` 与尾部省略语义保持既有规则，裸 `C()` 被 `biu_new` 拒绝，无类型参数列表的普通 class `C()` 保持合法。方法类型参数默认表达式可读取外层类类型参数。
 * **`__op_table` 的继承**：`@op` 把实现登记到**声明它的类**（`body[6]`），不随 `mixin`
   合并（与类成员索引表同款）；`builtin.Int` 自身的 `Compare` / 算术实现仍留空。
 * **第三方装饰器复用 `classmethod`**：`classmethod` 是**标记对象**、由编译器静态识别，
@@ -447,10 +488,7 @@ class Derived:
   「只写」「读写」等分级未实现。
 * **类成员索引表（`body[7]`）不随 `mixin` 继承**：类方法 / 嵌套 `enum` / `interface` /
   `class` 只属于声明它的类（本轮只合并实例成员索引表 `body[3]`，见 §3.1）。
-* **方法体没有隐式 `self` / `Self` 名**：`self` 只是函数对象上的槽，不是隐式形参；
-  类方法体没有实例 self。`Self` 作为**独立表达式**仍求值为无名 `type_var` 占位符，
-  不会自动变成所在类；本轮解析覆盖参数 / 返回 / 成员约束等约束路径，方法体内
-  `let x: Self` 这类运行时局部注解不在范围内。
+* **`self` 是值关键字，不是隐式形参**：`self` 读取函数对象自身的 self 槽；实例方法与 `__init__` 得到实例，类方法 / `@op` 实现 / 普通函数 / 嵌套函数得到 `None`。它不进入函数参数表或接口方法签名，也不从外层方法捕获实例；模块初始化、类预填充和默认值 thunk 等没有用户 `def` 函数体的生成上下文拒绝 `self`。`Self` 作为独立表达式在具有当前类型上下文的方法体（实例方法、`__init__`、类方法、`@op` 实现）中通过函数对象的 Self 上下文解析为当前原始 class；`let x: Self`、`x is Self` 等局部用法在方法体内可用。普通函数和无自身 Self 上下文的嵌套函数仍求值为无名 `type_var` 占位符；声明点约束仍保存占位符。
 
 ## 10. 测试与示例索引
 
@@ -459,8 +497,8 @@ class Derived:
 | `grammar_test/class/demo_class.biu` | 示例：实例成员 / 实例方法 / 类方法 / `mixin` / 嵌套 `enum`、`interface`、`class` / 无 `__init__`；末尾含一段 `@op` 片段（成员落点） |
 | `grammar_test/op/demo_op.biu` | 示例（`@op` 的可执行 oracle）：`Operator.Add`（二元）/ `Operator.Neg`（一元）/ `Operator.Compare`，以及 `a + a` / `-a` / `a < a`（→ `False`）/ `a <= a`（→ `True`）四条使用语句；由 `ClassRuntime.JitOpDemo` 读取并 JIT 执行 |
 | `grammar_test/class/demo_super.biu` | 示例（`super` 的可执行 oracle）：`Derived(mixin(Base))` 的 `__init__` 里 `super(Base, p)` 转交 `Base.__init__`，返回值写回模块级变量；由 `ClassRuntime.JitSuperDemo` 读取并 JIT 执行 |
-| `test/class_test.cpp` | `[class]` 标签（编译期 / MLIR 产物级）：文法、属性、`$IR`、语义检查、`biu_member_def` 调用与 `biu_invoke` 计数、实例方法 `biu_func_obj_bind_self` / 类方法 `biu_func_obj_bind_self_type` 的生成、`@op` 的摘链 / 落点 / `biu_op_impl_add` 生成与全部拒绝路径 |
-| `test/class_runtime_test.cpp` | `[class-runtime]` 标签（**执行级**）：`biu_class_new` / `biu_member_def` 的形状与错误路径、运行期 `const` 只读、`classmethod` 是对象不是函数；JIT 端到端（实例成员预填充、无 `__init__`、mixin、类方法落点、**类方法 self=NULL 且 Self 上下文=所属类**、**`@op` 经 `__op_table` 分派 `+` / `-` / `<`**、嵌套类型、const 写被拒） |
+| `test/class_test.cpp` | `[class]` 标签（编译期 / MLIR 产物级）：文法、属性、`$IR`、语义检查、**类体 `pass` / 空类（`Class.BodyPass`）**、`biu_member_def` 调用与 `biu_invoke` 计数、实例方法 `biu_func_obj_bind_self` / 类方法 `biu_func_obj_bind_self_type` 的生成、`@op` 的摘链 / 落点 / `biu_op_impl_add` 生成与全部拒绝路径；泛型类代码生成与只读（`Class.GenericTypeParamMemberCodegen` / `Class.GenericTypeParamReadOnly`） |
+| `test/class_runtime_test.cpp` | `[class-runtime]` 标签（**执行级**）：`biu_class_new` / `biu_member_def` 的形状与错误路径、运行期 `const` 只读、`classmethod` 是对象不是函数；JIT 端到端（实例成员预填充、**类体 `pass` / 空类实例化（`ClassRuntime.JitBodyPass`）**、无 `__init__`、mixin、类方法落点、**类方法 self=NULL 且 Self 上下文=所属类**、**`@op` 经 `__op_table` 分派 `+` / `-` / `<`**、嵌套类型、const 写被拒）；泛型类类型参数（`ClassRuntime.JitGenericClassTypeParams` / `JitGenericInterfaceAndOperator`：字段 / 实例方法 / 类方法 / `@op` / 嵌套函数 / 接口约束与只读写入） |
 | `test/compile_test.cpp` | `classStmt` / `mixinStmt` 的 `TransformRule` 形态与计数 |
 | `test/builtin_test.cpp` | `classmethod` 作为第 19 个 builtin 导出变量（符号量）；`op` 作为第 20 个、`convert` 作为第 21 个（**函数对象**，`Builtin.OpDecorator` / `Builtin.ConvertFunction`） |
 

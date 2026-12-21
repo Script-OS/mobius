@@ -101,7 +101,7 @@ namespace biuc
         };
 
         std::vector<StmtRule::Ptr> result;
-        // Keyword("macro") + Identifier("block") + Identifier()
+        // Keyword("macro") + Keyword("block") + Identifier()
         commonBlock->subRules.push_back(std::make_shared<StmtRule>(
             RuleKey{u8"builtin", u8"macro_block"},
             0,
@@ -123,7 +123,7 @@ namespace biuc
             TokenNode{Tokenizer::TokenType::Word, IdentifierTokenId},
         }};
 
-        // Keyword("macro") + Identifier("block") + qualifiedName + Symbol("+") + qualifiedName
+        // Keyword("macro") + Keyword("block") + qualifiedName + Symbol("+") + qualifiedName
         commonBlock->subRules.push_back(std::make_shared<StmtRule>(
             RuleKey(u8"builtin", u8"macro_block_add"),
             0,

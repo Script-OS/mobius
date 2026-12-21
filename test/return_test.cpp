@@ -359,8 +359,8 @@ TEST_CASE("Return.MlirStructure", "[return]")
         const std::string text = moduleText(*module);
 
         // def 体是 llvm.func，其返回用 llvm.return（模块 init 入口是 func.func +
-        // func.return，两者不混淆）：单条 return 且落空路径被剪 → 恰好 1 个
-        CHECK(countOf(text, "llvm.return") == 1);
+        // func.return，两者不混淆）：正常返回 1 个 + 表达式异常出口 1 个。落空路径仍被剪。
+        CHECK(countOf(text, "llvm.return") == 2);
         CHECK(text.find("biu_frame_leave") != std::string::npos);
         // 返回值类型校验在调用协议（docs/runtime/call.md §4 第 9 步），不在函数体
         CHECK(text.find("biu_func_ret_check") == std::string::npos);
@@ -383,8 +383,8 @@ TEST_CASE("Return.MlirStructure", "[return]")
             "        return 1\n");
         auto module = generateModule(finalAst, "return_demo.branch");
         const std::string text = moduleText(*module);
-        // 分支里 1 条 + 落空路径 1 条（汇合块可达，不被剪）
-        CHECK(countOf(text, "llvm.return") == 2);
+        // 分支里 1 条 + 落空路径 1 条（汇合块可达，不被剪）+ 表达式异常出口 1 条
+        CHECK(countOf(text, "llvm.return") == 3);
     }
 
     SECTION("无 return 的函数：落空路径返回 None")
@@ -404,7 +404,7 @@ TEST_CASE("Return.MlirStructure", "[return]")
         auto module = generateModule(finalAst, "return_demo.dead");
         const std::string text = moduleText(*module);
         // 第二条 return 落在无前驱死块 → irFinishFunctionBody 剪掉；
-        // 落空路径也在死块里 → 最终只剩 1 条 llvm.return
-        CHECK(countOf(text, "llvm.return") == 1);
+        // 落空路径也在死块里 → 只剩正常 return 1 条 + 表达式异常出口 1 条
+        CHECK(countOf(text, "llvm.return") == 2);
     }
 }

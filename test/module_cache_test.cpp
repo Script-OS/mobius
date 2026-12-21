@@ -26,6 +26,7 @@
 #include "../src/biu_rt/module_cache.h"
 #include "../src/biu_rt/hash_map.h"
 #include "../src/biu_rt/layout.h"
+#include "../src/biu_rt/ops.h"
 
 namespace
 {
@@ -102,6 +103,23 @@ namespace
     static biu_object *cacheGet(runtime_ctx *ctx, GCState *state, const std::string &name)
     {
         return biu_module_cache_get(ctx, mkBytes(state, name));
+    }
+
+    // biu_import 包根/子 module 初始化 mock：记录顺序与次数，验证缓存命中不重跑 init。
+    static int g_importRootInitCalls = 0;
+    static int g_importSubInitCalls = 0;
+    static std::vector<std::string> g_importInitOrder;
+    static biu_ptr mockImportRootInit(runtime_ctx *, biu_ptr callee, biu_ptr)
+    {
+        ++g_importRootInitCalls;
+        g_importInitOrder.push_back("root");
+        return callee;
+    }
+    static biu_ptr mockImportSubInit(runtime_ctx *, biu_ptr callee, biu_ptr)
+    {
+        ++g_importSubInitCalls;
+        g_importInitOrder.push_back("sub");
+        return callee;
     }
 
     // 白盒：递归断言静止态 pin 纪律——仅根表（moduleCache，isRoot=true）unpin==false；
@@ -568,4 +586,44 @@ TEST_CASE("ModuleCache.NoUnpinnedTransients", "[module_cache]")
     CHECK(cacheGet(&f.ctx, f.state, "pkg.x") != nullptr);
     CHECK(cacheGet(&f.ctx, f.state, "pkg.a") == nullptr); // 纯容器仍未导入
     checkTreeUnpinned(f.ctx.moduleCache, /*isRoot=*/true); // 收尾静止态仍合规
+}
+
+// ---------------------------------------------------------------------------
+// 12. PackageRootInitCache：包根带 init 导入先于子 module；重复导入命中缓存不重跑
+//     init；无实现的包根（init = NULL）同样缓存命中
+// ---------------------------------------------------------------------------
+TEST_CASE("ModuleCache.PackageRootInitCache", "[module_cache]")
+{
+    ModuleCacheTestFixture f;
+    g_importRootInitCalls = 0;
+    g_importSubInitCalls = 0;
+    g_importInitOrder.clear();
+
+    biu_object *root =
+        (biu_object *)biu_import(&f.ctx, nullptr, mkBytes(f.state, "ui"), mockImportRootInit);
+    REQUIRE(root != nullptr);
+    CHECK(g_importRootInitCalls == 1);
+    biu_object *sub = (biu_object *)biu_import(&f.ctx, (biu_ptr)root, mkBytes(f.state, "sub"),
+                                               mockImportSubInit);
+    REQUIRE(sub != nullptr);
+    CHECK(g_importSubInitCalls == 1);
+    CHECK(g_importInitOrder == std::vector<std::string>{"root", "sub"});
+
+    // 重复导入：moduleCache 命中，包根与子 module init 都不再执行。
+    biu_object *rootAgain =
+        (biu_object *)biu_import(&f.ctx, nullptr, mkBytes(f.state, "ui"), mockImportRootInit);
+    biu_object *subAgain = (biu_object *)biu_import(&f.ctx, (biu_ptr)root, mkBytes(f.state, "sub"),
+                                                    mockImportSubInit);
+    CHECK(rootAgain == root);
+    CHECK(subAgain == sub);
+    CHECK(g_importRootInitCalls == 1);
+    CHECK(g_importSubInitCalls == 1);
+    CHECK(g_importInitOrder == std::vector<std::string>{"root", "sub"});
+
+    // 无实现文件的包根：init = NULL；重复导入仍返回同一缓存实例。
+    biu_object *plain1 = (biu_object *)biu_import(&f.ctx, nullptr, mkBytes(f.state, "plain"), nullptr);
+    biu_object *plain2 = (biu_object *)biu_import(&f.ctx, nullptr, mkBytes(f.state, "plain"), nullptr);
+    REQUIRE(plain1 != nullptr);
+    CHECK(plain2 == plain1);
+    CHECK(g_importRootInitCalls == 1);
 }

@@ -19,7 +19,27 @@ namespace biuc
         }
         if (fs::is_directory(modulePath))
         {
-            auto impl = modulePath / (modulePath.filename().string() + ".biu");
+            fs::path impl;
+            if (fs::is_regular_file(modulePath / "package.yaml"))
+            {
+                auto packageName = package::ModuleResolver::readPackageName(modulePath);
+                if (!packageName)
+                {
+                    err = "package 名无效：" + (modulePath / "package.yaml").string();
+                    return std::nullopt;
+                }
+                const std::u8string segment(packageName->begin(), packageName->end());
+                if (!package::ModuleResolver::isValidSegment(segment))
+                {
+                    err = "package 名不合法：" + *packageName;
+                    return std::nullopt;
+                }
+                impl = modulePath / (*packageName + ".biu");
+            }
+            else
+            {
+                impl = modulePath / (modulePath.filename().string() + ".biu");
+            }
             if (fs::is_regular_file(impl))
                 return BuildEntry{impl, true};
             err = "目录 module 缺少实现文件（" + impl.string() + "），不能作为编译入口";
@@ -29,39 +49,58 @@ namespace biuc
         return std::nullopt;
     }
 
-    // 解析入口为 (包路径, ModulePath)（docs/cli.md §3）：从入口所在目录逐级向上找
-    // 最近的 package.yaml 所在目录为包根（找不到则以入口所在目录为包根）；
-    // parts = 入口相对包根的分量（文件形态去掉 .biu 扩展名；目录形态保留目录名分量，
-    // 且包根查找从入口的父目录起，避免「目录自身是包根 → parts 为空 → 包根 module
-    // 无实现」边界）。解析失败（非法段 / file-wins 严格失败）→ nullopt。
+    // 解析入口为 (包路径, ModulePath)（docs/cli.md §3）：目录自身含 package.yaml 时
+    // 就是包根 module（parts 为空）；否则从入口所在目录逐级向上找最近的 package.yaml
+    // 作为包根（找不到则以入口所在目录为包根），parts = 入口相对包根的分量。
+    // 直接传入包根实现文件 <package name>.biu 时也规范化为包根 module（空 parts）。
+    // 解析失败（非法段 / file-wins 严格失败）→ nullopt。
     std::optional<package::ModulePath> resolveEntryModulePath(
         const std::filesystem::path &entry, bool isDir,
         const std::shared_ptr<package::ModuleResolver> &resolver, std::string &err)
     {
         namespace fs = std::filesystem;
-        fs::path packageRoot = entry.parent_path();
-        for (fs::path dir = entry.parent_path();; dir = dir.parent_path())
+        (void)isDir; // 以实际路径类型为准（CLI 目录入口 / LSP 文件入口均统一处理）
+        const bool entryIsDir = fs::is_directory(entry);
+        const bool packageRootEntry =
+            entryIsDir && fs::is_regular_file(entry / "package.yaml");
+        fs::path packageRoot = entryIsDir ? entry : entry.parent_path();
+        if (!packageRootEntry)
         {
-            if (fs::is_regular_file(dir / "package.yaml"))
+            packageRoot = entry.parent_path();
+            for (fs::path dir = entry.parent_path();; dir = dir.parent_path())
             {
-                packageRoot = dir;
-                break;
+                if (fs::is_regular_file(dir / "package.yaml"))
+                {
+                    packageRoot = dir;
+                    break;
+                }
+                if (dir == dir.parent_path())
+                    break; // 已到文件系统根
             }
-            if (dir == dir.parent_path())
-                break; // 已到文件系统根
         }
-        fs::path rel = fs::relative(entry, packageRoot);
-        if (!isDir)
-            rel.replace_extension();
         std::vector<std::u8string> parts;
-        for (const auto &comp : rel)
-            parts.push_back(comp.u8string());
+        if (!packageRootEntry)
+        {
+            fs::path rel = fs::relative(entry, packageRoot);
+            if (!entryIsDir)
+                rel.replace_extension();
+            for (const auto &comp : rel)
+                parts.push_back(comp.u8string());
+        }
         auto name = package::ModuleResolver::readPackageName(packageRoot);
+        // 直接传入包根实现文件路径时规范化为包根 module（空 parts），不要当成
+        // <package>.<directory> 的子 module。
+        if (!entryIsDir && name && !name->empty())
+        {
+            std::error_code ec;
+            if (fs::equivalent(entry, packageRoot / (*name + ".biu"), ec))
+                parts.clear();
+        }
         package::ModulePath query{
             package::Package{packageRoot, name.value_or("")},
             parts,
             std::nullopt,
-            isDir,
+            entryIsDir,
         };
         (void)err; // 失败原因统一由 cmdBuild 输出「入口模块解析失败：<module>」
         return resolver->resolveModule(query, package::Prefix::ROOT, query);

@@ -266,6 +266,32 @@ namespace
             return nullptr;
         }
 
+        // 模块 closure 里按名取变量描述符（检查 const 标记）
+        biu_tuple *moduleVarDesc(biu_object *mod, const char *name)
+        {
+            biu_ptr varsPtr = biu_slot_ptr(mod->body[BIU_MODULE_VARS_FIELD]);
+            if (varsPtr == nullptr || ((biu_object *)varsPtr)->head.type != GC_TYPE_TUPLE)
+                return nullptr;
+            const size_t len = std::strlen(name);
+            biu_tuple *vars = (biu_tuple *)varsPtr;
+            for (size_t i = BIU_CLOSURE_VAR_BASE; i < vars->size; ++i)
+            {
+                biu_ptr vdPtr = vars->value[i];
+                if (vdPtr == nullptr || ((biu_object *)vdPtr)->head.type != GC_TYPE_TUPLE)
+                    continue;
+                biu_tuple *vd = (biu_tuple *)vdPtr;
+                if (vd->size != BIU_VAR_SIZE)
+                    continue;
+                biu_ptr namePtr = vd->value[BIU_VAR_NAME_FIELD];
+                if (namePtr == nullptr || ((biu_object *)namePtr)->head.type != GC_TYPE_BYTES)
+                    continue;
+                biu_bytes *b = (biu_bytes *)namePtr;
+                if (b->size == len && std::memcmp(b->value, name, len) == 0)
+                    return vd;
+            }
+            return nullptr;
+        }
+
         // 统计 cls 成员索引表（body[3]）里名为 name 的项数 —— 用于验证「不出现同名字段」
         size_t countMemberName(const biu_object *cls, const char *name)
         {
@@ -356,6 +382,7 @@ namespace
                 {"biu_frame_read", reinterpret_cast<void *>(&biu_frame_read)},
                 {"biu_frame_pop", reinterpret_cast<void *>(&biu_frame_pop)},
                 {"biu_callee_closure", reinterpret_cast<void *>(&biu_callee_closure)},
+                {"biu_callee_self", reinterpret_cast<void *>(&biu_callee_self)},
                 {"biu_closure_var_at", reinterpret_cast<void *>(&biu_closure_var_at)},
                 {"biu_closure_var_set", reinterpret_cast<void *>(&biu_closure_var_set)},
                 {"biu_closure_parent", reinterpret_cast<void *>(&biu_closure_parent)},
@@ -682,6 +709,98 @@ namespace
     // 4. JIT 端到端
     // ------------------------------------------------------------------
 
+    TEST_CASE("ClassRuntime.JitGenericClassTypeParams", "[class-runtime]")
+    {
+        ClassRuntimeFixture f;
+        f.jitRun(R"BIU(
+class Box{T: Any = Int}:
+    let value: T
+    def __init__(v: T) -> Any:
+        self.value = v
+    def get() -> T:
+        return self.value
+    def kind() -> Any:
+        return T
+    def nested_kind() -> Any:
+        def inner() -> Any:
+            return T
+        return inner()
+    @classmethod
+    def echo(v: T) -> T:
+        return v
+    @classmethod
+    def class_kind() -> Any:
+        return T
+let b: Any = Box{}(1)
+let c: Any = Box{Int}(2)
+if b.value == 1 and b.get() == 1 and b.kind() is Int and b.nested_kind() is Int:
+    pass
+else:
+    raise 1
+if c.value == 2 and Box{Int}.echo(5) == 5 and Box{Int}.class_kind() is Int:
+    pass
+else:
+    raise 2
+pass
+)BIU",
+                "crt_generic_scope");
+        CHECK(f.ctx.exception == nullptr);
+    }
+
+    TEST_CASE("ClassRuntime.JitGenericInterfaceAndOperator", "[class-runtime]")
+    {
+        ClassRuntimeFixture f;
+        f.jitRun(R"BIU(
+interface I:
+    const v: Int
+class C:
+    let v: Int = 1
+class Box{T: Any}:
+    let item: T
+    def __init__(v: T) -> Any:
+        self.item = v
+    def get() -> T:
+        return self.item
+    def set(v: T) -> Any:
+        self.item = v
+    @op(Operator.Add)
+    def add(o: Self, other: Self) -> Self:
+        return Box{T}(o.item)
+let b: Any = Box{I}(C())
+if b.item.v == 1 and b.get().v == 1:
+    pass
+else:
+    raise 1
+try:
+    b.get().v = 2
+except:
+    pass
+if b.get().v == 1:
+    pass
+else:
+    raise 2
+b.set(C())
+def reject_set() -> Any:
+    try:
+        b.set(3)
+    except Any:
+        return True
+    return False
+if reject_set():
+    pass
+else:
+    raise 3
+let s: Any = b + Box{I}(C())
+if s.item.v == 1:
+    pass
+else:
+    raise 4
+pass
+)BIU",
+                "crt_generic_iface_op");
+        CHECK(f.ctx.exception == nullptr);
+    }
+
     TEST_CASE("ClassRuntime.JitInstanceMembers", "[class-runtime]")
     {
         ClassRuntimeFixture f;
@@ -920,6 +1039,54 @@ namespace
         // 填充阶段已把 self 挂到**这个实例**上；Self 上下文保持 NULL（从实例推导）
         CHECK(biu_slot_ptr(mObj->body[BIU_FUNC_OBJ_SELF_FIELD]) == pPtr);
         CHECK(biu_slot_ptr(mObj->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == nullptr);
+    }
+
+    TEST_CASE("ClassRuntime.JitSelfReceiver", "[class-runtime]")
+    {
+        ClassRuntimeFixture f;
+        biu_object *mod = f.jitRun(
+            "class C:\n"
+            "    let x: Int = 1\n"
+            "    def __init__() -> Any:\n"
+            "        self.x = 9\n"
+            "    def get() -> Int:\n"
+            "        return self.x\n"
+            "    def me() -> Any:\n"
+            "        return self\n"
+            "let p: Any = C()\n"
+            "let v: Any = p.get()\n"
+            "let q: Any = p.me()\n",
+            "crt_self_receiver");
+        REQUIRE(f.ctx.exception == nullptr);
+        biu_ptr pPtr = f.moduleVarValue(mod, "p");
+        biu_ptr v = f.moduleVarValue(mod, "v");
+        biu_ptr q = f.moduleVarValue(mod, "q");
+        REQUIRE(pPtr != nullptr);
+        REQUIRE(v != nullptr);
+        CHECK(f.intEquals(v, 9));
+        CHECK(q == pPtr);
+    }
+
+    TEST_CASE("ClassRuntime.JitBodyPass", "[class-runtime]")
+    {
+        ClassRuntimeFixture f;
+        biu_object *mod = f.jitRun(
+            "class Empty:\n"
+            "    pass\n"
+            "class C:\n"
+            "    pass\n"
+            "    let x: Int = 1\n"
+            "    pass\n"
+            "    def get() -> Int:\n"
+            "        return self.x\n"
+            "let e: Any = Empty()\n"
+            "let c: Any = C()\n"
+            "let v: Any = c.get()\n",
+            "crt_body_pass");
+        REQUIRE(f.ctx.exception == nullptr);
+        CHECK(f.moduleVarValue(mod, "e") != nullptr);
+        CHECK(f.moduleVarValue(mod, "c") != nullptr);
+        CHECK(f.intEquals(f.moduleVarValue(mod, "v"), 1));
     }
 
     TEST_CASE("ClassRuntime.ClassMethodHasNoSelf", "[class-runtime]")
@@ -1668,4 +1835,164 @@ TEST_CASE("ClassRuntime.JitStrIteration", "[class-runtime]")
     REQUIRE(order != nullptr);
     CHECK(f.intEquals(order, 0x1F600));
     CHECK(f.ctx.exception == nullptr);
+}
+
+TEST_CASE("ClassRuntime.JitDecoratedClassAndMembers", "[class-runtime]")
+{
+    ClassRuntimeFixture f;
+    biu_object *mod = f.jitRun(
+        "def identity(x: Any) -> Any:\n"
+        "    return x\n"
+        "@identity\n"
+        "@identity\n"
+        "class C:\n"
+        "    @identity\n"
+        "    @identity\n"
+        "    def m() -> Any:\n"
+        "        return 5\n"
+        "    @classmethod\n"
+        "    @identity\n"
+        "    def cm(v: Self) -> Self:\n"
+        "        return v\n"
+        "    @identity\n"
+        "    @classmethod\n"
+        "    def cm2(v: Self) -> Self:\n"
+        "        return v\n"
+        "    @classmethod\n"
+        "    def plain() -> Any:\n"
+        "        return 7\n"
+        "    let x: Int = 1\n"
+        "let p: Any = C()\n"
+        "let a: Any = p.m()\n"
+        "let r: Any = C.cm(p)\n"
+        "let r2: Any = C.cm2(p)\n"
+        "let z: Any = C.plain()\n",
+        "crt_decor_class_members");
+    REQUIRE(f.ctx.exception == nullptr);
+
+    biu_ptr cls = f.moduleVarValue(mod, "C");
+    REQUIRE(cls != nullptr);
+    CHECK(biu_class_of(cls) != nullptr);
+    biu_tuple *desc = f.moduleVarDesc(mod, "C");
+    REQUIRE(desc != nullptr);
+    CHECK(biu_field_get_tag(desc->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST);
+
+    biu_ptr p = f.moduleVarValue(mod, "p");
+    REQUIRE(p != nullptr);
+    biu_ptr x = biu_get(&f.ctx, p, mkBytes(f.state, "x"));
+    REQUIRE(x != nullptr);
+    CHECK(f.intEquals(x, 1));
+    biu_ptr a = f.moduleVarValue(mod, "a");
+    REQUIRE(a != nullptr);
+    CHECK(f.intEquals(a, 5));
+    biu_ptr r = f.moduleVarValue(mod, "r");
+    REQUIRE(r != nullptr);
+    CHECK(r == p);
+    biu_ptr r2 = f.moduleVarValue(mod, "r2");
+    REQUIRE(r2 != nullptr);
+    CHECK(r2 == p);
+    biu_ptr z = f.moduleVarValue(mod, "z");
+    REQUIRE(z != nullptr);
+    CHECK(f.intEquals(z, 7));
+
+    // 普通实例方法经装饰后仍绑定实例；类方法仍是类成员、Self 上下文 = 所属类。
+    biu_ptr m = biu_get(&f.ctx, p, mkBytes(f.state, "m"));
+    REQUIRE(m != nullptr);
+    CHECK(biu_slot_ptr(((biu_object *)m)->body[BIU_FUNC_OBJ_SELF_FIELD]) == p);
+    biu_ptr cm = biu_get(&f.ctx, cls, mkBytes(f.state, "cm"));
+    REQUIRE(cm != nullptr);
+    CHECK(biu_slot_ptr(((biu_object *)cm)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+    CHECK(biu_slot_ptr(((biu_object *)cm)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == cls);
+
+    // 类方法不进实例成员索引表，实例上取不到。
+    f.ctx.exception = nullptr;
+    CHECK(biu_get(&f.ctx, p, mkBytes(f.state, "cm")) == nullptr);
+}
+
+TEST_CASE("ClassRuntime.JitClassDecoratorReplacement", "[class-runtime]")
+{
+    ClassRuntimeFixture f;
+    biu_object *mod = f.jitRun(
+        "def replace(cls: Any) -> Any:\n"
+        "    def g() -> Any:\n"
+        "        return 42\n"
+        "    return g\n"
+        "@replace\n"
+        "class C:\n"
+        "    let x: Int = 1\n"
+        "let v: Any = C()\n",
+        "crt_decor_class_replace");
+    REQUIRE(f.ctx.exception == nullptr);
+
+    // 类名绑定到装饰器返回的替换值（普通函数对象），而不是类对象。
+    biu_ptr replacement = f.moduleVarValue(mod, "C");
+    REQUIRE(replacement != nullptr);
+    CHECK(biu_class_of(replacement) == nullptr);
+    biu_ptr v = f.moduleVarValue(mod, "v");
+    REQUIRE(v != nullptr);
+    CHECK(f.intEquals(v, 42));
+
+    // 即使类被替换，类名绑定仍是只读的。
+    biu_tuple *desc = f.moduleVarDesc(mod, "C");
+    REQUIRE(desc != nullptr);
+    CHECK(biu_field_get_tag(desc->value[BIU_VAR_VALUE_FIELD]) == FIELD_TAG_CONST);
+}
+
+TEST_CASE("ClassRuntime.JitLocalDecoratedClass", "[class-runtime]")
+{
+    ClassRuntimeFixture f;
+    biu_object *mod = f.jitRun(
+        "def identity(x: Any) -> Any:\n"
+        "    return x\n"
+        "def make() -> Any:\n"
+        "    @identity\n"
+        "    class C:\n"
+        "        @classmethod\n"
+        "        @identity\n"
+        "        def cm(v: Self) -> Self:\n"
+        "            return v\n"
+        "        let x: Int = 9\n"
+        "    let p: Any = C()\n"
+        "    let r: Any = C.cm(p)\n"
+        "    return p\n"
+        "let q: Any = make()\n",
+        "crt_decor_local_class");
+    REQUIRE(f.ctx.exception == nullptr);
+
+    biu_ptr q = f.moduleVarValue(mod, "q");
+    REQUIRE(q != nullptr);
+    biu_ptr x = biu_get(&f.ctx, q, mkBytes(f.state, "x"));
+    REQUIRE(x != nullptr);
+    CHECK(f.intEquals(x, 9));
+}
+
+TEST_CASE("ClassRuntime.JitNestedClassDecoratedMember", "[class-runtime]")
+{
+    ClassRuntimeFixture f;
+    biu_object *mod = f.jitRun(
+        "def identity(f: Any) -> Any:\n"
+        "    return f\n"
+        "@identity\n"
+        "class Outer:\n"
+        "    class Inner:\n"
+        "        @classmethod\n"
+        "        @identity\n"
+        "        def im(v: Self) -> Self:\n"
+        "            return v\n"
+        "let inn: Any = Outer.Inner\n",
+        "crt_decor_nested_member");
+    REQUIRE(f.ctx.exception == nullptr);
+
+    biu_ptr outer = f.moduleVarValue(mod, "Outer");
+    REQUIRE(outer != nullptr);
+    CHECK(biu_class_of(outer) != nullptr);
+    biu_ptr inn = f.moduleVarValue(mod, "inn");
+    REQUIRE(inn != nullptr);
+    biu_ptr inner = biu_get(&f.ctx, outer, mkBytes(f.state, "Inner"));
+    REQUIRE(inner != nullptr);
+    CHECK(inn == inner);
+    biu_ptr im = biu_get(&f.ctx, inner, mkBytes(f.state, "im"));
+    REQUIRE(im != nullptr);
+    CHECK(biu_slot_ptr(((biu_object *)im)->body[BIU_FUNC_OBJ_SELF_FIELD]) == nullptr);
+    CHECK(biu_slot_ptr(((biu_object *)im)->body[BIU_FUNC_OBJ_SELF_TYPE_FIELD]) == inner);
 }

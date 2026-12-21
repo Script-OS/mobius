@@ -193,12 +193,13 @@ $IR/interface
 | `$IR/interface_member_name` | 成员名（裸 token） | 载荷，no-op |
 | `$IR/interface_member_tag` | `iVar` 的可读写性（`subId` 0 = `let` / 1 = `const`） | 载荷，no-op；**只有 `iVar` 有** |
 | `$IR/interface_member_type` | `iVar` 的类型约束表达式 | 载荷，no-op；**只有 `iVar` 有** |
-| `$IR/def_param` | `iFunc` 的一个值参数（`subId` 恒 1） | **与 `$IR/def` 的载荷完全同形**（[def.md](def.md) §2）；载荷，no-op；iFunc **不产生** `subId` 0 |
-| `$IR/interface_member_ret` | `iFunc` 的**返回**约束表达式 | 载荷，no-op；恰好 1 个 |
+| `$IR/def_param` | `iFunc` 的一个值参数（`subId` 恒 1） | **与 `$IR/def` 的载荷完全同形**（[def.md](def.md) §2）；由 `irGenerateInterface` 读取并求值进方法签名表；iFunc **不产生** `subId` 0 |
+| `$IR/interface_member_ret` | `iFunc` 的**返回**约束表达式 | 由 `irGenerateInterface` 读取并写入描述表；恰好 1 个 |
 
-`iFunc` 的参数**只作保真**（诊断 / 后续轮次的输入），代码生成不使用 —— 理由见 §5.2。
-它们**不新增** `$IR` 规则：复用 `def.hpp` 的 `defMakeParamNode`（`$IR/def_param` +
-`$IR/def_param_type`），读取也用同一套 `irDefParamsOf` / `irDefParamNameOf` / `irDefExprOf`。
+`iFunc` 的参数保留在 `$IR` 中，代码生成时按源码顺序求值参数名、参数约束与“无默认值”，
+装入接口对象的方法参数签名表（§5.2）。它们**不新增** `$IR` 规则：复用 `def.hpp` 的
+`defMakeParamNode`（`$IR/def_param` + `$IR/def_param_type`），读取也用同一套
+`irDefParamsOf` / `irDefParamNameOf` / `irDefExprOf`。
 因为参数不接受默认值（§3.6），iFunc 侧**不会**产生 `$IR/def_param_default`。
 
 ### 2.3 分组出口
@@ -292,18 +293,19 @@ false)`），于是 `argItem` 只有**两个子节点**「名字 + `:` 约束组
 
 ### 4.1 `irGenerateInterface`
 
-求值栈规划（`irInterfacePeak` = `3 + max(成员约束表达式的峰值)`；空接口为 2）：
+求值栈规划（`irInterfacePeak` = `5 + max(成员/参数约束表达式的峰值)`；空接口为 3）：
 
 ```
 槽 0   接口名       biu_bytes_new("Named")
 槽 1   描述表       biu_tuple_new(2 × 成员数)     ← 空接口同样建 0 长度元组，不传 NULL
-槽 2   成员名       biu_bytes_new(名) → 立即 biu_tuple_set(desc, 2i, …)
-                    （biu_frame_push 是**无条件覆写**，故同一槽反复使用是安全的）
-槽 3…  成员约束     iVar 的类型 / iFunc 的**返回**类型，各自从槽 3 起求值
-                    → 读回 → biu_tuple_set(desc, 2i + 1, …)
-接口对象            biu_interface_new(ctx, 槽0, 槽1, constMask)
+槽 2   方法签名表   biu_tuple_new(成员数)         ← 属性项 NULL；方法项 = 参数描述表
+槽 3   参数表暂存   biu_tuple_new(参数数 × BIU_PARAM_STRIDE)
+槽 4   复用名字     biu_bytes_new(成员名 / 参数名) → 立即写入
+槽 5…  约束         iVar 的类型 / iFunc 的**返回**类型 / iFunc 各参数约束
+                    → 读回 → biu_tuple_set(描述表或参数表, …)
+接口对象            biu_interface_new(ctx, 槽0, 槽1, 槽2, constMask)
 const 绑定          三落点之一（§3.5），isConst = true
-弹栈                irPopRange(state, 0, 2)
+弹栈                irPopRange(state, 0, 3)
 ```
 
 `constMask` 的**第 i 位** = 成员 i 是否只读：`iVar` 的 `const` → 1、`iVar` 的 `let` → 0、
@@ -333,12 +335,15 @@ const 绑定          三落点之一（§3.5），isConst = true
 ### 5.1 `biu_interface_new`（`ops.h` §15，唯一新增原语）
 
 ```c
-biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t constMask);
+biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, biu_ptr sigs,
+                          int64_t constMask);
 ```
 
 * `name`：非空 `biu_bytes`（接口名）；
 * `desc`：长度**偶数**的 `biu_tuple` —— 偶数槽 = 非空 `biu_bytes` 成员名、奇数槽 = 成员
-  类型约束（**可为 `NULL`** = `builtin.None` 严格约束）；
+  类型约束（**可为 `NULL`** = `builtin.None` 严格约束；方法成员该槽为返回约束）；
+* `sigs`：长度等于成员数的 `biu_tuple` —— 属性项 `NULL`，方法项为参数描述表（每参数
+  `BIU_PARAM_STRIDE` 槽：名 / 类型约束 / 恒 `NULL` 的默认值槽）；方法签名项必须为元组；
 * `constMask`：第 i 位 = 成员 i 是否只读（`1` → `FIELD_TAG_CONST` / `0` → `FIELD_TAG_COMMON`）；
 * 返回接口对象；入参非法 / `builtin` 锚点缺失（`Interface`）/ OOM → 置错 + `NULL`
   （错误纪律同 §8–§14：**只置不清**）。
@@ -346,7 +351,7 @@ biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t 
 **为什么 `constMask` 是整数而不是让生成代码直接写 tagged 字段**：`biu_field` 是
 「tag | ptr」的裸字（[layout.md](../runtime/layout.md)），生成的 `$IR` 无法构造它；把 tag
 决策留在运行期后，生成代码只传普通指针 + 一个立即量，构造出的对象与 `builtin.c` 的
-`mkInterface` / `mkIfaceDesc` **逐字段一致**。
+`mkInterface` / `mkIfaceDesc` / `mkIfaceNoArgMethodSigs` **逐字段一致**。
 
 ### 5.2 对象形状：与 `builtin` 的接口对象完全同构
 
@@ -356,6 +361,7 @@ biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t 
 | `extendType` | `BIU_INTERFACE_EXTEND_TYPE`（7） |
 | `body[BIU_INTERFACE_NAME_FIELD]`（0） | `biu_bytes` 名 |
 | `body[BIU_INTERFACE_DESC_FIELD]`（1） | `biu_tuple` 描述表（长度 2n） |
+| `body[BIU_INTERFACE_METHOD_SIGS_FIELD]`（2，成员名 `__sigs`） | `biu_tuple` 方法参数签名表（长度 n） |
 
 描述表每组成员：
 
@@ -364,21 +370,25 @@ biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t 
 | `value[2i]` | `biu_bytes` 成员名 |
 | `value[2i + 1]` | `biu_field(ptr = 类型约束, tag = 可读写性)` |
 
-这与 `builtin.c` 的 `mkInterface` / `mkIfaceDesc` 逐字段一致（见
-[type_sys.md](../type_sys.md) §12），因此 `biu_obj_interface_check`、
-`biu_fill_composite`（保留 tag）**零改动**即可工作。构造期的 pin/unpin 纪律同
-`biu_enum_new`：接口对象先建并 pin（描述表在构造期间必须存活），描述表建好后 pin，
-写完 `body[1]` 后逆序 unpin（返回后由调用方写入变量槽 / 帧 / closure 保活）。
+方法成员在描述表中的约束槽仍是**返回约束**。方法参数签名按成员索引对齐存放在
+`body[2]`：
 
-**方法成员只存返回约束**：运行期描述表**没有签名槽**，duck-typing 以「成员名 + 一个约束」
-逐名比对，故 `iFunc` 的约束槽 = `-> commonExp` 的**返回**类型，`constMask` 恒给 1 ——
-与 `builtin` 既有的接口（如 `Iterable` / `Iterator`，见 [iter.md](iter.md)）约定一致。
+| 槽 | 值 |
+|---|---|
+| `sigs->value[i]` | 属性成员 = `NULL`；方法成员 = 参数描述表（`n × BIU_PARAM_STRIDE`：参数名 / 类型约束 / 恒 `NULL` 的默认值槽） |
 
-> **备选方案（本轮不做）**：用 `biu_func_type_new` 把「参数类型表 + 返回类型」构成函数
-> 描述对象作为成员约束，从而按**签名**而非仅返回类型校验。不做原因：会偏离 `builtin`
-> 既有接口的约定，并改变 duck-typing 的命中结果 —— 属语义变更，需单独评估。
+这与 `builtin.c` 的 `mkInterface` / `mkIfaceDesc` / `mkIfaceNoArgMethodSigs` 逐字段一致
+（见 [type_sys.md](../type_sys.md) §12）。`biu_obj_interface_check` 用签名表判定实例
+方法，`biu_fill_composite` 同时复制并消去描述表与方法签名表中的占位符（保留描述表
+tag）。构造期的 pin/unpin 纪律同 `biu_enum_new`：接口对象先建并 pin，描述表 / 签名表
+在构造期间必须存活，写完 `body[1]`、`body[2]` 后逆序 unpin（返回后由调用方写入变量槽 /
+帧 / closure 保活）。
 
-### 5.3 duck-typing 判定（既有规则，零改动）
+**方法成员既有返回约束也有完整参数签名**：`iFunc` 的返回约束进入描述表，参数名、类型
+约束（按源码顺序）和“无默认值”进入 `body[2]`；`constMask` 对方法恒给 1。内建
+`Iterable` / `Iterator` 的零参数方法同样带空参数表（[iter.md](iter.md) §1）。
+
+### 5.3 实例 duck-typing 判定
 
 `biu_obj_interface_check`（`type_sys.c`，§16.1 步骤 5）：
 
@@ -386,11 +396,18 @@ biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t 
 2. 实例 `type == NULL` → **真**（`NULL` 是所有类型的扩展）；
 3. 否则经实例所属 class 的成员索引表（`BIU_CLASS_MEMBER_INDEX_FIELD`）**逐名**定位成员；
    成员缺失 / 索引越界 → **假**；
-4. 成员的约束槽为 `NULL`（= `builtin.None`）→ 仅当实例成员值同为 `NULL` 时满足；
-5. 否则 `biu_obj_is_type(成员值, 约束)`。
+4. 若 `body[2]` 的对应签名项非 `NULL`（方法成员）：成员值必须是函数对象，否则 **假**；
+   随后按完整签名比较——参数数量、按序参数名、双方无默认值、参数约束逆变、返回约束
+   协变；`Self` 以被判定实例的类型解析后比较；
+5. 否则（属性成员）：约束槽为 `NULL`（= `builtin.None`）时仅当实例成员值同为 `NULL`
+   时满足；否则 `biu_obj_is_type(成员值, 约束)`。
 
-`biu_slot_ptr` 会掩掉 tag，故**可读写性 tag 不参与** duck-typing 判定 —— 它目前的用途是
-内省与后续轮次的写检查（§6）。
+`biu_slot_ptr` 会掩掉 tag，故**可读写性 tag 不参与** duck-typing 判定；它用于语言层接口
+视图的成员写入检查（§5.5）。
+
+**class/type 侧的接口判定保持既有路径**：`biu_type_interface_check` 仍按类成员索引表的
+约束与接口描述表逐名比较，不把方法成员改成完整签名比较。完整方法签名判定覆盖实例值及
+值类型约束；内建 `Iterable` / `Iterator` 的类成员索引仍带正确的返回约束，原协议可用。
 
 `interface` 对象与 `builtin.Interface` 的关系是**实例 ↔ 元类型**（同 `enum` 与
 `builtin.Enum`）：`biu_type_is_type(I, builtin.Interface)` 命中步骤 5b 恒为真。
@@ -398,7 +415,29 @@ biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t 
 ### 5.4 内省
 
 接口名可经 `body[0]` 读到；描述表是 `biu_tuple`，逐成员按 `value[2i]` 名字与
-`value[2i + 1]` 的 constraint 内省。
+`value[2i + 1]` 的 constraint 内省；方法参数签名表可经 `body[2]`（成员名
+`__sigs`）读取。
+
+### 5.5 接口约束视图与成员写入
+
+接口类型约束在运行期不只是“类型检查通过”：值在约束点会保留接口上下文，才能让后续
+源级成员写入按住该接口的 `let` / `const` 标记检查。
+
+- **附加视图**：值绑定到接口类型约束的变量 / 常量、参数、字段或返回值时，类型检查通过
+  后附加一个透明的 `biu_iface` 视图（`data` = 底层实例，`interfaceType` = 接口类型对象，
+  `vTable` = 经 `biu_vtable_get` 缓存的接口成员序数到实例槽位映射）。同一接口视图幂等。
+- **移除视图**：绑定到非接口类型（含 `Any`、具体 class）时移除已有接口上下文，保留底层
+  数据；从非接口约束位置读取的值不带接口上下文。
+- **透明操作**：类型检查 / `is`、成员读取、方法调用、函数调用、运算符、`for` 迭代协议和
+  相关运行期入口在需要实际对象时按 `data` 解释视图；`interfaceType` 由 GC 遍历保活，
+  `vTable` 经缓存引用计数生命周期回收。
+- **写入规则**：目标为接口视图时，`biu_set` / `biu_set_fast` 先按接口描述表查成员标记：
+  `const` 在接触底层数据前拒绝；`let` 继续走具体实例的类型约束、只读标记和 module /
+  类型对象规则。接口未声明的成员按具体类型路径。直接以具体类型访问对象仍完全使用具体
+  类型规则。
+- **权限组合**：接口 `const` + 具体可写 → 拒绝；接口 `let` + 具体 `const` → 具体规则
+  拒绝；接口 `let` + 具体 `let` → 写入成功。方法成员的接口 tag 恒为只读，通过接口视图
+  写方法成员同样拒绝。
 
 ---
 
@@ -410,16 +449,12 @@ biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t 
 
 * **接口继承 / 接口之间的 `is` 关系**：沿用既有 `biu_type_is_type` / `biu_obj_is_type`
   规则，不新增判定通路。
-* **按签名校验方法成员**：描述表只存返回约束（§5.2 的备选方案留待单独评估）—— `iFunc`
-  的参数**只保留在 `$IR`**，不参与判定。
-* **接口成员的写检查**：可读写性 tag 已写入描述表，但运行期尚无「按接口 tag 拒绝写」的
-  通路。
+* **class/type 对象的完整方法签名判定**：实例值与值类型约束使用完整方法签名；对 class /
+  type 对象仍沿用既有 `biu_type_interface_check` 的类成员索引约束比较。
 * **源码层空 interface 体**（§1.3）。
 * 接口的默认实现 / 方法体（`iFunc` 无子块）、参数默认值（§3.6 **文法层**拒绝）、
   接口到具体 class 的实例化（`biu_new`）。
 * `publics` 导出规则（与 `def` / `enum` 一致，interface 名**不**导出）。
-* 任何类型判定规则的增删改：`biu_obj_interface_check` / `biu_fill_composite` /
-  `biu_vtable_*` / `biu_func_type_new` 均**不改**。
 
 ---
 
@@ -438,13 +473,24 @@ biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t 
 | `Interface.SemanticErrors` | 成员重名（`iVar`↔`iVar`、`iVar`↔`iFunc`、`iFunc`↔`iFunc`）；与同块 `let` / `def` / `enum` / `interface` 重名；不同名合法 |
 | `Interface.IrShapes` | `$IR/interface` + `interface_name` + N × `interface_member`；`subId` 0/1；`tag` / `type` / `ret` 的分布；参数是 `$IR/def_param`（subId 0/1），**无** `interface_member_arg`；空参数表不伪造节点 |
 | `Interface.Grouping` | 两条 interface 各自成组、展平为单个 `$IR/interface`；与相邻 `let` 的次序保持 |
-| `Interface.MlirStructure` | `biu_interface_new` 1 次；`biu_tuple_set` = 2n 次；模块级走 `biu_scope_var_def`；嵌套走 `biu_var_def` |
+| `Interface.MlirStructure` | `biu_interface_new` 1 次；`biu_tuple_set` 覆盖描述表、签名表和参数表；模块级走 `biu_scope_var_def`；嵌套走 `biu_var_def` |
 | `Interface.ConstWriteRejected` | 模块级 / `def` 体内对接口变量赋值 → 生成期 `不能给 const 变量赋值` |
-| `Interface.JitObjectShape` | 对象形状（`type` / `extendType` / `size` / `body[0]` / `body[1]`）、成员名、三者的可读写性 tag、约束槽、`builtin.Interface` 的实例关系、变量为 `const` 且类型约束为 `Any` |
+| `Interface.JitObjectShape` | 对象形状（`type` / `extendType` / `size` / `body[0]` / `body[1]` / `body[2]`）、成员名、三者的可读写性 tag、约束槽、方法签名与参数约束、`builtin.Interface` 的实例关系、变量为 `const` 且类型约束为 `Any` |
 | `Interface.JitModuleLevel` | 模块级接口在 `init` 返回后仍可读；多接口互不干扰 |
-| `Interface.RuntimeDuckTyping` | 齐全且匹配 → 真；缺成员 → 假；类型不符 → 假；空接口 → 真；`Any` 约束 → 真；`constMask` 位映射到 tag |
+| `Interface.RuntimeDuckTyping` | 属性齐全且匹配 → 真；缺成员 → 假；属性类型不符 → 假；空接口 → 真；`Any` 约束 → 真；`constMask` 位映射到 tag |
 | `Interface.RuntimeRejectsBadDesc` | 奇数长度描述表 / 空成员名 / 空接口名 / 非元组 → `NULL` + 置错；0 成员合法 |
+| `Interface.RuntimeRejectsBadSigs` | 签名表非元组 / 项数不齐 / 方法项非元组 / 参数表形状非法 / 参数名非法 / 参数约束非类型 / 参数带默认值 → `NULL` + 置错；合法空参数表通过 |
 | `Interface.JitNestedInDef` | `def` 体内的 `interface` 落栈帧，函数返回该接口对象（无槽越界） |
+| `Interface.JitMethodReturnCovariance` / `JitMethodParameterContravariance` | 实例方法返回协变、参数逆变的匹配与反向拒绝 |
+| `Interface.JitMethodParameterNamesAndDefaults` | 参数名 / 参数数量 / 默认值 / 非函数对象成员的方法判定 |
+| `Interface.JitMethodSelfAndTypeSpec` / `JitMethodSelfResolution` | `Self` 与类型特化参数的签名匹配及不匹配 |
+| `Interface.JitPropertyStillDuckTyped` | 属性接口判定保持既有语义 |
+| `Interface.JitBuiltinIterableSignatures` | 内建 `List` / `Str` 实例通过 `Iterable`，迭代器通过 `Iterator` |
+
+接口视图相关测试：`Ops.InterfaceViewWriteChecks`（视图附加/移除、by-name / by-index
+const 拒绝、接口 let 与具体 const、运算符透明）、`TypeSys.InterfaceViewTypeChecks`
+（`is` / 类型检查按底层数据）、`GC.InterfaceViewTypeTraversal`（`interfaceType` 两轮 GC
+存活）、`JitRun.InterfaceViews`（变量 / 参数 / 字段 / 返回值与接口方法调用）。
 
 相关标签：`[BlockCategory]` 的 `BlockCategory.InterfaceOwnGroup`（分组行为）、
 `[Compile]` 的 `transforms` 计数（27）与 `interfaceStmt` 三阶段回调分类、

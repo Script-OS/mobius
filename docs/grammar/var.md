@@ -48,11 +48,12 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
   **macro 格式层**，故选择写作 `|`（§2.5 自己的宏格式行同样是 `( Identifier("None") | qualified_name )`）。
   其他文档里散文式的 `refExp / commonExp`（[ref.md](ref.md) §1.1、[compile.md](../compile.md) §3 等）
   读作「`refExp` 优先、否则 `commonExp`」，与本文的 `refExp | commonExp` 同一含义。
-- **`Keyword("let")` 与 `Identifier("block")`**：[macro.md](macro.md) §2.3–§2.5 把 `block` / `stmt` /
-  `None` 写作 `Identifier("…")`，因为它们是**普通标识符**（§2.7 末段明示 `Identifier("someText")`
+- **`Keyword("let")` 与 `Identifier("stmt")`**：[macro.md](macro.md) §2.5 把 `stmt` / `None`
+  写作 `Identifier("…")`，因为它们是**普通标识符**（§2.7 末段明示 `Identifier("someText")`
   只匹配 `<Word,0>` 且值为该词）；`let` / `const` 是**真关键字**（`initVarsStmt` 里
   `keywordSet->insert`），故写作 `Keyword("let")` / `Keyword("const")`——两者是**不同原子**，
-  不可互换。
+  不可互换。`block` 现在也已是关键字，[macro.md](macro.md) §2.3–§2.4 使用
+  `Keyword("block")`，不得再写成 `Identifier("block")`。
 - **裸字面与 `Symbol`**：§2.2 的裸字面 `"."` 与本文的 `Symbol(".")` 是同一个
   `TokenNode{Symbol, 0, "."}`（§2.7 的「派生记法」）；本文统一写 `Symbol(…)` 并统一用双引号
   （[exp.md](exp.md) 里 `Symbol(…)` 用单引号，同一记号、仅排版差异）。
@@ -160,9 +161,10 @@ macro stmt constStmt None Keyword("const") + Identifier() + (Symbol(":") + commo
    `import` 绑定**同域**（都进模块 closure），因此**同名报错**——两种源码顺序都会被查出
    （`import` 先 → 变量定义侧查到；变量先 → `import` 侧查到）。嵌套 block 内的变量才与
    模块 closure 分属不同载体，可同名（内层遮蔽外层）。
-6. **导出与否与分配无关**：`let` / `const` 的名字**不进 `publics`**（尚未定义导出语法），
-   但**非导出 ≠ 不分配**——下划线开头或其他任何名字都照样在模块 closure 里拿到槽位、
-   持有值（`$IR/var_def` 不区分名字形状）。
+6. **公开与否与分配无关**：模块级 `let` / `const` 与其它模块级声明共用模块根 scope；
+   按公开名规则，非下划线开头的名字进入 `publics`，下划线开头的名字不公开。**非公开 ≠
+   不分配**——下划线开头或其他任何名字都照样在模块 closure 里拿到槽位、持有值
+   （`$IR/var_def` 不区分名字形状）。
 
 block 栈在函数体块之外，现在还多出 **`if` 分支体**一层（`$IR/if_body`，[if.md](if.md) §4.1）：
 `irGenerateIf` 进入分支体时 `pushBlockScope`、退出时 `popBlockScope`，因此体内 `let` 的名字
@@ -286,8 +288,8 @@ biu_frame_enter(ctx, peak + frameVars)       // 内部再加 BIU_FRAME_VAR_BASE
    （[if.md](if.md) §4.1）——体内 `let` 落 `frameVarBase + n`、体内可见、体外不可见；
    `[ExpLowering][if]` 的 `JitIfBodyVar` / `JitIfBodyVarNotVisible` 端到端守护。
    `for` / `while` 分支体仍待控制流语句扩展。
-3. **模块级变量导出**：`publics` 仍只由 `import` 绑定贡献（§4 第 6 条）。非导出变量照样
-   正常分配（落模块 closure），只是不外露。
+3. **显式导出语法**：没有 `export` / `public` 或显式隐藏声明；模块级名字是否公开只由是否以
+   `_` 开头控制。非公开变量照样正常分配（落模块 closure），只是不外露。
 4. **函数级 closure 变量 / 变量捕获**：`needsClosure()` 恒 false；嵌套函数落地时，被捕获
    的变量需要改分配到 closure。
 5. **常量折叠 / 未使用变量告警**：未实现。

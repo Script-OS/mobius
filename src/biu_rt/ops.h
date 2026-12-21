@@ -41,7 +41,7 @@
 // set / set_fast 返回 void：失败仅经 ctx->exception 标志。
 
 // ── 1. biu_iface 寻址（四函数一致）───────────────────────────────
-// biu_iface = {vTable, data}：语义上是对 data（impl 对象）的寻址——
+// biu_iface = {vTable, data, interfaceType}：语义上是对 data（impl 对象）的寻址——
 //   * get / set（by-name）：穿透——直接对 data 按名递归访问 impl 对象的具体成员
 //     （等价于对 data 的递归调用；写校验按 data 自身规则：module → 变量/只读规则、
 //     内部类型对象 → 只读、实例 → impl 自身 class 成员表的 tag 与约束）；
@@ -49,11 +49,14 @@
 //     field_index[index] 翻译到 impl 对象实际成员槽位后读写该槽；
 //     nTo = (vt->size − 2·sizeof(uintptr_t) − 4)/4（field_index 长度），
 //     index ≥ nTo → error。
-// vTable 只定义 fast 索引，不携带写性元数据——写校验一律按 impl 对象自身成员表执行
-// （穿透不绕过任何 impl 级校验）。get_fast 的 data 为 type_spec 时先解析到 raw class
-// （目标替换同 §0）——vTable 坐标域 = raw class 布局，翻译边界按 raw->size；set_fast
-// 不解析（写路径按 data 自身校验，type_spec data → 只读拒绝）。vTable / data 为
-// NULL、vTable 非 biu_bytes、翻译结果槽位 ≥ 有效目标 data->size → error。
+// 语言层接口约束视图的 interfaceType 非 NULL：写路径（by-name / by-index）先按该接口
+// 描述表查成员标记——接口 const（含方法）在接触 data 前拒绝；接口 let 继续走 data 的
+// 具体规则（const/类型约束/module/内部类型只读）；接口未声明成员按 data 规则。手工/旧视图
+// interfaceType 为 NULL，保持纯穿透语义。vTable 仍只定义 fast 索引，不携带写性元数据。
+// get_fast 的 data 为 type_spec 时先解析到 raw class（目标替换同 §0）——vTable 坐标域 =
+// raw class 布局，翻译边界按 raw->size；set_fast 不解析（写路径按 data 自身校验，type_spec
+// data → 只读拒绝）。vTable / data 为 NULL、vTable 非 biu_bytes、翻译结果槽位 ≥ 有效目标
+// data->size → error。
 
 // ── 2. module 语义 ───────────────────────────────────────────────
 // module = biu_object：extendType = BIU_MODULE_EXTEND_TYPE（与 func_desc 同为 1，
@@ -85,6 +88,11 @@
 // obj->type 链定位——读分派见 §0：raw（body[1]）为 class → 目标替换为 raw class
 // 对象后执行上述规则（by-name 含 class 对象双表；by-index 直读其 body 槽）；raw 非
 // class → error（两条读路径一致）。
+// 枚举项（obj 自身 extendType == BIU_ENUM_EXTEND_TYPE，get by-name）：先按上表定位
+// 元字段（__name / __symbols）；未命中时在 body[1] 符号表中按符号 body[0] 名字匹配并
+// 返回该符号对象。符号 body[0] 是完整名 "<enum>.<item>"，按项名访问时同时接受完整名
+// 精确匹配与 ".item" 后缀匹配。元字段访问始终优先。未知项 → error；写仍按内部类型
+// 对象只读拒绝。
 
 // ── 4. 错误与 GC 纪律 ────────────────────────────────────────────
 // 八函数入口将 ctx->exception 清 NULL（本次调用自洽，与「只置不清」的现网 call/type_sys
@@ -226,7 +234,11 @@
 //   biu_tuple_new / biu_tuple_set —— 实参元组装配（FuncCall 的 args/kwargs、
 //     TypeSpec 的类型实参、FuncType 的参数类型表）：位置实参与具名实参都先求值到
 //     帧槽、再按记录槽号装填，故元组的创建紧跟 `biu_frame_push`（下一段分配前已可达）。
-//   biu_self_type_var —— `Self` 原子：不带名字的 type_var（type_sys.md §8.1）。
+//   biu_self_type_var —— `Self` 占位符：不带名字的 type_var（type_sys.md §8.1）；
+//     声明点 / 模块 init / 类预填充 / 默认值 thunk 使用。
+//   biu_self_type_value —— 方法体内 `Self` 表达式：按 callee 的函数对象 Self 上下文
+//     返回当前原始 class，无上下文回退 `biu_self_type_var`；代码生成仅在用户 def 函数体
+//     （`resolveSelfExpr`）调用，嵌套 def / class / interface / enum 声明点求值临时关闭。
 //   biu_func_type_new —— `FuncType`（`{ 参数 -> 返回 }`）：无实现的函数描述对象
 //     （特化参数描述 / 函数指针为 NULL，参数名槽 NULL = 参数无名称）。
 //   biu_invoke —— `FuncCall`：class / class 的 type_spec → biu_new，其余 → biu_call。
@@ -250,8 +262,9 @@ extern "C"
     // 取成员（by-name）：返回 obj 名为 name 的成员（分派见上 §0/§1/§2/§3）——
     //   module → 子模块优先（已导入子模块实例）→ 模块变量（NULL = None 不置错）→
     //   未命中 error；biu_iface → 穿透 data 递归；其余 biu_object → §3 定位
-    //   （class 对象含元表 + 自身 body[7] 双表）；type_spec 对象目标 → §0 分派
-    //   （raw 为 class → 视同原始 class 对象；raw 非 class → error）；非
+    //   （class 对象含元表 + 自身 body[7] 双表；枚举对象元字段优先、未命中再查符号表）；
+    //   type_spec 对象目标 → §0 分派（raw 为 class → 视同原始 class 对象；raw 非
+    //   class → error）；非
     //   OBJECT/IFACE、NULL 入参、空名/非 bytes 名 → error。命中返回成员值
     //   （CONST/REF 可读）；失败返回 NULL 并置 ctx->exception。
     biu_ptr biu_get(runtime_ctx *ctx, biu_ptr obj, biu_bytes *name);
@@ -458,6 +471,41 @@ extern "C"
     //（故 biu_is_self_type 恒真）。builtin 未注册 / OOM → NULL 并置错。
     biu_ptr biu_self_type_var(runtime_ctx *ctx);
 
+    // 方法体内 `Self` 的值：callee 是带 self / self_type 上下文的函数对象时，返回
+    // biu_self_type_of 得到的当前原始 class；普通函数、非函数 callee 或上下文缺失时
+    // 返回 biu_self_type_var 占位符（非函数 callee 不置错）。ctx->state 缺失 / OOM 置错。
+    // 代码生成仅在用户 def 函数体（IrGenState::resolveSelfExpr）调用；声明点、模块 init、
+    // 类预填充和默认值 thunk 仍调用 biu_self_type_var。
+    biu_ptr biu_self_type_value(runtime_ctx *ctx, biu_ptr callee);
+
+    // 命名 type_var 占位符（def / class 的类型参数声明点）：名字须为非空 biu_bytes。
+    // type → builtin.TypeVar、extendType = BIU_TYPE_VAR_EXTEND_TYPE、body[0] = name。
+    // pin=true 供声明点跨越约束求值期间保活；用毕由 biu_gc_unpin 解除。
+    biu_ptr biu_named_type_var(runtime_ctx *ctx, biu_ptr name, bool pin);
+
+    // 解除 pin（gc.h 的 unpinGCItem 是宏，不能直接进生成 IR）。value 可为 NULL。
+    // 返回 value 本身，便于生成代码忽略返回值。
+    biu_ptr biu_gc_unpin(runtime_ctx *ctx, biu_ptr value);
+
+    // 当前函数的自身特化实参（函数体内读取类型参数值）：callee 的函数对象 type 必须
+    // 是类型特化的函数描述对象；index 为其 spec_desc 中的类型参数位置。未特化 / 越界 /
+    // 实参仍是占位符 → 置错 + NULL。
+    biu_ptr biu_func_type_arg(runtime_ctx *ctx, biu_ptr callee, int64_t index);
+
+    // 当前类的特化实参（类方法 / 实例方法 / 类预填充读取类型参数值）：context 可为
+    // 实例 / type_spec 类 / class；从实例的 type 或 class 自身的 type_spec 取特化环境。
+    // 未特化（raw class）/ 越界 / 实参仍是占位符 → 置错 + NULL。
+    biu_ptr biu_class_type_arg(runtime_ctx *ctx, biu_ptr context, int64_t index);
+
+    // 当前函数对象的 Self / 类上下文来源：self_type 槽优先（类方法 / @op），否则 self
+    // 槽（实例方法 / __init__）。普通函数两槽为空 → NULL。不改上下文、不分配。
+    biu_ptr biu_callee_self_context(runtime_ctx *ctx, biu_ptr callee);
+
+    // 小写 `self` 值表达式：读取**当前函数对象自身**的 body[BIU_FUNC_OBJ_SELF_FIELD]。
+    // 不读取 self_type 槽、不按 self_source 回退（类方法/普通函数得到 NULL = None）。
+    // 非函数对象、缺少 self 槽 → 置错 + NULL；函数对象 self 槽为 NULL → 返回 NULL 不置错。
+    biu_ptr biu_callee_self(runtime_ctx *ctx, biu_ptr callee);
+
     // 函数类型表达式（层 0 FuncType，docs/grammar/exp.md §3）：新建**无实现**函数描述
     // 对象——type → builtin.Func、extendType = BIU_FUNC_EXTEND_TYPE、特化参数描述与
     // 函数指针均为 NULL、返回值类型 = ret_type、参数描述由 param_types 展开（stride 3：
@@ -515,6 +563,14 @@ extern "C"
     // ctx / state 为空 → NULL（无法置错）。
     biu_ptr biu_ref_new(runtime_ctx *ctx, biu_ptr getter, biu_ptr setter);
 
+    // 成员引用构造（ref(a.b) 的运行期入口）：捕获目标对象与成员名，构造普通 biu_ref。
+    // getter 调 biu_get(ctx, obj, name) 读取成员当前值；setter 调 biu_set(ctx, obj, name,
+    // value) 写回，因而 const / 类型约束 / module / 内部类型只读 / 接口视图规则全部沿用。
+    // obj 原样捕获（biu_iface 不解包）；name 须为非空 biu_bytes。
+    // 目标对象与成员名保存在 getter/setter 共享闭包中，ref 存活期间两者可达。
+    // 返回 pin=false 的 ref（调用方立即存帧槽 / 变量槽保活）。
+    biu_ptr biu_member_ref_new(runtime_ctx *ctx, biu_ptr obj, biu_ptr name);
+
     // 解 ref：value 不是 GC_TYPE_REF → **原样返回**（幂等）；是 → 以空实参调用其
     // getter 并返回结果。
     //   **不变量**：getter 的结果不得为 biu_ref —— 是则置错 + NULL
@@ -536,11 +592,9 @@ extern "C"
     //     仍走 biu_new，实例化产物不是 ref）。
     // **没有 `biu_get_keep_ref`（刻意）**：`biu_get` 的解 ref 不可撤销，而成员读的设计语义
     // 就是「取值」；且成员槽里不可能存在 ref —— 写成员槽的唯一入口 `biu_set` 对
-    // FIELD_TAG_REF 槽保守拒绝（§0），全仓没有任何代码写入该标签（代码生成会发射
-    // `biu_set`——赋值语句的成员通路，§11——但目标槽的 tag 检查在它之前）。ref 只可能来自
-    // ref(...)，而它只能进变量槽（var_desc 第 3 槽），变量读走槽原语 + 生成侧
-    // biu_ref_resolve，不经 biu_get。故「保持成员的 ref」在本语言里没有正当语义，
-    // `ref(...)` 的内层因此不接受成员访问（mlir_exp.hpp 编译期报错，ref.md §4.2）。
+    // FIELD_TAG_REF 槽保守拒绝（§0），全仓没有任何代码写入该标签。成员引用 `ref(a.b)` 不
+    // 试图「保持成员读」，而是由 `biu_member_ref_new` 构造带闭包捕获的 getter/setter
+    // （getter 仍走 `biu_get`，setter 走 `biu_set`），因此仍不需要 `biu_get_keep_ref`。
     biu_ptr biu_call_keep_ref(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
     biu_ptr biu_invoke_keep_ref(runtime_ctx *ctx, biu_ptr callee, biu_ptr args, biu_ptr kwargs);
 
@@ -775,26 +829,32 @@ extern "C"
     // `interface I: …` → 在当前词法上下文中**创建一个类型对象**并绑定为 const 变量。
     // 对象形态与 builtin 的接口对象**完全同构**（builtin.c 的 mkInterface / mkIfaceDesc
     // 是唯一范式）：
-    //   接口对象 ＝ biu_object，2 槽、type → builtin.Interface、
+    //   接口对象 ＝ biu_object，3 槽、type → builtin.Interface、
     //     extendType = BIU_INTERFACE_EXTEND_TYPE
-    //     body[BIU_INTERFACE_NAME_FIELD]  biu_bytes 名
-    //     body[BIU_INTERFACE_DESC_FIELD]  biu_tuple 描述表
+    //     body[BIU_INTERFACE_NAME_FIELD]        biu_bytes 名
+    //     body[BIU_INTERFACE_DESC_FIELD]        biu_tuple 描述表
+    //     body[BIU_INTERFACE_METHOD_SIGS_FIELD] biu_tuple 方法参数签名表
     //   描述表 ＝ biu_tuple，长度 2n：
     //     value[2i]   biu_bytes 成员名
     //     value[2i+1] biu_field(ptr = 类型约束, tag = 可读写性)
+    //   方法参数签名表 ＝ biu_tuple，长度 n（按成员索引对齐）：
+    //     属性成员槽 NULL；方法成员槽 = 参数描述表（BIU_PARAM_STRIDE 布局：
+    //     参数名 / 类型约束 / 默认值槽恒 NULL）。
     //
     // duck-typing 判定（type_sys.c 的 biu_obj_interface_check）经 biu_slot_ptr 掩掉 tag，
-    // 因此本函数产出的对象无需任何 type_sys.* 改动即可参与 `is` 判定。
+    // 方法成员按签名表比较，属性成员仍按成员值与约束比较。
     //
     //   name       biu_bytes（接口名，非空）；
     //   desc       biu_tuple（长度**偶数**）：偶数槽 = 非空 biu_bytes 成员名、
     //              奇数槽 = 成员类型约束（**可为 NULL** = builtin.None 严格约束）；
+    //   sigs       biu_tuple，长度 = desc 的成员数；每项 NULL（属性）或参数描述表；
     //   constMask  第 i 位 = 成员 i 是否只读（1 → FIELD_TAG_CONST / 0 → FIELD_TAG_COMMON）。
     // 任一入参非法 / builtin 锚点缺失（Interface）/ OOM → 置错 + NULL。
     // 返回 pin=false 的接口对象（写入变量槽 / 帧 / closure 后即经可达链保活）。
     //
     // 错误纪律同 §8–§14：**只置不清** ctx->exception。
-    biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, int64_t constMask);
+    biu_ptr biu_interface_new(runtime_ctx *ctx, biu_ptr name, biu_ptr desc, biu_ptr sigs,
+                              int64_t constMask);
 
 #ifdef __cplusplus
 }

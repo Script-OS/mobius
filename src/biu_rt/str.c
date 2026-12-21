@@ -889,13 +889,12 @@ biu_object *biu_str_create_class(GCState *state, biu_object *classType, biu_obje
     strClass->body[BIU_STR_CLASS_SIZE_SLOT] =
         (biu_ptr)mk_func(state, funcType, NULL, "builtin.Str.size", str_size_native,
                          (biu_ptr)intClass, NULL, NULL, 0);
-    // iter 的类成员索引约束是 builtin.Iterator（供迭代协议按类成员判定）；但函数描述
-    // 的返回约束用 Any：biu_call 的返回校验走 biu_obj_is_type 的**实例级**接口检查，
-    // 该方法式 Iterator（next/done 是函数对象）只能在类成员级识别。实际返回仍由
-    // str_iter_native 保证是 builtin.Str.Iterator。
+    // iter 的类成员索引约束与函数描述返回约束都使用 builtin.Iterator：接口方法签名
+    // 判定现在可按实例方法处理 next / done，返回校验走完整签名而不是特殊的类成员级
+    // 兼容路径。实际返回由 str_iter_native 保证是 builtin.Str.Iterator。
     strClass->body[BIU_STR_CLASS_ITER_SLOT] =
         (biu_ptr)mk_func(state, funcType, NULL, "builtin.Str.iter", str_iter_native,
-                         (biu_ptr)anyType, NULL, NULL, 0);
+                         (biu_ptr)iteratorType, NULL, NULL, 0);
 
     // 空的 Str 预填充函数对象（成功路径返回 None）。
     strClass->body[BIU_CLASS_AST_FIELD] =

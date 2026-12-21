@@ -7,8 +7,9 @@
 //     §2.7  原子词形（Keyword("...") / Identifier() / Identifier("...")）
 //     §3.1  demo.biu 实测 token 流与 AST
 //     §3.2  已知问题与限制
-//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass/import +
-//     not/is/and/xor/or/await + Self；block/stmt/None/inf 为 subtype-0 标识符）
+//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表为当前 35 词，含
+//     macro/block/import、not/is/and/xor/or/await、Self/self；stmt/None/inf 为
+//     subtype-0 标识符）
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配 / §10.1）
 //
 // 本文件测试宏文法与顶层装配的集成行为（断言 builtin/* 规则键、MacroExpId、
@@ -470,7 +471,7 @@ TEST_CASE("Macro_Exp.InvalidForms", "[Macro_Exp]")
     // `x(2)`：Def 与 Repeat 均失败，`(` 无其他匹配 → 表达式只消费 x，随后行尾 EOL 检查落空
     CHECK(parseError("macro stmt t None x(2)\n") == "test.biu:1:1: block parse failed.");
     // 表达式处出现关键字（subtype 1，如 macro/pass）：Identifier 原子只认 (Word, 0) → 匹配失败
-    // （`block`/`stmt` 是 subtype-0 标识符，可作原子，故不在此列）
+    // （`stmt` 是 subtype-0 标识符，可作原子，故不在此列；`block` 已是关键字）
     CHECK(parseError("macro stmt t None macro\n") == "test.biu:1:1: block parse failed.");
     CHECK(parseError("macro stmt t None pass\n") == "test.biu:1:1: block parse failed.");
 }
@@ -482,9 +483,9 @@ TEST_CASE("Macro_Exp.InvalidForms", "[Macro_Exp]")
 
 TEST_CASE("Macro_Import.ImportIsKeyword", "[Macro_Import]")
 {
-    // import 已注册为关键字（initMacrosStmt 词表 macro/pass/import，oracle: macro.md §2；
-    // import 为将来 import 语句预留的保留字，docs/compile.md §6.1）
-    // → 词法分类为 subtype 1（KeywordTokenId），与 block 等普通标识符（subtype 0）不同。
+    // import 已注册为关键字（initMacrosStmt 注册 macro/block/import，oracle: macro.md §2；
+    // import 为保留字，docs/compile.md §6.1）
+    // → 词法分类为 subtype 1（KeywordTokenId）；block 同样是关键字。
     auto toks = collectTokenStream("import\n");
     REQUIRE(toks.size() == 3);
     CHECK(toks[0] == "<Word,1@1:1> `import`");

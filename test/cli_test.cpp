@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@
 #include <unistd.h>
 
 #include "../src/biuc/cli.hpp"
+#include "../src/biuc/entry_resolution.hpp"
 
 namespace
 {
@@ -430,6 +432,22 @@ TEST_CASE("Cli.BuildImportDependency", "[cli]")
     CHECK(runProgram(dir.path / "main").code == 0);
 }
 
+TEST_CASE("Cli.BuildFromNoSourceModuleFails", "[cli]")
+{
+    // 无实现文件的目录 module 没有公开名：from 取变量应在编译期失败，
+    // 且失败发生在产物落盘之前（不生成可执行文件）。
+    TempDir dir;
+    writeFile(dir.path / "package.yaml", "name: pkg\n");
+    writeFile(dir.path / "subpkg" / "inner.biu", "pass\n");
+    writeFile(dir.path / "main.biu",
+              "from ROOT.subpkg import value\n"
+              "pass\n");
+    const StdoutResult built = runArgsCapture({"build", "main.biu"}, dir.path);
+    CHECK(built.code == 1);
+    CHECK(built.error.find("import 变量不存在") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(dir.path / "main"));
+}
+
 TEST_CASE("Cli.BuildUncaughtException", "[cli]")
 {
     TempDir dir;
@@ -492,16 +510,16 @@ TEST_CASE("Cli.BuildLinkFailureNoPartialOutput", "[cli]")
 TEST_CASE("Cli.BuildPackageDirectoryUsesPackageName", "[cli]")
 {
     // docs/cli.md §3 —— 入口目录自身是 package：默认输出取 package.yaml 的 name，
-    // 而不是目录名；仍以 <dir>/<dir>.biu 作为目录 module 实现。
+    // 而不是目录名；实现文件为 <dir>/<package name>.biu。
     TempDir dir;
     writeFile(dir.path / "pkgdir/package.yaml", "name: mypkg\n");
-    writeFile(dir.path / "pkgdir/pkgdir.biu", "pass\n");
+    writeFile(dir.path / "pkgdir/mypkg.biu", "pass\n");
     int rc = biuc::cli::runArgs({"build", "pkgdir"}, dir.path);
     CHECK(rc == 0);
     REQUIRE(std::filesystem::is_regular_file(dir.path / "mypkg"));
     CHECK(!std::filesystem::exists(dir.path / "pkgdir.biu"));
     CHECK(runProgram(dir.path / "mypkg").code == 0);
-    CHECK(readFile(dir.path / "pkgdir/pkgdir.biu") == "pass\n");
+    CHECK(readFile(dir.path / "pkgdir/mypkg.biu") == "pass\n");
 }
 
 TEST_CASE("Cli.BuildPackageDirectoryInvalidName", "[cli]")
@@ -524,11 +542,67 @@ TEST_CASE("Cli.BuildPackageDirectoryInvalidName", "[cli]")
 
 TEST_CASE("Cli.BuildPackageDirectoryMissingImpl", "[cli]")
 {
-    // package 目录缺少 <dir>/<dir>.biu 时仍不能作为入口。
+    // package 目录缺少 <dir>/<package name>.biu 时不能作为入口；
+    // 目录名同名文件不算包根实现。
     TempDir dir;
     writeFile(dir.path / "pkgdir/package.yaml", "name: mypkg\n");
+    writeFile(dir.path / "pkgdir/pkgdir.biu", "pass\n");
     CHECK(biuc::cli::runArgs({"build", "pkgdir"}, dir.path) == 1);
     CHECK(!std::filesystem::exists(dir.path / "mypkg"));
+}
+
+TEST_CASE("Cli.BuildPackageRootFileEntry", "[cli]")
+{
+    // 直接传入包根实现文件也能构建；入口仍规范化为包根 module。
+    TempDir dir;
+    writeFile(dir.path / "pkgdir/package.yaml", "name: mypkg\n");
+    writeFile(dir.path / "pkgdir/mypkg.biu", "pass\n");
+    CHECK(biuc::cli::runArgs({"build", "pkgdir/mypkg.biu"}, dir.path) == 0);
+    REQUIRE(std::filesystem::is_regular_file(dir.path / "mypkg"));
+    CHECK(runProgram(dir.path / "mypkg").code == 0);
+}
+
+TEST_CASE("Cli.PackageRootEntryResolution", "[cli]")
+{
+    // 目录入口、直接文件入口都规范化到包根 module（空 parts）；普通目录仍是
+    // <dir>/<dir>.biu 的目录 module。
+    TempDir dir;
+    writeFile(dir.path / "pkgdir/package.yaml", "name: mypkg\n");
+    writeFile(dir.path / "pkgdir/mypkg.biu", "pass\n");
+    writeFile(dir.path / "plain/plain.biu", "pass\n");
+    auto resolver = std::make_shared<biuc::package::ModuleResolver>(dir.path / "libs");
+    std::string err;
+
+    auto dirEntry = biuc::resolveBuildEntry(dir.path / "pkgdir", err);
+    REQUIRE(dirEntry.has_value());
+    CHECK(dirEntry->isDir);
+    CHECK(dirEntry->implPath == dir.path / "pkgdir/mypkg.biu");
+    auto dirModule = biuc::resolveEntryModulePath(dir.path / "pkgdir", dirEntry->isDir, resolver, err);
+    REQUIRE(dirModule.has_value());
+    CHECK(dirModule->package.name == "mypkg");
+    CHECK(dirModule->parts.empty());
+    CHECK(dirModule->sourceFile == dir.path / "pkgdir/mypkg.biu");
+    CHECK(dirModule->isDir);
+
+    auto fileEntry = biuc::resolveBuildEntry(dir.path / "pkgdir/mypkg.biu", err);
+    REQUIRE(fileEntry.has_value());
+    CHECK_FALSE(fileEntry->isDir);
+    auto fileModule = biuc::resolveEntryModulePath(dir.path / "pkgdir/mypkg.biu",
+                                                   fileEntry->isDir, resolver, err);
+    REQUIRE(fileModule.has_value());
+    CHECK(fileModule->package.name == "mypkg");
+    CHECK(fileModule->parts.empty());
+    CHECK(fileModule->sourceFile == dir.path / "pkgdir/mypkg.biu");
+    CHECK(fileModule->isDir);
+
+    auto plainEntry = biuc::resolveBuildEntry(dir.path / "plain", err);
+    REQUIRE(plainEntry.has_value());
+    CHECK(plainEntry->isDir);
+    CHECK(plainEntry->implPath == dir.path / "plain/plain.biu");
+    auto plainModule = biuc::resolveEntryModulePath(dir.path / "plain", plainEntry->isDir, resolver, err);
+    REQUIRE(plainModule.has_value());
+    CHECK(plainModule->parts == std::vector<std::u8string>{u8"plain"});
+    CHECK(plainModule->sourceFile == dir.path / "plain/plain.biu");
 }
 
 TEST_CASE("Cli.BuildLibOptionDeferred", "[cli]")

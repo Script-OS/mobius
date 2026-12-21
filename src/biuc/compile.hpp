@@ -9,8 +9,8 @@
 //
 // 构造时装配内置环境（docs/grammar/parser.md §8、docs/grammar/exp.md、
 // docs/grammar/macro.md §3.3）：commonBlock = expression-stmt + pass + 宏文法系列；
-// expression-stmt 的 commonExp 一般表达式文法（14 层运算符优先级表 + Var/Int/Str/Self
-// 原子 + not/is/and/xor/or/await 六个词形运算符关键字，Self 亦为保留关键字）由
+// expression-stmt 的 commonExp 一般表达式文法（14 层运算符优先级表 + Var/Int/Str/Self/self
+// 原子 + not/is/and/xor/or/await 六个词形运算符关键字，Self/self 亦为保留关键字）由
 // initCommonExp 装配（exp.hpp）；
 // initMacrosStmt 同时注册三条内置 macro 语句规则的 transform TransformRule（语义
 // 检查回调校验根 block 放置、SyntaxConvert 回调把语句转换为 $IR/macro_* 追加到
@@ -99,7 +99,7 @@ namespace biuc
         // 当前无 import 语句规则注册（语法未实现），恒为空——机制本身已实现可测。
         std::vector<package::ModulePath> imports;
         // import 语句的编译期状态（docs/grammar/import.md §3）：语义检查登记的解析结果、
-        // 当前模块根 scope、目标 publics 与公开名表；targets 指向上面的 imports 成员
+        // 当前模块根 scope 与目标 publics；targets 指向上面的 imports 成员
         //（同一份依赖目标列表，语义检查后由 compile() 取出 emit）。
         ImportState importState;
 
@@ -128,8 +128,8 @@ namespace biuc
             auto commonExp = std::make_shared<Expression>();
             commonExp->rule = RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"};
             // commonExp 一般表达式文法（docs/grammar/exp.md）：14 层运算符优先级表、
-            // Var/Int/Str/Self 原子（Self = 关键字原子，表示当前类型的 TypeVar）与
-            // not/is/and/xor/or/await 六个词形运算符关键字。与 macro.hpp
+            // Var/Int/Str/Self/self 原子（Self = 关键字原子，表示当前类型的 TypeVar；
+            // self 读取当前函数对象接收者槽）与 not/is/and/xor/or/await 六个词形运算符关键字。与 macro.hpp
             // 平行：装配函数在 test/grammar_test_util.hpp 的 makeStandardBlock 复刻处同样调用。
             initCommonExp(commonExp, keywords);
             auto expStmt = std::make_shared<StmtRule>(RuleKey{BUILTIN_RULE_SET, u8"expression-stmt"}, 0, commonExp, nullptr);
@@ -608,10 +608,12 @@ namespace biuc
             // 仍然有效。
             runNodeDriven(root, TransformStage::BlockCategory);
             runNodeDriven(root, TransformStage::VarRegister);
-            // import 绑定名登记为公开内容（docs/compile.md §4）：VarRegister 阶段由
-            // import 规则回调记入 importState.publicNames，此处汇总进 publics 登记表。
-            for (const auto &name : importState.publicNames)
-                publics.push_back(PublicEntry{name, RuleKey{BUILTIN_RULE_SET, u8"import"}});
+            // 模块公开名来自模块根 scope（docs/compile.md §4）：VarRegister 阶段已把
+            // 模块级声明与 import 绑定全部登记进 rootScope；此处收集所有非下划线名字，
+            // 并保留来源规则键。模块根 scope 已做重名检查，不会产生重复条目。
+            for (const auto &entry : importState.rootScope)
+                if (isPublicName(entry.name))
+                    publics.push_back(PublicEntry{entry.name, entry.rule});
             runNodeDriven(root, TransformStage::VarAnalysis);
 
             // 语法转换（SyntaxConvert）为规则驱动：按注册逆序逐条规则遍历 AST

@@ -141,16 +141,32 @@ namespace
         return exp;
     }
 
-    // 统计函数体内指定 callee 的 llvm.call 数量
+    // 统计函数体内指定 callee 的 llvm.call 数量（扫描整个函数 region：表达式 guard
+    // 会把函数体拆成多个 CFG 块）
     unsigned countCalls(mlir::Block &body, llvm::StringRef callee)
     {
         unsigned count = 0;
-        for (auto call : body.getOps<mlir::LLVM::CallOp>())
-        {
+        auto countCall = [&count, callee](mlir::LLVM::CallOp call) {
             auto attr = call.getCalleeAttr();
             if (attr && attr.getValue() == callee)
                 ++count;
-        }
+        };
+        if (mlir::Region *region = body.getParent())
+            region->walk([&countCall](mlir::LLVM::CallOp call) { countCall(call); });
+        else
+            body.walk([&countCall](mlir::LLVM::CallOp call) { countCall(call); });
+        return count;
+    }
+
+    template <typename OpTy>
+    unsigned countOps(mlir::Block &body)
+    {
+        unsigned count = 0;
+        auto countOp = [&count](OpTy) { ++count; };
+        if (mlir::Region *region = body.getParent())
+            region->walk([&countOp](OpTy op) { countOp(op); });
+        else
+            body.walk([&countOp](OpTy op) { countOp(op); });
         return count;
     }
 
@@ -292,11 +308,8 @@ int main()
             ++globalCount;
         CHECK(globalCount == 3);
         // 首段目录型（无源文件）→ 第 4 实参为 llvm.mlir.zero；第 2 段传 addressof
-        unsigned zeroCount = 0, addressOfCount = 0;
-        for ([[maybe_unused]] auto z : fnBody->getOps<mlir::LLVM::ZeroOp>())
-            ++zeroCount;
-        for ([[maybe_unused]] auto a : fnBody->getOps<mlir::LLVM::AddressOfOp>())
-            ++addressOfCount;
+        unsigned zeroCount = countOps<mlir::LLVM::ZeroOp>(*fnBody);
+        unsigned addressOfCount = countOps<mlir::LLVM::AddressOfOp>(*fnBody);
         CHECK(zeroCount == 2);      // base 初值 1 个 + 首段目录型 initFn 1 个
         CHECK(addressOfCount == 4); // 3 个字符串地址 + 1 个 init 符号
     }
@@ -345,11 +358,8 @@ int main()
         for ([[maybe_unused]] auto g : body.getOps<mlir::LLVM::GlobalOp>())
             ++globalCount;
         CHECK(globalCount == 4);
-        unsigned zeroCount = 0, addressOfCount = 0;
-        for ([[maybe_unused]] auto z : fnBody->getOps<mlir::LLVM::ZeroOp>())
-            ++zeroCount;
-        for ([[maybe_unused]] auto a : fnBody->getOps<mlir::LLVM::AddressOfOp>())
-            ++addressOfCount;
+        unsigned zeroCount = countOps<mlir::LLVM::ZeroOp>(*fnBody);
+        unsigned addressOfCount = countOps<mlir::LLVM::AddressOfOp>(*fnBody);
         CHECK(zeroCount == 3);
         CHECK(addressOfCount == 5);
         std::string text;
@@ -520,6 +530,12 @@ int main()
             CHECK(countCalls(*fnBody, "biu_closure_var_at") == 1);
             CHECK(countCalls(*fnBody, "biu_closure_parent") == 0); // depth 0
             CHECK(countCalls(*fnBody, "biu_get") == 0);            // 无运行期名字查找
+            // 表达式级异常 guard：变量读取后检查 pending 并生成 CFG 分支
+            CHECK(countCalls(*fnBody, "biu_exception_pending") >= 1);
+            std::string guardText;
+            llvm::raw_string_ostream guardOs(guardText);
+            scoped->print(guardOs);
+            CHECK(guardText.find("cf.cond_br") != std::string::npos);
         }
     }
     // 2) builtin 导出变量默认可见：`Int` → biu_builtin_var_at(BIU_BUILTIN_INT)

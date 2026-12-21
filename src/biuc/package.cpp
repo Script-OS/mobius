@@ -24,6 +24,18 @@ namespace biuc::package
         //   - <base>/p1/.../pi 是目录   → 目录形态，继续下一级；
         //   - 二者皆非                   → 解析失败（nullopt）。
         // 全路径均为目录 → 叶目录模块：目录内同名 biu 存在 → {isDir:true, sourceFile}；否则 {isDir:true, nullopt}。
+        // 包根 module 的可选实现文件：<package 根>/<package.yaml name>.biu。
+        // 包名与目录名不必相同；文件名取 package 名（不是目录名）。
+        std::optional<std::filesystem::path> packageRootSource(const Package &pkg)
+        {
+            if (pkg.name.empty())
+                return std::nullopt;
+            std::filesystem::path impl = pkg.path / (pkg.name + ".biu");
+            if (std::filesystem::is_regular_file(impl))
+                return impl;
+            return std::nullopt;
+        }
+
         std::optional<ModuleForm> moduleForm(const std::filesystem::path &base, const std::vector<std::u8string> &parts)
         {
             if (parts.empty())
@@ -117,7 +129,7 @@ namespace biuc::package
             Package pkg{dir, *name};
             std::vector<std::u8string> rest(query.parts.begin() + 1, query.parts.end());
             if (rest.empty())
-                return ModulePath{pkg, {}, std::nullopt, true}; // package 根 module（package.yaml 已确认存在）
+                return ModulePath{pkg, {}, packageRootSource(pkg), true}; // package 根 module（可带可选实现文件）
             auto form = moduleForm(dir, rest);
             if (!form)
                 return std::nullopt; // package 命中但 module 不存在（含 file-wins 严格失败）
@@ -141,9 +153,9 @@ namespace biuc::package
         {
             if (query.parts.empty())
             {
-                // ROOT 单独出现 = 当前 package 根 module（需 package.yaml 存在）
+                // ROOT 单独出现 = 当前 package 根 module（需 package.yaml 存在；实现文件可选）
                 if (std::filesystem::is_regular_file(current.package.path / "package.yaml"))
-                    return ModulePath{current.package, {}, std::nullopt, true}; // 包根：目录形态、无实现文件
+                    return ModulePath{current.package, {}, packageRootSource(current.package), true};
                 return std::nullopt;
             }
             auto form = moduleForm(current.package.path, query.parts);

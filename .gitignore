@@ -1,2 +1,4 @@
 build/
 .vscode/
+language-reference/book/
+language-reference/node_modules/

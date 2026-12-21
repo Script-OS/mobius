@@ -9,7 +9,7 @@
 //
 //   macro block classBlock
 //   macro block classBlock + letStmt / constStmt / defStmt / enumStmt / interfaceStmt
-//   macro block classBlock + mixinStmt
+//   macro block classBlock + mixinStmt / pass
 //   macro block classBlock + classStmt
 //   macro stmt  mixinStmt None Keyword("mixin") + Symbol("(")
 //                             + (namedValue + (Symbol(",") + namedValue)(0, inf))(0, 1)
@@ -22,7 +22,9 @@
 // **classBlock 是专用 block**：它不装配 expression-stmt，故类体里出现非成员语句
 // 在解析期即 `block parse failed.`。它的 subRules **复用 commonBlock 里已注册的
 // letStmt / constStmt / defStmt / enumStmt / interfaceStmt 规则对象**（同一个
-// shared_ptr），因此类体成员的文法与模块级完全一致，两处不会漂移。
+// shared_ptr），因此类体成员的文法与模块级完全一致，两处不会漂移。类体还复用
+// `pass` 规则作为无操作占位：解析期至少需要一条语句，但语义/分组/成员索引阶段都
+// 忽略 `pass`，所以只有 `pass` 的类体等价于空类。
 //
 // mixinStmt 用 **category 0**：不参与 BlockCategory 分组，所以它天然可以待在类体
 // 首条，而不会与随后 category 1 的 def / enum / interface / class 抢同一个组。
@@ -125,7 +127,7 @@ namespace biuc
     }
 
     // 类体子块 → 全部成员语句（源码顺序；含 mixinStmt 与嵌套 classStmt）。
-    // 非 AST 子节点（裸 token / 空行）跳过。
+    // 非 AST 子节点（裸 token / 空行）与无操作 `pass` 跳过。
     inline std::vector<const AST *> classMembersOf(const AST *body)
     {
         std::vector<const AST *> out;
@@ -133,7 +135,13 @@ namespace biuc
             return out;
         for (const auto &sub : body->subNodes)
             if (std::holds_alternative<AST>(sub))
-                out.push_back(&std::get<AST>(sub));
+            {
+                const AST &member = std::get<AST>(sub);
+                if (defIsRule(member, BUILTIN_RULE_SET, u8"pass") ||
+                    defIsRule(member, IR_RULE_SET, u8"pass"))
+                    continue;
+                out.push_back(&member);
+            }
         return out;
     }
 
@@ -334,7 +342,8 @@ namespace biuc
             const AST &part = std::get<AST>(sub);
             if (defIsRule(part, IR_RULE_SET, u8"class_name") ||
                 defIsRule(part, IR_RULE_SET, u8"class_spec") ||
-                defIsRule(part, IR_RULE_SET, u8"class_mixin"))
+                defIsRule(part, IR_RULE_SET, u8"class_mixin") ||
+                defIsRule(part, IR_RULE_SET, u8"pass"))
                 continue;
             out.push_back(&part);
         }
@@ -453,6 +462,7 @@ namespace biuc
         // subBlock 是 classBlock 自身（类可以嵌套定义）。
         auto classBlock = std::make_shared<BlockRule>(BlockRule{});
         classBlock->rule = RuleKey{std::u8string(BUILTIN_RULE_SET), u8"classBlock"};
+        classBlock->requireNonEmpty = true; // 可以只有 pass，但不能没有任何语句
 
         auto findStmtRule = [&commonBlock](const std::u8string_view name) -> StmtRule::Ptr {
             for (const auto &rule : commonBlock->subRules)
@@ -471,6 +481,9 @@ namespace biuc
             if (rule != nullptr)
                 classBlock->subRules.push_back(rule);
         }
+        // 类体里的无操作占位：复用 commonBlock 的 pass 规则，BlockCategory 前移除。
+        if (StmtRule::Ptr passRule = findStmtRule(u8"pass"))
+            classBlock->subRules.push_back(passRule);
         classBlock->subRules.push_back(mixinStmt);
 
         // ---- classStmt：Keyword("class") + Identifier() + typeArgList(0, 1) ----
@@ -645,17 +658,16 @@ namespace biuc
             if (node.parent == nullptr ||
                 node.parent->rule != RuleKey{std::u8string(BUILTIN_RULE_SET), u8"commonBlock"})
                 return;
-            // 模块根：文件根 block 的语句与 import 绑定共用同一个模块 closure（var.md §2）
-            if (node.parent->parent == nullptr ||
-                node.parent->parent->rule !=
-                    RuleKey{std::u8string(BUILTIN_RULE_SET), u8"moduleRoot"})
+            // 模块根：文件根 block（含 BlockCategory 的 category=1 分组）的语句与
+            // import 绑定共用同一个模块 closure（var.md §2）
+            if (!importIsModuleRootStmt(node))
                 return; // 嵌套 block：只落栈帧，与模块 closure 不同域
             ImportState &state = *importStateOf(ctx);
             const bool exists =
                 std::any_of(state.rootScope.begin(), state.rootScope.end(),
                             [&info](const ScopeEntry &e) { return e.name == info->name; });
             if (!exists)
-                state.rootScope.push_back(ScopeEntry{info->name, /*isConst=*/true});
+                state.rootScope.push_back(ScopeEntry{info->name, /*isConst=*/true, node.rule});
         };
 
         // ---- SyntaxConvert（mixinStmt）→ $IR/class_mixin ----

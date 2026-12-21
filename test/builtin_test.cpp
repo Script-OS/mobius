@@ -309,7 +309,7 @@ TEST_CASE("Builtin.MetatypeDetails", "[builtin]")
                {"__name", "__closure", "__spec_desc", "__ptr", "__ret", "__arg_desc"});
     checkIndex((biu_object *)f.closureVar(mod, "Enum"), {"__name", "__symbols"});
     checkIndex((biu_object *)f.closureVar(mod, "Symbol"), {"__name", "__enum"});
-    checkIndex((biu_object *)f.closureVar(mod, "Interface"), {"__name", "__desc"});
+    checkIndex((biu_object *)f.closureVar(mod, "Interface"), {"__name", "__desc", "__sigs"});
     // builtin.Int：唯一成员 $impl（docs/runtime/bigint.md）
     checkIndex((biu_object *)f.closureVar(mod, "Int"), {"$impl"});
 
@@ -331,6 +331,25 @@ TEST_CASE("Builtin.MetatypeDetails", "[builtin]")
     // False/True 符号的 enum backref → Bool（type_sys.md §11）
     CHECK(biu_slot_ptr(((biu_object *)f.closureVar(mod, "False"))->body[BIU_SYMBOL_ENUM_FIELD]) == (biu_ptr)boolObj);
     CHECK(biu_slot_ptr(((biu_object *)f.closureVar(mod, "True"))->body[BIU_SYMBOL_ENUM_FIELD]) == (biu_ptr)boolObj);
+}
+
+TEST_CASE("Builtin.BoolLogicNotDispatch", "[builtin]")
+{
+    BuiltinTestFixture f;
+
+    biu_object *mod = f.makeModuleShell();
+    BIU_MODULE_INIT_FN(builtin)(&f.ctx, (biu_ptr)mod, (biu_ptr)f.state->emptyTuple);
+    REQUIRE(f.ctx.exception == nullptr);
+
+    // Bool 仍是 enum，不是带 __op_table 的 class；not 的特判不落到类成员/运算符表。
+    biu_object *boolObj = (biu_object *)f.closureVar(mod, "Bool");
+    CHECK(boolObj->extendType == BIU_ENUM_EXTEND_TYPE);
+
+    biu_ptr trueSym = f.closureVar(mod, "True");
+    biu_ptr falseSym = f.closureVar(mod, "False");
+    CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_LOGIC_NOT, trueSym, nullptr) == falseSym);
+    CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_LOGIC_NOT, falseSym, nullptr) == trueSym);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Builtin.TypeSystemIntegration", "[builtin]")

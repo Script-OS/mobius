@@ -30,16 +30,17 @@
 //          `defStmt` 一致（defListPayload 本就没有尾逗号节点，见 def.md §1）；
 //        * **没有函数体**（第二栏 `None`）—— `def m() -> Any:` + 缩进体必然
 //          `block parse failed.`。接口方法只有签名。
-//      运行期接口描述表**没有签名槽**（builtin.c 的既有约定：方法成员的约束槽写的是
-//      **返回类型**），故只有 `->` 之后的返回约束进入描述表；值参数保留在 `$IR`
-//      （保真 / 可诊断），代码生成不使用（interface.md §2/§5、非目标）。
+//      运行期接口描述表的方法成员约束槽仍写**返回类型**；值参数在代码生成时求值并装入
+//      接口对象的**方法签名表**（body[2]，按成员索引对齐；属性槽 NULL），供实例级完整
+//      签名判定使用。`->` 之后的返回约束仍进描述表（interface.md §2/§5）。
 //   ④ 分组属性 {category=1, head, next, tail, tailable 全 true} → **每条 interface 自成
 //      一组**（与 def / enum 同组号但互不合并）；分组出口按唯一子节点的规则分派
 //      （compile.hpp 的 commonBlock SyntaxConvert，interface.md §4）。
 //   ⑤ 运行期语义：在当前词法上下文中**创建一个类型对象**并绑定为 **const** 变量。
 //      对象形状与 builtin 的接口对象同构：`type → builtin.Interface`、
 //      `extendType = BIU_INTERFACE_EXTEND_TYPE`、`body[0]` = 名、`body[1]` = 描述表
-//      （biu_tuple，2 倍数：成员名 + biu_field(约束, 可读写性 tag)）。
+//      （biu_tuple，2 倍数：成员名 + biu_field(约束, 可读写性 tag)）、`body[2]` = 方法
+//      参数签名表（与成员索引对齐：属性 NULL / 方法参数描述表）。
 //      构造原语 `biu_interface_new`（ops.h §15）；三种落点与 let/const/def 一致。
 //
 // 装配入口 initInterfaceStmt 在 CompileContext::CompileContext 中于 initEnumStmt
@@ -83,7 +84,8 @@ namespace biuc
         // iVar：类型约束表达式；iFunc：**返回**约束表达式（唯一进入描述表的约束）
         const AST *constraint = nullptr;
         // iFunc：值参数（argList），源码顺序。与 $IR/def 的参数载荷**完全同形**
-        // （DefItem = 名字 / 约束 / 默认值）；仅在 $IR 中保真，不进描述表、不参与求值。
+        // （DefItem = 名字 / 约束 / 默认值）；代码生成会把名字 / 约束求值进 body[2] 的
+        // 方法签名表（返回约束仍在描述表）。
         // **没有类型特化参数**（产生式里没有 typeArgList）；
         // **defaultExpr 恒为 nullptr** —— 参数不接受默认值，文法层就拒绝（interface.md §1）。
         std::vector<DefItem> params;
@@ -545,17 +547,16 @@ namespace biuc
             if (node.parent == nullptr ||
                 node.parent->rule != RuleKey{std::u8string(BUILTIN_RULE_SET), u8"commonBlock"})
                 return;
-            // 模块根：文件根 block 的语句与 import 绑定共用同一个模块 closure（var.md §2）
-            if (node.parent->parent == nullptr ||
-                node.parent->parent->rule !=
-                    RuleKey{std::u8string(BUILTIN_RULE_SET), u8"moduleRoot"})
+            // 模块根：文件根 block（含 BlockCategory 的 category=1 分组）的语句与
+            // import 绑定共用同一个模块 closure（var.md §2）
+            if (!importIsModuleRootStmt(node))
                 return; // 嵌套 block：只落栈帧，与模块 closure 不同域
             ImportState &state = *importStateOf(ctx);
             const bool exists =
                 std::any_of(state.rootScope.begin(), state.rootScope.end(),
                             [&info](const ScopeEntry &e) { return e.name == info->name; });
             if (!exists)
-                state.rootScope.push_back(ScopeEntry{info->name, /*isConst=*/true});
+                state.rootScope.push_back(ScopeEntry{info->name, /*isConst=*/true, node.rule});
         };
 
         // ---- SyntaxConvert：语句 → $IR/interface（返回 1 个节点 → 原位置替换）----
@@ -584,7 +585,8 @@ namespace biuc
                 if (member.isFunc)
                 {
                     // 参数与 $IR/def 的参数载荷**完全同形**（defMakeParamNode → $IR/def_param，
-                    // subId 1 = 值参数；iFunc 没有类型特化参数）。只作保真：不进描述表、不求值。
+                    // subId 1 = 值参数；iFunc 没有类型特化参数）。代码生成据此求值并构造
+                    // 方法参数签名表（body[2]）；描述表只存方法返回约束。
                     for (const DefItem &item : member.params)
                         memberNode.subNodes.push_back(defMakeParamNode(item, 1, node));
                     // 返回约束 = 描述表里该成员的约束槽

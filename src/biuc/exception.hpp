@@ -245,7 +245,14 @@ namespace biuc
                 std::get<1>(std::get<AST>(sub).rule) == u8"except_type")
                 for (const auto &e : std::get<AST>(sub).subNodes)
                     if (std::holds_alternative<AST>(e))
-                        return exceptionUnwrap(&std::get<AST>(e));
+                    {
+                        const AST *type = exceptionUnwrap(&std::get<AST>(e));
+                        // 裸 `except:` 的语法占位节点规则集为空（无表达式）；按 Any 处理。
+                        if (type != nullptr && std::get<0>(type->rule).empty() &&
+                            std::get<1>(type->rule).empty())
+                            return nullptr;
+                        return type;
+                    }
         return nullptr;
     }
     inline const AST *irExceptName(const AST &exceptNode)

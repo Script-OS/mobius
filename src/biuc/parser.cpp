@@ -64,6 +64,18 @@ AST BlockRule::parse(TokenStream &stream, size_t level)
             break;
         }
     }
+    if (requireNonEmpty)
+    {
+        bool hasStatement = false;
+        for (const auto &sub : ast.subNodes)
+            if (std::holds_alternative<AST>(sub))
+            {
+                hasStatement = true;
+                break;
+            }
+        if (!hasStatement)
+            throw error(*stream.filename, ast.position, "block parse failed.");
+    }
     return ast;
 }
 
@@ -89,7 +101,38 @@ std::optional<AST> Expression::parse(TokenStream &stream)
         stream.reset(pos);
         bool latestValue = !symbolStack.empty() && symbolStack.back().index() == 1;
         bool matched = false;
-        for (int oplevel = 0; oplevel < opTable.size(); oplevel++)
+        // 右操作数前缀扩展（commonExp 的 await）：当栈顶是一个尚缺右操作数的二元运算符，
+        // 且当前 token 是 allowRightOperandPrefix 前缀时，直接把这个前缀压栈而不走通常的
+        // “先折叠更高优先级运算符”路径。否则低优先级前缀（await 在层 12）会让层 4 的 + 先
+        // 尝试折叠而因缺右操作数失败。前缀自己的优先级不变，后续仍按栈序折叠（await 继续
+        // 包含其右侧的高优先级运算），因此 await a + b 仍是 await (a + b)。
+        if (!latestValue && !symbolStack.empty() && symbolStack.back().index() == 0)
+        {
+            const auto &pending = std::get<OpDescInStack>(symbolStack.back());
+            if (pending.desc->type == OpType::Binary)
+            {
+                const int pendingLevel = opLevelStack.back();
+                for (int oplevel = pendingLevel + 1;
+                     oplevel < static_cast<int>(opTable.size()) && !matched; ++oplevel)
+                {
+                    for (const auto &op : opTable[oplevel])
+                    {
+                        if (op.type != OpType::PreUnary || !op.rightOperandPrefix ||
+                            op.subRule.type() != typeid(TokenNode))
+                            continue;
+                        if (token.data != std::any_cast<TokenNode>(op.subRule).specValue)
+                            continue;
+                        symbolStack.emplace_back(OpDescInStack{&op, token.position});
+                        opLevelStack.push_back(oplevel);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (matched)
+            (void)stream.next(); // 前缀 token 已由上面命中，推进流（正常路径在 op 匹配时消费）
+        for (int oplevel = 0; !matched && oplevel < opTable.size(); oplevel++)
         {
             // fold left part
             while (true)
@@ -98,7 +141,8 @@ std::optional<AST> Expression::parse(TokenStream &stream)
                 {
                     break;
                 }
-                if (symbolStack.size() < 2 || (symbolStack.rbegin() + 1)->index() == 1)
+                if (symbolStack.size() < 2 || symbolStack.back().index() != 1 ||
+                    (symbolStack.rbegin() + 1)->index() == 1)
                 {
                     // fold fail
                     stream.reset(startPos);
@@ -120,7 +164,7 @@ std::optional<AST> Expression::parse(TokenStream &stream)
                 }
                 else if (op.desc->type == OpType::Binary)
                 {
-                    if (symbolStack.size() < 3)
+                    if (symbolStack.size() < 3 || (symbolStack.rbegin() + 2)->index() != 1)
                     {
                         // fold fail
                         stream.reset(startPos);
@@ -233,7 +277,8 @@ std::optional<AST> Expression::parse(TokenStream &stream)
                 {
                     break;
                 }
-                if (symbolStack.size() < 2 || (symbolStack.end() - 2)->index() == 1)
+                if (symbolStack.size() < 2 || symbolStack.back().index() != 1 ||
+                    (symbolStack.end() - 2)->index() == 1)
                 {
                     // fold fail
                     stream.reset(startPos);
@@ -255,7 +300,7 @@ std::optional<AST> Expression::parse(TokenStream &stream)
                 }
                 else if (op.desc->type == OpType::Binary)
                 {
-                    if (symbolStack.size() < 3)
+                    if (symbolStack.size() < 3 || (symbolStack.rbegin() + 2)->index() != 1)
                     {
                         // fold fail
                         stream.reset(startPos);

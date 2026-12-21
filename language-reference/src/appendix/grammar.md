@@ -20,7 +20,7 @@ interface-block = ":" NEWLINE INDENT interface-member { interface-member } DEDEN
 enum-block     = ":" NEWLINE INDENT enum-item { enum-item } DEDENT ;
 ```
 
-上面的块体至少含一条语句或成员。函数体没有语句时使用 `pass`；空类体、空接口体和空枚举体不是本参考规定的写法。
+上面的块体至少含一条语句或成员。函数体没有语句时使用 `pass`；类体可以用 `pass` 表示空类（`pass` 不是成员）；完全没有任何语句的类体、以及空接口体和空枚举体不是本参考规定的写法。
 
 ## 2. 词法
 
@@ -78,7 +78,7 @@ postfix-operator = "." identifier
 - 原子、括号和字面量优先于所有运算符。前缀运算符不能不带括号连续嵌套：`- -a`、`not not a`、`~~a` 不能解析，应写成 `-(-a)`、`not (not a)` 等。
 - 所有二元运算符左结合，包括比较运算符和逻辑运算符。因此 `a or b and c` 解析为 `(a or b) and c`，`a == b == c` 解析为 `(a == b) == c`。
 - `not` 的优先级高于算术和比较运算符，`not a == b` 解析为 `(not a) == b`。
-- `await` 的优先级低于逻辑运算符：`await a + b` 解析为 `await (a + b)`；`a + await b` 不能解析。`await` 当前只是语法占位，求值尚未实现。
+- `await` 的优先级低于算术和比较运算符：`await a + b` 解析为 `await (a + b)`，`a + await b` 解析为 `a + (await b)`（右操作数位置的定向扩展，不改变首部 `await` 的低优先级，因此 `a + await b + c` 解析为 `a + (await (b + c))`）。`await` 当前只是语法占位，求值尚未实现。
 - `:` 范围运算符优先级最低。条件和字典/集合字面量中不使用顶层 `:` 作为范围；需要范围时要加括号。`:` 当前没有求值实现，`builtin.Range` 类型也未定义。
 - 后缀运算符从左到右依次适用；`a.b(c)[d]{T}` 是合法的语法链，具体操作是否可用由运行期和实现状态决定。
 
@@ -90,6 +90,7 @@ primary-expression = identifier
                    | float-literal
                    | string-literal
                    | "Self"
+                   | "self"
                    | "(" expression ")"
                    | "[" [ expression-list ] "]"
                    | function-type-expression
@@ -119,7 +120,7 @@ initializer  = ref-expression | expression ;
 ref-expression = "ref" "(" expression [ "," expression ] ")" ;
 ```
 
-`ref` 是保留字。单参数形式保持引用结构，双参数形式构造带 getter 和 setter 的引用对象；错误处理和受限的内层形态见[实现状态与未覆盖特性](feature-status.md)。
+`ref` 是保留字。单参数形式对一般表达式保持引用结构，对成员目标 `ref(a.b)` 构造成员引用；双参数形式构造带 getter 和 setter 的引用对象；错误处理和受限的内层形态见[实现状态与未覆盖特性](feature-status.md)。
 
 ## 4. 语句与声明
 
@@ -164,7 +165,7 @@ const-statement = "const" identifier ":" expression "=" initializer ;
 - `return` 只允许出现在函数体内；只写 `return` 表示返回 `None`。
 - `raise` 必须有表达式；`raise` 后接 `None` 是空操作。没有无表达式的裸 `raise`。
 - 输出/输入、打印等 I/O 语法不属于本附录；本附录只描述语言结构。
-- 表达式语句、赋值和 `pass` 只能在普通语句块中出现；类/接口/枚举的专用块只接受各自的成员或项。
+- 表达式语句、赋值和 `pass` 只能在普通语句块中出现；类体额外允许 `pass` 作为无操作占位，接口体和枚举体的专用块仍只接受各自的成员或项。
 - 装饰器独占一行，写在其修饰的定义之前，可以叠加多层；单独出现或放在不是定义的位置都不合法。被装饰的可以是函数、类、接口或枚举。
 
 ### 4.1 条件与循环
@@ -211,7 +212,7 @@ parameter = identifier ":" cond-expression [ "=" cond-expression ] ;
 - 值参数和类型参数都必须写类型约束，默认值可选；`def f{}` 和 `def f()` 合法。
 - 参数表与类型参数表的项之间用逗号分隔，**不接受尾逗号**；调用实参、`Index` 下标、类型特化和函数类型的参数列表则允许尾逗号。
 - 返回值约束必须写在 `->` 之后。函数参数或返回值约束中的 `:` 范围运算符需要括号，否则会与函数体引导符冲突。
-- 当前类型参数不能作为名字出现在值参数约束、函数体、返回约束或类成员约束中；类型参数列表只用于声明和特化，调用写成 `f{Int}(...)`，详见实现状态附录。
+- 类型参数名在声明体内可用（值参数约束、返回约束、类成员约束、函数 / 类体和嵌套函数），类型参数名只读；同一函数 / 类的类型参数默认表达式和类型参数自身的约束仍不能引用该声明自己的类型参数。类型参数列表只用于声明和特化，调用写成 `f{Int}(...)`，详见实现状态附录。
 
 ### 4.4 类
 
@@ -221,11 +222,12 @@ class-member = "mixin" "(" [ mixin-argument-list ] ")"
              | let-statement
              | const-statement
              | definition
-             | decorated-declaration ;
+             | decorated-declaration
+             | "pass" ;
 mixin-argument-list = named-argument { "," named-argument } ;
 ```
 
-- 类体只接受上表中的成员，不接受 `pass`、表达式语句或控制流语句。`mixin` 至多出现一次且必须位于类体第一条；其参数列表不接受尾逗号。参数按语法可以是具名形式，但当前语义只接受位置实参。
+- 类体只接受上表中的成员或 `pass`，不接受表达式语句或控制流语句。`pass` 是无操作占位、不是成员，只有 `pass` 的类等价于空类；`mixin` 至多出现一次且必须位于类体第一条（其前的 `pass` 被忽略）；其参数列表不接受尾逗号。参数按语法可以是具名形式，但当前语义只接受位置实参。
 - 实例字段使用 `let`/`const`，方法使用 `def`，嵌套类型使用 `class`/`interface`/`enum`。`@classmethod` 修饰的方法属于类成员；`@op(Operator.<名>)` 声明运算符实现。
 - 类名后可以有类型参数列表；类实例化时，带非空类型参数列表的类必须写成 `C{...}`，不能只写 `C()`。
 
@@ -244,8 +246,8 @@ enum-item = identifier ;
 ```
 
 - 接口成员只有属性和无函数体的方法。接口方法没有类型参数、没有默认值、不接受函数体，参数约束必写，参数列表不接受尾逗号。
-- 接口方法只保存返回约束用于结构匹配；参数表保留在语法中，但当前不参与接口判定。
-- 枚举体只包含标识符形式的枚举项。当前没有枚举项显式赋值、枚举方法或枚举项点访问语法。
+- 接口方法保存返回约束与完整参数签名（按序参数名、类型约束、无默认值）；实例侧按完整方法签名判定，参数约束逆变、返回约束协变。
+- 枚举体只包含标识符形式的枚举项。枚举项可通过 `E.A` 成员访问读取；仍没有枚举项显式赋值或枚举方法。
 
 ### 4.6 导入
 
@@ -259,11 +261,11 @@ import-module = identifier { "." identifier } ;
 
 - 导入语句只能位于文件根块；四种形式分别是 `import a.b`、`import a.b as x`、`from a.b import v`/`from a.b import v1, v2`、`from a.b import v as x`。`from` 形式不能在多变量列表中使用别名，也不能通过 `*` 导入。
 - 模块引用各段必须是标识符，因此关键字不能作为导入名的段。首段为 `ROOT` 或 `LIBS` 时表示当前包根或依赖库根；这两种引用至少还要跟随一个模块段，裸的 `ROOT`/`LIBS` 导入会被拒绝。
-- 导入产生的绑定均为只读。普通模块当前对外可见的“公开名”来自导入绑定，详见实现状态附录。
+- 导入产生的绑定均为只读。普通模块中所有不以 `_` 开头的模块级声明与导入绑定都是公开名，详见实现状态附录。
 
 ## 5. 模块与包
 
-Mobius 没有源码级的 `package` 或 `module` 声明。一个 `.biu` 文件是一个模块；目录也可以构成模块，目录内与目录同名的 `.biu` 文件是其实现，没有同名文件时该目录只作为子模块容器。包是包含 `package.yaml` 的目录，`package.yaml` 的 `name` 是包名；包根目录本身也是一个模块。
+Mobius 没有源码级的 `package` 或 `module` 声明。一个 `.biu` 文件是一个模块；目录也可以构成模块，目录内与目录同名的 `.biu` 文件是其实现，没有同名文件时该目录只作为子模块容器。包是包含 `package.yaml` 的目录，`package.yaml` 的 `name` 是包名；包根目录本身也是一个模块，其可选实现文件是 `<package name>.biu`。
 
 ```ebnf
 module-file = { statement } ;

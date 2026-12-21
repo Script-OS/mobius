@@ -271,10 +271,9 @@ namespace biuc
             // (2) 模块根 scope：文件根 block 的语句（祖父 = builtin/moduleRoot）与 import
             // 绑定**共用同一个模块 closure**（var.md §2），无法用「帧遮蔽」解释重名 →
             // 双向查重：这里查先前已登记的（含 import），并把本名字登记进去让后续
-            // import 也能查到（import 自己的查重见 import.hpp）。名字**不进** publicNames
-            //（`let` / `const` 保持非导出）。
-            if (node.parent->parent == nullptr ||
-                node.parent->parent->rule != RuleKey{std::u8string(BUILTIN_RULE_SET), u8"moduleRoot"})
+            // import 也能查到（import 自己的查重见 import.hpp）。登记进 rootScope 后，
+            // runTransforms 会按非下划线命名规则统一收集公开名。
+            if (!importIsModuleRootStmt(node))
                 return; // 嵌套 block：只落栈帧，与模块 closure 不同域
             ImportState &state = *importStateOf(ctx);
             const bool exists = std::any_of(state.rootScope.begin(), state.rootScope.end(),
@@ -283,7 +282,7 @@ namespace biuc
                 throw error(*node.filename, node.position,
                             "模块作用域变量名与已定义的名字冲突：" +
                                 std::string(info->name.begin(), info->name.end()));
-            state.rootScope.push_back(ScopeEntry{info->name, info->kind == VarKind::Const});
+            state.rootScope.push_back(ScopeEntry{info->name, info->kind == VarKind::Const, node.rule});
         };
 
         // ---- SyntaxConvert：就地转换为 $IR/var_def（返回 1 个节点 → 原位置替换）----

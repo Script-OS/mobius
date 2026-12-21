@@ -63,7 +63,7 @@ Float 没有公开语言层成员。class `body[5]` 是内部 `builtin.Float.__p
 
 - 有限值按数学大小；`-0.0 == +0.0`；`+inf` / `-inf` 按 IEEE 顺序。
 - 任一操作数为 `NaN` → 置运行期错误（Compare 的三值 Int 无法表达 unordered）。
-- 非 Float 操作数同样置错。
+- 排序比较（`<`/`<=`/`>`/`>=`）遇到非 Float 操作数置错；`==`/`!=` 在没有可匹配 `Compare` 时按 `biu_compare` 的对象身份回退（例如 Float 与 Int 各自实现都不接受对方时为 False），匹配到 Float 的 `Compare` 后仍由实现校验并传播错误。
 
 ## 4. 显式转换
 
@@ -99,7 +99,7 @@ Float 没有公开语言层成员。class `body[5]` 是内部 `builtin.Float.__p
 | `Float.ClassObject` | class 布局、`$impl`、默认可见、7 个函数描述名、未实现槽、`Float()` 零值 |
 | `Float.FromDouble` | 普通值 / ±0 / NaN / Inf 字节往返 |
 | `Float.Arithmetic` | 四则、一元负、除零 inf/NaN、非 Float / Mod 错误 |
-| `Float.Compare` | 六比较符、-0/+0、无穷、NaN / 非 Float 错误 |
+| `Float.Compare` | 六比较符、-0/+0、无穷、NaN 错误、非 Float 的排序错误 / 判等身份回退 |
 | `Float.ToInt` | 正负截断、零、1e20 大数、NaN / Inf / 非 Float |
 | `Int.ToFloat` | 精确值、ties-to-even、溢出、非 Int |
 | `Float.Errors` | 缺失 / 非 bytes / 长度错误、非 Float、描述名 |

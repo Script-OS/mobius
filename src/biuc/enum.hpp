@@ -343,17 +343,16 @@ namespace biuc
             if (node.parent == nullptr ||
                 node.parent->rule != RuleKey{std::u8string(BUILTIN_RULE_SET), u8"commonBlock"})
                 return;
-            // 模块根：文件根 block 的语句与 import 绑定共用同一个模块 closure（var.md §2）
-            if (node.parent->parent == nullptr ||
-                node.parent->parent->rule !=
-                    RuleKey{std::u8string(BUILTIN_RULE_SET), u8"moduleRoot"})
+            // 模块根：文件根 block（含 BlockCategory 的 category=1 分组）的语句与
+            // import 绑定共用同一个模块 closure（var.md §2）
+            if (!importIsModuleRootStmt(node))
                 return; // 嵌套 block：只落栈帧，与模块 closure 不同域
             ImportState &state = *importStateOf(ctx);
             const bool exists =
                 std::any_of(state.rootScope.begin(), state.rootScope.end(),
                             [&info](const ScopeEntry &e) { return e.name == info->name; });
             if (!exists)
-                state.rootScope.push_back(ScopeEntry{info->name, /*isConst=*/true});
+                state.rootScope.push_back(ScopeEntry{info->name, /*isConst=*/true, node.rule});
         };
 
         // ---- SyntaxConvert：语句 → $IR/enum（返回 1 个节点 → 原位置替换）----

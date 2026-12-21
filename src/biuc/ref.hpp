@@ -1,18 +1,21 @@
 #ifndef BIUC_REF_HPP
 #define BIUC_REF_HPP
 
-// ref 表达式组件（docs/grammar/ref.md）：`ref(getter, setter)` / `ref(x)`。
+// ref 表达式组件（docs/grammar/ref.md）：`ref(getter, setter)` / `ref(x)`（成员目标
+// `ref(a.b)` 在降级时构造成员引用）。
 // **组件，不是语句**——它只提供一颗可复用的表达式文法节点（makeRefExp），由宿主
-// 语句在需要的位置接进来；当前唯一宿主是 letStmt / constStmt 的**初始化槽**
-// （var.md §1，槽位 = `refExp / commonExp`）。不注册 StmtRule、不产生语句节点。
+// 语句在需要的位置接进来；宿主是 letStmt / constStmt 的**初始化槽**与 returnStmt
+// 的取值槽（var.md §1、return.md §2，槽位 = `refExp / commonExp`）。不注册 StmtRule、
+// 不产生语句节点。
 //
 // 产生式（ref.md §1，逐字对应需求表述；`?` = 0 或 1 次 ≡ `(0, 1)`）：
 //   refExp = Keyword("ref") + Symbol("(") + commonExp + (Symbol(",") + commonExp)? + Symbol(")")
 //
 // 语义（ref.md §2）：
 //   * 2 参数 —— 新建 biu_ref 对象，两个成员分别是 getter / setter 的求值结果。
-//   * 1 参数 —— **保持 ref 结构**：内层表达式按「不解 ref」的方式求值，结果必须
-//     确实是 biu_ref，否则**运行时报错**（biu_ref_check）。
+//   * 1 参数 —— 一般表达式按「保持 ref 结构」求值，结果必须确实是 biu_ref，否则
+//     **运行时报错**（biu_ref_check）；成员访问目标则调用 biu_member_ref_new 构造
+//     新的成员引用（ref.md §2.2/§4.2）。
 //
 // `ref` 是**保留关键字**（subtype = KeywordTokenId）：这是文法可判定的前提——
 // 否则 `ref(a, b)` 会被 commonExp 的 {Word, IdentifierTokenId} 通配当成普通的

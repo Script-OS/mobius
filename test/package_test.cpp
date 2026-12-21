@@ -230,6 +230,12 @@ TEST_CASE("Package_Resolver.RootEmptyParts", "[Package_Resolver]")
     CHECK(res->package.path == pkgDir);
     CHECK(res->package.name == "app");
     CHECK(res->parts.empty());
+    CHECK_FALSE(res->sourceFile.has_value()); // 可选实现文件缺失
+
+    writeFile(pkgDir / "app.biu", "");
+    auto resImpl = resolver.resolveModule(atRoot(current), Prefix::ROOT, ModulePath{current, {}});
+    REQUIRE(resImpl.has_value());
+    CHECK(resImpl->sourceFile == pkgDir / "app.biu");
 
     // 无 package.yaml 的目录 → nullopt
     auto plainDir = tmp.path / "plain";
@@ -386,6 +392,31 @@ TEST_CASE("Package_Resolver.LibsRootModule", "[Package_Resolver]")
 
     checkModule(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"vec"}}),
                 p1, "vec", {}, std::nullopt, true);
+
+    writeFile(p1 / "vec.biu", "");
+    checkModule(resolver.resolveModule(atRoot(current), Prefix::LIBS, ModulePath{current, {u8"vec"}}),
+                p1, "vec", {}, p1 / "vec.biu", true);
+}
+
+TEST_CASE("Package_Resolver.PackageRootUsesPackageNameFile", "[Package_Resolver]")
+{
+    // 包根实现文件名为 package.yaml 的 name，而非目录名；ROOT / LIBS 都按此解析。
+    TempDir tmp;
+    auto appDir = tmp.path / "app";
+    writePackage(appDir, "app");
+    auto libDir = tmp.path / "libs";
+    auto p1 = libDir / "widgets";
+    writePackage(p1, "ui"); // 目录名 widgets，包名 ui
+    writeFile(p1 / "ui.biu", "");       // 正确的包根实现
+    writeFile(p1 / "widgets.biu", "");  // 目录名同名文件，不应成为包根实现
+    auto current = atRoot(Package{appDir, "app"});
+    ModuleResolver resolver(libDir);
+
+    checkModule(resolver.resolveModule(current, Prefix::LIBS, ModulePath{current.package, {u8"ui"}}),
+                p1, "ui", {}, p1 / "ui.biu", true);
+    Package uiPkg{p1, "ui"};
+    checkModule(resolver.resolveModule(atRoot(uiPkg), Prefix::ROOT, ModulePath{uiPkg, {}}),
+                p1, "ui", {}, p1 / "ui.biu", true);
 }
 
 // ---------------------------------------------------------------------------

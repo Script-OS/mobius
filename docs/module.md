@@ -53,6 +53,7 @@ module 对应**文件（`*.biu`）**或**目录**：
 
 - **文件**：`foo/bar.biu` 的 module 名是 `foo.bar`——文件路径去掉 `.biu` 后缀后，各目录层与文件名即 module 名各段。
 - **目录**：目录本身作为一个 module；若目录下存在**与目录名同名的 biu 文件**，该文件是目录 module 的实际实现，因此 `foo/foo.biu` 的 module 名是 `foo`。
+- **包根 module**：含有 `package.yaml` 的目录是 package 根 module；其 module 名是 package 名，可选实现文件是 **`<package 名>.biu`**（不是目录名同名文件）。存在该文件时包根有实现，可作为入口、提供公开名并在导入链中初始化；不存在时包根仍是目录 module，但只作为容器、公开名为空。
 - **目录无同名 biu 文件仍合法**：若目录下无同名 biu 文件，该目录 module 依然成立（作为其子 module 的容器）。
 - **文件名不是合法的 identifier，不构成合法 module**：`foo/my-file.biu`、`foo/123.biu` 等（文件名段不满足 `IdentifierRE`）不作为 module 存在。
 
@@ -69,7 +70,7 @@ module 对应**文件（`*.biu`）**或**目录**：
 全路径均为目录               → 目录形态（isDir = true；sourceFile = <base>/p1/.../pn/pn.biu 若存在，否则 nullopt）
 ```
 
-解析结果以 `ModulePath.sourceFile` / `ModulePath.isDir` 描述实现形态（§6）：文件形态 `isDir = false`、`sourceFile` 为对应的 `*.biu`；目录形态 `isDir = true`、`sourceFile` 为目录内同名 biu（无则 `nullopt`）；包根 module 为目录形态（`sourceFile = nullopt`）。
+解析结果以 `ModulePath.sourceFile` / `ModulePath.isDir` 描述实现形态（§6）：文件形态 `isDir = false`、`sourceFile` 为对应的 `*.biu`；目录形态 `isDir = true`、`sourceFile` 为目录内同名 biu（无则 `nullopt`）；包根 module 为目录形态，`sourceFile` 为该 package 的可选 `<package name>.biu`（无则 `nullopt`）。
 
 示例目录树（package 根 `P`）：
 
@@ -85,6 +86,8 @@ P/
     └── qux.biu          # module qux（目录形态；qux/qux.biu 为其实际实现）
 ```
 
+若 `P/package.yaml` 的 `name` 是 `ui`，则包根的实现文件是 `P/ui.biu`，而不是 `P/P.biu`；只有 `P/ui.biu` 存在时包根才成为有实现的 module。
+
 ---
 
 ## 3. package 定义
@@ -92,7 +95,7 @@ P/
 - **package 是 Mobius 代码分发的基本单位**：一个 package 包含若干 module 及子 module，要求 package 根目录下存在 `package.yaml` 描述 package 基本信息（见 §4）。
 - **任何项目都应该是一个 package**：项目根目录即 package 根目录。
 - **package 不支持嵌套**：依赖库根（`LIBS`）下的直接子目录才被视为 package；嵌套 package 属定义错误，当前实现不递归检测（见 §6 限制）。
-- **package 根目录本身作为一个 module 存在**：其 module 名即 package 名（`package.yaml` 的 `name` 字段，见 §4）。
+- **package 根目录本身作为一个 module 存在**：其 module 名即 package 名（`package.yaml` 的 `name` 字段，见 §4）；可选实现文件为包根目录下的 `<package name>.biu`。
 - **ROOT 索引**：对于 package 中任意子 module，其代码中索引 `ROOT` module 时，会索引到这个 package 的根 module（§5：ROOT 空 parts 分支）。
 - **LIBS 布局**：依赖库根目录下存储若干目录，每个目录应当是一个 package；索引某个 package 时**使用 package 的实际名字（`package.yaml` 的 `name`）而不是目录名**作为 module 名（见 §4、§5）。
 
@@ -136,7 +139,7 @@ name: vec
 
 **`ROOT`**（相对当前 package 根解析）：
 
-1. `query.parts` 为空 → 引用当前 package 根 module：若 `current.package.path/package.yaml` 存在 → `ModulePath{current.package, {}, sourceFile = nullopt, isDir = true}`；否则 → `nullopt`。
+1. `query.parts` 为空 → 引用当前 package 根 module：若 `current.package.path/package.yaml` 存在 → `ModulePath{current.package, {}, sourceFile = <package name>.biu（若存在）, isDir = true}`；否则 → `nullopt`。
 2. 否则按 §2 形态判定，在 `base = current.package.path` 下检查 `parts` → 成功则返回 `ModulePath{current.package, parts, form.sourceFile, form.isDir}`（文件形态 `{isDir = false, sourceFile = <*.biu>}`；目录形态 `{isDir = true, sourceFile = <目录内同名 biu 或 nullopt>}`）；判定失败（含 file-wins 严格级联，§2）→ `nullopt`。
 
 **`LIBS`**（相对依赖库根解析）：
@@ -144,7 +147,7 @@ name: vec
 1. `query.parts` 为空 → `nullopt`（依赖库根本身不是 module）。
 2. `pkgName = parts[0]`：在 `libraryPath`（构造时指定）下，对其直接子目录按**文件名排序**逐个扫描：目录下存在 `package.yaml` 且其 `name` 字段等于 `pkgName` → 命中该 package（取排序首个；重名 package 属定义错误）。
 3. 未命中 → `nullopt`；命中 → `pkg = Package{该目录, pkgName}`，`rest = parts[1:]`：
-   - `rest` 为空 → 该 package 根 module：`ModulePath{pkg, {}, sourceFile = nullopt, isDir = true}`（`package.yaml` 已确认存在）；
+   - `rest` 为空 → 该 package 根 module：`ModulePath{pkg, {}, sourceFile = <package name>.biu（若存在）, isDir = true}`（`package.yaml` 已确认存在）；
    - 否则按 §2 形态判定，在 `base = pkg.path` 下检查 `rest` → 成功则返回 `ModulePath{pkg, rest, form.sourceFile, form.isDir}`；判定失败 → `nullopt`。
 
 **`UNKNOWN`**（普通 module 名引用，按优先级尝试）：
@@ -202,7 +205,7 @@ struct Package {
 struct ModulePath {
     Package package;                       // 目标 module 所属 package
     std::vector<std::u8string> parts;      // module 名各段（不含 package 名段；空 = 包根 module）
-    std::optional<std::filesystem::path> sourceFile;  // 实际实现文件（*.biu）；目录形态无同名 biu、包根 module → nullopt
+    std::optional<std::filesystem::path> sourceFile;  // 实际实现文件（*.biu）；包根可选 <package name>.biu；目录形态无同名 biu → nullopt
     bool isDir;                            // true = 目录形态 module（包根 / 纯目录 / 目录 + 同名 biu）；false = 文件形态
 };
 ```
@@ -231,7 +234,7 @@ public:
 - 不检测嵌套 package（§3 的"不支持嵌套"为约定，解析时只扫描依赖库根的**直接**子目录）；
 - `LIBS` 下重名 package 属定义错误，取按文件名排序后的首个；
 - 同名文件/目录并存时目录格式整体非法，按严格解释执行（§2 file-wins）；
-- `ModuleResolver` 自身解析无缓存（每次 `resolveModule` 重新读 `package.yaml` 与目录）；编译期结果缓存由 `CompileManager`（`src/biuc/compile_manager.hpp/.cpp`，内存缓存，见 [compile.md](compile.md) §6.1）提供，`.biu_cache` 落盘未实现；`ROOT` / `LIBS` 解析语义与语言前端（`RuleKey{module, rule}` 的 module 概念）尚未打通，属未来工作（见 [roadmap.md](roadmap.md)）。
+- `ModuleResolver` 自身解析无缓存（每次 `resolveModule` 重新读 `package.yaml` 与目录）；编译期结果缓存由 `CompileManager`（`src/biuc/compile_manager.hpp/.cpp`，内存缓存，见 [compile.md](compile.md) §6.1）提供；`.biu_cache` 保存原生对象与启动文件，编译结果尚未落盘复用。
 
 ---
 
@@ -242,7 +245,7 @@ public:
 | package/module 解析 API（`biuc::package`：`Prefix` / `Package` / `ModulePath` / `ModuleResolver`） | `src/biuc/package.hpp`、`src/biuc/package.cpp` |
 | 标识符判定正则 `IdentifierRE`（`_*\p{L}[\p{L}\d_]*`） | `src/biuc/constants.cpp`（见 [tokenizer.md](grammar/tokenizer.md) §4） |
 | 正则匹配封装 `biuc::regexp` | `src/biuc/utils/regexp.hpp` |
-| 关键字词表（`macro`、`pass`、`import`） | `src/biuc/compile.hpp`（`CompileContext` 构造注册）、`src/biuc/macro.hpp`（见 [tokenizer.md](grammar/tokenizer.md) §3.1）；仅用于 tokenizer 子类型判定，不参与 `ModuleResolver` 段校验 |
+| 关键字词表（当前 35 词；完整列表与注册来源见 [tokenizer.md](grammar/tokenizer.md) §3 与 [语言参考](../language-reference/src/appendix/keywords-and-operators.md)） | `src/biuc/compile.hpp` 与各文法装配器（见 [tokenizer.md](grammar/tokenizer.md) §3.1）；仅用于 tokenizer 子类型判定，不参与 `ModuleResolver` 段校验 |
 | module 名文法（EBNF 单表述，段约束同 identifier） | 本文 §1 |
 | 解析语义（`resolveModule` 三分支 + UNKNOWN 兜底 + file-wins 严格级联） | 本文 §5 |
 | `package.yaml` 解析（libyaml-cpp，公开静态 `readPackageName`） | `src/biuc/package.cpp` |

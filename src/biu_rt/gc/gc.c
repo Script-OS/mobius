@@ -90,6 +90,7 @@ biu_iface *createGCIface(GCState *state, bool pin, biu_bytes *vTable, biu_object
     ret->head.type = GC_TYPE_IFACE;
     ret->vTable = vTable;
     ret->data = data;
+    ret->interfaceType = NULL;
     addGCItem(state, (biu_ptr)ret, pin);
     if (vTable != NULL)
         biu_vtable_retain(vTable); // 引用计数（仅 cache-managed vTable +1；普通 bytes no-op）
@@ -332,6 +333,8 @@ void gc_mark_step(GCState *state)
                     gc_gray(state, (biu_ptr)cased->vTable);
                 if (!isPtrNone((biu_ptr)cased->data))
                     gc_gray(state, (biu_ptr)cased->data);
+                if (!isPtrNone((biu_ptr)cased->interfaceType))
+                    gc_gray(state, (biu_ptr)cased->interfaceType);
                 break;
             }
             case GC_TYPE_NATIVE:

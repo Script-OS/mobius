@@ -239,6 +239,92 @@ TEST_CASE("CompileManager.TargetErrorPropagates", "[CompileManager]")
     REQUIRE_THROWS_WITH(mgr.emit(a).wait(), Catch::Matchers::ContainsSubstring("b.biu"));
 }
 
+TEST_CASE("CompileManager.ModuleMembersAreImportable", "[CompileManager]")
+{
+    // 模块级 let/const/def/class/interface/enum 与 import 绑定都成为公开名，
+    // 依赖方可以 from 导入；下划线开头名字继续失败。
+    TempDir dir;
+    writeFile(dir.path / "a.biu", R"BIU(let value: Any = 1
+const limit: Any = 2
+def compute() -> Any:
+    return value
+class Box:
+    pass
+interface Shape:
+    let x: Any
+enum Color:
+    Red
+import builtin
+let _hidden: Any = 0
+)BIU");
+    writeFile(dir.path / "b.biu",
+              "from ROOT.a import value, limit, compute, Box, Shape, Color, builtin\n");
+    writeFile(dir.path / "c.biu", "from ROOT.a import _hidden\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path));
+    mgr.clean();
+
+    auto a = fileModule(dir.path, u8"a");
+    REQUIRE_NOTHROW(mgr.emit(a).wait());
+    auto aResult = mgr.tryResult(a);
+    REQUIRE(aResult.has_value());
+    std::set<std::u8string> names;
+    for (const auto &entry : aResult->publics)
+        names.insert(entry.name);
+    CHECK(names.count(u8"value") == 1);
+    CHECK(names.count(u8"limit") == 1);
+    CHECK(names.count(u8"compute") == 1);
+    CHECK(names.count(u8"Box") == 1);
+    CHECK(names.count(u8"Shape") == 1);
+    CHECK(names.count(u8"Color") == 1);
+    CHECK(names.count(u8"builtin") == 1);
+    CHECK(names.count(u8"_hidden") == 0);
+
+    auto b = fileModule(dir.path, u8"b");
+    CHECK_NOTHROW(mgr.emit(b).wait());
+
+    auto c = fileModule(dir.path, u8"c");
+    CHECK_THROWS_WITH(mgr.emit(c).wait(), Catch::Matchers::ContainsSubstring("不是公开名"));
+}
+
+TEST_CASE("CompileManager.PackageRootPublicImport", "[CompileManager]")
+{
+    // 有实现的包根提供公开名：依赖方 from LIBS.<package> import 通过，包根/子 module
+    // 都作为依赖编译，主模块 MLIR 引用包根 init。
+    TempDir dir;
+    writeFile(dir.path / "libs/widgets/package.yaml", "name: ui\n");
+    writeFile(dir.path / "libs/widgets/ui.biu", "let value: Any = 1\n");
+    writeFile(dir.path / "libs/widgets/sub.biu", "let sub_value: Any = 2\n");
+    writeFile(dir.path / "main.biu", "from LIBS.ui import value\nimport LIBS.ui.sub\n");
+    CompileManager mgr(dir.path / ".biu_cache", makeResolver(dir.path / "libs"));
+    mgr.clean();
+
+    auto main = fileModule(dir.path, u8"main");
+    REQUIRE_NOTHROW(mgr.emit(main).wait());
+    auto mainResult = mgr.tryResult(main);
+    REQUIRE(mainResult.has_value());
+    REQUIRE(mainResult->mlir.has_value());
+    CHECK(mainResult->mlir->find("biu_module$init$ui") != std::string::npos);
+    bool mainHasValue = false;
+    for (const auto &entry : mainResult->publics)
+        if (entry.name == u8"value")
+            mainHasValue = true;
+    CHECK(mainHasValue);
+
+    auto root = ModulePath{Package{dir.path / "libs/widgets", "ui"}, {},
+                           dir.path / "libs/widgets/ui.biu", true};
+    auto rootResult = mgr.tryResult(root);
+    REQUIRE(rootResult.has_value());
+    bool rootHasValue = false;
+    for (const auto &entry : rootResult->publics)
+        if (entry.name == u8"value")
+            rootHasValue = true;
+    CHECK(rootHasValue);
+
+    auto sub = ModulePath{Package{dir.path / "libs/widgets", "ui"}, {u8"sub"},
+                          dir.path / "libs/widgets/sub.biu", false};
+    CHECK(mgr.tryResult(sub).has_value());
+}
+
 TEST_CASE("CompileManager.MacroImportResolvable", "[CompileManager]")
 {
     // macro-import 可解析：a 导入 b → 依赖先编译，两者均 Done，可 link

@@ -128,6 +128,10 @@ extern "C"
                            // vTable 的活 biu_iface 数，经 biu_vtable_retain/release 维护，
                            // 见 type_sys.md §9.4）
         biu_object *data;  // 实际实例对象（被替代的原类型实例）
+        biu_object *interfaceType; // 语言层接口约束视图所属的接口类型对象；手工/旧视图可为 NULL。
+                                   // 非 NULL 时 GC 会遍历它，`biu_set`/`biu_set_fast` 用它查询接口成员
+                                   // 的 let/const 标记（接口约束上下文）。vTable 头部 toType 仍是
+                                   // 原始身份值，不作为 GC 引用。
     } biu_iface;
 
     biu_ptr biu_runtime_create_module(uint32_t size, void *context) asm("biu_runtime$create_module");

@@ -107,8 +107,17 @@ test('TextMate grammar covers Mobius lexical categories', () => {
     assert.ok(grammar.repository.strings.patterns.some((pattern) => pattern.name === 'string.quoted.single.mobius'));
 
     const keywords = grammar.repository.keywords.patterns[0].match ?? '';
-    for (const keyword of ['let', 'const', 'def', 'class', 'if', 'while', 'return', 'await', 'Self'])
-        assert.ok(keywords.includes(keyword), `keyword ${keyword} is missing`);
+    const keywordGroup = keywords.match(/\(\?:([^)]+)\)/);
+    assert.ok(keywordGroup, 'keyword regex must contain a non-capturing alternation group');
+    const actualKeywords = (keywordGroup[1] ?? '').split('|').sort();
+    const expectedKeywords = [
+        'and', 'as', 'await', 'block', 'break', 'class', 'const', 'continue',
+        'def', 'elif', 'else', 'enum', 'except', 'finally', 'for', 'from', 'if',
+        'import', 'in', 'interface', 'is', 'let', 'macro', 'mixin', 'not', 'or',
+        'pass', 'raise', 'ref', 'return', 'self', 'Self', 'try', 'while', 'xor',
+    ].sort();
+    assert.deepEqual(actualKeywords, expectedKeywords,
+        'TextMate keyword rule must exactly match the reserved keyword set');
 
     const constants = grammar.repository.constants.patterns[0].match ?? '';
     assert.ok(constants.includes('None'));

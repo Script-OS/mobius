@@ -1,6 +1,6 @@
 # 装饰器（`@` + 表达式）
 
-装饰器用于在**定义之后**调整该定义构造出的对象：函数、enum、interface（将来还有 class）。
+装饰器用于在**定义之后**调整该定义构造出的对象：函数、enum、interface、class。
 语义与 Python 装饰器一致 —— 把定义构造出的对象交给装饰器函数，用返回值替换原对象。
 
 > 相关文档：[def.md](def.md)（`def` 定义）、[enum.md](enum.md)、[interface.md](interface.md)、
@@ -115,15 +115,18 @@ const foo = outer(a)(inner(_foo))
    *为什么模块作用域也要占帧槽*：模块 init 入口同样有自己的帧 —— 帧容量因此把
    `irDecoratorTempCountOfBlock` **独立于 `moduleScope`** 计入。
 2. 生成被装饰的定义对象，但**只产出对象、不写值**：`IrGenState::deferred` 指向一个
-   `DeferredBind{name, place, index, value}`，三个定义生成器（`def` / `enum` / `interface`）
-   在 `deferred != nullptr` 时把落点记录进去而不是调用 `biu_*_var_def`。
+   `DeferredBind{name, place, index, value}`，四个定义生成器（`def` / `enum` / `interface` /
+   `class`）在 `deferred != nullptr` 时把落点记录进去而不是调用 `biu_*_var_def`。
    **编译期的名字登记照旧发生**（`scope->bindFrameVar` / `bindClosureVar`、模块预扫描），
    所以后续语句仍能解析到这个定义名 —— 被推迟的只是运行期那次写值。
+   被装饰的定义是 class 时，类体成员在生成期间临时清空该 `deferred` 状态，成员装饰链
+   在定义点独立完成并立即写入当前 class；class 名本身仍由外层包装器延迟绑定
+   （见 [class.md](class.md) §5/§6）。
 3. **自下而上**应用：`cur = biu_invoke(ctx, decorator[i], tuple1(cur), NULL)`，
    `i = N-1 … 0`。实参元组用 `biu_tuple_new(ctx, 1)` + `biu_tuple_set(t, 0, cur)`。
 4. 以**定义名**把最终值写成 **const** 变量，落点由 `DeferredBind` 决定：
    `biu_scope_var_def`（模块 closure）/ `biu_closure_var_def`（函数 closure）/
-   `biu_var_def`（栈帧）—— 与 `def` / `enum` / `interface` 的三落点完全同款。
+   `biu_var_def`（栈帧）—— 与 `def` / `enum` / `interface` / `class` 的落点完全同款。
 
 `biu_invoke` 的分派规则（`ops.c` 的 `biu_invoke_impl`）：
 **class / class 的 type_spec → `biu_new`（实例化），其余 → `biu_call`**。
@@ -139,11 +142,13 @@ const foo = outer(a)(inner(_foo))
 |---|---|
 | 可装饰对象 | `def` / `enum` / `interface` / `class`（都是 category 1），以及**类体内**的成员定义 |
 | 叠加层数 | 任意 N 层 |
-| 绑定 | 装饰结果以**定义名**绑为 **const**（与今天的 `def`/`enum`/`interface` 同款） |
+| 绑定 | 装饰结果以**定义名**绑为 **const**（与 `def`/`enum`/`interface`/`class` 同款） |
 | 装饰器值 | 运行期须可调用；**可调用性不做编译期检查**（见非目标） |
 | 求值栈峰值 | `max(各装饰器表达式峰值, 内层定义峰值)` —— 各自在空栈上求值，取 max 而非求和 |
-| 帧变量容量 | N（装饰器临时槽）+ 内层定义的局部变量数 |
+| 帧变量容量 | N（装饰器临时槽）+ 内层定义的局部变量数；class 定义帧另计类成员（含嵌套 class）运行期装饰链临时槽，实例成员装饰链在预填充函数帧单独计入 |
 | `let` / `const` | **不可装饰**：它们是 category 0，无法与装饰器同组 → 装饰器单独结尾即报错 |
+
+`@classmethod` 与普通装饰器可按任意顺序叠加；class 定义装饰器与类体成员装饰器也可以同时使用。类名延迟绑定与类成员的立即写入互不干扰（见 [class.md](class.md) §5/§6）。
 
 ---
 

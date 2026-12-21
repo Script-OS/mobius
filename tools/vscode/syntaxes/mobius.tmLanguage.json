@@ -129,7 +129,7 @@
       "patterns": [
         {
           "name": "keyword.control.mobius",
-          "match": "\\b(?:let|const|def|class|mixin|enum|interface|if|elif|else|while|for|in|block|break|continue|return|raise|try|except|finally|import|from|as|macro|pass|ref|not|is|and|xor|or|await|Self)\\b"
+          "match": "\\b(?:let|const|def|class|mixin|enum|interface|if|elif|else|while|for|in|block|break|continue|return|raise|try|except|finally|import|from|as|macro|pass|ref|not|is|and|xor|or|await|Self|self)\\b"
         }
       ]
     },

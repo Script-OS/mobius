@@ -107,19 +107,20 @@ static biu_object *mkSymbol(GCState *state, const char *name, biu_ptr enumObj)
 
 // 接口对象（type_sys.md §12）：body[0] = biu_bytes 完整类型名、
 // body[1] = 接口描述表（biu_tuple，2 倍数：value[n*2] = 成员名、
-// value[n*2+1] = biu_field(tag = 可读写性, ptr = 类型约束)）；type
+// value[n*2+1] = biu_field(tag = 可读写性, ptr = 类型约束)）、
+// body[2] = 方法参数签名表（按成员索引对齐；属性槽 NULL，方法槽为参数表）；type
 // （→ builtin.Interface）由调用方给出。
 //
-// 接口成员表 = 「名字 + 类型约束」的 **duck-typing** 表（type_sys.c 的
-// biu_type_interface_check 逐名逐约束比对），没有单独描述「方法签名」的槽——
-// 因此**方法成员的约束槽写的是返回值类型**（docs/grammar/iter.md §1）。
+// 接口成员表 = 「名字 + 类型约束」的 **duck-typing** 表；方法成员的约束槽写的是
+// **返回值类型**，参数签名由 body[2] 补充（docs/grammar/iter.md §1）。
 static biu_object *mkInterface(GCState *state, biu_ptr interfaceType, const char *name,
-                               biu_tuple *desc)
+                               biu_tuple *desc, biu_tuple *sigs)
 {
-    biu_object *itf = createGCObject(state, false, interfaceType, NULL, 2);
+    biu_object *itf = createGCObject(state, false, interfaceType, NULL, 3);
     itf->extendType = BIU_INTERFACE_EXTEND_TYPE;
     object_set_field(itf, BIU_INTERFACE_NAME_FIELD, (biu_ptr)mkBytes(state, name), FIELD_TAG_COMMON);
     object_set_field(itf, BIU_INTERFACE_DESC_FIELD, (biu_ptr)desc, FIELD_TAG_COMMON);
+    object_set_field(itf, BIU_INTERFACE_METHOD_SIGS_FIELD, (biu_ptr)sigs, FIELD_TAG_COMMON);
     return itf;
 }
 
@@ -136,6 +137,15 @@ static biu_tuple *mkIfaceDesc(GCState *state, size_t n, const char *const *names
         desc->value[i * 2 + 1] = (biu_ptr)biu_field_create((uintptr_t)constraints[i], FIELD_TAG_CONST);
     }
     return desc;
+}
+
+// 内建迭代协议接口的成员全是无参数方法：签名表每项是空参数表。
+static biu_tuple *mkIfaceNoArgMethodSigs(GCState *state, size_t n)
+{
+    biu_tuple *sigs = createGCTuple(state, false, n);
+    for (size_t i = 0; i < n; ++i)
+        sigs->value[i] = (biu_ptr)createGCTuple(state, false, 0);
+    return sigs;
 }
 
 // var_desc（layout.md §4）：恒 3 槽——变量名 / 类型约束 / 值。
@@ -270,7 +280,7 @@ static biu_object *mkConvertFunction(GCState *state, biu_ptr funcMetatype, biu_p
 //   - builtin 内容对象：Class（自指：type → 自身）/ Any / Func / TypeSpec /
 //     TypeVar / Enum / Symbol / Interface / TypeExp / Module 为 class 对象
 //     （type → Class，成员索引表按 builtin.md §3——Class 8 名 / Func 6 名 /
-//     Enum 2 名 / Symbol 2 名 / Interface 2 名，其余成员名未定义 → 不填）；
+//     Enum 2 名 / Symbol 2 名 / Interface 3 名，其余成员名未定义 → 不填）；
 //     Bool 为枚举（type → Enum），符号 False / True（type → Symbol，属于 Bool，
 //     完整类型名 builtin.Bool.False / builtin.Bool.True，type_sys.md §15）；
 //     Operator 为枚举（type → Enum），符号表 23 项（docs/grammar/exp.md §builtin.Operator：
@@ -309,7 +319,7 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     };
     static const char *const enumMembers[] = { "__name", "__symbols" };
     static const char *const symbolMembers[] = { "__name", "__enum" };
-    static const char *const ifaceMembers[] = { "__name", "__desc" };
+    static const char *const ifaceMembers[] = { "__name", "__desc", "__sigs" };
     // builtin.Int：唯一成员 $impl（biu_bytes 承载大整数实现数值，docs/runtime/bigint.md）
     static const char *const intMembers[] = { "$impl" };
 
@@ -326,7 +336,7 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     biu_object *typeVarType = mkClass(state, "builtin.TypeVar", NULL, 0);
     biu_object *enumType = mkClass(state, "builtin.Enum", enumMembers, 2);
     biu_object *symbolType = mkClass(state, "builtin.Symbol", symbolMembers, 2);
-    biu_object *interfaceType = mkClass(state, "builtin.Interface", ifaceMembers, 2);
+    biu_object *interfaceType = mkClass(state, "builtin.Interface", ifaceMembers, 3);
     biu_object *typeExpType = mkClass(state, "builtin.TypeExp", NULL, 0);
     biu_object *moduleType = mkClass(state, "builtin.Module", NULL, 0);
     // builtin.Int：普通 class（唯一成员 $impl）；成员索引表恰 1 项，__op_table 留空
@@ -428,11 +438,13 @@ biu_ptr BIU_MODULE_INIT_FN(builtin)(runtime_ctx *ctx, biu_ptr callee, biu_ptr ar
     static const char *const iteratorMembers[] = {"next", "done"};
     const biu_ptr iteratorConstraints[2] = {(biu_ptr)anyObj, (biu_ptr)boolObj};
     biu_object *iteratorObj = mkInterface(state, (biu_ptr)interfaceType, "builtin.Iterator",
-                                          mkIfaceDesc(state, 2, iteratorMembers, iteratorConstraints));
+                                          mkIfaceDesc(state, 2, iteratorMembers, iteratorConstraints),
+                                          mkIfaceNoArgMethodSigs(state, 2));
     static const char *const iterableMembers[] = {"iter"};
     const biu_ptr iterableConstraints[1] = {(biu_ptr)iteratorObj};
     biu_object *iterableObj = mkInterface(state, (biu_ptr)interfaceType, "builtin.Iterable",
-                                          mkIfaceDesc(state, 1, iterableMembers, iterableConstraints));
+                                          mkIfaceDesc(state, 1, iterableMembers, iterableConstraints),
+                                          mkIfaceNoArgMethodSigs(state, 1));
 
     // builtin.Str：UTF-8 字符串 class（doc/runtime/string.md）。在 Iterable / Iterator
     // 接口对象构造之后创建：Str 的 class 成员索引需要 builtin.Iterator 作为 iter 的

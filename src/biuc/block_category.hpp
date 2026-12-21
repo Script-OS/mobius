@@ -224,7 +224,35 @@ namespace biuc
     // 属性查表仍用 commonBlock 的语句规则：classStmt 在两处都已注册；mixinStmt 只注册在
     // classBlock 上 → stmtAttrOf 取默认（category 0，不分组），正合「mixin 不参与分组」。
     //
+    // `pass` 在类体里是无操作占位语句：必须在分组前从 classBlock 的子节点中移除，否则
+    // 它会隔断 @decorator 与被装饰定义，也会让类成员列表看到一条非成员语句。
+    //
     // 幂等：已含分组节点的类体直接跳过（本回调会对每个 commonBlock 各跑一次）。
+    inline void removeClassBlockPasses(AST &block)
+    {
+        bool hasPass = false;
+        for (const auto &sub : block.subNodes)
+            if (std::holds_alternative<AST>(sub) &&
+                std::get<AST>(sub).rule == RuleKey{std::u8string(BUILTIN_RULE_SET), u8"pass"})
+            {
+                hasPass = true;
+                break;
+            }
+        if (!hasPass)
+            return;
+        std::vector<ASTSub> out;
+        out.reserve(block.subNodes.size());
+        for (auto &sub : block.subNodes)
+        {
+            if (std::holds_alternative<AST>(sub) &&
+                std::get<AST>(sub).rule == RuleKey{std::u8string(BUILTIN_RULE_SET), u8"pass"})
+                continue;
+            out.push_back(std::move(sub));
+        }
+        block.subNodes.swap(out);
+        linkParentsRec(block);
+    }
+
     inline void applyClassBlockCategory(BlockRule &commonBlock, AST &node)
     {
         for (auto &sub : node.subNodes)
@@ -234,6 +262,7 @@ namespace biuc
             AST &child = std::get<AST>(sub);
             if (child.rule == RuleKey{std::u8string(BUILTIN_RULE_SET), u8"classBlock"})
             {
+                removeClassBlockPasses(child);
                 bool grouped = false;
                 for (const auto &c : child.subNodes)
                     if (std::holds_alternative<AST>(c) &&

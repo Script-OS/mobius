@@ -21,7 +21,6 @@
 #include <set>
 #include <string>
 #include <vector>
-
 #include "../src/biuc/class.hpp"     // $IR/class 形状访问器（irIsClassNode / irClassNameOf / …）
 #include "../src/biuc/compile.hpp"   // CompileContext（parse + semanticCheck + transforms）
 #include "../src/biuc/decorator.hpp" // $IR/decorated 形状
@@ -96,6 +95,17 @@ namespace
             if (irIsClassNode(*stmt))
                 return stmt;
         }
+    }
+
+    // transform 后 module → 承载 block（module init 的语句块）。
+    const AST *carrierBlockOf(const AST &root)
+    {
+        if (root.subNodes.empty() || !std::holds_alternative<AST>(root.subNodes[0]))
+            return nullptr;
+        const AST &func = std::get<AST>(root.subNodes[0]);
+        if (func.subNodes.empty() || !std::holds_alternative<AST>(func.subNodes[0]))
+            return nullptr;
+        return &std::get<AST>(func.subNodes[0]);
     }
 
     // 文法环境（属性 / 装配断言用）
@@ -288,12 +298,13 @@ namespace
         CHECK(mixinStmt->attr.tailable);
         CHECK(mixinStmt->subBlock == nullptr); // 行尾即结束
 
-        // classBlock 的语句集：复用 commonBlock 的五条成员规则 + mixin + class（+ decorator）
+        // classBlock 的语句集：复用 commonBlock 的五条成员规则 + mixin + pass + class
+        //（+ decorator）
         std::set<std::u8string> names;
         for (const auto &rule : classBlock->subRules)
             names.insert(std::get<1>(rule->rule));
         for (const char8_t *required : {u8"letStmt", u8"constStmt", u8"defStmt", u8"enumStmt",
-                                        u8"interfaceStmt", u8"mixinStmt", u8"classStmt"})
+                                        u8"interfaceStmt", u8"mixinStmt", u8"pass", u8"classStmt"})
             CHECK(names.count(std::u8string(required)) == 1);
         // 类体内也能写装饰器（@classmethod）
         CHECK(names.count(u8"decoratorStmt") == 1);
@@ -305,11 +316,69 @@ namespace
     {
         // `class` 缺名字
         CHECK(parseError("class:\n    let x: Int = 1\n") != "<no exception>");
-        // 类体内的普通语句
-        CHECK(parseError("class C:\n    pass\n") != "<no exception>");
+        // 类体内的普通语句仍被拒绝（pass 是唯一无操作占位）
         CHECK(parseError("class C:\n    1 + 2\n") != "<no exception>");
+        // 真正没有语句的类体（没有缩进内容）在解析期失败
+        CHECK(parseError("class C:\n") != "<no exception>");
         // mixin 缺右括号
         CHECK(parseError("class C:\n    mixin(A\n") != "<no exception>");
+    }
+
+    TEST_CASE("Class.SelfKeywordPlacement", "[class]")
+    {
+        // 模块初始化没有用户 def 的函数对象接收者：self 必须在生成期拒绝。
+        CHECK(generateErrorText("self\n", "test.self_toplevel")
+                  .find("self 只能在 def 函数体内使用") != std::string::npos);
+        // self 是只读关键字，不能作为赋值目标（不是普通 ref 目标）。
+        CHECK(generateErrorText("self = 1\n", "test.self_assign")
+                  .find("self 是只读关键字") != std::string::npos);
+    }
+
+    TEST_CASE("Class.BodyPass", "[class]")
+    {
+        // pass 是类体中的无操作占位：解析期接受，成员抽取/分组/IR 成员列表均忽略。
+        CHECK(parseError("class C:\n    pass\n") == "<no exception>");
+        CHECK(parseError("class C:\n    pass\n    pass\n") == "<no exception>");
+
+        const AST onlyPass = compileText("class C:\n    pass\n");
+        const AST *onlyPassClass = firstClassNode(onlyPass);
+        REQUIRE(onlyPassClass != nullptr);
+        CHECK(irClassMembersOf(*onlyPassClass).empty());
+
+        const AST between = compileText(
+            "class C:\n"
+            "    let x: Int = 1\n"
+            "    pass\n"
+            "    let y: Int = 2\n");
+        const AST *betweenClass = firstClassNode(between);
+        REQUIRE(betweenClass != nullptr);
+        const std::vector<const AST *> betweenMembers = irClassMembersOf(*betweenClass);
+        REQUIRE(betweenMembers.size() == 2);
+        CHECK(ruleOf(*betweenMembers[0]) == "$IR/var_def");
+        CHECK(ruleOf(*betweenMembers[1]) == "$IR/var_def");
+
+        // pass 排在 mixin 前不算「mixin 之前已有其它语句」。
+        CHECK(compileErrorText(
+                  "class A:\n"
+                  "    pass\n"
+                  "class C:\n"
+                  "    pass\n"
+                  "    mixin(A)\n"
+                  "    let x: Int = 1\n") == "<no exception>");
+
+        // pass 不隔断装饰器与定义：@classmethod 仍落在随后的 def 上。
+        const AST decorated = compileText(
+            "class C:\n"
+            "    @classmethod\n"
+            "    pass\n"
+            "    def m() -> Any:\n"
+            "        return 1\n");
+        const AST *decoratedClass = firstClassNode(decorated);
+        REQUIRE(decoratedClass != nullptr);
+        const std::vector<const AST *> decoratedMembers = irClassMembersOf(*decoratedClass);
+        REQUIRE(decoratedMembers.size() == 1);
+        CHECK(ruleOf(*decoratedMembers[0]) == "$IR/decorated");
+        CHECK(irIsClassmethodMarked(*decoratedMembers[0]));
     }
 
     // ------------------------------------------------------------------
@@ -452,6 +521,33 @@ namespace
         CHECK(countOf(text, "llvm.call @biu_func_obj_bind_self_type(") == 0);
         // 未写 __init__ 时不伪造：成员索引表照样建（ti 由 tuple_new）
         CHECK(countOf(text, "llvm.call @biu_tuple_new") > 0);
+    }
+
+    TEST_CASE("Class.GenericTypeParamMemberCodegen", "[class]")
+    {
+        const std::string text = moduleTextOf(
+            "class Box{T: Any}:\n"
+            "    let value: T = None\n"
+            "    def get() -> T:\n"
+            "        return self.value\n",
+            "class_generic_member");
+        INFO("--- module ---\n" << text);
+        // 声明点保存命名 type_var 占位符；预填充 / 方法体物化实际类类型实参。
+        CHECK(text.find("llvm.call @biu_named_type_var") != std::string::npos);
+        CHECK(text.find("llvm.call @biu_class_type_arg") != std::string::npos);
+        CHECK(text.find("biu_class_prefill$") != std::string::npos);
+    }
+
+    TEST_CASE("Class.GenericTypeParamReadOnly", "[class]")
+    {
+        const std::string message = generateErrorText(
+            "class Box{T: Any}:\n"
+            "    let x: Any = 1\n"
+            "    def m() -> Any:\n"
+            "        T = Any\n"
+            "        return 0\n",
+            "class_generic_ro");
+        CHECK(message.find("不能给 const 变量赋值") != std::string::npos);
     }
 
     TEST_CASE("Class.ClassmethodAddsNoInvoke", "[class]")
@@ -601,6 +697,97 @@ namespace
         CHECK(compileErrorText(
                   "class C:\n    @op(Operator.Hash)\n"
                   "    def h(o: Self) -> Any:\n        return 1\n") == "<no exception>");
+    }
+
+    TEST_CASE("Class.DecoratorFramePlanning", "[class]")
+    {
+        const AST ast = compileText(
+            "def deco(x: Any) -> Any:\n"
+            "    return x\n"
+            "\n"
+            "@deco\n"
+            "class Top:\n"
+            "    @classmethod\n"
+            "    @deco\n"
+            "    def cm() -> Any:\n"
+            "        return 1\n"
+            "    @deco\n"
+            "    @deco\n"
+            "    def inst() -> Any:\n"
+            "        return 2\n"
+            "    @deco\n"
+            "    def inst2() -> Any:\n"
+            "        return 3\n"
+            "    class Inner:\n"
+            "        @deco\n"
+            "        @classmethod\n"
+            "        def im() -> Any:\n"
+            "            return 4\n"
+            "    @op(Operator.Add)\n"
+            "    @deco\n"
+            "    def add(a: Self, b: Self) -> Self:\n"
+            "        return a\n");
+        const AST *block = carrierBlockOf(ast);
+        REQUIRE(block != nullptr);
+        const AST *topNode = stmtAt(ast, 1);
+        REQUIRE(topNode != nullptr);
+        REQUIRE(irIsDecoratedNode(*topNode));
+        const AST *topClass = irDecoratedDefinitionOf(*topNode);
+        REQUIRE(topClass != nullptr);
+        REQUIRE(irIsClassNode(*topClass));
+
+        // 类成员（含嵌套类成员）的装饰器在类定义帧；实例成员在预填充帧。
+        CHECK(irClassMemberDecoratorTempCount(*topClass) == 3);
+        CHECK(irInstanceMemberDecoratorTempCount(*topClass) == 3); // inst×2 + inst2
+        CHECK(irDecoratorTempCountOfBlock(*block) == 4);          // Top 自身 + 3 个类成员
+        // 模块帧只计装饰器临时槽；Top 类名是 closure 变量，不占帧槽。
+        CHECK(irFrameVarCountOfBlock(*block, true) == 4);
+        // 被装饰 class 的定义点峰值必须覆盖 class 装配峰值。
+        CHECK(irDecoratedPeak(*topNode) >= irClassPeak(*topClass));
+    }
+
+    TEST_CASE("Class.DecoratorFramePlanningLocalClass", "[class]")
+    {
+        const AST ast = compileText(
+            "def deco(x: Any) -> Any:\n"
+            "    return x\n"
+            "\n"
+            "def make() -> Any:\n"
+            "    @deco\n"
+            "    class C:\n"
+            "        @classmethod\n"
+            "        @deco\n"
+            "        def cm() -> Any:\n"
+            "            return 1\n"
+            "        @deco\n"
+            "        def inst() -> Any:\n"
+            "            return 2\n"
+            "    let v: Any = 1\n"
+            "    return C\n");
+        const AST *makeNode = stmtAt(ast, 1);
+        REQUIRE(makeNode != nullptr);
+        REQUIRE(irIsDefNode(*makeNode));
+        CHECK(irDefNameOf(*makeNode) == u8"make");
+        const AST &body = irDefBodyOf(*makeNode);
+
+        // 本地被装饰 class：类名槽 + let v；类自身与类成员的装饰器临时槽。
+        CHECK(irDirectVarDefCountOfBlock(body, nullptr) == 2);
+        CHECK(irDecoratorTempCountOfBlock(body) == 2);
+        CHECK(irFrameVarCountOfBlock(body, false, nullptr) == 4);
+
+        const AST *decoratedClass = nullptr;
+        for (const AST *child : irAstChildren(body))
+            if (irIsDecoratedNode(*child))
+            {
+                decoratedClass = child;
+                break;
+            }
+        REQUIRE(decoratedClass != nullptr);
+        const AST *classC = irDecoratedDefinitionOf(*decoratedClass);
+        REQUIRE(classC != nullptr);
+        REQUIRE(irIsClassNode(*classC));
+        CHECK(irClassMemberDecoratorTempCount(*classC) == 1);
+        CHECK(irInstanceMemberDecoratorTempCount(*classC) == 1);
     }
 } // namespace
 

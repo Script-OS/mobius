@@ -660,6 +660,60 @@ TEST_CASE("Enum.JitModuleLevel", "[enum]")
     }
 }
 
+TEST_CASE("Enum.JitItemAccess", "[enum]")
+{
+    EnumFixture f;
+    biu_object *mod = f.jitRun(R"BIU(
+enum Color:
+    Red
+    Green
+
+let r: Any = Color.Red
+if r is Color:
+    pass
+else:
+    raise 1
+
+let g: Any = Color.Green
+if g is Color:
+    pass
+else:
+    raise 2
+
+let bt: Any = Bool.True
+if bt is Bool:
+    pass
+else:
+    raise 3
+
+let op: Any = Operator.Add
+if op is Operator:
+    pass
+else:
+    raise 4
+
+let n: Any = Color.__name
+let s: Any = Color.__symbols
+)BIU",
+                            "itemaccess");
+    REQUIRE(f.ctx.exception == nullptr);
+
+    biu_ptr color = f.moduleVarValue(mod, "Color");
+    REQUIRE(color != nullptr);
+    biu_ptr symsPtr = biu_slot_ptr(((biu_object *)color)->body[BIU_ENUM_SYMBOLS_FIELD]);
+    REQUIRE(symsPtr != nullptr);
+    biu_tuple *syms = (biu_tuple *)symsPtr;
+    REQUIRE(syms->size == 2);
+    CHECK(f.moduleVarValue(mod, "r") == biu_slot_ptr(syms->value[0]));
+    CHECK(f.moduleVarValue(mod, "g") == biu_slot_ptr(syms->value[1]));
+    CHECK(f.moduleVarValue(mod, "bt") == biu_builtin_var(&f.ctx, "True"));
+    biu_ptr opSymsPtr = biu_slot_ptr(((biu_object *)biu_builtin_var(&f.ctx, "Operator"))
+                                         ->body[BIU_ENUM_SYMBOLS_FIELD]);
+    REQUIRE(opSymsPtr != nullptr);
+    CHECK(f.moduleVarValue(mod, "op") ==
+          biu_slot_ptr(((biu_tuple *)opSymsPtr)->value[7])); // Add 的枚举序
+}
+
 TEST_CASE("Enum.TypeRelations", "[enum]")
 {
     // docs/grammar/enum.md §5 的推论表：全部沿用既有类型规则，零特例

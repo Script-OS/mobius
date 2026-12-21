@@ -122,6 +122,9 @@ namespace biuc
         // place == 3 且成员是**实例方法**（`def`）时为 true：装饰链末端写成员槽前先把
         // self 槽挂到当前实例（docs/grammar/class.md §6）。类方法 / 嵌套类型 / 函数值成员恒 false。
         bool bindSelf = false;
+        // 装饰链期间必须保持 pin 的命名 type_var 占位符（定义点 / 类特化参数）。
+        // 装饰链完成并绑定最终值后由 irGenerateDecorated 逐一 biu_gc_unpin。
+        std::vector<mlir::Value> pinnedTypeParams;
     };
 
     // 生成上下文：一条「生成目标」的全部可变状态。语句 handler 与表达式 lowering 都
@@ -154,6 +157,9 @@ namespace biuc
     std::vector<mlir::Block *> tryDispatch;
     // 本函数的异常出口块（rethrow + frame_leave + return NULL）；由入口生成器设置。
     mlir::Block *exceptionExit = nullptr;
+    // 表达式级检查的目标覆盖：非空时优先于 tryDispatch / exceptionExit。
+    // 用于 except 类型表达式（失败进入后续 handler），由 irGenerateTry 临时设置。
+    mlir::Block *exceptionTargetOverride = nullptr;
     // 当前活动的 finally 清理（先留空，cleanup 任务填充）。
     struct IrCleanup
     {
@@ -171,6 +177,16 @@ namespace biuc
         bool hasOwnClosure = false;     // 本函数是否拥有自己的 closure（= 有被捕获变量）
         const IrClosurePlan *closurePlan = nullptr; // 捕获计划（名字 → closure 槽号）
 
+        // ---- 类型参数（docs/grammar/def.md / class.md）----
+        // 当前函数若是一个直接类成员（方法 / __init__ / @op），这里保存所属类的类型参数
+        // 名（顺序与类 spec_desc 一致），函数体入口据此从 self/Self 上下文物化实际类型。
+        // 嵌套函数不继承该列表（它们经 closure 捕获外层已物化的类型参数值）。
+        std::vector<std::u8string> enclosingClassTypeParams;
+        // 声明点（def/class）的类型参数占位符值（已 pin），供 VarPlace::TypeParam 读取。
+        // 新建函数 / 默认值 thunk 状态默认空表：其中若仍解析到外层 TypeParam 绑定，
+        // 会在 irLowerVar 中报“类型参数在当前生成上下文中不可用”，避免读到别的帧。
+        std::vector<mlir::Value> typeParamValues;
+
         // ---- `return` 语句（docs/grammar/return.md §4）----
         // 调用方帧：函数入口 `biu_frame_current(ctx)` 的结果，由 irGenerateFunc /
         // irGenerateDef 写入。`$IR/return` 就地用它做 `biu_frame_leave` 断链——
@@ -181,6 +197,11 @@ namespace biuc
         // module 对象），这是生成期的第二道防线（第一道在
         // return.hpp 的 SemanticCheck）。
         bool inDefBody = false;
+
+        // 仅用户 def 函数体中的表达式求值把 `Self` 解析为当前函数对象的 Self 上下文；
+        // 缺省 false（模块 init / 预填充 / 默认值 thunk / 声明点约束仍产生无名 type_var）。
+        // 嵌套 def / 类 / 接口 / 枚举的定义点求值会临时关闭此标志并恢复。
+        bool resolveSelfExpr = false;
 
         // ---- 装饰器（docs/grammar/decorator.md §4）----
         // 非空时，定义生成器**只产出对象、不写值**：把名字与落点记录到 *deferred，
@@ -483,9 +504,10 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_scope_reserve", i1, {ptr, ptr, i64});
         // §7 模块级变量定义（docs/grammar/var.md §2/§6）：带类型约束，返回 bool（丢弃）
         irEnsureDecl(moduleBody, "biu_scope_var_def", i1, {ptr, ptr, ptr, ptr, ptr, i1});
-        // §10：ref 对象（docs/grammar/ref.md §5）——构造 / 解 ref / 保持 ref 校验，
+        // §10：ref 对象（docs/grammar/ref.md §5）——构造 / 成员引用构造 / 解 ref / 保持 ref 校验，
         // 以及三个「不解 ref」的变体（refExp 单参数形式的内层表达式用，ref.md §6）
         irEnsureDecl(moduleBody, "biu_ref_new", ptr, {ptr, ptr, ptr});
+        irEnsureDecl(moduleBody, "biu_member_ref_new", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_ref_resolve", ptr, {ptr, ptr});
         irEnsureDecl(moduleBody, "biu_ref_check", ptr, {ptr, ptr});
         irEnsureDecl(moduleBody, "biu_call_keep_ref", ptr, {ptr, ptr, ptr, ptr});
@@ -518,6 +540,8 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_exception_pending", i1, {ptr});
         irEnsureDecl(moduleBody, "biu_exception_current", ptr, {ptr});
         irEnsureDecl(moduleBody, "biu_exception_take", ptr, {ptr});
+        irEnsureDecl(moduleBody, "biu_exception_suspend", ptr, {ptr});
+        irEnsureDecl(moduleBody, "biu_exception_resume", voidTy, {ptr, ptr});
         irEnsureDecl(moduleBody, "biu_exception_clear", voidTy, {ptr});
         irEnsureDecl(moduleBody, "biu_exception_rethrow", voidTy, {ptr});
         irEnsureDecl(moduleBody, "biu_exception_entry_boundary", voidTy, {ptr});
@@ -563,11 +587,12 @@ namespace biuc
         //   symbol_names 为元素是「非空 biu_bytes」的元组（空枚举传 size == 0 的元组）。
         irEnsureDecl(moduleBody, "biu_enum_new", ptr, {ptr, ptr, ptr});
         // §15 interface 类型对象构造（docs/grammar/interface.md §5）：
-        //   biu_interface_new(name, desc, constMask) → 接口对象
+        //   biu_interface_new(name, desc, sigs, constMask) → 接口对象
         //   （type → builtin.Interface、extendType = BIU_INTERFACE_EXTEND_TYPE）
         //   desc = 2n 元组（成员名 bytes + 类型约束，约束可为 NULL）；
+        //   sigs = n 元组（属性 NULL / 方法参数描述表：名、约束、默认值 NULL）；
         //   constMask 第 i 位 = 成员 i 是否只读（只读 → FIELD_TAG_CONST）。
-        irEnsureDecl(moduleBody, "biu_interface_new", ptr, {ptr, ptr, ptr, i64});
+        irEnsureDecl(moduleBody, "biu_interface_new", ptr, {ptr, ptr, ptr, ptr, i64});
         // §16 类类型对象构造与成员定义（docs/grammar/class.md §4）：
         //   biu_class_new(name, closure, spec_desc, member_index, mixins, prefill,
         //                 op_table, class_member_index) → class 对象
@@ -601,6 +626,18 @@ namespace biuc
         irEnsureDecl(moduleBody, "biu_tuple_new", ptr, {ptr, i64});
         irEnsureDecl(moduleBody, "biu_tuple_set", voidTy, {ptr, ptr, i64, ptr});
         irEnsureDecl(moduleBody, "biu_self_type_var", ptr, {ptr});
+        irEnsureDecl(moduleBody, "biu_self_type_value", ptr, {ptr, ptr});
+        // 命名 type_var 占位符（pin 由调用方决定；声明点代码用 pin=true + biu_gc_unpin）。
+        irEnsureDecl(moduleBody, "biu_named_type_var", ptr, {ptr, ptr, i1});
+        // 代码生成可调用的 unpin（gc.h 的 unpinGCItem 是宏，不能直接进 IR）。
+        irEnsureDecl(moduleBody, "biu_gc_unpin", ptr, {ptr, ptr});
+        // 当前函数自身 / 所属类的特化实参读取（运行时按名字表与环境解析）。
+        irEnsureDecl(moduleBody, "biu_func_type_arg", ptr, {ptr, ptr, i64});
+        irEnsureDecl(moduleBody, "biu_class_type_arg", ptr, {ptr, ptr, i64});
+        // 当前函数对象的 Self/类上下文来源（self_type 槽优先，否则 self 槽）。
+        irEnsureDecl(moduleBody, "biu_callee_self_context", ptr, {ptr, ptr});
+        // 小写 self：读取当前函数对象自身的 self 槽（不解 self_type，不回退到类对象）。
+        irEnsureDecl(moduleBody, "biu_callee_self", ptr, {ptr, ptr});
         irEnsureDecl(moduleBody, "biu_func_type_new", ptr, {ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_invoke", ptr, {ptr, ptr, ptr, ptr});
         irEnsureDecl(moduleBody, "biu_type_spec", ptr, {ptr, ptr, ptr});

@@ -287,6 +287,62 @@ TEST_CASE("Dict.Index", "[Dict]")
     CHECK(f.ctx.exception != nullptr);
 }
 
+TEST_CASE("Dict.KeyTypeChecks", "[Dict]")
+{
+    DictFixture f;
+    biu_ptr dict = f.makeDict(); // Dict{Int, Str}
+    REQUIRE(dict != nullptr);
+    biu_ptr wrongKey = f.makeStr("x");
+    biu_ptr value = f.makeStr("v");
+
+    f.ctx.exception = nullptr;
+    CHECK(biu_dict_insert(&f.ctx, dict, wrongKey, value) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_dict_has(&f.ctx, dict, wrongKey) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_dict_remove(&f.ctx, dict, wrongKey) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_dict_put(&f.ctx, dict, wrongKey, value) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_dict_index(&f.ctx, dict, wrongKey) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+
+    f.ctx.exception = nullptr;
+    biu_ptr sz0 = f.keep(biu_dict_size(&f.ctx, dict));
+    REQUIRE(sz0 != nullptr);
+    CHECK(f.intValue(sz0) == 0); // 失败路径不修改 Dict
+
+    // Value 约束检查保持不变：正确 Key、错误 Value 仍失败。
+    f.ctx.exception = nullptr;
+    CHECK(biu_dict_insert(&f.ctx, dict, f.makeInt(1), f.makeInt(7)) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_dict_insert(&f.ctx, dict, f.makeInt(1), value) == nullptr);
+    CHECK(f.ctx.exception == nullptr);
+
+    // Dict{Any, Str}：Any 不限制 Key 类型，Hashable Str 可正常使用。
+    biu_ptr anyDict = f.keep(biu_dict_new(&f.ctx, biu_builtin_var(&f.ctx, "Any"),
+                                          biu_builtin_var(&f.ctx, "Str")));
+    REQUIRE(anyDict != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_dict_insert(&f.ctx, anyDict, wrongKey, value) == nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_dict_has(&f.ctx, anyDict, wrongKey) ==
+          biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    biu_ptr ref = f.keep(biu_dict_index(&f.ctx, anyDict, wrongKey));
+    REQUIRE(ref != nullptr);
+    biu_ptr got = f.keep(biu_ref_resolve(&f.ctx, ref));
+    REQUIRE(got != nullptr);
+    CHECK(f.strEq(got, "v"));
+    biu_ptr removed = f.keep(biu_dict_remove(&f.ctx, anyDict, wrongKey));
+    REQUIRE(removed != nullptr);
+    CHECK(f.strEq(removed, "v"));
+}
+
 TEST_CASE("Dict.Iterator", "[Dict]")
 {
     DictFixture f;

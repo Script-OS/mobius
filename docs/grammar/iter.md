@@ -23,31 +23,32 @@
 `biu_object`、`extendType = BIU_INTERFACE_EXTEND_TYPE`、`type → builtin.Interface`、
 `body[0]` = 完整类型名（`builtin.Iterable` / `builtin.Iterator`）、
 `body[1]` = 描述表（`biu_tuple`，长度 2 的倍数：`value[2k]` = 成员名 `biu_bytes`、
-`value[2k+1]` = `biu_field_create(约束, FIELD_TAG_CONST)`）。
+`value[2k+1]` = `biu_field_create(约束, FIELD_TAG_CONST)`）、
+`body[2]` = 方法参数签名表（两个接口都是零参数方法，每项为空参数表）。
 
-### 1.1 方法成员的「约束」写的是返回值类型
+### 1.1 方法成员的返回约束与参数签名
 
-成员描述表没有单独的「方法签名」槽——它是**名字 + 类型约束**的 duck-typing 表。因此对
-**方法**成员，约束槽写的是该方法的**返回值类型**（`next → Any`、`done → Bool`、
-`iter → Iterator`）。这条约定带来两个后果：
+接口方法成员在描述表中的约束槽写**返回值类型**（`next → Any`、`done → Bool`、
+`iter → Iterator`）；方法参数表另存在 `body[2]`（这里每项都是空表，因为三个方法都无参数）。
+实例级判定（`biu_obj_is_type`）对方法成员检查实例成员是否为函数对象，并按参数数量/名字、
+默认值、参数逆变、返回协变和 `Self` 解析比较完整签名；因此内建容器的 `iter` 与迭代器的
+`next` / `done` 现在可以直接通过实例级接口判定。
 
-1. **实例级检查对方法成员天然不适用**：实例槽里放的是函数对象，它的类型永远不是
-   `Bool` / `Any` / `Iterator`，所以 `biu_obj_is_type(实例, builtin.Iterator)` 会判假。
-2. 协议原语因此按**两级**判定「obj 是否实现某接口」（`ops.c` 的 `ops_implements`）：
+协议原语仍按**两级**判定「obj 是否实现某接口」（`ops.c` 的 `ops_implements`）：
 
 | 顺序 | 检查 | 比较的是 |
 |---|---|---|
-| ① | `biu_obj_is_type(ctx, obj, iface)` | 实例成员的**值** ↔ 接口约束（字段式成员用） |
-| ② | `biu_type_is_type(ctx, class_of(obj), iface)` | 类成员索引表的**约束** ↔ 接口约束（方法式成员用，`type_sys.c` 的 `biu_type_interface_check`） |
+| ① | `biu_obj_is_type(ctx, obj, iface)` | 实例成员的**值** ↔ 属性约束 / 完整方法签名（字段式与方法式成员） |
+| ② | `biu_type_is_type(ctx, class_of(obj), iface)` | 类成员索引表的**约束** ↔ 接口约束（class/type 侧既有兼容路径，`type_sys.c` 的 `biu_type_interface_check`） |
 
-任一为真即视为实现。② 是方法成员能通过判定的唯一途径，因此 `for` 的迭代对象/迭代器
-只要能按类成员表声明「`next` 的约束是 `Any`、`done` 的约束是 `Bool`」即可。
+任一为真即视为实现。① 是普通实例的主路径；② 继续为类成员索引仍能表达接口约束的内建
+容器与 class/type 侧判定提供兼容，故 `for` 的迭代对象/迭代器既可按完整方法签名通过，
+也可按类成员表声明「`next` 的约束是 `Any`、`done` 的约束是 `Bool`」通过。
 
 ### 1.2 用 `interface` 声明这两个接口
 
-**接口**已有定义语法（[interface.md](interface.md)）；**类**仍没有，也没有对象实例化
-（`biu_new`）。所以「自定义迭代器只能由宿主构造」这句话现在只对**实例**成立，接口类型本身
-已经可以用源码写出——下面的写法与 builtin 的两个接口对象**结构等价**：
+**接口**和**类**都已可用（[interface.md](interface.md)、[class.md](class.md)），普通类
+可通过 `C()` 实例化。下面的写法与 builtin 的两个接口对象**结构等价**：
 
 ```biu
 interface Iterator:
@@ -58,22 +59,25 @@ interface Iterable:
     def iter() -> Iterator
 ```
 
-| 维度 | `builtin.*`（`builtin.c:298-309`） | 源码 `interface` | 是否一致 |
+| 维度 | `builtin.*` | 源码 `interface` | 是否一致 |
 |---|---|---|---|
 | 成员名 | `next` / `done`；`iter` | 同 | ✓ |
 | 约束槽（= 返回值类型） | `Any` / `Bool`；`builtin.Iterator` | `Any` / `Bool`；`Iterator` | ✓ |
+| 方法签名表 | 两个零参数方法的空参数表 | 同 | ✓ |
 | 成员 tag | 全部 `FIELD_TAG_CONST`（`mkIfaceDesc` 硬编码） | `iFunc` 恒只读 → `FIELD_TAG_CONST` | ✓ |
-| 对象形状 | `type → builtin.Interface`、`extendType = 7`、`body[0]` 名、`body[1]` 描述表 | 同 | ✓ |
+| 对象形状 | `type → builtin.Interface`、`extendType = 7`、`body[0]` 名、`body[1]` 描述表、`body[2]` 签名表 | 同 | ✓ |
 
 **结构等价 ≠ 同一个对象**。有三点要注意：
 
 1. `body[0]` 存的是**裸名** `"Iterator"`（builtin 是 `"builtin.Iterator"`）——仅影响内省显示。
 2. 模块级声明会**遮蔽**同名内置导出变量。`biu_iter_new` 判定时用的是
-   `biu_builtin_var_at` 的**内置锚点**（`ops.c:1905-1940`），所以自定义接口要驱动 `for`，
-   成员约束必须与内置逐字一致：`next → Any`、`done → Bool`、`iter → Iterator`。
-3. **实例仍然建不出来**：方法成员的判定只能走上面的 ②（类成员索引表 ↔ 接口约束），而
-   **类定义语法与对象实例化都还没有** → 端到端的 `for` 用例仍由测试夹具注入 mock 对象
-   （[loop.md](loop.md) §7）。
+   `biu_builtin_var_at` 的**内置锚点**，所以自定义接口对象要驱动 `for` 并不参与判定；
+   该流程检查的是 `builtin.Iterable` / `builtin.Iterator` 锚点，成员名与方法签名必须与其
+   一致：`next() -> Any`、`done() -> Bool`、`iter() -> Iterator`。
+3. 用户类实例可以定义同名方法并用完整方法签名通过接口判定；方法体可以通过小写 `self`
+   读取实例状态，因此按实例保存迭代位置的用户类迭代器不再受“没有隐式 self”阻碍。
+   `self` 仍不是接口方法签名的一部分（不增加参数），`for` 仍要求 `iter` / `next` / `done`
+   的接口签名与 builtin 锚点一致。
 
 ---
 
@@ -82,7 +86,7 @@ interface Iterable:
 `builtin.Str` 是首个**真实**实现 `Iterable` 的 builtin 类型（见 [runtime/string.md](../runtime/string.md) §5）：
 
 - `Str.iter()` 每次返回一个新的内部 `builtin.Str.Iterator`；原 Str 只读，迭代状态只在迭代器的 `pos` 中。
-- 迭代器 class 的成员索引声明 `next → Any`、`done → Bool`；`next()` 返回下一个 Unicode 码点的**单字符 Str**，`done()` 在 `pos >= $impl.size` 时为 `True`。
+- 迭代器 method 的函数描述返回约束与 class 成员索引都声明 `next → Any`、`done → Bool`，方法签名表为零参数；`next()` 返回下一个 Unicode 码点的**单字符 Str**，`done()` 在 `pos >= $impl.size` 时为 `True`。
 - 空串立即结束；耗尽后调用 `next()` 报错；多个迭代器互不影响。
 
 ```biu
@@ -95,7 +99,7 @@ for c in 'aé😀':
 
 ### 1.4 builtin.List 的迭代器
 
-`builtin.List` 的 `iter()` 返回内部 `builtin.List.Iterator`（`list` / `pos`）；`next()` 返回当前位置元素并前移，`done()` 按当前 `$size` 判断。List 的 `iter` 是实例方法，接口判定在 class 成员索引层完成；`for x in list` 走同一三原语。
+`builtin.List` 的 `iter()` 返回内部 `builtin.List.Iterator`（`list` / `pos`）；`next()` 返回当前位置元素并前移，`done()` 按当前 `$size` 判断。List 的 `iter` 是实例方法，函数描述返回约束为 `builtin.Iterator`，可经实例级完整签名判定实现 `Iterable`；`for x in list` 走同一三原语。
 
 ```biu
 for x in List{Int}():
@@ -174,7 +178,8 @@ for k in d:
 
 `test/iter_test.cpp`（标签 `[iter]`）用**真实的** builtin init 入口构造 builtin 模块，
 因此断言的是仓库里真正生效的接口对象；mock 迭代器 / 可迭代对象由夹具构造（`next` /
-`done` / `iter` 三个 mock 函数按类成员表声明约束）。覆盖：接口对象结构（下标、名字、
-`extendType`、描述表逐项）、`biu_iter_new` 三条通路、`done` 的严格真值化、`next` 取值、
-缺方法 / 非函数对象 / 非 Bool 的错误路径、以及 self 槽纪律（不复制函数对象、不改写
+`done` / `iter` 三个 mock 函数按类成员表声明约束）。覆盖：接口对象结构与方法签名表（下标、
+名字、`extendType`、描述表逐项、零参数签名）、`List` 实例对 `Iterable` / 迭代器对
+`Iterator` 的实例级完整签名判定、`biu_iter_new` 三条通路、`done` 的严格真值化、`next`
+取值、缺方法 / 非函数对象 / 非 Bool 的错误路径、以及 self 槽纪律（不复制函数对象、不改写
 self 槽：初始化填什么调用就读什么）。

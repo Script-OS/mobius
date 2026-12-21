@@ -21,7 +21,8 @@
 // 三阶段职责（docs/compile.md §5 / docs/grammar/import.md §3）：
 //   * SemanticCheck —— 放置检查（文件根 block 下）+ 模块名解析（ROOT/LIBS 头、裸头拒绝、
 //     builtin 特例、resolver 逐前缀解析）+ 依赖目标登记（CompileContext::imports）。
-//   * VarRegister  —— 绑定名登记进当前模块根 scope（重复定义 → 报错）与公开名表。
+//   * VarRegister  —— 绑定名登记进当前模块根 scope（重复定义 → 报错）；公开名由
+//     runTransforms 从模块根 scope 统一收集（不再单独维护 import 公开名表）。
 //   * SyntaxConvert —— 语句就地转换为 $IR/import 节点（返回 1 个节点 → convertNode 原位
 //     替换；不改写父节点向量，避免迭代期失效）。
 //
@@ -48,6 +49,25 @@ namespace biuc
     inline bool isPublicName(std::u8string_view name) noexcept
     {
         return !name.empty() && name.front() != u8'_';
+    }
+
+    // 语句是否位于模块根（文件根 block）。BlockCategory 会把 category=1 的 def / class /
+    // enum / interface 包进分组 block（builtin/commonBlock，subId != 0），故除了文件根
+    // block 的直接子节点，也接受「文件根 block 下单条分组 block 的子节点」。
+    inline bool importIsModuleRootStmt(const AST &node)
+    {
+        const AST *parent = node.parent;
+        if (parent == nullptr ||
+            parent->rule != RuleKey{std::u8string(BUILTIN_RULE_SET), u8"commonBlock"} ||
+            parent->parent == nullptr)
+            return false;
+        if (parent->parent->rule == RuleKey{std::u8string(BUILTIN_RULE_SET), u8"moduleRoot"})
+            return true;
+        return parent->subId != 0 &&
+               parent->parent->rule == RuleKey{std::u8string(BUILTIN_RULE_SET), u8"commonBlock"} &&
+               parent->parent->parent != nullptr &&
+               parent->parent->parent->rule ==
+                   RuleKey{std::u8string(BUILTIN_RULE_SET), u8"moduleRoot"};
     }
 
     struct CompileContext; // 完整定义见 compile.hpp（importStateOf 定义于该头）
@@ -100,6 +120,8 @@ namespace biuc
         bool builtinTarget = false;              // 目标为 runtime 内置 builtin 模块
         std::vector<package::ModulePath> levels; // 各前缀层（长度 = segments.size()）
         std::vector<bool> levelHasSource;        // 各层是否有源文件（→ 是否传 init 符号）
+        bool packageHasSource = false;           // 目标 package 根是否有可选实现文件
+        std::optional<std::filesystem::path> packageSourceFile; // 包根实现文件（可选）
 
         // 规范 module 名相关（docs/module.md §5.4）：package 名段 + 规范模块段
         std::u8string packageName;               // 目标 package 名（builtinTarget → 空：无 package 段）
@@ -112,11 +134,13 @@ namespace biuc
         size_t col = 0;
     };
 
-    // 当前模块根 scope 的一个名字（VarRegister 登记）
+    // 当前模块根 scope 的一个名字（VarRegister 登记）；rule 记录声明来源，
+    // 供 runTransforms 生成 CompileContext::publics 时保留规则键。
     struct ScopeEntry
     {
         std::u8string name;
         bool isConst = true;
+        RuleKey rule;
     };
 
     // 目标模块的公开名字集合（目标编译完成后由 compile() 收集）
@@ -134,7 +158,6 @@ namespace biuc
         std::vector<ImportEntry> entries;            // 按源码顺序
         std::vector<ScopeEntry> rootScope;           // 当前模块根 scope
         std::vector<ResolvedImport> results;         // 目标 publics（resolveImportBindings 填充）
-        std::vector<std::u8string> publicNames;      // 本模块对外公开的名字（来自 import 绑定）
         std::vector<package::ModulePath> *targets = nullptr; // 指向 CompileContext::imports
     };
 
@@ -306,6 +329,7 @@ namespace biuc
     inline void resolveImportBindings(ImportState &state, const std::vector<ResolvedImport> &results)
     {
         state.results = results;
+        static const std::vector<std::u8string> emptyPublics;
         for (const auto &entry : state.entries)
         {
             if (entry.kind != ImportKind::Var && entry.kind != ImportKind::VarAlias)
@@ -328,7 +352,23 @@ namespace biuc
                     }
                 }
                 if (table == nullptr)
-                    continue; // 目标未提供 public 表（目录型 module 等）→ 不做存在性检查
+                {
+                    // 包根 / 无实现文件的目录 module 没有公开名表：这是语义上的空集合，
+                    // 不能跳过校验；后续逐变量检查会给出编译期“import 变量不存在”。
+                    if (!entry.levelHasSource.back())
+                    {
+                        table = &emptyPublics;
+                    }
+                    else
+                    {
+                        // 有源目标本应在本轮编译结果中；缺失说明编译/结果收集链路异常，
+                        // 必须显式报错，不能默默放行到运行期。
+                        const Tokenizer::CodePosition pos{static_cast<int>(entry.row),
+                                                          static_cast<int>(entry.col)};
+                        throw error(entry.filename, pos,
+                                    "import 目标模块缺少编译结果：" + importJoinName(entry.segments));
+                    }
+                }
             }
             for (const auto &v : entry.vars)
             {
@@ -483,6 +523,23 @@ namespace biuc
                 }
             }
 
+            // 包根 module 的可选实现文件：<package 根>/<package.yaml name>.biu。
+            // 即便查询只解析到子 module 前缀（ROOT.sub），包根初始化也要进入 import
+            // 链；这里直接按包名检查文件（与 ModuleResolver 的包根解析同一约定）。
+            if (!entry.builtinTarget && !entry.levels.empty())
+            {
+                const package::Package &pkg = entry.levels.front().package;
+                if (!pkg.name.empty())
+                {
+                    std::filesystem::path impl = pkg.path / (pkg.name + ".biu");
+                    if (std::filesystem::is_regular_file(impl))
+                    {
+                        entry.packageHasSource = true;
+                        entry.packageSourceFile = impl;
+                    }
+                }
+            }
+
             // 规范 module 名（docs/module.md §5.4 / docs/grammar/import.md §5）：
             // 运行期模块全名 = package 名 + "." + 规范模块段。此处在编译期把「链的起点」
             // 定下来——链 = [package 段] + canonicalParts：
@@ -526,7 +583,7 @@ namespace biuc
                         throw error(*node.filename, node.position,
                                     "import 解析结果不自洽：" + importJoinName(queryParts));
                     if (parts.empty())
-                        continue; // 包根层：无模块段（init 恒 NULL，包根 module 恒目录形态）
+                        continue; // 包根层：无模块段（包根 init 由 import_pkg 单独携带）
                     entry.canonicalHasSource[parts.size() - 1] = entry.levelHasSource[i];
                 }
             }
@@ -547,11 +604,33 @@ namespace biuc
                     if (!exists)
                         state.targets->push_back(level);
                 }
+                // 包根源文件是 import 链根的初始化依赖；当前 module 自己就是该包根时
+                // 不需要登记自依赖（${IR 生成会直接复用当前 module 作为链根）。
+                if (entry.packageHasSource)
+                {
+                    const package::Package &pkg = entry.levels.front().package;
+                    const bool currentIsRoot = state.currentModule.parts.empty() &&
+                                               state.currentModule.package.path == pkg.path &&
+                                               state.currentModule.package.name == pkg.name;
+                    if (!currentIsRoot)
+                    {
+                        package::ModulePath root{pkg, {}, entry.packageSourceFile, true};
+                        const bool exists = std::any_of(
+                            state.targets->begin(), state.targets->end(),
+                            [&root](const package::ModulePath &t) {
+                                return t.package.path == root.package.path &&
+                                       t.package.name == root.package.name && t.parts == root.parts &&
+                                       t.sourceFile == root.sourceFile;
+                            });
+                        if (!exists)
+                            state.targets->push_back(std::move(root));
+                    }
+                }
             }
             state.entries.push_back(std::move(entry));
         };
 
-        // ---- VarRegister：绑定名登记（当前模块根 scope + 公开名）----
+        // ---- VarRegister：绑定名登记（当前模块根 scope；公开名由 scope 统一收集）----
         auto importVarRegister = [](CompileContext &ctx, AST &node) {
             ImportState &state = *importStateOf(ctx);
             auto info = importStmtInfo(node);
@@ -585,9 +664,8 @@ namespace biuc
                     throw error(*node.filename, node.position,
                                 "import 名字与当前模块根 scope 已定义的名字冲突：" +
                                     std::string(bindName.begin(), bindName.end()));
-                state.rootScope.push_back(ScopeEntry{bindName, true});
-                if (isPublicName(bindName))
-                    state.publicNames.push_back(bindName);
+                state.rootScope.push_back(
+                    ScopeEntry{bindName, true, RuleKey{std::u8string(BUILTIN_RULE_SET), u8"import"}});
             }
         };
 
@@ -629,12 +707,16 @@ namespace biuc
                 return sourcePosition(entry->segmentPositions,
                                       entry->builtinTarget ? index : index + 1);
             };
-            // package 段（链根，目录型空白 module）：非 builtin 目标才有；subId = 首段模块
-            // 在链中的下标（0 = package 段本身，如 LIBS.pkg / LIBS.pkg.mod；1 = 包内第一段）
+            // package 段（链根）：非 builtin 目标才有；subId = 首段模块在链中的下标
+            //（0 = package 段本身，如 LIBS.pkg / LIBS.pkg.mod；1 = 包内第一段）。
+            // 第二个 token 是包根实现标记（"1" 有 <package name>.biu / "0" 无），
+            // 供 irGenerateImport 决定链根 biu_import 是否传 init。
             if (!entry->builtinTarget)
                 ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_pkg"},
                                                      entry->firstSegIndex, node.filename,
-                                                     {segmentPosition(0)}, {entry->packageName}));
+                                                     {segmentPosition(0), segmentPosition(0)},
+                                                     {entry->packageName,
+                                                      entry->packageHasSource ? u8"1" : u8"0"}));
             // 规范模块段（不含 package 段）：subId = 1 该段有源文件（传 init 符号）/ 0 目录型
             for (size_t j = 0; j < entry->canonicalParts.size(); ++j)
                 ir.subNodes.push_back(importMakeNode(RuleKey{std::u8string(IR_RULE_SET), u8"import_seg"},

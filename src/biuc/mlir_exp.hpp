@@ -227,6 +227,62 @@ namespace biuc
                       mlir::ValueRange{state.ctxArg, state.frame, irI64(state.builder, static_cast<int64_t>(slot))});
     }
 
+    // ---- 表达式级异常检查（docs/grammar/exception.md §4）----
+    // 当前异常目标：except 类型表达式可临时覆盖；否则最近 try dispatch / 函数异常出口。
+    inline mlir::Block *irExceptionTarget(IrGenState &state)
+    {
+        if (state.exceptionTargetOverride != nullptr)
+            return state.exceptionTargetOverride;
+        if (!state.tryDispatch.empty())
+            return state.tryDispatch.back();
+        return state.exceptionExit;
+    }
+
+    // 在可能失败的运行期操作后检查 ctx->exception：pending → target，否则进入继续块。
+    // 结果已落在帧槽时用 irGuardPending；需要把 SSA 结果带到继续块时用 irGuardValue
+    //（继续块以块参数承结果，避免跨块使用前驱块定义的 SSA）。两者都不改变表达式槽
+    // 的编译期 slot 编号，因此峰值/帧容量规划不受影响。
+    inline void irGuardPending(IrGenState &state)
+    {
+        mlir::Block *target = irExceptionTarget(state);
+        if (target == nullptr)
+            throw std::runtime_error("generateIR：表达式异常检查缺少异常处理目标");
+        mlir::Value pending = irCallTyped(state, "biu_exception_pending",
+                                          mlir::IntegerType::get(&state.ctx, 1),
+                                          mlir::ValueRange{state.ctxArg});
+        mlir::Region *region = state.block->getParent();
+        if (region == nullptr)
+            throw std::runtime_error("generateIR：表达式异常检查需要 region");
+        mlir::Block *cur = state.block;
+        mlir::Block *cont = state.builder.createBlock(region);
+        state.builder.setInsertionPointToEnd(cur);
+        state.builder.create<mlir::cf::CondBranchOp>(state.loc, pending, target,
+                                                      mlir::ValueRange{}, cont, mlir::ValueRange{});
+        irSetBlock(state, cont);
+    }
+
+    inline mlir::Value irGuardValue(IrGenState &state, mlir::Value value)
+    {
+        mlir::Block *target = irExceptionTarget(state);
+        if (target == nullptr)
+            throw std::runtime_error("generateIR：表达式异常检查缺少异常处理目标");
+        mlir::Value pending = irCallTyped(state, "biu_exception_pending",
+                                          mlir::IntegerType::get(&state.ctx, 1),
+                                          mlir::ValueRange{state.ctxArg});
+        mlir::Region *region = state.block->getParent();
+        if (region == nullptr)
+            throw std::runtime_error("generateIR：表达式异常检查需要 region");
+        mlir::Block *cur = state.block;
+        mlir::Block *cont = state.builder.createBlock(region);
+        mlir::BlockArgument arg = cont->addArgument(value.getType(), state.loc);
+        state.builder.setInsertionPointToEnd(cur);
+        state.builder.create<mlir::cf::CondBranchOp>(state.loc, pending, target,
+                                                      mlir::ValueRange{}, cont,
+                                                      mlir::ValueRange{value});
+        irSetBlock(state, cont);
+        return arg;
+    }
+
     // 运算符符号量（ops.h §8）：位置是**编译期常量**（`biu_op_pos`，见 biu_rt/op_enum.h），
     // 故按位置直取（一次 runtime 索引 + 边界校验），生成代码里不再出现运算符名字符串。
     inline mlir::Value irOpSymbol(IrGenState &state, biu_op_pos enumPos)
@@ -318,6 +374,14 @@ namespace biuc
                                             irI64(state.builder, static_cast<int64_t>(binding->index))});
             break;
         }
+        case VarPlace::TypeParam:
+            if (binding->index >= state.typeParamValues.size())
+                throw error(*node.filename, node.position,
+                            "类型参数「" +
+                                std::string(reinterpret_cast<const char *>(name.data()), name.size()) +
+                                "」在当前生成上下文中不可用（占位符绑定只对外层声明点有效）");
+            value = state.typeParamValues[binding->index];
+            break;
         }
         irFramePush(state, slot, value);
         stack.depth = slot + 1;
@@ -474,6 +538,7 @@ namespace biuc
         mlir::Value list = irCall(state, "biu_list_new", /*hasResult=*/true,
                                   mlir::ValueRange{state.ctxArg, any});
         irFramePush(state, slot, list);
+        irGuardPending(state);
         stack.depth = slot + 1;
         for (const AST *item : irListItems(irExpChild(node, 0)))
         {
@@ -483,6 +548,7 @@ namespace biuc
                                     irFrameRead(state, elemSlot)});
             irFramePop(state, elemSlot);
             stack.depth = slot + 1;
+            irGuardPending(state);
         }
         return slot;
     }
@@ -497,6 +563,7 @@ namespace biuc
         mlir::Value dict = irCall(state, "biu_dict_new", /*hasResult=*/true,
                                   mlir::ValueRange{state.ctxArg, any, any});
         irFramePush(state, slot, dict);
+        irGuardPending(state);
         stack.depth = slot + 1;
         for (const AST *item : irListItems(irExpChild(node, 0)))
         {
@@ -510,6 +577,7 @@ namespace biuc
             irFramePop(state, valueSlot);
             irFramePop(state, keySlot);
             stack.depth = slot + 1;
+            irGuardPending(state);
         }
         return slot;
     }
@@ -524,6 +592,7 @@ namespace biuc
         mlir::Value set = irCall(state, "biu_set_new", /*hasResult=*/true,
                                  mlir::ValueRange{state.ctxArg, any});
         irFramePush(state, slot, set);
+        irGuardPending(state);
         stack.depth = slot + 1;
         for (const AST *item : irListItems(irExpChild(node, 0)))
         {
@@ -533,6 +602,7 @@ namespace biuc
                                     irFrameRead(state, elemSlot)});
             irFramePop(state, elemSlot);
             stack.depth = slot + 1;
+            irGuardPending(state);
         }
         return slot;
     }
@@ -755,13 +825,33 @@ namespace biuc
     // 层 0/1/10/11 的构造与协议类节点（docs/grammar/exp.md §9.3）
     // =========================================================================
 
-    // ---- Self（关键字原子）：不带名字的 type_var（type_sys.md §8.1）----
+    // ---- Self（关键字原子）：方法体求值按当前函数对象的 Self 上下文解析；其余生成
+    // 上下文继续产生无名 type_var（type_sys.md §8.1）----
     inline size_t irLowerSelf(IrGenState &state, IrExpStack &stack, const AST &)
     {
         const size_t slot = stack.depth;
-        mlir::Value selfVar = irCall(state, "biu_self_type_var", /*hasResult=*/true,
-                                     mlir::ValueRange{state.ctxArg});
+        mlir::Value selfVar = state.resolveSelfExpr
+                                  ? irCall(state, "biu_self_type_value", /*hasResult=*/true,
+                                           mlir::ValueRange{state.ctxArg, state.calleeArg})
+                                  : irCall(state, "biu_self_type_var", /*hasResult=*/true,
+                                           mlir::ValueRange{state.ctxArg});
         irFramePush(state, slot, selfVar);
+        stack.depth = slot + 1;
+        return slot;
+    }
+
+    // ---- self（小写关键字原子）：读取当前用户 def 函数对象自己的 self 槽 ----
+    // 只允许出现在用户 def 函数体内；模块初始化 / 类预填充 / 默认值 thunk 等生成上下文
+    // 的 inDefBody 为 false，必须在编译期拒绝（避免把 module 对象的 body[0] 误读为 self）。
+    inline size_t irLowerSelfReceiver(IrGenState &state, IrExpStack &stack, const AST &node)
+    {
+        if (!state.inDefBody)
+            throw error(*node.filename, node.position,
+                        "generateIR：self 只能在 def 函数体内使用（docs/grammar/exp.md §4）");
+        const size_t slot = stack.depth;
+        mlir::Value receiver = irCall(state, "biu_callee_self", /*hasResult=*/true,
+                                      mlir::ValueRange{state.ctxArg, state.calleeArg});
+        irFramePush(state, slot, receiver);
         stack.depth = slot + 1;
         return slot;
     }
@@ -1000,14 +1090,16 @@ namespace biuc
     //   slot  ← 求值左操作数                     ; depth = slot + 1
     //   lval  = biu_frame_read(slot)
     //   cond  = biu_bool_test(ctx, lval)         ; i1（严格真值化：非 Bool → 置错 + false）
-    //   res   = scf.if (cond) -> !llvm.ptr { A } else { B }
-    //             and：cond 真 → A 求值右、yield 归一化结果；cond 假 → B yield lval
-    //             or ：cond 真 → A yield lval；              cond 假 → B 求值右、yield 归一化结果
-    //   push slot ← res ; pop slot+1 ; depth = slot + 1
+    //   cond  = guardValue(cond)                 ; 失败立即转异常目标
+    //   cond_br cond → [右分支 | 短路分支]
+    //             and：cond 真 → 求值右并归一化后写回 slot；cond 假 → 短路（slot 保持 lval）
+    //             or ：cond 真 → 短路（slot 保持 lval）；cond 假 → 求值右并归一化后写回 slot
+    //   两个分支汇合到 join；join 里 pop slot+1；depth = slot + 1
     //
-    // 峰值与二元同形（max(peak(l), 1 + peak(r))）：右操作数在分支内仍从槽 slot+1 起算，
+    // 峰值与二元同形（max(peak(l), 1 + peak(r))）：右操作数在右分支仍从槽 slot+1 起算，
     // 两个分支共用同一帧。短路未走右分支时 slot+1 是本语句范围内未使用的临时槽，
-    // 无条件清一次无害。
+    // 无条件清一次无害。这里用显式 CFG 而非 scf.if：表达式失败检查需要从右分支
+    // 直接跳到函数级异常目标，scf.if 的单块区域不允许这种跨区域跳转。
     inline size_t irLowerShortCircuit(IrGenState &state, IrExpStack &stack, const AST &node, bool isAnd)
     {
         const size_t slot = irLowerExp(state, stack, irExpChild(node, 0)); // 左 → 槽 d
@@ -1018,45 +1110,39 @@ namespace biuc
         mlir::Value cond = irCallTyped(state, "biu_bool_test",
                                        mlir::IntegerType::get(mlirCtx, 1),
                                        mlir::ValueRange{state.ctxArg, left});
+        cond = irGuardValue(state, cond);
 
-        // 结果类型 = !llvm.ptr（两个分支都 yield 一个 builtin.Bool 符号量）
-        auto ifOp = state.builder.create<mlir::scf::IfOp>(
-            loc, mlir::TypeRange{irPtrType(*mlirCtx)}, cond,
-            /*addThenBlock=*/false, /*addElseBlock=*/false);
-
-        // 求值右操作数并归一化后 yield —— 只在「需要求值」的那个分支里构建
-        auto buildRight = [&](mlir::Block *block) {
-            const mlir::OpBuilder::InsertPoint saved = state.builder.saveInsertionPoint();
-            state.builder.setInsertionPointToEnd(block);
-            const size_t rslot = irLowerExp(state, stack, irExpChild(node, 1));
-            mlir::Value normalized = irCall(state, "biu_bool_normalize", /*hasResult=*/true,
-                                            mlir::ValueRange{state.ctxArg, irFrameRead(state, rslot)});
-            state.builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{normalized});
-            state.builder.restoreInsertionPoint(saved);
-        };
-        auto buildShort = [&](mlir::Block *block) { // 短路分支：结果就是左操作数
-            const mlir::OpBuilder::InsertPoint saved = state.builder.saveInsertionPoint();
-            state.builder.setInsertionPointToEnd(block);
-            state.builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{left});
-            state.builder.restoreInsertionPoint(saved);
-        };
-
-        mlir::Block *thenBlock = state.builder.createBlock(&ifOp.getThenRegion());
-        mlir::Block *elseBlock = state.builder.createBlock(&ifOp.getElseRegion());
-        // cond = 「左操作数为 True」：and 真则求值右、假则短路；or 相反
+        mlir::Region *region = state.block->getParent();
+        if (region == nullptr)
+            throw error(*node.filename, node.position, "generateIR：短路表达式需要 region");
+        mlir::Block *condBlock = state.block;
+        mlir::Block *shortBlock = state.builder.createBlock(region);
+        mlir::Block *rightBlock = state.builder.createBlock(region);
+        mlir::Block *joinBlock = state.builder.createBlock(region);
+        state.builder.setInsertionPointToEnd(condBlock);
         if (isAnd)
-        {
-            buildRight(thenBlock);
-            buildShort(elseBlock);
-        }
+            state.builder.create<mlir::cf::CondBranchOp>(loc, cond, rightBlock, mlir::ValueRange{},
+                                                         shortBlock, mlir::ValueRange{});
         else
-        {
-            buildShort(thenBlock);
-            buildRight(elseBlock);
-        }
+            state.builder.create<mlir::cf::CondBranchOp>(loc, cond, shortBlock, mlir::ValueRange{},
+                                                         rightBlock, mlir::ValueRange{});
 
-        state.builder.setInsertionPointAfter(ifOp);
-        irFramePush(state, slot, ifOp.getResult(0));
+        // 短路分支：结果就是槽里已有的左操作数（Bool 符号量），无需再写。
+        irSetBlock(state, shortBlock);
+        state.builder.create<mlir::cf::BranchOp>(loc, joinBlock);
+
+        // 右分支：求值右操作数、归一化并写回结果槽。右操作数及归一化失败都立即转异常目标。
+        irSetBlock(state, rightBlock);
+        stack.depth = slot + 1;
+        const size_t rslot = irLowerExp(state, stack, irExpChild(node, 1));
+        mlir::Value normalized = irCall(state, "biu_bool_normalize", /*hasResult=*/true,
+                                        mlir::ValueRange{state.ctxArg, irFrameRead(state, rslot)});
+        normalized = irGuardValue(state, normalized);
+        irFramePush(state, slot, normalized);
+        stack.depth = slot + 1;
+        state.builder.create<mlir::cf::BranchOp>(loc, joinBlock);
+
+        irSetBlock(state, joinBlock);
         irFramePop(state, slot + 1);
         stack.depth = slot + 1;
         return slot;
@@ -1070,7 +1156,7 @@ namespace biuc
     // 直接分派，不做任何名字查找。非运算符节点用哨兵：enumPos = BIU_OP_POS_COUNT、
     // opIndex = BIU_OP_COUNT（越界值，语义即「本节点没有运算符」）；六个比较符不占
     // __op_table 索引（opIndex = BIU_OP_COUNT），走 biu_compare。
-    inline const std::array<IrExpEntry, 40> irExpTable = {{
+    inline const std::array<IrExpEntry, 41> irExpTable = {{
         {CommonExpId::Var, "Var", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerVar},
         {CommonExpId::Int, "Int", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerInt},
         {CommonExpId::Float, "Float", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerFloat},
@@ -1176,6 +1262,9 @@ namespace biuc
         // refExp 组件节点（docs/grammar/ref.md）：不在 commonExp 的 wordMap / opTable 里，
         // 由 ref.hpp 的 normalizeRefExp 打上 subId 后进入本表。
         {CommonExpId::Ref, "Ref", BIU_OP_POS_COUNT, BIU_OP_COUNT, &irLowerRef},
+        // 小写 self：读取用户 def 函数对象的 self 槽（独立于大写 Self 的类型占位符）。
+        {CommonExpId::SelfReceiver, "SelfReceiver", BIU_OP_POS_COUNT, BIU_OP_COUNT,
+         &irLowerSelfReceiver},
     }};
 
     inline const IrExpEntry *irExpEntryOf(const AST &node)
@@ -1198,7 +1287,7 @@ namespace biuc
             throw error(*node.filename, node.position,
                         "generateIR：未知的 commonExp 节点 subId=" + std::to_string(node.subId));
         // 「当前生成位置」随节点收窄（docs/compile.md §11）：handler 里所有语义调用都经
-        // irCall/irCallTyped 的 state 重载取 state.loc，故一处设置覆盖全部 36 个节点。
+        // irCall/irCallTyped 的 state 重载取 state.loc，故一处设置覆盖全部 41 个节点。
         // 节点缺位置（手构 AST）时保留外层位置，不把 :0:0 传给 MLIR。
         const mlir::Location saved = state.loc;
         const mlir::Location nodeLoc = state.nodeLoc(node);
@@ -1213,8 +1302,7 @@ namespace biuc
             //   Var      → 槽原语本就返回裸值，无需额外动作
             //   Ref      → 本身就是 ref
             //   FuncCall → biu_invoke_keep_ref
-            // Member **不在**其中：成员读只走 `biu_get`（默认解 ref，且不可撤销；成员槽
-            // 里也不可能存在 ref，见 ops.h §10）→ 与其它形态一样在编译期报错，不静默降级。
+            //   Member   → 构造成员 ref（目标对象只求值一次，getter/setter 捕获对象与名）
             switch (id)
             {
             case CommonExpId::SubExp:
@@ -1225,11 +1313,24 @@ namespace biuc
                 slot = entry->handler(state, stack, node);
                 break;
             case CommonExpId::Member:
-                // 形态检查**先于**子节点降级（同 irLowerIndex 的惯例）：错误不取决于 base
-                // 是否可见，消息与顺序都确定。
-                throw error(*node.filename, node.position,
-                            "ref(...) 的内层表达式不能是成员访问：成员读按语言规则解 ref，"
-                            "而 biu_get 的解 ref 不可撤销（docs/grammar/ref.md §4.2/§6）");
+            {
+                // 成员引用不是「保持成员读」：普通成员读仍走 biu_get。这里只求值目标对象
+                // 一次，把对象与成员名交给 biu_member_ref_new，由其 getter/setter 复用
+                // 既有成员读/写路径（docs/grammar/ref.md §4.2）。
+                const size_t baseSlot = irLowerExp(state, stack, irExpChild(node, 0));
+                const AST &suffix = irExpChild(node, 1);
+                const std::u8string name = irLastToken(suffix);
+                if (const TokenStream::Token *memberToken = irLastTokenNode(suffix))
+                    irRecordHighlight(state, memberToken->position, memberToken->data,
+                                      HighlightTokenKind::Property);
+                mlir::Value nameBytes = irBytesLiteral(state, name);
+                mlir::Value ref = irCall(state, "biu_member_ref_new", /*hasResult=*/true,
+                                         mlir::ValueRange{state.ctxArg, irFrameRead(state, baseSlot),
+                                                          nameBytes});
+                irFramePush(state, baseSlot, ref);
+                slot = baseSlot;
+                break;
+            }
             case CommonExpId::FuncCall:
                 slot = irLowerFuncCallImpl(state, stack, node, /*keepRef=*/true);
                 break;
@@ -1239,7 +1340,7 @@ namespace biuc
             default:
                 throw error(*node.filename, node.position,
                             "refExp 的内层表达式必须可能产出 ref（只接受 Var / FuncCall / "
-                            "括号 / ref），实为 " + std::string(entry->name) +
+                            "括号 / ref / 成员访问），实为 " + std::string(entry->name) +
                                 "（docs/grammar/ref.md §4.2）");
             }
         }
@@ -1254,6 +1355,9 @@ namespace biuc
                                                 mlir::ValueRange{state.ctxArg,
                                                                  irFrameRead(state, slot)}));
         }
+        // 表达式级异常检查（docs/grammar/exception.md §4）：结果已落在 slot，后续父表达式
+        // 只经帧槽读取结果，故这里直接插入 pending 分支；失败路径不撤销此前副作用。
+        irGuardPending(state);
         state.loc = saved;
         return slot;
     }
@@ -1297,6 +1401,9 @@ namespace biuc
             return AssignTargetKind::Var;
         case CommonExpId::Member:
             return AssignTargetKind::Member;
+        case CommonExpId::SelfReceiver:
+            throw error(*target.filename, target.position,
+                        "self 是只读关键字，不能作为赋值目标（docs/grammar/exp.md §4）");
         default:
             return AssignTargetKind::Other;
         }
@@ -1386,6 +1493,7 @@ namespace biuc
             // 左操作数在 d、右操作数在 d+1，结果覆写 d（Is / 逻辑三符与二元同形）
             return std::max(irExpPeak(irExpChild(node, 0)), 1 + irExpPeak(irExpChild(node, 1)));
         case CommonExpId::Self:
+        case CommonExpId::SelfReceiver:
             return 1;
         case CommonExpId::Ref:
             // 2 参数：getter 于 d、setter 于 d+1，结果覆写 d；1 参数：内层占 d，
@@ -1585,9 +1693,9 @@ namespace biuc
             }
             else if (irIsDecoratedNode(*child))
             {
-                // 装饰器链（docs/grammar/decorator.md §4）：N 个**帧临时槽**（装饰器值跨
-                // 「定义生成」存活；它们恒不捕获，故全部计入）+ 内层定义的局部变量名。
-                count += irDecoratorsOf(*child).size();
+                // 内层定义占用的局部变量槽。装饰器临时槽统一由
+                // irDecoratorTempCountOfBlock 统计（与实际 irRuntimeDecoratorsOf 列表一致），
+                // 避免在直接变量计数与装饰器计数中各算一次。
                 const AST *definition = irDecoratedDefinitionOf(*child);
                 if (definition != nullptr)
                 {
@@ -1606,17 +1714,23 @@ namespace biuc
                         if (!irIsCapturedName(plan, irInterfaceNameOf(*definition)))
                             ++count;
                     }
+                    else if (irIsClassNode(*definition))
+                    {
+                        // 本地被装饰 class 仍会生成本地 class 名变量槽；类成员在
+                        // 同一帧生成，其装饰器临时槽另由装饰器计数统计。
+                        if (!irIsCapturedName(plan, irClassNameOf(*definition)))
+                            ++count;
+                    }
                 }
             }
             else if (irIsClassNode(*child))
             {
-                // `class`（docs/grammar/class.md §4）：类名占 1 个变量槽；**另恒占 1 个**
-                // 成员名暂存槽（state.memberScratch，见 irGenerateClass —— 无条件分配）。
+                // `class`（docs/grammar/class.md §4）：本地类名占 1 个变量槽；成员名暂存
+                // 复用求值栈槽（state.memberScratch = kBase），不是帧变量。
                 // 实例成员在**合成的成员预填充函数**里生成，其帧槽不计入本函数；
                 // 类成员（类方法 / 嵌套类型）在本函数生成，但走成员模式、不产生变量名。
                 if (!irIsCapturedName(plan, irClassNameOf(*child)))
                     ++count;
-                ++count;
             }
         }
         return count;
@@ -1647,6 +1761,50 @@ namespace biuc
     //（定义生成器会把求值栈清回 0，栈上放不住），而模块 init 入口同样有自己的帧。
     inline size_t irDecoratorTempCountOfBlock(const AST &block);
 
+    // 类成员中哪些在**定义处所在函数帧**生成：@classmethod、@op、嵌套
+    // enum/interface/class，以及特殊但同属类成员原型的 __init__。
+    // 普通实例方法/字段在合成的实例预填充函数中生成，不计入外层帧。
+    inline bool irIsClassLevelMember(const AST &member)
+    {
+        if (irIsClassmethodMarked(member) || irIsOpMarked(member))
+            return true;
+        const AST *inner = irIsDecoratedNode(member) ? irDecoratedDefinitionOf(member) : &member;
+        if (inner == nullptr)
+            return false;
+        if (irIsEnumNode(*inner) || irIsInterfaceNode(*inner) || irIsClassNode(*inner))
+            return true;
+        return irIsDefNode(*inner) && irDefNameOf(*inner) == u8"__init__";
+    }
+
+    // class 定义处所在帧中，类成员装饰链占用的临时槽。嵌套 class 的类成员也在
+    // 同一帧生成，因此递归统计；实例成员的装饰链在预填充函数的独立帧中统计。
+    inline size_t irClassMemberDecoratorTempCount(const AST &classNode)
+    {
+        size_t count = 0;
+        for (const AST *member : irClassMembersOf(classNode))
+        {
+            if (!irIsClassLevelMember(*member))
+                continue;
+            const AST *inner =
+                irIsDecoratedNode(*member) ? irDecoratedDefinitionOf(*member) : member;
+            if (irIsDecoratedNode(*member))
+                count += irRuntimeDecoratorsOf(*member).size();
+            if (inner != nullptr && irIsClassNode(*inner))
+                count += irClassMemberDecoratorTempCount(*inner);
+        }
+        return count;
+    }
+
+    // class 预填充函数中，实例成员（不含 __init__，它是类成员原型）装饰链占用的临时槽。
+    inline size_t irInstanceMemberDecoratorTempCount(const AST &classNode)
+    {
+        size_t count = 0;
+        for (const AST *member : irClassMembersOf(classNode))
+            if (!irIsClassLevelMember(*member) && irIsDecoratedNode(*member))
+                count += irRuntimeDecoratorsOf(*member).size();
+        return count;
+    }
+
     inline size_t irDecoratorTempCountOfIf(const AST &ifNode)
     {
         size_t count = 0;
@@ -1661,11 +1819,31 @@ namespace biuc
         for (const AST *child : irAstChildren(block))
         {
             if (irIsDecoratedNode(*child))
-                count += irDecoratorsOf(*child).size();
+            {
+                count += irRuntimeDecoratorsOf(*child).size();
+                const AST *definition = irDecoratedDefinitionOf(*child);
+                if (definition != nullptr && irIsClassNode(*definition))
+                    count += irClassMemberDecoratorTempCount(*definition);
+            }
+            else if (irIsClassNode(*child))
+            {
+                count += irClassMemberDecoratorTempCount(*child);
+            }
             else if (irIsIfNode(*child))
                 count += irDecoratorTempCountOfIf(*child);
             else if (irIsLoopNode(*child))
                 count += irDecoratorTempCountOfBlock(irLoopBodyOf(*child));
+            else if (child->rule == RuleKey{IR_RULE_SET, u8"try"})
+            {
+                if (const AST *body = irTryBodyOf(*child))
+                    count += irDecoratorTempCountOfBlock(*body);
+                for (const AST *except : irTryExcepts(*child))
+                    if (const AST *body = irExceptBody(*except))
+                        count += irDecoratorTempCountOfBlock(*body);
+                if (const AST *fin = irTryFinally(*child))
+                    if (const AST *body = irFinallyBody(*fin))
+                        count += irDecoratorTempCountOfBlock(*body);
+            }
         }
         return count;
     }
@@ -1680,6 +1858,21 @@ namespace biuc
             else if (irIsLoopNode(*child))
                 count += irHiddenVarCountOfLoop(*child, plan) +
                          irVarDefCountOfBlock(irLoopBodyOf(*child), plan);
+            else if (child->rule == RuleKey{IR_RULE_SET, u8"try"})
+            {
+                // try 自身的隐藏异常槽 / except alias 槽，以及 try/except/finally 体内
+                // 的局部变量和嵌套 try 的隐藏槽。没有这一分支时，嵌套 try/finally 的
+                // 保存句柄槽不会被计入帧容量。
+                count += irTryAliasCount(*child);
+                if (const AST *body = irTryBodyOf(*child))
+                    count += irVarDefCountOfBlock(*body, plan);
+                for (const AST *except : irTryExcepts(*child))
+                    if (const AST *body = irExceptBody(*except))
+                        count += irVarDefCountOfBlock(*body, plan);
+                if (const AST *fin = irTryFinally(*child))
+                    if (const AST *body = irFinallyBody(*fin))
+                        count += 1 + irVarDefCountOfBlock(*body, plan);
+            }
         }
         return count;
     }
@@ -1713,7 +1906,8 @@ namespace biuc
                         total += irVarDefCountOfBlock(*body, plan);
                 if (const AST *fin = irTryFinally(*child))
                     if (const AST *body = irFinallyBody(*fin))
-                        total += irVarDefCountOfBlock(*body, plan);
+                        total += 1 + // finally 入口保存异常句柄的隐藏帧槽
+                                 irVarDefCountOfBlock(*body, plan);
             }
         }
         return total;
@@ -1785,20 +1979,30 @@ namespace biuc
     }
 
     // `$IR/interface` 的求值栈峰值（docs/grammar/interface.md §4）：定义点装配用
-    //   槽 0 接口名 / 槽 1 描述表 / 槽 2 复用的成员名 / 槽 3 起求值成员约束
-    //（见 mlir_gen.hpp irGenerateInterface）。成员约束表达式各自从槽 3 起求值，
-    // 故峰值 = 3 + max(成员约束峰值)；空接口只需槽 0/1 → 2。
+    //   槽 0 接口名 / 槽 1 描述表 / 槽 2 方法签名表 / 槽 3 参数表临时槽 /
+    //   槽 4 复用的成员名或参数名 / 槽 5 起求值成员返回/类型约束与参数约束
+    //（见 mlir_gen.hpp irGenerateInterface）。峰值 = 5 + max(所有约束表达式峰值)；
+    // 空接口只需槽 0/1/2 → 3。
     inline size_t irInterfacePeak(const AST &node)
     {
         const std::vector<const AST *> members = irInterfaceMembersOf(node);
         if (members.empty())
-            return 2; // 接口名（槽 0）+ 描述表（槽 1）
+            return 3; // 接口名（0）/ 描述表（1）/ 方法签名表（2）
         size_t constraintPeak = 0;
         for (const AST *member : members)
+        {
             if (const AST *constraint = irInterfaceMemberConstraintOf(*member))
                 constraintPeak = std::max(constraintPeak, irExpPeak(*constraint));
-        return 3 + constraintPeak;
+            if (irInterfaceMemberIsFunc(*member))
+                for (const AST *param : irDefParamsOf(*member, 1))
+                    if (const AST *typeExpr = irDefExprOf(*param, u8"def_param_type"))
+                        constraintPeak = std::max(constraintPeak, irExpPeak(*typeExpr));
+        }
+        // 固定槽 0..4（名 / 描述 / 签名 / 参数表 / 名字暂存），约束从槽 5 起求值。
+        return 5 + constraintPeak;
     }
+
+    inline size_t irClassPeak(const AST &classNode);
 
     // `$IR/decorated` 的求值栈峰值（docs/grammar/decorator.md §4）：装饰器表达式与内层
     // 定义**各自在空栈上求值**（装饰器结果随即转存进帧临时槽，不占求值栈），故峰值取
@@ -1817,6 +2021,8 @@ namespace biuc
                 peak = std::max(peak, irEnumPeak(*definition));
             else if (irIsInterfaceNode(*definition))
                 peak = std::max(peak, irInterfacePeak(*definition));
+            else if (irIsClassNode(*definition))
+                peak = std::max(peak, irClassPeak(*definition));
         }
         return peak;
     }
@@ -1884,9 +2090,19 @@ namespace biuc
     }
 
     // try 的 alias 每个占一个帧变量槽（含模块作用域——alias 是分支局部变量）。
+    // 带类型表达式的 except 还需一个隐藏槽：类型表达式求值期间挂起原异常时保存
+    // 异常句柄（GC 根），成功/失败后恢复。每个 try 复用一个槽即可（各 handler 串行求值）。
+    inline bool irTryHasTypedExcept(const AST &tryNode)
+    {
+        for (const AST *except : irTryExcepts(tryNode))
+            if (irExceptType(*except) != nullptr)
+                return true;
+        return false;
+    }
+
     inline size_t irTryAliasCount(const AST &tryNode)
     {
-        size_t count = 0;
+        size_t count = irTryHasTypedExcept(tryNode) ? 1 : 0;
         for (const AST *except : irTryExcepts(tryNode))
             if (irExceptName(*except) != nullptr)
                 ++count;

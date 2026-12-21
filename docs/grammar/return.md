@@ -134,7 +134,7 @@ llvm.return %v                        // 裸 return → %v = null（builtin.None
 ```
 ① 把 result 挂到 ctx->callerFrame->value[BIU_FRAME_ARGS]   // 消解/判定可能分配 → 保活
 ② ret = 描述对象->body[BIU_FUNC_RET_FIELD]
-③ ret = biu_resolve_param_constraint_self(ctx, env, rawDesc, ret, selfSource)   // ← 先消解
+③ ret = biu_resolve_param_constraint_envs(ctx, env, rawDesc, classEnv, classRaw, ret, selfSource)   // ← 先消解
 ④ 消解失败（ret == NULL && ctx->error != NULL）→ 结果置 None
    否则 !biu_obj_is_type(ctx, result, ret) → 置错，结果置 None
 ⑤ 复位挂载
@@ -142,10 +142,11 @@ llvm.return %v                        // 裸 return → %v = null（builtin.None
 
 **三个要点**：
 
-1. **先消解、后判定**：返回约束与**参数**约束走同一个消解函数、同一份 `env` / `selfSource`
-   —— 特化调用（`callee` 的描述对象是 `typeSpec`）时 `env` 非 NULL，约束里的类型参数
-   被换成实参类型；非特化时 `env == NULL`，约束原样返回。参数路径也是这两步
-   （call.c 步骤 5/6），因此两者语义天然一致。
+1. **先消解、后判定**：返回约束与**参数**约束走同一个消解函数、同一份 `env` / `rawDesc` / `classEnv` /
+   `classRaw` / `selfSource` —— 泛型函数 / 方法按函数自身 type_spec，泛型类方法按外层类
+   type_spec 把类型参数换成实际类型；无类型参数且无 Self 上下文的普通调用保持约束原样
+   （裸 `Self` 仍按既有路径）。参数路径也共用这套消解（call.c 步骤 5/6/7 与 9），因此
+   两者语义天然一致。
 2. **没有任何特例**：`None` 能否满足约束**完全由 `biu_obj_is_type` 的既有规则**决定。
    按 type_sys.md §16.1，`NULL`（`builtin.None`）是**所有类型**的扩展，因此
    * 裸 `return` / 落空返回在 `-> Int` 下**通过**（与「把 `None` 传给 `Int` 参数」一致）；
@@ -187,19 +188,17 @@ closure 计划；return 位于 `if` / 循环块内同样按既有块作用域规
 ## 6. 非目标与已知限制
 
 * 模块根 / 模块 `init` 入口 / `macro` 入口内的 `return` —— **明确编译错误**（§3）。
-* **源码层写不出 `-> T`**（泛型返回约束）：返回约束在**定义点**求值，而类型参数不在
-  定义点的作用域内 —— 与「类型参数在函数体内不可引用」同源（def.md §7）。
-  约束**消解**机制本身由 `[call]` 的 `Call.ReturnConstraintResolvedByTypeSpec` 直接覆盖
-  （`body[4]` = `type_var T`，经 `biu_type_spec` 特化后按实参类型判定）。
-* 源码层 `f{Int}(...)` 特化调用的**运行时**行为本轮不验证。
-* **不改变任何类型判定规则**：`src/biu_rt/type_sys.c` / `type_sys.h` 本轮零改动；
-  返回值校验只是把 `biu_resolve_param_constraint_self` 与 `biu_obj_is_type`
-  当作只读工具消费。
+* 类型参数在返回约束中可用（例如 `def f{T: Any}(x: T) -> T`）：返回约束保存命名
+  `type_var` 占位符，在调用时按函数自身 / 外层类特化环境消解为实际类型。仍不支持同一
+  声明的类型参数默认表达式或类型参数自身的约束引用该声明自己的类型参数（def.md §7）。
+* **不改变任何类型判定规则**：返回值校验只消费 `biu_resolve_param_constraint_envs`
+  与 `biu_obj_is_type`；泛型环境改动见 type_sys.md §8.3。
 * `return` 表达式化、多返回值 / 元组返回、`finally` 类语义、尾调用优化、
   不可达代码诊断。
 * `async` / `await` 与返回值的交互；函数体常量折叠 / 内联。
-* 复合约束里未覆盖的消解形态：完全沿用 `biu_resolve_param_constraint_self` 的既有
-  能力与已知限制（与参数约束同源，不另行扩展）。
+* 复合约束里的类型参数 / `Self` 消解与参数约束同源，统一由
+  `biu_resolve_param_constraint_envs`（函数自身 → 外层类）承担；旧单环境
+  `biu_resolve_param_constraint_self` 仅保留给兼容路径。
 
 ---
 

@@ -58,8 +58,8 @@ qualifiedName = (Identifier() + Symbol("."))(0, inf) + Identifier()
 
 ### 2.2 变量名
 
-- `from … import v` 的 `v` 必须**确实存在于目标模块的公开名集合**（`publics`，[compile.md](../compile.md) §4：非下划线开头的名字）。不存在 → 「import 变量不存在：`<模块名>.<变量名>`」；下划线开头 → 「import 语句引入的变量名不是公开名：`<名>`」。
-- `builtin` 的公开名集合是**静态表**（`src/biuc/import.hpp` 的 `importBuiltinPublics()`，21 项（尾部追加 `convert`），与 `biu_module$init$builtin` 填充的模块变量环境一致，由 `test/import_test.cpp` 的 `Import.SemanticsBuiltinPublics` 用真实 builtin 对表守护）。
+- `from … import v` 的 `v` 必须**确实存在于目标模块的公开名集合**（`publics`，[compile.md](../compile.md) §4：非下划线开头的名字）。不存在 → 「import 变量不存在：`<模块名>.<变量名>`」；下划线开头 → 「import 语句引入的变量名不是公开名：`<名>`」。包根 module 若有可选实现文件 `<package name>.biu`，其公开名来自该实现；没有实现文件的包根与目录 module 公开名集合为**空表**，因此从这类目标导入变量必然在编译期报「import 变量不存在」。
+- `builtin` 的公开名集合是**静态表**（`src/biuc/import.hpp` 的 `importBuiltinPublics()`，27 项，与 `biu_module$init$builtin` 填充的模块变量环境一致，由 `test/import_test.cpp` 的 `Import.SemanticsBuiltinPublics` 用真实 builtin 对表守护）。
 
 ### 2.3 别名与绑定名
 
@@ -88,22 +88,26 @@ qualifiedName = (Identifier() + Symbol("."))(0, inf) + Identifier()
 3. **跨包一致性与自洽校验**（`$IR` 的 package 段只能有一个，故必须同包）：
    - 各层 `package.name` / `package.path` 必须相同，否则「import 模块名跨越 package 边界：`<模块名>`」——`Prefix::UNKNOWN` 的逐前缀解析理论上可「浅层按 ROOT 命中当前 package、深层退回 LIBS 命中别家 package」，链式 `biu_import` 无法表达换包，必须拒绝；
    - 每层 `parts` 必须是 `levels.back().parts` 的递增前缀，否则「import 解析结果不自洽：`<模块名>`」（防御）。
-4. **规范名投影**：记录 `packageName`（= 目标 package 名）、`canonicalParts`（= `levels.back().parts`，即**规范模块段**）、`canonicalHasSource`（每段是否有源文件）、`firstSegIndex`（首段模块在链中的下标：`levels.front().parts.size()`，0 = 包根 module 本身 / 1 = 包内第一段）。
+4. **规范名投影**：记录 `packageName`（= 目标 package 名）、`canonicalParts`（= `levels.back().parts`，即**规范模块段**）、`canonicalHasSource`（每段是否有源文件）、`firstSegIndex`（首段模块在链中的下标：`levels.front().parts.size()`，0 = 包根 module 本身 / 1 = 包内第一段）、`packageHasSource`（包根可选 `<package name>.biu` 是否存在）。
    **注意**：句法段 `segments` 与 `canonicalParts` 不等价——`LIBS.grammarlib.mod` 的 `segments = [grammarlib, mod]`，而 `levels[0].parts = []`（包根 module）、`levels[1].parts = ["mod"]`；IR 与代码生成一律用后者。
-5. **依赖目标登记**：有源文件的各层去重后追加进 `CompileContext::imports`（`semanticCheck()` 的返回值，由 `compile()` 环检测 + `emit` + `co_await`）。目录型 module（无同名 `.biu`）无需编译，不登记。
+5. **依赖目标登记**：有源文件的各层去重后追加进 `CompileContext::imports`（`semanticCheck()` 的返回值，由 `compile()` 环检测 + `emit` + `co_await`）。目录型 module（无同名 `.biu`）无需编译，不登记；包根有 `<package name>.biu` 实现时也登记（当前 module 自身就是该包根时跳过自依赖），因为链根初始化需要它。
 
 ### 3.2 目标编译完成后的绑定解析（`resolveImportBindings`）
 
-`compile()` 在全部目标 `co_await` 完成后调用 `CompileContext::resolveImportBindings(results)`：用各目标的 `publics`（`CompileResult::publics`）校验 §2.2 的变量存在性与公开性。目标未提供 public 表（如目录型 module）→ 跳过检查。
+`compile()` 在全部目标 `co_await` 完成后调用 `CompileContext::resolveImportBindings(results)`：对 `from … import v` **始终**执行 §2.2 的变量存在性与公开性检查。公开名表来源：
+
+* `builtin` → `importBuiltinPublics()` 静态表；
+* 有实现文件的目标 → `ResolvedImport::publics`（来自其 `CompileResult::publics`）；若应有实现却缺少编译结果 → 直接抛「import 目标模块缺少编译结果」编译错误，不得静默跳过；
+* 有可选实现的包根 module → `ResolvedImport::publics`（来自其 `<package name>.biu` 实现）；包根没有该文件或目录 module 没有实现文件 → 按 ImportEntry 的目标源文件信息确定为**空公开名表**，后续逐变量检查给出确定性的编译期失败。
+
+因此无源目标的 `from` 错误不再延迟到运行期；编译失败发生在产物落盘之前。
 
 ### 3.3 变量名注册（`VarRegister`）
 
-把 §2.3 的绑定名登记进 `ImportState::rootScope`（`{名字, isConst}`）并做重复检查；同时把公开名记入 `ImportState::publicNames`。`runTransforms` 在 VarRegister 阶段之后把这些名字汇总进 `CompileContext::publics`（规则键 `builtin/import`），使本模块的 import 绑定对下游模块可见。
+把 §2.3 的绑定名登记进 `ImportState::rootScope`（`{名字, isConst, rule}`）并做重复检查。`runTransforms` 在 VarRegister 阶段之后从 `rootScope` 收集**所有非下划线开头**的名字进 `CompileContext::publics`（保留来源规则键；import 绑定规则键为 `builtin/import`），因此 import 绑定与模块级声明一起成为公开名。
 
 `rootScope` 的语义是「**模块根 scope 已定义的名字**」——不限于 import 绑定：模块级 `let` /
-`const` 与 import 绑定共用同一个模块 closure（[var.md](var.md) §2），因此变量定义的
-VarRegister 也会查这张表并把自己的名字登记进去，两边互为对方的查重来源（两种源码顺序都能
-查出重名）。`let` / `const` 的名字**只进 `rootScope`、不进 `publicNames`**——它们不是导出。
+`const`、`def`、`class`、`enum`、`interface` 与 import 绑定共用同一个模块 closure（[var.md](var.md) §2），各自登记进 `rootScope` 并互为查重来源（两种源码顺序都能查出重名）。category=1 的分组 block 中的声明也在 VarRegister 登记；下划线开头的名字仍保留在 `rootScope` 中用于查重，但不会进入 `publics`。
 
 ### 3.4 语法转换（`SyntaxConvert`）
 
@@ -122,13 +126,13 @@ VarRegister 也会查这张表并把自己的名字登记进去，两边互为�
 | 规则 | 结构 |
 |---|---|
 | `$IR/import` | `subNodes = [$IR/import_pkg?, $IR/import_seg × N, $IR/import_bind…]` |
-| `$IR/import_pkg` | `subNodes = [Token(package 名)]`；`subId = 首段模块在链中的下标`（`0` = 首段就是 package 段本身，如 `LIBS.pkg` / `LIBS.pkg.mod`；`1` = 首段是包内第一段）。**`builtin` 目标不生成该节点**（runtime 内置名无 package 段）。package 段恒为目录型空白 module（包根 module 无实现文件 → init 恒 NULL） |
+| `$IR/import_pkg` | `subNodes = [Token(package 名), Token(包根实现标记)]`，标记为 `"1"`（存在 `<package name>.biu`）/ `"0"`（无实现）；`subId = 首段模块在链中的下标`（`0` = 首段就是 package 段本身，如 `LIBS.pkg` / `LIBS.pkg.mod`；`1` = 首段是包内第一段）。**`builtin` 目标不生成该节点**（runtime 内置名无 package 段）。实现标记决定链根 `biu_import(NULL, packageName, init)` 是否传包根 init |
 | `$IR/import_seg` | 规范模块段（`levels.back().parts`，**不含 package 段**）；`subNodes = [Token(段名)]`；`subId = 1` 该段有源文件（传 init 符号）/ `0` 目录型（传 NULL） |
 | `$IR/import_bind` | `subId = 0` 绑首段模块（下标由 `import_pkg.subId` 给出；无 `import_pkg` 时为链首）/ `1` 绑末段模块 / `2` 取末段模块的成员变量；`subNodes = [Token(变量名), Token(绑定名)]`（`subId 2` 才有两个 token） |
 
 配套：`builtin/pass → $IR/pass`（无操作语句，使 `$IR/func` 的函数体可整体降级）；`$IR/macro_*` 在生成侧为 no-op（运行期注册语义仍留空，[compile.md](../compile.md) §6.2）。
 
-### 5.2 生成序列（以 `import a.b as C`（package `pkg`）为例）
+### 5.2 生成序列（以 `import a.b as C`（package `pkg`，包根无实现文件）为例）
 
 完整名 = **规范 module 名** `pkg.a.b`（[module.md](../module.md) §5.4）：模块对象的 `body[0]`、入口符号 mangle 的输入、`moduleCache` 路径三者同一字符串。
 
@@ -161,7 +165,8 @@ llvm.return %arg1 : !llvm.ptr                                     ; init 返回�
 ```
 
 - `%arg0 / %arg1 / %arg2` = `$IR/func` 函数体的三个入口参数（`ctx` / `callee` / `args`，BIU_FN 契约，[runtime/layout.md](../runtime/layout.md) §6.2）；`biu_scope_define` 的目标模块就是 `callee`。
-- **链从 package 层起**：`biu_import(NULL, "pkg", NULL)` 构造 package 段（目录型空白 module——包根 module 恒无实现文件），随后逐规范段下行；`moduleCache` 的 trie 首层即 package 名，故跨 package 的同名 module 落在不同子树（[call.md](../runtime/call.md) §3.1）。`builtin` 无 package 段（runtime 内置全局名），链根直接是 `builtin`。
+- **链从 package 层起**：`biu_import(NULL, "pkg", NULL)` 构造 package 段（无实现的包根是目录型空白 module），随后逐规范段下行；`moduleCache` 的 trie 首层即 package 名，故跨 package 的同名 module 落在不同子树（[call.md](../runtime/call.md) §3.1）。`builtin` 无 package 段（runtime 内置全局名），链根直接是 `builtin`。
+- **包根实现文件**：`$IR/import_pkg` 的第二个 token 为 `"1"` 时，代码生成声明并取 `llvm.mlir.addressof @biu_module$init$<package name>`，作为链根 `biu_import(NULL, packageName, init)` 的第 4 实参；该 init 在进入子 module 前执行。标记为 `"0"` 时仍传 NULL。当前 module 自身就是该包根时，链根直接复用当前 module，不再调用自导入。
 - **根 `builtin` 的运行期身份**：根 `builtin` import 解析到当前运行期上下文已有的 canonical builtin（`ctx->builtins`）。锚点存在时直接复用同一 module 对象，不因 import 新建、重新初始化或替换 builtin；锚点为空时才首次构造并初始化一次。普通用户模块仍按既有 `moduleCache` 缓存/初始化语义处理。
 - **init 符号**：第 j 段的 init 符号 = `biu_module$init$` + mangle(package 名 + 段…段 j)——与编译该 module 时 `moduleFullName` 生成的符号一致（`compile_manager.cpp`）。
 - 绑定值：`importMod` → 首段模块（下标由 `$IR/import_pkg.subId` 给出）；`importModAlias` → 末段模块；`importVar*` → `llvm.call @biu_get(ctx, 末段模块, 变量名bytes)`。
@@ -209,13 +214,12 @@ libs/other_lib/mod.biu        # pass（与 grammarlib/mod.biu 叶段同名、不
 > （`grammar_test/exp/` 只有 `demo_var_member.biu` 保留，因为它演示的正是「导入的模块按名
 > 绑定为模块变量」）。
 
-`test/import_test.cpp`（`[import]`）分八组：解析（四形式 / 多变量 / 多段名）、解析负例、语义正例（builtin 特例、ROOT、LIBS、publics）、语义负例（裸头、模块不存在、缺 resolver、变量不存在、非公开名、名字冲突、**跨 package 边界**）、transform（`$IR/import` + `$IR/import_pkg` + `$IR/import_seg` 结构、`$IR/pass`）、MLIR 结构（`biu_import` / `biu_get` / `biu_scope_define` / `biu_bytes_new` 计数、全局常量数、规范名符号、`verify()`）、`CompileManager` 全流程（依赖编译 + `CompileResult::mlir` 文本，符号为规范全名）、**JIT 真实执行**（`convert-to-llvm` → `mlir::ExecutionEngine` → 调用 `biu_module$init$<规范名>`，断言模块变量环境真的多出 const 绑定且 `biu_set` 拒绝覆盖）。跨包唯一性由 `Import.CrossPackageSymbols`（两个 init 符号不同）与运行期用例 `ModuleCache.PackageIsolation` / `Import.PackageLevelChain` 守护。根 builtin 的 canonical 锚点身份在本文件的 `Import.JitImport*` 中通过夹具 `builtinMod` 断言；锚点/缓存运行期规则与后置 builtin import 分别由 `test/ops_test.cpp` 的 `Import.BuiltinAnchor*`、`test/def_test.cpp` 的 `Def.JitLateBuiltinImport` 与 `test/cli_test.cpp` 的 `Cli.LateBuiltinImportNativeAndJit` 守护。
+`test/import_test.cpp`（`[import]`）分八组：解析（四形式 / 多变量 / 多段名）、解析负例、语义正例（builtin 特例、ROOT、LIBS、publics）、语义负例（裸头、模块不存在、缺 resolver、变量不存在、非公开名、名字冲突、**跨 package 边界**、**包根/无源目录空公开名**、**有源目标缺编译结果**）、transform（`$IR/import` + `$IR/import_pkg` + `$IR/import_seg` 结构、`$IR/pass`）、MLIR 结构（`biu_import` / `biu_get` / `biu_scope_define` / `biu_bytes_new` 计数、全局常量数、规范名符号、`verify()`）、`CompileManager` 全流程（依赖编译 + `CompileResult::mlir` 文本，符号为规范全名）、**JIT 真实执行**（`convert-to-llvm` → `mlir::ExecutionEngine` → 调用 `biu_module$init$<规范名>`，断言模块变量环境真的多出 const 绑定且 `biu_set` 拒绝覆盖）。跨包唯一性由 `Import.CrossPackageSymbols`（两个 init 符号不同）与运行期用例 `ModuleCache.PackageIsolation` / `Import.PackageLevelChain` 守护。根 builtin 的 canonical 锚点身份在本文件的 `Import.JitImport*` 中通过夹具 `builtinMod` 断言；锚点/缓存运行期规则与后置 builtin import 分别由 `test/ops_test.cpp` 的 `Import.BuiltinAnchor*`、`test/def_test.cpp` 的 `Def.JitLateBuiltinImport` 与 `test/cli_test.cpp` 的 `Cli.LateBuiltinImportNativeAndJit` 守护。无源目标的编译失败发生在产物落盘前，由 `test/cli_test.cpp` 的 `Cli.BuildFromNoSourceModuleFails` 断言不生成可执行文件。包根可选实现的依赖登记/初始化链由 `Import.PackageRootImplementationChain`、`CompileManager.PackageRootPublicImport`、`ModuleCache.PackageRootInitCache` 与 `JitRun.PackageRootImport` 守护。
 
 ## 8. 已知限制与非目标
 
 - `builtin` 是 runtime 内置的**全局名**（无 package 段，直接位于 `moduleCache` 根表）；根 builtin import 以 `ctx->builtins` 为 canonical 锚点，锚点存在时复用同一对象，不创建第二个 builtin。若某 package 命名为 `builtin` 会与之冲突（保留名）。
-- 包根 module 恒为目录形态、无实现文件（[module.md](../module.md) §5），因此 package 段的 `mod_init` 恒为 NULL；`from LIBS.<包> import v` 这类「从包根取变量」的语句运行期必然取不到变量（编译期因无 publics 表而不校验）。
+- 包根 module 为目录形态，可有可选实现文件 `<package name>.biu`（[module.md](../module.md) §5）；存在时 package 段 `mod_init` 为该实现的 init 且公开名来自该实现。没有实现文件的包根/目录 module 公开名集合为空，`from LIBS.<包> import v` 这类「从包根取变量」在编译期报「import 变量不存在」，不等到运行期。
 - 不支持 `import *` 批量导入、嵌套 / 条件导入、多行续写。
 - 表达式求值 lowering 已实现一个子集（`expression-stmt` → `$IR/exp` → 栈式 runtime 调用，中间结果 push/pop 进当前帧临时槽，见 [exp.md](exp.md) §9）——import 之外的语句现在也能生成代码；仍未实现的是 [exp.md](exp.md) §9.3 的留空节点（`FuncCall` / `TypeSpec` / `Str` / `Self` / `FuncType` / `Is` / `And` / `Xor` / `Or` / `Await` / `Range`，编译期报错）。`$IR/macro_*` 的运行期注册语义同样留空（[compile.md](../compile.md) §6.2/§10）。
-- 前端尚未产出变量定义语句，`publics` 目前只由 import 绑定贡献（[compile.md](../compile.md) §4 的完整登记规则仍留空）。
 - 可执行文件生成（`link` 落盘）仍留空；MLIR 文本目前只存入编译结果。

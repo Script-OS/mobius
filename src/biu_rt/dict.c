@@ -229,6 +229,20 @@ static bool dict_key_hashable(runtime_ctx *ctx, biu_ptr key)
     return dict_hash_key(ctx, key, &h);
 }
 
+static bool dict_key_type_ok(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
+{
+    biu_ptr keyType = NULL, valueType = NULL;
+    if (!dict_param_types(ctx, dict, &keyType, &valueType))
+        return false;
+    (void)valueType;
+    if (!biu_obj_is_type(ctx, key, keyType))
+    {
+        dict_error(ctx);
+        return false;
+    }
+    return true;
+}
+
 static bool dict_value_type_ok(runtime_ctx *ctx, biu_ptr dict, biu_ptr value)
 {
     biu_ptr keyType = NULL, valueType = NULL;
@@ -341,7 +355,8 @@ static biu_ptr dict_method_self(runtime_ctx *ctx, biu_ptr callee)
 biu_ptr biu_dict_insert(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr value)
 {
     biu_object *impl = biu_dict_impl_of(ctx, dict);
-    if (impl == NULL || !dict_key_hashable(ctx, key) || !dict_value_type_ok(ctx, dict, value))
+    if (impl == NULL || !dict_key_type_ok(ctx, dict, key) || !dict_key_hashable(ctx, key) ||
+        !dict_value_type_ok(ctx, dict, value))
         return NULL;
     const biu_ptr prior = ctx->exception;
     bool exists = biu_hash_map_contains(ctx, impl, key);
@@ -368,7 +383,8 @@ biu_ptr biu_dict_insert(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr val
 biu_ptr biu_dict_put(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr value)
 {
     biu_object *impl = biu_dict_impl_of(ctx, dict);
-    if (impl == NULL || !dict_key_hashable(ctx, key) || !dict_value_type_ok(ctx, dict, value))
+    if (impl == NULL || !dict_key_type_ok(ctx, dict, key) || !dict_key_hashable(ctx, key) ||
+        !dict_value_type_ok(ctx, dict, value))
         return NULL;
     if (!biu_hash_map_set(ctx, impl, key, value))
     {
@@ -381,7 +397,7 @@ biu_ptr biu_dict_put(runtime_ctx *ctx, biu_ptr dict, biu_ptr key, biu_ptr value)
 biu_ptr biu_dict_remove(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
 {
     biu_object *impl = biu_dict_impl_of(ctx, dict);
-    if (impl == NULL || !dict_key_hashable(ctx, key))
+    if (impl == NULL || !dict_key_type_ok(ctx, dict, key) || !dict_key_hashable(ctx, key))
         return NULL;
     const biu_ptr prior = ctx->exception;
     bool exists = biu_hash_map_contains(ctx, impl, key);
@@ -419,7 +435,7 @@ biu_ptr biu_dict_size(runtime_ctx *ctx, biu_ptr dict)
 biu_ptr biu_dict_has(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
 {
     biu_object *impl = biu_dict_impl_of(ctx, dict);
-    if (impl == NULL || !dict_key_hashable(ctx, key))
+    if (impl == NULL || !dict_key_type_ok(ctx, dict, key) || !dict_key_hashable(ctx, key))
         return NULL;
     const biu_ptr prior = ctx->exception;
     bool exists = biu_hash_map_contains(ctx, impl, key);
@@ -626,7 +642,7 @@ static biu_ptr dict_index_set_native(runtime_ctx *ctx, biu_ptr callee, biu_ptr a
 biu_ptr biu_dict_index(runtime_ctx *ctx, biu_ptr dict, biu_ptr key)
 {
     biu_object *impl = biu_dict_impl_of(ctx, dict);
-    if (impl == NULL || !dict_key_hashable(ctx, key))
+    if (impl == NULL || !dict_key_type_ok(ctx, dict, key) || !dict_key_hashable(ctx, key))
         return NULL;
     biu_tuple *closure = biu_closure_create_with_parent(ctx->state, true, 2, NULL);
     if (closure == NULL)
@@ -906,7 +922,7 @@ biu_object *biu_dict_create_class(GCState *state, biu_object *classType, biu_obj
     protos[4] = mk_func(state, funcType, NULL, "builtin.Dict.find", dict_find_native,
                         (biu_ptr)anyType, valueName, keyAny, 1, true);
     protos[5] = mk_func(state, funcType, NULL, "builtin.Dict.iter", dict_iter_native,
-                        (biu_ptr)anyType, NULL, NULL, 0, true);
+                        (biu_ptr)iteratorType, NULL, NULL, 0, true);
     for (size_t i = 0; i < 6; ++i)
     {
         object_set_field(dictClass, BIU_CLASS_MEMBERS_BASE + (uint32_t)i, (biu_ptr)protos[i],

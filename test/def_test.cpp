@@ -882,17 +882,20 @@ TEST_CASE("Def.JitNestedClosureReadsLaterModuleBinding", "[def]")
 
 TEST_CASE("Def.JitUninitializedLaterModuleBindingErrors", "[def]")
 {
-    // 预分配的空槽不是 None/占位值：在 let a 之前调用函数必须报错；
-    // 随后初始化完成、清除错误后再调用则应成功。
+    // 预分配的空槽不是 None/占位值：在 let a 之前调用函数必须报错。表达式级
+    // 异常检查会立即结束调用方对 f() 所在表达式的求值并转入 try；初始化完成后再
+    // 调用 f 应能读到后来的绑定。
     DefFixture f;
     biu_object *mod = f.jitRun(
         "def f() -> Any:\n"
         "    return a\n"
-        "f()\n"
+        "try:\n"
+        "    f()\n"
+        "except:\n"
+        "    pass\n"
         "let a: Any = 42\n",
-        "lateuninit", /*keepException=*/true);
-    REQUIRE(f.ctx.exception != nullptr);
-    f.ctx.exception = nullptr;
+        "lateuninit");
+    REQUIRE(f.ctx.exception == nullptr);
 
     biu_ptr fn = f.moduleVarValue(mod, "f");
     REQUIRE(fn != nullptr);
@@ -957,6 +960,92 @@ TEST_CASE("Def.JitDefaultThunkCapturesOuter", "[def]")
     REQUIRE(inner != nullptr);
     CHECK(f.call(inner, {}) == nullptr);
     CHECK(f.ctx.exception == nullptr);
+}
+
+TEST_CASE("Def.JitGenericTypeParamScope", "[def]")
+{
+    // 类型参数在声明作用域内：值参数约束、返回约束、函数体读取实际类型值、
+    // 值参数 / 类型参数默认、特化约束失败，以及嵌套函数按外层特化捕获。
+    DefFixture f;
+    f.jitRun(R"BIU(
+def same{T: Any}(x: T) -> T:
+    return x
+
+def type_of{T: Any}(x: T) -> Any:
+    return T
+
+def typed_default{T: Any = Int}(x: T = None) -> T:
+    return x
+
+def type_default_uses_param{T: Any}(x: Any = T) -> Any:
+    return x
+
+let a: Any = same{Int}(1)
+let b: Any = same{Str}("ok")
+let t: Any = type_of{Int}(0)
+let d: Any = typed_default{}(2)
+let e: Any = typed_default{Int}()
+let f: Any = type_default_uses_param{Int}()
+if a == 1 and b == "ok" and t is Int and d == 2 and e is None and f is Int:
+    pass
+else:
+    raise 1
+
+def reject() -> Any:
+    try:
+        let bad: Any = same{Str}(1)
+    except Any:
+        return True
+    return False
+if reject():
+    pass
+else:
+    raise 2
+
+let saved: Any = None
+def outer{T: Any}(x: T) -> Any:
+    def inner() -> Any:
+        return T
+    saved = inner
+let o: Any = outer{Int}(0)
+let savedT: Any = saved()
+if savedT is Int:
+    pass
+else:
+    raise 3
+
+def local() -> Any:
+    def gen{U: Any}(x: U) -> U:
+        return x
+    return gen{Int}(7)
+if local() == 7:
+    pass
+else:
+    raise 4
+pass
+)BIU",
+                   "generic_scope");
+    CHECK(f.ctx.exception == nullptr);
+}
+
+TEST_CASE("Def.GenericTypeParamReadOnly", "[def]")
+{
+    // 类型参数名是只读绑定；赋值在生成期被拒绝。
+    AST finalAst = compileText(
+        "def f{T: Any}(x: T) -> Any:\n"
+        "    T = Any\n"
+        "    return 0\n");
+    std::string message = "<no exception>";
+    try
+    {
+        (void)generateIR(mlirContext(), finalAst, u8"def_demo.generic_ro");
+    }
+    catch (const std::exception &e)
+    {
+        message = e.what();
+    }
+    UNSCOPED_INFO("message=" << message);
+    CHECK(message.find("不能给 const 变量赋值") != std::string::npos);
 }
 
 TEST_CASE("Def.CapturedConstWriteRejected", "[def]")
@@ -1294,22 +1383,15 @@ TEST_CASE("Return.JitFallthroughUnderConcreteConstraint", "[return]")
 
 TEST_CASE("Return.JitSpecCallReturnValue", "[return]")
 {
-    // ⑰ 泛型函数（带类型参数表）与 `return` 共存：定义与函数体生成正常。
-    //
-    // 两处**已知限制**（都不属本轮范围，但必须如实记录，见 docs/grammar/return.md §6）：
-    //   ① 源码层写不出 `-> T`——返回约束在**定义点**求值，而类型参数不在定义点作用域内
-    //      （与「类型参数在函数体内不可引用」同源，docs/grammar/def.md §7）；
-    //   ② 源码层 `f{Int}(...)` 的特化调用路径本轮不验证其运行时行为。
-    // 因此返回值约束的**消解 → 判定**这条机制由 `[call]` 的
-    // `Call.ReturnConstraintResolvedByTypeSpec` 直接覆盖（body[4] = type_var T，
-    // 经 biu_type_spec 特化后按实参类型判定），本用例只锁定「定义 + return 体可生成」。
-    CHECK_NOTHROW(compileText("def f{T: Any}(a: Any) -> Any:\n    return a\n"));
+    // ⑰ 泛型函数（带类型参数表）与 `return` 共存：返回约束可以写 T，特化调用按实际类型判定。
+    // 更完整的声明作用域用例见 `Def.JitGenericTypeParamScope`。
+    CHECK_NOTHROW(compileText("def f{T: Any}(a: T) -> T:\n    return a\n"));
 
-    // 返回约束是具体类型时，泛型函数的 return 体同样照常生成
     DefFixture f;
     biu_object *mod = f.jitRun(
-        "def f{T: Any}(a: Any) -> Any:\n"
-        "    return a\n",
+        "def f{T: Any}(a: T) -> T:\n"
+        "    return a\n"
+        "let v: Any = f{Int}(3)\n",
         "retspec");
     REQUIRE(f.ctx.exception == nullptr);
     biu_ptr fnObj = f.moduleVarValue(mod, "f");

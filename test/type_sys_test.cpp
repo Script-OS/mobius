@@ -88,6 +88,20 @@ namespace
         return pd;
     }
 
+    // 无名参数描述（函数类型字面量风格：参数名槽 NULL）
+    biu_tuple *makeUnnamedParamDesc(GCState *state, const std::vector<biu_ptr> &types)
+    {
+        size_t n = types.size();
+        biu_tuple *pd = createGCTuple(state, true, n * BIU_PARAM_STRIDE);
+        for (size_t i = 0; i < n; ++i)
+        {
+            pd->value[i * BIU_PARAM_STRIDE + BIU_PARAM_NAME_OFF] = nullptr;
+            pd->value[i * BIU_PARAM_STRIDE + BIU_PARAM_TYPE_OFF] = types[i];
+            pd->value[i * BIU_PARAM_STRIDE + BIU_PARAM_DEFAULT_OFF] = nullptr;
+        }
+        return pd;
+    }
+
     // 成员索引表（§5.3）：value 长度 2 的倍数；(成员名, 成员类型约束)
     biu_tuple *makeMemberIndex(GCState *state, const std::vector<std::pair<const char *, biu_ptr>> &members)
     {
@@ -227,20 +241,21 @@ namespace
             interSym = makeSymbol(state, "Intersection", nullptr);
 
             // builtin 锚点经合成 module 对象（builtin.md §4）：ctx->builtins = module 对象，
-            // 判定函数经其 closure 变量环境按名解析锚点（Any / TypeSpec / TypeExp / Interface /
-            // Union / Intersection）；ctx->builtins 为 NULL = 未注册 → 保守降级。
+            // 判定函数经其 closure 变量环境按名解析锚点（Any / TypeVar / TypeSpec / TypeExp /
+            // Interface / Union / Intersection）；ctx->builtins 为 NULL = 未注册 → 保守降级。
             // （ctx->builtins 是普通指针字段，GC 不追踪——module 对象 pin=true 保持存活）
             biu_object *mod = createGCObject(state, true, nullptr, nullptr, 2);
             mod->extendType = BIU_MODULE_EXTEND_TYPE;
             object_set_field(mod, BIU_MODULE_NAME_FIELD, (biu_ptr)makeBytes(state, "builtin"), FIELD_TAG_COMMON);
             // closure 布局（layout.md §4）：[0] = 父 closure，变量从 BIU_CLOSURE_VAR_BASE 起
-            biu_tuple *vars = createGCTuple(state, true, 6 + BIU_CLOSURE_VAR_BASE);
+            biu_tuple *vars = createGCTuple(state, true, 7 + BIU_CLOSURE_VAR_BASE);
             vars->value[BIU_CLOSURE_VAR_BASE + 0] = (biu_ptr)mkVarDesc("Any", (biu_ptr)any);
             vars->value[BIU_CLOSURE_VAR_BASE + 1] = (biu_ptr)mkVarDesc("TypeSpec", (biu_ptr)typeSpecType);
             vars->value[BIU_CLOSURE_VAR_BASE + 2] = (biu_ptr)mkVarDesc("TypeExp", (biu_ptr)typeExpType);
             vars->value[BIU_CLOSURE_VAR_BASE + 3] = (biu_ptr)mkVarDesc("Interface", (biu_ptr)interfaceType);
             vars->value[BIU_CLOSURE_VAR_BASE + 4] = (biu_ptr)mkVarDesc("Union", (biu_ptr)unionSym);
             vars->value[BIU_CLOSURE_VAR_BASE + 5] = (biu_ptr)mkVarDesc("Intersection", (biu_ptr)interSym);
+            vars->value[BIU_CLOSURE_VAR_BASE + 6] = (biu_ptr)mkVarDesc("TypeVar", (biu_ptr)typeVarType);
             object_set_field(mod, BIU_MODULE_VARS_FIELD, (biu_ptr)vars, FIELD_TAG_COMMON);
             ctx.builtins = (biu_ptr)mod;
 
@@ -345,14 +360,26 @@ namespace
             return sym;
         }
 
-        // interface（§12）：body[1] = 接口描述表（2 倍数；(名, biu_field 约束)）
-        biu_object *makeInterface(GCState *s, const char *name, biu_tuple *desc)
+        // interface（§12）：body[1] = 接口描述表（2 倍数；(名, biu_field 约束)）、
+        // body[2] = 方法参数签名表（与成员索引对齐；此夹具默认全是属性，槽全 NULL）。
+        biu_object *makeInterfaceWithSigs(GCState *s, const char *name, biu_tuple *desc,
+                                          biu_tuple *sigs)
         {
-            biu_object *i = createGCObject(s, true, (biu_ptr)interfaceType, nullptr, 2);
+            biu_object *i = createGCObject(s, true, (biu_ptr)interfaceType, nullptr, 3);
             i->extendType = BIU_INTERFACE_EXTEND_TYPE;
             object_set_field(i, BIU_INTERFACE_NAME_FIELD, (biu_ptr)makeBytes(s, name), FIELD_TAG_COMMON);
             object_set_field(i, BIU_INTERFACE_DESC_FIELD, (biu_ptr)desc, FIELD_TAG_COMMON);
+            object_set_field(i, BIU_INTERFACE_METHOD_SIGS_FIELD, (biu_ptr)sigs, FIELD_TAG_COMMON);
             return i;
+        }
+
+        biu_object *makeInterface(GCState *s, const char *name, biu_tuple *desc)
+        {
+            const size_t memberCount = desc != nullptr ? desc->size / 2 : 0;
+            biu_tuple *sigs = createGCTuple(s, true, memberCount);
+            for (size_t i = 0; i < memberCount; i++)
+                sigs->value[i] = nullptr;
+            return makeInterfaceWithSigs(s, name, desc, sigs);
         }
 
         // 接口描述表：value[n*2] = 名、value[n*2+1] = biu_field_create(约束, tag)
@@ -443,6 +470,7 @@ TEST_CASE("TypeSys.LayoutConstants", "[type_sys]")
     // interface（§12）
     CHECK(BIU_INTERFACE_NAME_FIELD == 0);
     CHECK(BIU_INTERFACE_DESC_FIELD == 1);
+    CHECK(BIU_INTERFACE_METHOD_SIGS_FIELD == 2);
     CHECK(BIU_INTERFACE_EXTEND_TYPE == 7);
     // type_exp（§13）
     CHECK(BIU_TYPE_EXP_KIND_FIELD == 0);
@@ -649,6 +677,89 @@ TEST_CASE("TypeSys.TypeSpecLayering", "[type_sys]")
     CHECK((biu_ptr)biu_field_get_ptr(((biu_object *)sG2)->body[BIU_TYPE_SPEC_RAW_FIELD]) == (biu_ptr)gen);
 }
 
+TEST_CASE("TypeSys.TypeSpecStructuralEquivalence", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_tuple *sameMembers = makeMemberIndex(f.state, {{"x", (biu_ptr)f.any}});
+    biu_object *classC = f.makeClass(f.state, "C", sameMembers, nullptr);
+    biu_object *classD = f.makeClass(f.state, "D", sameMembers, nullptr);
+    biu_object *gen = f.makeClass(f.state, "Gen", nullptr, nullptr, nullptr,
+                                  (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *otherGen = f.makeClass(f.state, "OtherGen", nullptr, nullptr, nullptr,
+                                       (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+
+    auto oneArg = [&](biu_ptr v) {
+        biu_tuple *t = createGCTuple(f.state, true, 1);
+        t->value[0] = v;
+        return t;
+    };
+
+    biu_tuple *argC = oneArg((biu_ptr)classC);
+    biu_tuple *argD = oneArg((biu_ptr)classD);
+    biu_ptr spec1 = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)argC);
+    biu_ptr spec2 = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)argC);
+    biu_ptr specD = biu_type_spec(&f.ctx, (biu_ptr)gen, (biu_ptr)argD);
+    biu_ptr specOther = biu_type_spec(&f.ctx, (biu_ptr)otherGen, (biu_ptr)argC);
+    REQUIRE(spec1 != nullptr);
+    REQUIRE(spec2 != nullptr);
+    REQUIRE(specD != nullptr);
+    REQUIRE(specOther != nullptr);
+    REQUIRE(spec1 != spec2); // 不做驻留 / 规范化：运行期仍是两个对象
+
+    // 独立求值的相同特化双向等价；不同实参 / 不同原始类型不相等。
+    CHECK(biu_type_is_type(&f.ctx, spec1, spec2) == true);
+    CHECK(biu_type_is_type(&f.ctx, spec2, spec1) == true);
+    CHECK(biu_type_is_type(&f.ctx, spec1, specD) == false);
+    CHECK(biu_type_is_type(&f.ctx, specD, spec1) == false);
+    CHECK(biu_type_is_type(&f.ctx, spec1, specOther) == false);
+    CHECK(biu_type_is_type(&f.ctx, specOther, spec1) == false);
+
+    // 原始类型扩展保持不变；反向不成立。
+    CHECK(biu_type_is_type(&f.ctx, spec1, (biu_ptr)gen) == true);
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)gen, spec1) == false);
+
+    // 实例的类型是其中一个特化时，满足结构等价的另一个特化约束。
+    biu_ptr specInst = (biu_ptr)createGCObject(f.state, true, spec1, nullptr, 0);
+    CHECK(biu_obj_is_type(&f.ctx, specInst, spec2) == true);
+    CHECK(biu_obj_is_type(&f.ctx, specInst, specD) == false);
+    CHECK(biu_obj_is_type(&f.ctx, specInst, (biu_ptr)gen) == true);
+
+    // 嵌套特化递归比较：List{Box{Int}} 与另一次求值的同构类型等价；
+    // 内层实参不同的嵌套特化不等价。
+    biu_object *listClass = f.makeClass(f.state, "ListLike", nullptr, nullptr, nullptr,
+                                        (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *boxClass = f.makeClass(f.state, "BoxLike", nullptr, nullptr, nullptr,
+                                       (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_ptr boxC1 = biu_type_spec(&f.ctx, (biu_ptr)boxClass, (biu_ptr)argC);
+    biu_ptr boxC2 = biu_type_spec(&f.ctx, (biu_ptr)boxClass, (biu_ptr)argC);
+    biu_ptr boxD = biu_type_spec(&f.ctx, (biu_ptr)boxClass, (biu_ptr)argD);
+    REQUIRE(boxC1 != nullptr);
+    REQUIRE(boxC2 != nullptr);
+    REQUIRE(boxD != nullptr);
+    biu_ptr outer1 = biu_type_spec(&f.ctx, (biu_ptr)listClass, (biu_ptr)oneArg(boxC1));
+    biu_ptr outer2 = biu_type_spec(&f.ctx, (biu_ptr)listClass, (biu_ptr)oneArg(boxC2));
+    biu_ptr outerD = biu_type_spec(&f.ctx, (biu_ptr)listClass, (biu_ptr)oneArg(boxD));
+    REQUIRE(outer1 != nullptr);
+    REQUIRE(outer2 != nullptr);
+    REQUIRE(outerD != nullptr);
+    CHECK(biu_type_is_type(&f.ctx, outer1, outer2) == true);
+    CHECK(biu_type_is_type(&f.ctx, outer2, outer1) == true);
+    CHECK(biu_type_is_type(&f.ctx, outer1, outerD) == false);
+    CHECK(biu_type_is_type(&f.ctx, outerD, outer1) == false);
+
+    // 层数不同或每层实参数不同均不等价。
+    biu_ptr layered = biu_type_spec(&f.ctx, spec1, (biu_ptr)argC);
+    REQUIRE(layered != nullptr);
+    CHECK(biu_type_is_type(&f.ctx, spec1, layered) == false);
+    biu_object *emptyLayerSpec = f.makeSpec(f.state, gen, {{}});
+    CHECK(biu_type_is_type(&f.ctx, spec1, (biu_ptr)emptyLayerSpec) == false);
+    biu_object *twoLayerSpec = f.makeSpec(f.state, gen, {{(biu_ptr)classC}, {(biu_ptr)classC}});
+    CHECK(biu_type_is_type(&f.ctx, spec1, (biu_ptr)twoLayerSpec) == false);
+
+    // 类对象仍按身份：成员结构相同不代表同一类。
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)classC, (biu_ptr)classD) == false);
+}
+
 // ---------------------------------------------------------------------------
 // 3. biu_fill_type_var（§8.2）
 // ---------------------------------------------------------------------------
@@ -723,6 +834,66 @@ TEST_CASE("TypeSys.FillTypeVar", "[type_sys]")
     // 错误：env / target 非类型特化对象
     f.ctx.exception = nullptr;
     CHECK(biu_fill_type_var(&f.ctx, (biu_ptr)gen, (biu_ptr)target1L) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 3b. 命名 type_var / 函数→类两层环境消解（任务 10.1）
+// ---------------------------------------------------------------------------
+TEST_CASE("TypeSys.NamedTypeVarAndEnvResolution", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_ptr named = biu_named_type_var(&f.ctx, (biu_ptr)makeBytes(f.state, "T"), false);
+    REQUIRE(named != nullptr);
+    CHECK(((biu_object *)named)->type == (biu_ptr)f.typeVarType);
+    CHECK(((biu_object *)named)->extendType == BIU_TYPE_VAR_EXTEND_TYPE);
+    CHECK(bytesEqCStr((biu_ptr)biu_field_get_ptr(((biu_object *)named)->body[BIU_TYPE_VAR_NAME_FIELD]), "T"));
+    CHECK_FALSE(biu_is_self_type(named));
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr);
+    CHECK(biu_is_self_type((biu_ptr)selfVar));
+
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+    biu_tuple *funcSpec = makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr});
+    biu_object *rawDesc = f.makeFuncDesc(f.state, nullptr, nullptr, nullptr, (biu_ptr)funcSpec);
+    biu_object *funcEnv = f.makeSpec(f.state, rawDesc, {{(biu_ptr)classX}});
+
+    // 函数自身环境：T → X。
+    CHECK(biu_resolve_param_constraint_envs(&f.ctx, funcEnv, rawDesc, NULL, NULL, named, NULL) ==
+          (biu_ptr)classX);
+    CHECK(f.ctx.exception == nullptr);
+
+    // Self 仍按 selfSource 的当前类型解析（类对象 → 自身）。
+    CHECK(biu_resolve_param_constraint_envs(&f.ctx, NULL, NULL, NULL, NULL, (biu_ptr)selfVar,
+                                            (biu_ptr)classY) == (biu_ptr)classY);
+
+    // 类环境：Box{E} 的 E → Y；嵌套的 ListLike{E} 即使 ListLike 的参数名是 T，也按
+    // 外层类环境的 E 递归消去（不要求占位符名等于被嵌套类型的参数名）。
+    biu_object *listClass = f.makeClass(
+        f.state, "ListLike", nullptr, nullptr, nullptr,
+        (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *genClass = f.makeClass(
+        f.state, "Gen", nullptr, nullptr, nullptr,
+        (biu_ptr)makeParamDesc(f.state, {"E"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *tvE = f.makeTypeVar(f.state, "E");
+    biu_object *nested = f.makeSpec(f.state, listClass, {{(biu_ptr)tvE}});
+    biu_object *classEnv = f.makeSpec(f.state, genClass, {{(biu_ptr)classY}});
+    CHECK(biu_resolve_param_constraint_envs(&f.ctx, NULL, NULL, classEnv, genClass,
+                                            (biu_ptr)tvE, (biu_ptr)classEnv) ==
+          (biu_ptr)classY);
+    biu_ptr resolvedNested = biu_resolve_param_constraint_envs(
+        &f.ctx, NULL, NULL, classEnv, genClass, (biu_ptr)nested, (biu_ptr)classEnv);
+    REQUIRE(resolvedNested != nullptr);
+    biu_tuple *layers = TypeSysTestFixture::specLayers((biu_object *)resolvedNested);
+    REQUIRE(layers != nullptr);
+    REQUIRE(layers->size == 1);
+    CHECK(((biu_tuple *)layers->value[0])->value[0] == (biu_ptr)classY);
+
+    // 名字不在任何环境 → 置错。
+    biu_object *tvZ = f.makeTypeVar(f.state, "Z");
+    f.ctx.exception = nullptr;
+    CHECK(biu_resolve_param_constraint_envs(&f.ctx, funcEnv, rawDesc, NULL, NULL,
+                                            (biu_ptr)tvZ, NULL) == nullptr);
     CHECK(f.ctx.exception != nullptr);
 }
 
@@ -1155,6 +1326,87 @@ TEST_CASE("TypeSys.TypeIsTypeFuncDesc", "[type_sys]")
 
     // base 为函数描述对象但 type 不是 → 假
     CHECK(biu_type_is_type(&f.ctx, (biu_ptr)base, (biu_ptr)f2) == false);
+}
+
+TEST_CASE("TypeSys.FuncDescUnnamedParamNames", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *base = f.makeClass(f.state, "Base", nullptr, nullptr);
+    biu_tuple *mixins = createGCTuple(f.state, true, 1);
+    mixins->value[0] = (biu_ptr)base;
+    biu_object *derived = f.makeClass(f.state, "Derived", nullptr, mixins);
+
+    // 具名实际函数对无名目标函数类型：名称不参与，参数逆变 / 返回协变仍检查。
+    biu_object *namedActual = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)derived,
+        makeParamDesc(f.state, {"x"}, {(biu_ptr)base}, {nullptr}));
+    biu_object *unnamedTarget = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)base,
+        makeUnnamedParamDesc(f.state, {(biu_ptr)derived}));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)namedActual, (biu_ptr)unnamedTarget) == true);
+
+    // 目标侧具名时仍比较名称：实际无名 → 假；不同名 → 假。
+    biu_object *unnamedActual = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)derived,
+        makeUnnamedParamDesc(f.state, {(biu_ptr)base}));
+    biu_object *namedTarget = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)base,
+        makeParamDesc(f.state, {"x"}, {(biu_ptr)derived}, {nullptr}));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)unnamedActual, (biu_ptr)namedTarget) == false);
+
+    biu_object *namedTargetOther = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)base,
+        makeParamDesc(f.state, {"y"}, {(biu_ptr)derived}, {nullptr}));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)namedActual, (biu_ptr)namedTargetOther) == false);
+
+    // 参数逆变 / 返回协变不兼容仍为假。
+    biu_object *narrowParam = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)derived,
+        makeUnnamedParamDesc(f.state, {(biu_ptr)derived}));
+    biu_object *baseParamTarget = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)base,
+        makeUnnamedParamDesc(f.state, {(biu_ptr)base}));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)narrowParam, (biu_ptr)baseParamTarget) == false);
+
+    biu_object *baseReturn = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)base,
+        makeUnnamedParamDesc(f.state, {(biu_ptr)base}));
+    biu_object *derivedReturnTarget = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)derived,
+        makeUnnamedParamDesc(f.state, {(biu_ptr)derived}));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)baseReturn, (biu_ptr)derivedReturnTarget) == false);
+}
+
+TEST_CASE("TypeSys.FuncDescZeroArg", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *base = f.makeClass(f.state, "Base", nullptr, nullptr);
+    biu_tuple *mixins = createGCTuple(f.state, true, 1);
+    mixins->value[0] = (biu_ptr)base;
+    biu_object *derived = f.makeClass(f.state, "Derived", nullptr, mixins);
+    biu_tuple *empty = createGCTuple(f.state, true, 0);
+
+    // 缺失参数表（零参数 def）与空参数表（{ -> T}）等价，仍比较返回协变。
+    biu_object *missing = f.makeFuncDesc(f.state, nullptr, (biu_ptr)base, nullptr);
+    biu_object *emptyParams = f.makeFuncDesc(f.state, nullptr, (biu_ptr)base, empty);
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)missing, (biu_ptr)emptyParams) == true);
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)emptyParams, (biu_ptr)missing) == true);
+
+    biu_object *missingDerivedRet = f.makeFuncDesc(f.state, nullptr, (biu_ptr)derived, nullptr);
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)missing, (biu_ptr)missingDerivedRet) == false);
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)missingDerivedRet, (biu_ptr)missing) == true);
+
+    // 零参数与非零参数不兼容；非空但畸形的参数表仍为 false。
+    biu_object *oneParam = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)base,
+        makeUnnamedParamDesc(f.state, {(biu_ptr)base}));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)missing, (biu_ptr)oneParam) == false);
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)emptyParams, (biu_ptr)oneParam) == false);
+
+    biu_object *malformed = f.makeFuncDesc(
+        f.state, nullptr, (biu_ptr)base, (biu_tuple *)makeBytes(f.state, "bad-arg-desc"));
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)malformed, (biu_ptr)missing) == false);
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)malformed, (biu_ptr)emptyParams) == false);
 }
 
 TEST_CASE("TypeSys.TypeIsTypeInterface", "[type_sys]")
@@ -2100,6 +2352,161 @@ TEST_CASE("TypeSys.CallOpMatch", "[type_sys]")
         CHECK(nativeValue(r) == 11); // 左表实现胜出
         CHECK(g_opA.calls == 1);
         CHECK(g_opB.calls == 0);
+    }
+}
+
+TEST_CASE("TypeSys.OpAvailability", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *selfVar = f.makeTypeVar(f.state, nullptr); // 不带名字 = Self
+    auto inst = [&](biu_object *cls) {
+        return createGCObject(f.state, true, (biu_ptr)cls, nullptr, 0);
+    };
+    auto newTable = [&]() {
+        biu_tuple *t = createGCTuple(f.state, true, BIU_OP_COUNT);
+        for (int i = 0; i < BIU_OP_COUNT; ++i)
+            t->value[i] = nullptr;
+        return t;
+    };
+    auto group = [&](std::initializer_list<biu_ptr> items) {
+        biu_tuple *t = createGCTuple(f.state, true, items.size());
+        size_t i = 0;
+        for (biu_ptr v : items)
+            t->value[i++] = v;
+        return t;
+    };
+    biu_tuple *paramsAny =
+        makeParamDesc(f.state, {"left", "right"}, {(biu_ptr)f.any, (biu_ptr)f.any}, {nullptr, nullptr});
+    biu_object *fnBinA = f.makeFunction(
+        f.state, f.makeFuncDesc(f.state, (biu_ptr)makeNative(f.state, mockOpImplA), (biu_ptr)f.any, paramsAny),
+        nullptr);
+
+    auto reset = [&]() {
+        g_opA = OpCallRecord{};
+        g_opB = OpCallRecord{};
+        f.ctx.exception = nullptr;
+    };
+    auto availability = [&](biu_op_index op, biu_ptr left, biu_ptr right, bool *matchedOut,
+                            bool *errorOut) {
+        bool error = false;
+        bool matched = biu_op_has_impl(&f.ctx, op, left, right, &error);
+        *matchedOut = matched;
+        *errorOut = error;
+    };
+
+    // 1. 左表命中：仅查询，不调用实现。
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[BIU_OP_IDX_ADD] = (biu_ptr)group({(biu_ptr)selfVar, (biu_ptr)classY, (biu_ptr)fnBinA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        bool matched = false;
+        bool error = false;
+        availability(BIU_OP_IDX_ADD, (biu_ptr)x, (biu_ptr)y, &matched, &error);
+        CHECK(matched);
+        CHECK(!error);
+        CHECK(f.ctx.exception == nullptr);
+        CHECK(g_opA.calls == 0); // 查询不执行实现
+    }
+
+    // 2. 左表无匹配 → 反射右表命中；实参顺序不影响查询结果。
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[BIU_OP_IDX_ADD] = (biu_ptr)group({(biu_ptr)classX, (biu_ptr)selfVar, (biu_ptr)fnBinA});
+        object_set_field(classY, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        bool matched = false;
+        bool error = false;
+        availability(BIU_OP_IDX_ADD, (biu_ptr)x, (biu_ptr)y, &matched, &error);
+        CHECK(matched);
+        CHECK(!error);
+        CHECK(f.ctx.exception == nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 3. 两侧都没有表 → 无匹配且不置错。
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        reset();
+        bool matched = true;
+        bool error = false;
+        availability(BIU_OP_IDX_ADD, (biu_ptr)x, (biu_ptr)y, &matched, &error);
+        CHECK(!matched);
+        CHECK(!error);
+        CHECK(f.ctx.exception == nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 4. 约束不匹配（承载侧约束非 Self）→ 无匹配、不置错。
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[BIU_OP_IDX_ADD] = (biu_ptr)group({(biu_ptr)classX, (biu_ptr)classY, (biu_ptr)fnBinA});
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        bool matched = true;
+        bool error = false;
+        availability(BIU_OP_IDX_ADD, (biu_ptr)x, (biu_ptr)y, &matched, &error);
+        CHECK(!matched);
+        CHECK(!error);
+        CHECK(f.ctx.exception == nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 5. 畸形 op_impl_list（长度非 3 的倍数）→ 置错并报告 error。
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+        biu_tuple *t = newTable();
+        t->value[BIU_OP_IDX_ADD] = (biu_ptr)createGCTuple(f.state, true, 1); // 非法组长度
+        object_set_field(classX, BIU_CLASS_OP_TABLE_FIELD, (biu_ptr)t, FIELD_TAG_COMMON);
+        reset();
+        bool matched = true;
+        bool error = false;
+        availability(BIU_OP_IDX_ADD, (biu_ptr)x, (biu_ptr)y, &matched, &error);
+        CHECK(!matched);
+        CHECK(error);
+        CHECK(f.ctx.exception != nullptr);
+        CHECK(g_opA.calls == 0);
+    }
+
+    // 6. 非法查询入参（Convert / 操作数 arity 不符）同样报告错误状态。
+    {
+        biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+        biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+        biu_object *x = inst(classX);
+        biu_object *y = inst(classY);
+
+        reset();
+        bool matched = true;
+        bool error = false;
+        availability(BIU_OP_IDX_CONVERT, (biu_ptr)x, (biu_ptr)y, &matched, &error);
+        CHECK(!matched);
+        CHECK(error);
+        CHECK(f.ctx.exception != nullptr);
+
+        reset();
+        availability(BIU_OP_IDX_ADD, (biu_ptr)x, nullptr, &matched, &error);
+        CHECK(!matched);
+        CHECK(error);
+        CHECK(f.ctx.exception != nullptr);
+        CHECK(g_opA.calls == 0);
     }
 }
 
@@ -3127,4 +3534,137 @@ TEST_CASE("TypeSys.NewRejectsBareGenericClass", "[type_sys]")
     f.ctx.exception = nullptr;
     CHECK(biu_new(&f.ctx, (biu_ptr)generic, nullptr, nullptr) == nullptr);
     CHECK(f.ctx.exception != nullptr);
+}
+
+TEST_CASE("TypeSys.InterfaceSignaturePlaceholderFill", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+    biu_object *tvT = f.makeTypeVar(f.state, "T");
+
+    // 泛型函数 G{T} 与其特化环境 G{X}；接口方法约束中的 T 应按 env 消去。
+    biu_object *gen = f.makeFuncDesc(
+        f.state, nullptr, nullptr, nullptr,
+        (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *env = f.makeSpec(f.state, gen, {{(biu_ptr)classX}});
+
+    // (a) 返回约束已是具体类，只有方法签名表的参数约束是 T：必须识别签名表里的占位符。
+    {
+        biu_tuple *desc = f.makeIfaceDesc(f.state, {{"m", (biu_ptr)classY}});
+        biu_tuple *sig = makeParamDesc(f.state, {"x"}, {(biu_ptr)tvT}, {nullptr});
+        biu_tuple *sigs = createGCTuple(f.state, true, 1);
+        sigs->value[0] = (biu_ptr)sig;
+        biu_object *iface = f.makeInterfaceWithSigs(f.state, "ISig", desc, sigs);
+        f.ctx.exception = nullptr;
+        biu_ptr filled = biu_resolve_param_constraint_self(&f.ctx, env, gen, (biu_ptr)iface, nullptr);
+        REQUIRE(filled != nullptr);
+        CHECK(filled != (biu_ptr)iface);
+        CHECK(f.ctx.exception == nullptr);
+        biu_object *out = (biu_object *)filled;
+        CHECK(out->extendType == BIU_INTERFACE_EXTEND_TYPE);
+        biu_tuple *outDesc = (biu_tuple *)biu_slot_ptr(out->body[BIU_INTERFACE_DESC_FIELD]);
+        REQUIRE(outDesc != nullptr);
+        CHECK(biu_slot_ptr(outDesc->value[1]) == (biu_ptr)classY);
+        biu_tuple *outSigs = (biu_tuple *)biu_slot_ptr(out->body[BIU_INTERFACE_METHOD_SIGS_FIELD]);
+        REQUIRE(outSigs != nullptr);
+        REQUIRE(outSigs->value[0] != nullptr);
+        biu_tuple *outSig = (biu_tuple *)outSigs->value[0];
+        CHECK(biu_slot_ptr(outSig->value[BIU_PARAM_TYPE_OFF]) == (biu_ptr)classX);
+    }
+
+    // (b) 返回约束是 T、参数约束已是具体类：描述表的返回约束按 env 消去。
+    {
+        biu_tuple *desc = f.makeIfaceDesc(f.state, {{"m", (biu_ptr)tvT}});
+        biu_tuple *sig = makeParamDesc(f.state, {"x"}, {(biu_ptr)classY}, {nullptr});
+        biu_tuple *sigs = createGCTuple(f.state, true, 1);
+        sigs->value[0] = (biu_ptr)sig;
+        biu_object *iface = f.makeInterfaceWithSigs(f.state, "IDesc", desc, sigs);
+        f.ctx.exception = nullptr;
+        biu_ptr filled = biu_resolve_param_constraint_self(&f.ctx, env, gen, (biu_ptr)iface, nullptr);
+        REQUIRE(filled != nullptr);
+        CHECK(filled != (biu_ptr)iface);
+        CHECK(f.ctx.exception == nullptr);
+        biu_object *out = (biu_object *)filled;
+        biu_tuple *outDesc = (biu_tuple *)biu_slot_ptr(out->body[BIU_INTERFACE_DESC_FIELD]);
+        REQUIRE(outDesc != nullptr);
+        CHECK(biu_slot_ptr(outDesc->value[1]) == (biu_ptr)classX);
+        biu_tuple *outSigs = (biu_tuple *)biu_slot_ptr(out->body[BIU_INTERFACE_METHOD_SIGS_FIELD]);
+        REQUIRE(outSigs != nullptr);
+        REQUIRE(outSigs->value[0] != nullptr);
+        biu_tuple *outSig = (biu_tuple *)outSigs->value[0];
+        CHECK(biu_slot_ptr(outSig->value[BIU_PARAM_TYPE_OFF]) == (biu_ptr)classY);
+    }
+}
+
+TEST_CASE("TypeSys.InterfaceSignatureGCSurvival", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_tuple *desc = f.makeIfaceDesc(f.state, {{"m", (biu_ptr)classX}});
+    biu_tuple *sig = makeParamDesc(f.state, {"x"}, {(biu_ptr)classX}, {nullptr});
+    biu_tuple *sigs = createGCTuple(f.state, /*pin=*/true, 1);
+    sigs->value[0] = (biu_ptr)sig;
+    biu_object *itf = f.makeInterfaceWithSigs(f.state, "I", desc, sigs);
+
+    // 只有接口对象本身被 pin；描述表、签名表与内部参数表都只能经接口 body 保活。
+    unpinGCItem(desc);
+    unpinGCItem(sig);
+    unpinGCItem(sigs);
+    GCCollect(f.state, &f.ctx);
+    GCCollect(f.state, &f.ctx);
+
+    biu_tuple *outDesc = (biu_tuple *)biu_slot_ptr(itf->body[BIU_INTERFACE_DESC_FIELD]);
+    REQUIRE(outDesc != nullptr);
+    CHECK(biu_slot_ptr(outDesc->value[1]) == (biu_ptr)classX);
+    biu_tuple *outSigs = (biu_tuple *)biu_slot_ptr(itf->body[BIU_INTERFACE_METHOD_SIGS_FIELD]);
+    REQUIRE(outSigs != nullptr);
+    CHECK(outSigs == sigs);
+    REQUIRE(outSigs->value[0] != nullptr);
+    CHECK(outSigs->value[0] == (biu_ptr)sig);
+    biu_tuple *outSig = (biu_tuple *)outSigs->value[0];
+    CHECK(biu_slot_ptr(outSig->value[BIU_PARAM_TYPE_OFF]) == (biu_ptr)classX);
+}
+
+TEST_CASE("TypeSys.InterfaceViewTypeChecks", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_tuple *mi = makeMemberIndex(f.state, {{"x", (biu_ptr)f.any}});
+    biu_object *cls = f.makeClass(f.state, "C", mi, nullptr);
+    biu_object *inst = createGCObject(f.state, true, (biu_ptr)cls, nullptr, 1);
+    object_set_field(inst, 0, (biu_ptr)f.any, FIELD_TAG_COMMON);
+    biu_object *itf = f.makeInterface(f.state, "I", f.makeIfaceDesc(f.state, {{"x", (biu_ptr)f.any}}));
+
+    biu_ptr value = (biu_ptr)inst;
+    REQUIRE(biu_apply_type_constraint(&f.ctx, &value, (biu_ptr)itf));
+    REQUIRE(value != (biu_ptr)inst);
+    CHECK(((biu_object *)value)->head.type == GC_TYPE_IFACE);
+    CHECK(((biu_iface *)value)->interfaceType == (biu_object *)itf);
+    CHECK(biu_obj_is_type(&f.ctx, value, (biu_ptr)itf));
+    CHECK(biu_obj_is_type(&f.ctx, value, (biu_ptr)cls));
+
+    // 绑定到具体类约束时去掉接口上下文；类型检查仍按底层数据。
+    biu_ptr stripped = value;
+    REQUIRE(biu_apply_type_constraint(&f.ctx, &stripped, (biu_ptr)cls));
+    CHECK(stripped == (biu_ptr)inst);
+    CHECK(biu_obj_is_type(&f.ctx, stripped, (biu_ptr)cls));
+}
+
+TEST_CASE("TypeSys.GenericClassTypeSpecImplementsInterface", "[type_sys]")
+{
+    TypeSysTestFixture f;
+    biu_object *classX = f.makeClass(f.state, "X", nullptr, nullptr);
+    biu_object *classY = f.makeClass(f.state, "Y", nullptr, nullptr);
+    biu_object *tvT = f.makeTypeVar(f.state, "T");
+    // 类成员约束保存声明点占位符 T；接口要求成员约束为具体类 X。
+    biu_object *gen = f.makeClass(
+        f.state, "Gen", makeMemberIndex(f.state, {{"value", (biu_ptr)tvT}}), nullptr, nullptr,
+        (biu_ptr)makeParamDesc(f.state, {"T"}, {(biu_ptr)f.any}, {nullptr}));
+    biu_object *iface = f.makeInterface(f.state, "HasValue",
+                                        f.makeIfaceDesc(f.state, {{"value", (biu_ptr)classX}}));
+    biu_object *specX = f.makeSpec(f.state, gen, {{(biu_ptr)classX}});
+    biu_object *specY = f.makeSpec(f.state, gen, {{(biu_ptr)classY}});
+    CHECK(biu_type_is_type(&f.ctx, (biu_ptr)specX, (biu_ptr)iface));
+    CHECK_FALSE(biu_type_is_type(&f.ctx, (biu_ptr)specY, (biu_ptr)iface));
+    CHECK(f.ctx.exception == nullptr);
 }

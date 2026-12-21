@@ -144,8 +144,8 @@ $IR/loop (subId: 1 = while / 2 = for / 3 = block) {
 `scf.if` / `scf.while` 的 region 必须是**单块**，而 `break` / `continue` 要跳到循环之外
 的块、甚至跨越多层区域。因此**语句级**控制流（`if` / `while` / `for` / `block` /
 `break` / `continue`）一律生成显式 CFG 块 + `cf.br` / `cf.cond_br`；表达式级短路
-（`and` / `or`）仍用 `scf.if`——它的 region 自包含，可嵌在任意 CFG 块里
-（[if.md](if.md) §4 同步改写）。
+（`and` / `or`）也使用显式 CFG——右操作数内部的异常 guard 需要从分支内直接跳到
+函数级异常目标（[if.md](if.md) §4 同步改写）。
 
 与运行期模型的配合：本编译器是**栈式**的，中间值都落在运行期帧槽里，跨块传递**不依赖
 SSA phi**；块的切换只影响「后续指令写进哪个块」。

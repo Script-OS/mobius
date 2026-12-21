@@ -171,10 +171,14 @@ extern "C"
     // extendType = BIU_INTERFACE_EXTEND_TYPE，type → builtin.Interface；
     // body[0]=biu_bytes 完整类型名、body[1]=接口描述表
     //（biu_tuple，2 倍数：value[n*2]=biu_bytes 成员名、value[n*2+1]=biu_field：
-    // tag=可读写性、ptr=类型约束）。
-#define BIU_INTERFACE_NAME_FIELD  0
-#define BIU_INTERFACE_DESC_FIELD  1
-#define BIU_INTERFACE_EXTEND_TYPE 7
+    // tag=可读写性、ptr=类型约束；方法成员的约束槽仍为返回约束）、
+    // body[2]=按成员索引对齐的方法参数签名表（biu_tuple，长度=成员数）：
+    // 属性成员槽 NULL；方法成员槽 = 参数描述表（n*BIU_PARAM_STRIDE：
+    // 参数名 / 类型约束 / 无默认值标记 NULL）。
+#define BIU_INTERFACE_NAME_FIELD        0
+#define BIU_INTERFACE_DESC_FIELD        1
+#define BIU_INTERFACE_METHOD_SIGS_FIELD 2
+#define BIU_INTERFACE_EXTEND_TYPE       7
 
     // 类型表达式 type_exp（docs/type_sys.md §13）：biu_object，
     // extendType = BIU_TYPE_EXP_EXTEND_TYPE，type → builtin.TypeExp；
@@ -257,6 +261,28 @@ extern "C"
     //   其余（NULL / 非 OBJECT / 非类型）→ NULL。纯结构查询，不改 ctx。
     biu_ptr biu_self_type_of(biu_ptr source);
 
+    // 「当前类特化身份」：与 biu_self_type_of 不同，**不把 type_spec 降成 raw class**。
+    //   type_spec（raw 为 class）→ 自身；class → 自身；实例 → 其 type（同上递归）；
+    //   其余（含函数对象 / 接口 / NULL）→ NULL。类类型参数解析与类方法上下文用它。
+    biu_object *biu_class_env_of(biu_ptr source);
+
+    // 派生一个函数对象并改写 Self 上下文槽（类方法访问 / @op 分派用）：
+    // proto 必须是函数对象（type = 普通函数描述对象或函数描述对象的 type_spec）；
+    // 新对象共享 proto 的 type（描述对象与 closure）、self 槽置 NULL、selfType 槽置
+    // 给定类特化对象。pin 语义同 createGCObject。
+    biu_ptr biu_func_obj_derive_self_type(runtime_ctx *ctx, biu_ptr proto, biu_ptr selfType, bool pin);
+
+    // 两层参数约束消解（docs/type_sys.md §8 / §16.2）：
+    //   * 函数自身特化环境（funcEnv / funcRawDesc）优先；
+    //   * 其次外部类特化环境（classEnv / classRawDesc）；
+    //   * 命名 type_var 按各自 raw 描述对象的 spec_desc 名字表查位置，从对应 env 最内层
+    //     实参取值；Self 解析为 selfSource 的当前类型。
+    // 复合 type_spec / type_exp / interface 递归消去；无占位符原样返回。失败 → NULL + 置错。
+    biu_ptr biu_resolve_param_constraint_envs(runtime_ctx *ctx, biu_object *funcEnv,
+                                              biu_object *funcRawDesc, biu_object *classEnv,
+                                              biu_object *classRawDesc, biu_ptr constraint,
+                                              biu_ptr selfSource);
+
     // 运算符重载表查询（docs/type_sys.md §5.2.1）：cls 为 class 对象时返回
     // body[BIU_CLASS_OP_TABLE_FIELD] 中第 index 项（NULL = 该类未重载该运算符）；
     // cls 非 class / 槽位缺失 / index 越界 → NULL。
@@ -309,6 +335,15 @@ extern "C"
     // 同上但保留实现返回的 ref（List Index 的赋值目标 / ref(...) 内层用）。
     biu_ptr biu_call_op_at_keep_ref(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right);
 
+    // 只查询是否存在可匹配的 __op_table 实现（不调用实现、不装配实参 / callee）：
+    // 与 biu_call_op_at 的匹配阶段一致——左侧优先，二元运算符可反射右表；Bool LogicNot
+    // 特判不在查询范围内。返回 true = 找到匹配实现；false = 未找到或发生错误。
+    // *error（可传 NULL）为真表示查询遇到结构错误或进入时 ctx->exception 已非空；查询
+    // 不清理既有错误。索引越界 / Convert / 操作数 arity 不符 / 畸形 __op_table 均置错；
+    // ctx == NULL 或 ctx->state == NULL 时返回 false 且不置错。
+    bool biu_op_has_impl(runtime_ctx *ctx, biu_op_index opIndex, biu_ptr left, biu_ptr right,
+                         bool *error);
+
     // 类型转换（docs/type_sys.md §5.2.3）：在 obj 所属类的 __op_table[Convert] 中
     // 按**目标类型精确相等**匹配实现，以类方法调用执行（obj 作唯一位置实参），并校验
     // 结果满足 targetType。
@@ -326,7 +361,9 @@ extern "C"
 
     // vTable 生成（docs/type_sys.md §9.3）：按 toType 成员索引表逐名在 fromType 索引表
     // 定位 → 生成 biu_bytes 数据（头部 fromType/toType + 引用计数槽 0 + field_index[]）；
-    // 缺失成员 → 返回 NULL。ctx 契约：仅需 ctx 非 NULL（state 经 ctx->state 用于分配）。
+    // 缺失成员 → 返回 NULL。toType 可以是 class / type_spec，也可以是接口对象
+    //（接口成员表 body[1] 的 2 倍长描述表；成员序数即接口成员序数）。
+    // ctx 契约：仅需 ctx 非 NULL（state 经 ctx->state 用于分配）。
     biu_bytes *biu_vtable_create(runtime_ctx *ctx, biu_object *fromType, biu_object *toType);
 
     // vTable 全局缓存查找（docs/type_sys.md §9.4）：key = (uintptr_t)fromType +
@@ -356,6 +393,17 @@ extern "C"
     // type == NULL 为任意 type 的扩展；无约束不用 NULL 表达，显式写 builtin.Any。
     bool biu_obj_is_type(runtime_ctx *ctx, biu_ptr obj, biu_ptr type);
     bool biu_type_is_type(runtime_ctx *ctx, biu_ptr type, biu_ptr base);
+
+    // 透明接口视图（docs/grammar/interface.md / docs/type_sys.md §9）：
+    //   biu_value_unwrap：biu_iface → data；其余原样。用于普通值操作在需要实际对象时
+    //   按底层数据解释接口约束视图。
+    //   biu_apply_type_constraint：对一个存储约束点做“检查后附加/移除视图”——先以底层
+    //   数据判定 type（视图与类型参数同样按底层数据解释），通过后：
+    //      * type 是接口 → 返回携带该接口的 biu_iface 视图（同一接口视图幂等）；
+    //      * 其它类型 → 返回底层数据（去掉接口上下文）。
+    //   值为 NULL（builtin.None）时保持 NULL；失败返回 false 并置 ctx->exception。
+    biu_ptr biu_value_unwrap(biu_ptr value);
+    bool biu_apply_type_constraint(runtime_ctx *ctx, biu_ptr *value, biu_ptr type);
 
     // 特化调用参数约束逐参数惰性消解（docs/type_sys.md §16.2 / call.md §4.2）：
     // biu_call 对类型特化的函数描述对象逐参数调用本函数，将参数描述对象的类型约束

@@ -288,6 +288,15 @@ enumMembers, 2)`，成员 `__name` / `__symbols`）；用户 `enum E` 是它的*
 `builtin.Enum` 的成员索引是 `__name` / `__symbols`（槽 0 / 1），故经 `biu_get` 可读
 `E.__name` / `E.__symbols`；符号表是 `biu_tuple`，逐项按 `body[0]` 全名内省。
 
+### 5.5 枚举项点访问
+
+`E.A` 继续走 `biu_get` 的按名读取路径，不新增表达式节点或语法：先按 `builtin.Enum`
+的成员索引查找 `__name` / `__symbols` 元字段（元字段优先）；未命中时，若目标是枚举
+对象，则在 `body[1]` 符号表中按符号 `body[0]` 的完整名 `"<enum>.<item>"` 做精确匹配或
+`.item` 后缀匹配，返回该符号对象。因此 `Color.Red`、`Bool.True`、`Operator.Add` 均可读，
+且 `Color.Red is Color` 为真。未知项和 `E.A = ...` 写入仍置运行期异常（写按内部类型
+对象只读拒绝）；`__symbols` 仍不可用 `[]` / `for` 迭代取得元素。
+
 ---
 
 ## 6. 非目标
@@ -295,9 +304,6 @@ enumMembers, 2)`，成员 `__name` / `__symbols`）；用户 `enum E` 是它的*
 > 注：`enum` **可以被装饰器装饰**（`@dec` + `enum …`），装饰结果仍以枚举名绑为 const
 > 变量、对象形状不变。详见 [decorator.md](decorator.md)。
 
-* **枚举项访问语法 `E.A`**：`builtin.Enum` 的成员索引只有 `__name` / `__symbols`，
-  `ops_locate_member` 只查该表，故 `E.A` 当前不可达（`E.__symbols` 可达）。本轮**不**改
-  成员解析规则。
 * 枚举项显式取值 / 序号（`A = 1`）、枚举上的方法 / 运算符重载、`enum` 的类型特化参数、
   `enum` 的继承或 mixin。
 * `switch` / 模式匹配消费枚举；枚举到 `Int` 的转换；`publics` 导出规则（与 `def`
@@ -325,6 +331,7 @@ enumMembers, 2)`，成员 `__name` / `__symbols`）；用户 `enum E` 是它的*
 | `Enum.SemanticErrors` | 跨 `enum`/`let`/`const`/`def` 重名；枚举项重名 |
 | `Enum.MlirStructure` | `biu_enum_new` 1 次、`biu_bytes_new` = 1+N、`biu_tuple_new`/`set`、`biu_scope_var_def`（`isConst` 为 `true`）、`verify()` 通过 |
 | `Enum.JitModuleLevel` | 模块级 enum 的对象形状（`type` / `extendType` / `body[0]` / `body[1]` / 每符号字段） |
+| `Enum.JitItemAccess` | `Color.Red` / `Bool.True` / `Operator.Add` 按名读取，`is` 类型关系与元字段保持可用 |
 | `Enum.TypeRelations` | §5.3 推论表 8 条 + `builtin.Bool` 行为不变 |
 | `Enum.RuntimeEmptySymbolTable` | `biu_enum_new` 容忍 0 符号 + 非法入参被拒 |
 | `Enum.JitNestedInDef` | `def` 体内的 `enum` 落栈帧，函数可正常调用（无槽越界） |

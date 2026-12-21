@@ -16,9 +16,9 @@
 //           commonBlock 包装为 $IR/func；builtin/moduleRoot → $IR/module（最先注册于
 //           initMacrosStmt 之前，应用逆序最后执行，收齐追加））
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配；§3 linkParents）
-//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表 = macro/pass/import
-//     + commonExp 保留字 not/is/and/xor/or/await 与关键字原子 Self（initCommonExp，
-//     见 docs/grammar/exp.md））
+//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表为当前 35 词，含
+//     macro/block/import、commonExp 保留字 not/is/and/xor/or/await 与关键字原子
+//     Self/self；initCommonExp 见 docs/grammar/exp.md）
 //   docs/grammar/macro.md（§2 宏语句文法）
 //   docs/compile.md（§6.4 编译器注释：文件开头注释段、#biu:macro 指令、ROOT/LIBS 头、
 //     返回 ModulePath 列表、重置 tokenizer；§6.1 语义检查后 import 触发机制）
@@ -180,6 +180,23 @@ TEST_CASE("Compile.LexerComponent", "[Compile]")
                        "<EOL,0@1:5> ``",
                        "<EndOfFile,0@1:5> ``",
                    });
+}
+
+TEST_CASE("Compile.KeywordSetExact", "[Compile]")
+{
+    // 当前完整装配必须产生与语言参考一致的 35 个保留关键字。
+    // 该断言故意使用精确集合：新增/删除关键字而不同步测试时会立即失败。
+    CompileContext ctx = makeCtx("");
+    REQUIRE(ctx.keywords != nullptr);
+    const std::set<std::u8string> expected{
+        u8"and", u8"as", u8"await", u8"block", u8"break", u8"class", u8"const",
+        u8"continue", u8"def", u8"elif", u8"else", u8"enum", u8"except", u8"finally",
+        u8"for", u8"from", u8"if", u8"import", u8"in", u8"interface", u8"is",
+        u8"let", u8"macro", u8"mixin", u8"not", u8"or", u8"pass", u8"raise",
+        u8"ref", u8"return", u8"self", u8"Self", u8"try", u8"while", u8"xor",
+    };
+    CHECK(ctx.keywords->size() == expected.size());
+    CHECK(*ctx.keywords == expected);
 }
 
 TEST_CASE("Compile.InMemorySourceConstructor", "[Compile]")

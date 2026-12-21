@@ -958,7 +958,7 @@ biu_object *biu_set_create_class(GCState *state, biu_object *classType, biu_obje
     protos[4] = mk_func(state, funcType, NULL, "builtin.Set.find", set_find_native,
                         (biu_ptr)anyType, valueName, elemAny, 1, true);
     protos[5] = mk_func(state, funcType, NULL, "builtin.Set.iter", set_iter_native,
-                        (biu_ptr)anyType, NULL, NULL, 0, true);
+                        (biu_ptr)iteratorType, NULL, NULL, 0, true);
     for (size_t i = 0; i < 6; ++i)
     {
         object_set_field(setClass, BIU_CLASS_MEMBERS_BASE + (uint32_t)i, (biu_ptr)protos[i],

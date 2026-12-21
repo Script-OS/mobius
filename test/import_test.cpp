@@ -32,8 +32,10 @@
 // MLIR：$IR → MLIR 生成、convert-to-llvm、JIT
 #include "../src/biuc/mlir_gen.hpp"
 
+#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h" // registerConvertControlFlowToLLVMInterface
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMPass.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h" // registerConvertFuncToLLVMInterface
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/ExecutionEngine/ExecutionEngine.h"
 #include "mlir/ExecutionEngine/OptUtils.h"
 #include "mlir/IR/Verifier.h"
@@ -84,6 +86,15 @@ namespace
             {std::u8string(name.begin(), name.end())},
             exampleDir() / (name + ".biu"),
             false};
+    }
+
+    // demo_root 的 from ROOT.sub_module import builtin 所需的依赖结果。
+    std::vector<ResolvedImport> subModuleResults()
+    {
+        ResolvedImport resolved;
+        resolved.path = exampleModule("sub_module");
+        resolved.publics = {u8"builtin"};
+        return {resolved};
     }
 
     // 从示例文件构造编译上下文（resolver / currentModule 已就位，可跑语义检查）
@@ -161,12 +172,36 @@ namespace
     unsigned countCalls(mlir::Block &body, llvm::StringRef callee)
     {
         unsigned count = 0;
-        for (auto call : body.getOps<mlir::LLVM::CallOp>())
-        {
+        auto countCall = [&count, callee](mlir::LLVM::CallOp call) {
             auto attr = call.getCalleeAttr();
             if (attr && attr.getValue() == callee)
                 ++count;
-        }
+        };
+        if (mlir::Region *region = body.getParent())
+            region->walk([&countCall](mlir::LLVM::CallOp call) { countCall(call); });
+        else
+            body.walk([&countCall](mlir::LLVM::CallOp call) { countCall(call); });
+        return count;
+    }
+
+    template <typename Fn>
+    void forEachCall(mlir::Block &body, Fn fn)
+    {
+        if (mlir::Region *region = body.getParent())
+            region->walk([&fn](mlir::LLVM::CallOp call) { fn(call); });
+        else
+            body.walk([&fn](mlir::LLVM::CallOp call) { fn(call); });
+    }
+
+    template <typename OpTy>
+    unsigned countOps(mlir::Block &body)
+    {
+        unsigned count = 0;
+        auto countOp = [&count](OpTy) { ++count; };
+        if (mlir::Region *region = body.getParent())
+            region->walk([&countOp](OpTy op) { countOp(op); });
+        else
+            body.walk([&countOp](OpTy op) { countOp(op); });
         return count;
     }
 
@@ -548,7 +583,7 @@ TEST_CASE("Import.SemanticsRoot", "[import]")
 
     // 绑定名：import ROOT.sub_module → 首段 sub_module；from … import builtin → builtin。
     // 绑定名由 VarRegister 阶段登记（runTransforms 驱动）→ 此处补跑 transform。
-    ctx.resolveImportBindings({});
+    ctx.resolveImportBindings(subModuleResults());
     ctx.runTransforms(*ast);
     REQUIRE(ctx.importState.rootScope.size() == 2);
     CHECK(ctx.importState.rootScope[0].name == u8"sub_module");
@@ -610,6 +645,65 @@ TEST_CASE("Import.SemanticsPublics", "[import]")
     CHECK(hasSubModule);
     CHECK(hasBuiltin);
     CHECK(finalAst.rule == RuleKey{IR_RULE_SET, u8"module"});
+}
+
+TEST_CASE("Import.ModuleMembersBecomePublics", "[import]")
+{
+    // 模块根 scope 里的所有非下划线声明和导入绑定都成为公开名。
+    auto target = makeTextContext(R"BIU(let value: Any = 1
+const limit: Any = 2
+def compute() -> Any:
+    return value
+class Box:
+    pass
+interface Shape:
+    let x: Any
+enum Color:
+    Red
+import builtin
+let _hidden: Any = 0
+)BIU",
+                                 nullptr);
+    auto targetAst = target->parseTopLevel();
+    REQUIRE(targetAst.has_value());
+    target->semanticCheck(*targetAst);
+    target->resolveImportBindings({});
+    target->runTransforms(*targetAst);
+
+    std::map<std::u8string, RuleKey> rules;
+    std::vector<std::u8string> publicNames;
+    for (const auto &entry : target->publics)
+    {
+        rules[entry.name] = entry.rule;
+        publicNames.push_back(entry.name);
+    }
+    CHECK(rules[u8"value"] == RuleKey{BUILTIN_RULE_SET, u8"letStmt"});
+    CHECK(rules[u8"limit"] == RuleKey{BUILTIN_RULE_SET, u8"constStmt"});
+    CHECK(rules[u8"compute"] == RuleKey{BUILTIN_RULE_SET, u8"defStmt"});
+    CHECK(rules[u8"Box"] == RuleKey{BUILTIN_RULE_SET, u8"classStmt"});
+    CHECK(rules[u8"Shape"] == RuleKey{BUILTIN_RULE_SET, u8"interfaceStmt"});
+    CHECK(rules[u8"Color"] == RuleKey{BUILTIN_RULE_SET, u8"enumStmt"});
+    CHECK(rules[u8"builtin"] == RuleKey{BUILTIN_RULE_SET, u8"import"});
+    CHECK(rules.count(u8"_hidden") == 0);
+
+    // 这些名字（含导入绑定）可被 from 导入；下划线名字继续被拒。
+    auto resolver = makeResolver();
+    ResolvedImport resolved;
+    resolved.path = exampleModule("sub_module");
+    resolved.publics = publicNames;
+    auto importer = makeTextContext(
+        "from ROOT.sub_module import value, limit, compute, Box, Shape, Color, builtin\n", resolver.get());
+    auto importerAst = importer->parseTopLevel();
+    REQUIRE(importerAst.has_value());
+    importer->semanticCheck(*importerAst);
+    CHECK_NOTHROW(importer->resolveImportBindings({resolved}));
+
+    auto hidden = makeTextContext("from ROOT.sub_module import _hidden\n", resolver.get());
+    auto hiddenAst = hidden->parseTopLevel();
+    REQUIRE(hiddenAst.has_value());
+    hidden->semanticCheck(*hiddenAst);
+    CHECK_THROWS_WITH(hidden->resolveImportBindings({resolved}),
+                      Catch::Matchers::ContainsSubstring("不是公开名"));
 }
 
 TEST_CASE("Import.BuiltinStr", "[import]")
@@ -725,6 +819,138 @@ TEST_CASE("Import.SemanticsBuiltinPublics", "[import]")
 // ---------------------------------------------------------------------------
 // 4. 语义负例
 // ---------------------------------------------------------------------------
+TEST_CASE("Import.NoSourceTargetsRejectCompileTime", "[import]")
+{
+    auto resolver = makeResolver();
+
+    // 当前 package 根：裸 ROOT 在语义检查阶段即因缺少后续模块段而失败（编译期）。
+    {
+        auto ctx = makeTextContext("from ROOT import value\n", resolver.get());
+        auto ast = ctx->parseTopLevel();
+        REQUIRE(ast.has_value());
+        CHECK_THROWS_WITH(ctx->semanticCheck(*ast), Catch::Matchers::ContainsSubstring("LIBS/ROOT"));
+    }
+
+    // LIBS 包根：grammarlib 是只有 package.yaml 的目录 module → 公开名表为空，
+    // from 取变量必须在变量存在性检查阶段编译期失败。
+    {
+        auto ctx = makeTextContext("from LIBS.grammarlib import value\n", resolver.get());
+        auto ast = ctx->parseTopLevel();
+        REQUIRE(ast.has_value());
+        ctx->semanticCheck(*ast);
+        CHECK_THROWS_WITH(ctx->resolveImportBindings({}),
+                          Catch::Matchers::ContainsSubstring("import 变量不存在：grammarlib.value"));
+    }
+
+    // 当前 package 内无实现文件的子目录 module：目录存在但无 subpkg.biu → 空公开名表。
+    {
+        biuc::TempDir tmp("biu_import_nosource");
+        std::filesystem::create_directories(tmp.path / "pkgA" / "subpkg");
+        std::filesystem::create_directories(tmp.path / "libs");
+        {
+            std::ofstream(tmp.path / "pkgA" / "package.yaml") << "name: pkgA\n";
+            std::ofstream(tmp.path / "pkgA" / "main.biu") << "pass\n";
+        }
+        package::ModuleResolver localResolver(tmp.path / "libs");
+        auto ctx = std::make_unique<CompileContext>(
+            TokenStream(Tokenizer("test.biu", biuc::makeStream("from ROOT.subpkg import value\n"), false)));
+        ctx->importState.resolver = &localResolver;
+        ctx->importState.currentModule =
+            package::ModulePath{package::Package{tmp.path / "pkgA", "pkgA"}, {u8"main"}, std::nullopt, false};
+        auto ast = ctx->parseTopLevel();
+        REQUIRE(ast.has_value());
+        ctx->semanticCheck(*ast);
+        CHECK_THROWS_WITH(ctx->resolveImportBindings({}),
+                          Catch::Matchers::ContainsSubstring("import 变量不存在：subpkg.value"));
+    }
+
+    // 有实现文件的普通 module 如果编译结果意外缺失：不得静默跳过，必须编译期报错。
+    {
+        CompileContext ctx = makeFileContext("demo_root", resolver.get());
+        auto ast = ctx.parseTopLevel();
+        REQUIRE(ast.has_value());
+        ctx.semanticCheck(*ast);
+        CHECK_THROWS_WITH(ctx.resolveImportBindings({}),
+                          Catch::Matchers::ContainsSubstring("import 目标模块缺少编译结果：sub_module"));
+    }
+}
+
+TEST_CASE("Import.PackageRootImplementationChain", "[import]")
+{
+    // 包根可选实现文件 <package name>.biu：导入其子 module 时，依赖登记要包含包根，
+    // $IR/import_pkg 携带“有实现”标记，链根 biu_import 传入包根 init，且包根先于子 module。
+    biuc::TempDir tmp("biu_import_pkgroot_impl");
+    const auto libs = tmp.path / "libs";
+    const auto packageDir = libs / "widgets";
+    std::filesystem::create_directories(packageDir);
+    std::ofstream(packageDir / "package.yaml") << "name: ui\n";
+    std::ofstream(packageDir / "ui.biu") << "let root_value: Any = 1\n";
+    std::ofstream(packageDir / "sub.biu") << "let sub_value: Any = 2\n";
+
+    package::ModuleResolver resolver(libs);
+    auto ctx = std::make_unique<CompileContext>(
+        TokenStream(Tokenizer("main.biu", biuc::makeStream("import LIBS.ui.sub\n"), false)));
+    ctx->importState.resolver = &resolver;
+    ctx->importState.currentModule =
+        package::ModulePath{package::Package{tmp.path / "app", "app"}, {u8"main"}, std::nullopt, false};
+    auto ast = ctx->parseTopLevel();
+    REQUIRE(ast.has_value());
+    auto importTargets = ctx->semanticCheck(*ast);
+
+    bool hasRootTarget = false, hasSubTarget = false;
+    for (const auto &target : importTargets)
+    {
+        if (target.package.name == "ui" && target.parts.empty() && target.sourceFile &&
+            *target.sourceFile == packageDir / "ui.biu")
+            hasRootTarget = true;
+        if (target.package.name == "ui" && target.parts == std::vector<std::u8string>{u8"sub"} &&
+            target.sourceFile && *target.sourceFile == packageDir / "sub.biu")
+            hasSubTarget = true;
+    }
+    CHECK(hasRootTarget);
+    CHECK(hasSubTarget);
+    REQUIRE(ctx->importState.entries.size() == 1);
+    CHECK(ctx->importState.entries[0].packageHasSource);
+
+    AST finalAst = ctx->runTransforms(*ast);
+    const AST *initFunc = biuc::subAst(finalAst, 0);
+    REQUIRE(initFunc != nullptr);
+    const AST *carrier = biuc::subAst(*initFunc, 0);
+    REQUIRE(carrier != nullptr);
+    REQUIRE(carrier->subNodes.size() == 1);
+    const AST &imp = std::get<AST>(carrier->subNodes[0]);
+    const AST *pkg = biuc::subAst(imp, 0);
+    REQUIRE(pkg != nullptr);
+    CHECK(pkg->rule == RuleKey{IR_RULE_SET, u8"import_pkg"});
+    CHECK(biuc::irTokenText(*pkg, 0) == u8"ui");
+    CHECK(biuc::irTokenText(*pkg, 1) == u8"1");
+
+    mlir::DialectRegistry registry;
+    registry.insert<mlir::func::FuncDialect, mlir::LLVM::LLVMDialect>();
+    mlir::MLIRContext mlirCtx(registry);
+    auto module = generate(mlirCtx, finalAst, "app.main");
+    REQUIRE(module);
+    CHECK(mlir::succeeded(mlir::verify(*module)));
+
+    mlir::Block &moduleBody = module->getBodyRegion().front();
+    mlir::Block *fnBody = firstFuncBody(moduleBody);
+    REQUIRE(fnBody != nullptr);
+    CHECK(countCalls(*fnBody, "biu_import") == 2);
+
+    std::vector<std::string> initOrder;
+    forEachCall(*fnBody, [&initOrder](mlir::LLVM::CallOp call) {
+        auto callee = call.getCalleeAttr();
+        if (!callee || callee.getValue() != "biu_import")
+            return;
+        auto operands = call.getOperands();
+        if (operands.size() < 4)
+            return;
+        if (auto addr = operands[3].getDefiningOp<mlir::LLVM::AddressOfOp>())
+            initOrder.push_back(addr.getGlobalName().str());
+    });
+    CHECK(initOrder == std::vector<std::string>{"biu_module$init$ui", "biu_module$init$ui.sub"});
+}
+
 TEST_CASE("Import.SemanticErrors", "[import]")
 {
     auto resolver = makeResolver();
@@ -926,7 +1152,7 @@ TEST_CASE("Import.IrPkgNode", "[import]")
     //   * builtin（demo_all 的第一条）→ 无 import_pkg（runtime 内置名无 package 段）
     auto resolver = makeResolver();
     {
-        AST finalAst = compileExample("demo_root", resolver.get());
+        AST finalAst = compileExample("demo_root", resolver.get(), subModuleResults());
         const AST *initFunc = biuc::subAst(finalAst, 0);
         REQUIRE(initFunc != nullptr);
         const AST *carrier = biuc::subAst(*initFunc, 0);
@@ -1061,10 +1287,7 @@ TEST_CASE("Import.MlirImportChain", "[import]")
     CHECK(countCalls(*fnBody, "biu_scope_define") == 1);
     CHECK(countCalls(*fnBody, "biu_get") == 0); // importMod 不取成员
     // llvm.mlir.zero：package 段的 base 实参 1 + package 段 initFn（包根无实现文件）1 = 2
-    unsigned zeroCount = 0;
-    for ([[maybe_unused]] auto z : fnBody->getOps<mlir::LLVM::ZeroOp>())
-        ++zeroCount;
-    CHECK(zeroCount == 2);
+    CHECK(countOps<mlir::LLVM::ZeroOp>(*fnBody) == 2);
 
     // 文本里出现被依赖 module 的 init 符号 @biu_module$init$grammarlib.mod
     std::string text;
@@ -1262,10 +1485,11 @@ namespace
         AST finalAst = compileExample(name, resolver);
         static mlir::DialectRegistry registry = [] {
             mlir::DialectRegistry reg;
-            reg.insert<mlir::func::FuncDialect, mlir::LLVM::LLVMDialect>();
+            reg.insert<mlir::func::FuncDialect, mlir::LLVM::LLVMDialect, mlir::cf::ControlFlowDialect>();
             // convert-to-llvm 由方言的 ConvertToLLVMPatternInterface 驱动 → 必须显式注册
-            // func 方言的转换接口（mlir-opt 由 InitAllDialects 统一完成，此处手动）。
+            // func / cf 方言的转换接口（表达式异常 guard 会产生 cf.cond_br）。
             mlir::registerConvertFuncToLLVMInterface(reg);
+            mlir::cf::registerConvertControlFlowToLLVMInterface(reg);
             // ExecutionEngine 经 LLVM IR 翻译执行 → 必须注册方言的翻译接口
             mlir::registerBuiltinDialectTranslation(reg);
             mlir::registerLLVMDialectTranslation(reg);
@@ -1274,6 +1498,7 @@ namespace
         static mlir::MLIRContext mlirCtx(registry);
         mlirCtx.getOrLoadDialect<mlir::func::FuncDialect>();
         mlirCtx.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+        mlirCtx.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
 
         auto module = generate(mlirCtx, finalAst, canonicalName(name));
         REQUIRE(module);

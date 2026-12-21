@@ -48,9 +48,10 @@ namespace biuc
 {
     enum class VarPlace
     {
-        Frame,   // 本函数栈帧的变量区
-        Closure, // closure 链上的某个作用域
-        Builtin, // builtin 导出变量（全局兜底）
+        Frame,     // 本函数栈帧的变量区
+        Closure,   // closure 链上的某个作用域
+        Builtin,   // builtin 导出变量（全局兜底）
+        TypeParam, // 编译期类型参数占位符（值由 IrGenState::typeParamValues 提供）
     };
 
     struct VarBinding
@@ -103,6 +104,17 @@ namespace biuc
                 blocks.pop_back();
         }
 
+        // 进入 / 离开一个**函数体边界**（docs/grammar/def.md §5）：控制流级块作用域只在
+        // 当前函数内可见，内层函数不能用直接读外层帧变量的方式访问外层局部——外层局部
+        // 必须经 closure 捕获。声明点临时占位符（类型参数、类类型参数）同样不会泄漏到
+        // 函数体 / 默认值 thunk / 预填充体里。
+        void pushFunctionBoundary() { functionBlockBases.push_back(blocks.size()); }
+        void popFunctionBoundary()
+        {
+            if (!functionBlockBases.empty())
+                functionBlockBases.pop_back();
+        }
+
         // 绑定名字到**最内层块作用域**的帧变量槽。无块作用域 / 同块已存在 → false。
         // slot 是**函数级**槽号（control-flow 级作用域在运行期无实体，故不重新编号）。
         // isConst 来自定义语句（`const` → true），供赋值语句做左值检查。
@@ -128,6 +140,20 @@ namespace biuc
                 return false;
             return blocks.back()
                 .emplace(std::move(name), SlotInfo{slot, isConst, VarPlace::Closure, kind, defaultLibrary})
+                .second;
+        }
+
+        // 绑定编译期类型参数占位符（声明作用域内只读）。index 指向当前
+        // IrGenState::typeParamValues；不占帧 / closure 槽。用于 def/class 声明点与
+        // 实例方法声明点的“未特化占位符”绑定。
+        bool bindTypeParam(std::u8string name, size_t index,
+                           HighlightTokenKind kind = HighlightTokenKind::Variable)
+        {
+            if (blocks.empty())
+                return false;
+            return blocks.back()
+                .emplace(std::move(name), SlotInfo{index, /*isConst=*/true, VarPlace::TypeParam,
+                                                   kind, /*defaultLibrary=*/false})
                 .second;
         }
 
@@ -199,9 +225,12 @@ namespace biuc
 
         std::optional<VarBinding> resolve(std::u8string_view name) const
         {
-            // 1. 当前函数帧：块内 → 块外（内层遮蔽外层；外层看不到内层）
+            // 1. 当前函数帧：块内 → 块外（内层遮蔽外层；外层看不到内层）。只搜索当前
+            //    函数体边界之后的块作用域——外层函数的块变量不属于本函数（应经 closure）。
             const std::u8string key(name);
-            for (size_t depth = 0; depth < blocks.size(); ++depth)
+            const size_t blockBase = functionBlockBases.empty() ? 0 : functionBlockBases.back();
+            const size_t blockCount = blocks.size() > blockBase ? blocks.size() - blockBase : 0;
+            for (size_t depth = 0; depth < blockCount; ++depth)
             {
                 const auto &layer = blocks[blocks.size() - 1 - depth];
                 if (auto it = layer.find(key); it != layer.end())
@@ -251,6 +280,7 @@ namespace biuc
         };
 
         std::vector<std::unordered_map<std::u8string, SlotInfo>> blocks;   // 帧：控制流级作用域栈
+        std::vector<size_t> functionBlockBases; // 每个当前活跃函数体对应的 blocks 起始下标
         std::vector<std::unordered_map<std::u8string, SlotInfo>> closures; // closure：[0] = 最外层
         bool ownsClosure = false;
     };

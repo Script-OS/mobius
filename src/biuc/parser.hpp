@@ -121,6 +121,8 @@ namespace biuc
         RuleKey rule;
         using Ptr = std::shared_ptr<BlockRule>;
         std::vector<std::shared_ptr<StmtRule>> subRules;
+        // 为 true 时，解析结果必须至少含一条语句（用于 classBlock 等专用块）。
+        bool requireNonEmpty = false;
 
         BlockRule(std::initializer_list<std::shared_ptr<StmtRule>> stmts) : subRules(stmts) {}
         BlockRule(const BlockRule &) = default;
@@ -160,6 +162,9 @@ namespace biuc
             OpType type;
             size_t subId; // TODO: 支持下表达式宏？
             std::any subRule;
+            // 允许作为二元运算符的右操作数前缀出现（即使它的优先级低于该二元运算符）。
+            // 目前仅 commonExp 的 await 使用（docs/grammar/exp.md §7.1）。
+            bool rightOperandPrefix = false;
         };
 
         struct OpDescInStack

@@ -38,6 +38,15 @@ extern "C"
     // 取走当前异常并清空 exception / trace / error。
     biu_ptr biu_exception_take(runtime_ctx *ctx);
 
+    // finally 专用：保存当前异常及 trace，并清空活动异常状态。无异常返回 NULL；
+    // 返回的句柄是 GC 对象，调用方在清空后、任何分配前必须将其挂到 GC 根（生成代码
+    // 立即写入帧槽）。bootstrap 标记先物化为可保存的异常对象。
+    biu_ptr biu_exception_suspend(runtime_ctx *ctx);
+
+    // finally 收尾：若已有新异常则保留新异常并丢弃 saved；否则恢复 saved 的异常与
+    // trace（saved 为 NULL 时为 no-op）。saved 为 suspend 返回的句柄。
+    void biu_exception_resume(runtime_ctx *ctx, biu_ptr saved);
+
     // 清空异常状态。
     void biu_exception_clear(runtime_ctx *ctx);
 

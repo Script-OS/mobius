@@ -50,7 +50,7 @@ typedef gc_head *biu_ptr; // 一切 GC 对象指针的统一类型
 | `GC_TYPE_TUPLE`（2） | `biu_tuple` | **定长 GC 指针数组**：`size_t size` + 柔性数组 `biu_ptr value[]`，每个元素都是被引用对象（哨兵除外，§3.4） |
 | `GC_TYPE_REF`（3） | `biu_ref` | **getter/setter 代理对**：`biu_ptr getter`、`biu_ptr setter`，两个成员均按子引用遍历（§3.4）。语言层语义见 [grammar/ref.md](../grammar/ref.md)：getter 是**取值函数**，其返回值**不得**为 `biu_ref`（`biu_ref_resolve` 显式拒绝，代理链必须有终点）；构造/解引用原语见 `ops.h` §10 |
 | `GC_TYPE_OBJECT`（4） | `biu_object` | **通用对象**：`extendType` / `size` / `type` / `finalizer` / 柔性数组 `biu_field body[]`（§2.2.1） |
-| `GC_TYPE_IFACE`（5） | `biu_iface` | **对象 cast 接口**：`biu_bytes *vTable`（方法表）+ `biu_object *data`（被包装对象），两者均按子引用遍历（§3.4）；vTable 可为**任意** `biu_bytes`，其头部后引用计数槽（`uint32_t refcount`，位于 `field_index[]` 之前）编码：bit 31 = cache-managed 标志 + 低 31 位引用计数（[type_sys.md](../type_sys.md) §9.2） |
+| `GC_TYPE_IFACE`（5） | `biu_iface` | **对象 cast / 接口约束视图**：`biu_bytes *vTable`（方法表）+ `biu_object *data`（被包装对象）+ `biu_object *interfaceType`（语言层视图的接口类型，可为 NULL），三者均按子引用遍历（§3.4）；vTable 可为**任意** `biu_bytes`，其头部后引用计数槽（`uint32_t refcount`，位于 `field_index[]` 之前）编码：bit 31 = cache-managed 标志 + 低 31 位引用计数（[type_sys.md](../type_sys.md) §9.2） |
 
 ```c
 typedef struct
@@ -95,6 +95,7 @@ typedef struct
     gc_head head;
     biu_bytes *vTable; // vTable 可为任意 biu_bytes（gc_test 以小 bytes 代 vTable）；计数槽（头部后）uint32_t = cache-managed 标志 + 引用计数（type_sys.md §9.2）
     biu_object *data;
+    biu_object *interfaceType; // 语言层接口约束视图的接口类型；手工/旧视图为 NULL
 } biu_iface;
 ```
 
@@ -255,7 +256,7 @@ MARK 阶段按类型遍历子引用（全部经 `gc_gray` 赋灰入队）：
 | `GC_TYPE_TUPLE` | `value[0..size)` 全部元素（按「哨兵[原始值] → 墓碑 tag[原始值] → 掩码 → NULL[掩码后] → gc_gray」五步顺序处理，见下） |
 | `GC_TYPE_REF` | `getter`、`setter` |
 | `GC_TYPE_OBJECT` | `type` + `body[0..size)` 各字段（经 `biu_field_get_ptr` 取指针）；与 `extendType` 无关——全部对象统一遍历（§2.2.1） |
-| `GC_TYPE_IFACE` | `vTable`、`data` |
+| `GC_TYPE_IFACE` | `vTable`、`data`、`interfaceType` |
 | `GC_TYPE_NATIVE` / `GC_TYPE_BYTES` | 无（值语义，不持 GC 引用） |
 
 **tuple 槽位处理顺序（哨兵 → 墓碑 → 掩码 → NULL → gc_gray）**：`gc_mark_step` 的 `GC_TYPE_TUPLE` 分支对**每个槽位**按以下固定顺序处理（接口描述表在 tuple 槽位存放 `biu_field`——低 2 位为 tag，见 [type_sys.md](../type_sys.md) §12；该顺序同时满足 `biu_call` 装配期全 F 哨兵、hash_map 墓碑（[hash_map.md](hash_map.md)）与 tagged-NULL 三种槽位值）：

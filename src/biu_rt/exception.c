@@ -281,6 +281,44 @@ biu_ptr biu_exception_take(runtime_ctx *ctx)
     return ex;
 }
 
+biu_ptr biu_exception_suspend(runtime_ctx *ctx)
+{
+    if (ctx == NULL || !biu_exception_pending(ctx))
+        return NULL;
+    // 先把 bootstrap 标记物化为真实异常对象；make_trace 等信息保存在 ctx 内。
+    biu_ptr ex = biu_exception_current(ctx);
+    if (ex == NULL)
+        return NULL; // 物化失败：保留原状态，交由既有错误路径处理
+    biu_tuple *saved = createGCTuple(ctx->state, /*pin=*/false, 2);
+    if (saved == NULL)
+        return NULL;
+    saved->value[0] = ex;
+    saved->value[1] = ctx->exceptionTrace;
+    // 建立句柄后才清空活动状态；从返回起到调用方把句柄写入 GC 根前不得再分配。
+    biu_exception_clear(ctx);
+    return (biu_ptr)saved;
+}
+
+void biu_exception_resume(runtime_ctx *ctx, biu_ptr savedPtr)
+{
+    if (ctx == NULL || savedPtr == NULL)
+        return;
+    if (ctx->exception != NULL)
+        return; // finally 内已产生新异常：新异常优先
+    if (((biu_object *)savedPtr)->head.type != GC_TYPE_TUPLE ||
+        ((biu_tuple *)savedPtr)->size < 2)
+    {
+        biu_exception_set_legacy(ctx); // 非法句柄：不静默丢失错误
+        return;
+    }
+    biu_ptr saved = ((biu_tuple *)savedPtr)->value[0];
+    if (saved == NULL)
+        return;
+    ctx->exception = saved;
+    ctx->exceptionTrace = ((biu_tuple *)savedPtr)->value[1];
+    exception_sync_root(ctx);
+}
+
 void biu_exception_clear(runtime_ctx *ctx)
 {
     if (ctx == NULL)

@@ -333,6 +333,33 @@ TEST_CASE("GC.MarkPropagationThroughTypes", "[gc]")
     CHECK(ref->head.gcInfo.mark == GC_MARKED_0);
 }
 
+// 语言层接口视图的 interfaceType 必须经 iface 遍历保活（接口成员标记查询依赖它）。
+TEST_CASE("GC.InterfaceViewTypeTraversal", "[gc]")
+{
+    GCTestFixture f;
+
+    biu_bytes *vtable = createGCBytes(f.state, false, 4);
+    biu_object *ifdata = createGCObject(f.state, false, nullptr, countFinalizer, 0);
+    biu_object *ifaceType = createGCObject(f.state, false, nullptr, countFinalizer, 0);
+    biu_iface *view = createGCIface(f.state, false, vtable, ifdata);
+    view->interfaceType = ifaceType;
+
+    biu_object *root = createGCObject(f.state, true, nullptr, nullptr, 1);
+    object_set_field_unpin(root, 0, (biu_ptr)view, FIELD_TAG_COMMON);
+
+    GCCollect(f.state, &f.finalizes);
+    GCCollect(f.state, &f.finalizes);
+
+    CHECK(f.finalizes.value == 0);
+    CHECK(view->vTable == vtable);
+    CHECK(view->data == ifdata);
+    CHECK(view->interfaceType == ifaceType);
+    CHECK(view->head.gcInfo.mark == GC_MARKED_0);
+    CHECK(vtable->head.gcInfo.mark == GC_MARKED_0);
+    CHECK(ifdata->head.gcInfo.mark == GC_MARKED_0);
+    CHECK(ifaceType->head.gcInfo.mark == GC_MARKED_0);
+}
+
 // ---------------------------------------------------------------------------
 // pin-unpin 协议：pinGCItem 固定存活；unpinGCItem 解除固定后两周期被回收
 // ---------------------------------------------------------------------------

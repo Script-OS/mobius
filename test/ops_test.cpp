@@ -397,6 +397,232 @@ TEST_CASE("Get.MetaMembers", "[ops]")
     CHECK(f.ctx.exception != nullptr);
 }
 
+TEST_CASE("Ops.BoolLogicNot", "[ops]")
+{
+    OpsTestFixture f;
+
+    biu_ptr trueSym = f.closureVar(f.builtinMod, "True");
+    biu_ptr falseSym = f.closureVar(f.builtinMod, "False");
+    REQUIRE(trueSym != nullptr);
+    REQUIRE(falseSym != nullptr);
+
+    // builtin.Bool 的 LogicNot 特判直接互换两个符号量，不需要 __op_table 条目。
+    CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_LOGIC_NOT, trueSym, nullptr) == falseSym);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_call_op_at(&f.ctx, BIU_OP_IDX_LOGIC_NOT, falseSym, nullptr) == trueSym);
+    CHECK(f.ctx.exception == nullptr);
+}
+
+TEST_CASE("Ops.SelfTypeValue", "[ops]")
+{
+    OpsTestFixture f;
+
+    biu_object *clsC = f.mkTestClass("C");
+    biu_object *inst = f.mkInstance(clsC, 0);
+    biu_ptr builtinInt = f.closureVar(f.builtinMod, "Int");
+
+    // 类方法上下文：self_type = 所属 class。
+    biu_object *classMethod = f.mkCallable(scopeNoopFn, "classMethod");
+    object_set_field(classMethod, BIU_FUNC_OBJ_SELF_TYPE_FIELD, (biu_ptr)clsC, FIELD_TAG_COMMON);
+    CHECK(biu_self_type_value(&f.ctx, (biu_ptr)classMethod) == (biu_ptr)clsC);
+    CHECK(f.ctx.exception == nullptr);
+
+    // 实例方法上下文：self = 实例，Self 由实例的 type 推导当前 class。
+    biu_object *instanceMethod = f.mkCallable(scopeNoopFn, "instanceMethod");
+    object_set_field(instanceMethod, BIU_FUNC_OBJ_SELF_FIELD, (biu_ptr)inst, FIELD_TAG_COMMON);
+    CHECK(biu_self_type_value(&f.ctx, (biu_ptr)instanceMethod) == (biu_ptr)clsC);
+    CHECK(f.ctx.exception == nullptr);
+
+    // type_spec 上下文：Self 按既有 biu_self_type_of 规则取原始 class。
+    biu_object *spec = f.mkSpec(clsC, {{builtinInt}});
+    biu_object *specMethod = f.mkCallable(scopeNoopFn, "specMethod");
+    object_set_field(specMethod, BIU_FUNC_OBJ_SELF_TYPE_FIELD, (biu_ptr)spec, FIELD_TAG_COMMON);
+    CHECK(biu_self_type_value(&f.ctx, (biu_ptr)specMethod) == (biu_ptr)clsC);
+    CHECK(f.ctx.exception == nullptr);
+
+    // 普通函数无 Self 上下文 → 无名 type_var 占位符。
+    biu_object *plain = f.mkCallable(scopeNoopFn, "plain");
+    biu_ptr plainSelf = biu_self_type_value(&f.ctx, (biu_ptr)plain);
+    REQUIRE(plainSelf != nullptr);
+    CHECK(biu_is_self_type(plainSelf));
+    CHECK(f.ctx.exception == nullptr);
+
+    // 非函数 callee（即使普通实例恰好有 body 槽）不读取 Self 槽，也不置错。
+    biu_object *lookalike = f.mkInstance(clsC, 3);
+    object_set_field(lookalike, BIU_FUNC_OBJ_SELF_TYPE_FIELD, (biu_ptr)clsC, FIELD_TAG_COMMON);
+    biu_ptr lookalikeSelf = biu_self_type_value(&f.ctx, (biu_ptr)lookalike);
+    REQUIRE(lookalikeSelf != nullptr);
+    CHECK(biu_is_self_type(lookalikeSelf));
+    CHECK(f.ctx.exception == nullptr);
+
+    biu_ptr classSelf = biu_self_type_value(&f.ctx, (biu_ptr)clsC);
+    REQUIRE(classSelf != nullptr);
+    CHECK(biu_is_self_type(classSelf));
+    CHECK(f.ctx.exception == nullptr);
+
+    biu_ptr moduleSelf = biu_self_type_value(&f.ctx, (biu_ptr)f.builtinMod);
+    REQUIRE(moduleSelf != nullptr);
+    CHECK(biu_is_self_type(moduleSelf));
+    CHECK(f.ctx.exception == nullptr);
+
+    biu_ptr noneSelf = biu_self_type_value(&f.ctx, nullptr);
+    REQUIRE(noneSelf != nullptr);
+    CHECK(biu_is_self_type(noneSelf));
+    CHECK(f.ctx.exception == nullptr);
+}
+
+TEST_CASE("Ops.EnumItemAccess", "[ops]")
+{
+    OpsTestFixture f;
+
+    biu_ptr boolEnum = f.closureVar(f.builtinMod, "Bool");
+    biu_ptr trueSym = f.closureVar(f.builtinMod, "True");
+    biu_ptr operatorEnum = f.closureVar(f.builtinMod, "Operator");
+
+    // 内建枚举项：Bool.True / Operator.Add。
+    CHECK(biu_get(&f.ctx, boolEnum, makeBytes(f.state, "True")) == trueSym);
+    CHECK(f.ctx.exception == nullptr);
+    biu_ptr opAdd = biu_get(&f.ctx, operatorEnum, makeBytes(f.state, "Add"));
+    REQUIRE(opAdd != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    biu_ptr opSyms = biu_get(&f.ctx, operatorEnum, makeBytes(f.state, "__symbols"));
+    REQUIRE(opSyms != nullptr);
+    CHECK(opAdd == biu_slot_ptr(((biu_tuple *)opSyms)->value[7])); // Add 的枚举序
+
+    // 元字段保持可访问。
+    biu_ptr boolName = biu_get(&f.ctx, boolEnum, makeBytes(f.state, "__name"));
+    CHECK(bytesEqCStr(boolName, "builtin.Bool"));
+    biu_ptr boolSyms = biu_get(&f.ctx, boolEnum, makeBytes(f.state, "__symbols"));
+    REQUIRE(boolSyms != nullptr);
+    CHECK(((biu_tuple *)boolSyms)->size == 2);
+
+    // 用户枚举：枚举项访问、元字段优先、未知项与写入拒绝。
+    biu_bytes *colorName = makeBytes(f.state, "Color");
+    biu_bytes *redName = makeBytes(f.state, "Color.Red");
+    biu_bytes *greenName = makeBytes(f.state, "Color.Green");
+    biu_bytes *metaItemName = makeBytes(f.state, "Color.__name");
+    biu_tuple *names = createGCTuple(f.state, /*pin=*/true, 3);
+    names->value[0] = (biu_ptr)redName;
+    names->value[1] = (biu_ptr)greenName;
+    names->value[2] = (biu_ptr)metaItemName;
+    biu_ptr colorEnum = biu_enum_new(&f.ctx, (biu_ptr)colorName, (biu_ptr)names);
+    REQUIRE(colorEnum != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+
+    biu_ptr red = biu_get(&f.ctx, colorEnum, makeBytes(f.state, "Red"));
+    REQUIRE(red != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    biu_ptr colorSyms = biu_get(&f.ctx, colorEnum, makeBytes(f.state, "__symbols"));
+    REQUIRE(colorSyms != nullptr);
+    CHECK(red == biu_slot_ptr(((biu_tuple *)colorSyms)->value[0]));
+
+    // 同名枚举项 __name 不覆盖元字段：读到的是枚举名，不是符号。
+    biu_ptr colorMetaName = biu_get(&f.ctx, colorEnum, makeBytes(f.state, "__name"));
+    REQUIRE(colorMetaName != nullptr);
+    CHECK(bytesEqCStr(colorMetaName, "Color"));
+    CHECK(f.ctx.exception == nullptr);
+
+    CHECK(biu_get(&f.ctx, colorEnum, makeBytes(f.state, "Blue")) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+
+    biu_set(&f.ctx, colorEnum, makeBytes(f.state, "Red"), trueSym);
+    CHECK(f.ctx.exception != nullptr);
+}
+
+TEST_CASE("Ops.MemberRef", "[ops][ref]")
+{
+    OpsTestFixture f;
+    biu_ptr anyType = f.closureVar(f.builtinMod, "Any");
+    biu_object *boxCls = f.mkTestClass("Box", {{"x", anyType}});
+    biu_bytes *name = makeBytes(f.state, "x");
+
+    // 普通实例：getter 当前值、成员更新后读新值、setter 写回。
+    biu_object *box = f.mkInstance(boxCls, 1);
+    biu_ptr v1 = (biu_ptr)makeBytes(f.state, "v1");
+    biu_ptr v2 = (biu_ptr)makeBytes(f.state, "v2");
+    biu_ptr v3 = (biu_ptr)makeBytes(f.state, "v3");
+    object_set_field(box, 0, v1, FIELD_TAG_COMMON);
+    biu_ptr ref = biu_member_ref_new(&f.ctx, (biu_ptr)box, (biu_ptr)name);
+    REQUIRE(ref != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_ref_resolve(&f.ctx, ref) == v1);
+    CHECK(f.ctx.exception == nullptr);
+
+    biu_set(&f.ctx, (biu_ptr)box, name, v2);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_ref_resolve(&f.ctx, ref) == v2);
+
+    CHECK(biu_ref_assign(&f.ctx, ref, v3));
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)box, name) == v3);
+
+    // const 成员：setter 拒绝并保持原值。
+    biu_object *ro = f.mkInstance(boxCls, 1);
+    object_set_field(ro, 0, v1, FIELD_TAG_CONST);
+    biu_ptr roRef = biu_member_ref_new(&f.ctx, (biu_ptr)ro, (biu_ptr)name);
+    REQUIRE(roRef != nullptr);
+    CHECK(biu_ref_resolve(&f.ctx, roRef) == v1);
+    CHECK(!biu_ref_assign(&f.ctx, roRef, v3));
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_get(&f.ctx, (biu_ptr)ro, name) == v1);
+
+    // 类型约束：不匹配的写入失败且不写。
+    biu_object *typedCls = f.mkTestClass("Typed", {{"x", f.closureVar(f.builtinMod, "Int")}});
+    biu_object *typed = f.mkInstance(typedCls, 1);
+    biu_ptr one = biu_int_from_i64(&f.ctx, 1);
+    REQUIRE(one != nullptr);
+    object_set_field(typed, 0, one, FIELD_TAG_COMMON);
+    biu_ptr typedRef = biu_member_ref_new(&f.ctx, (biu_ptr)typed, (biu_ptr)name);
+    REQUIRE(typedRef != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_ref_resolve(&f.ctx, typedRef) == one);
+    CHECK(!biu_ref_assign(&f.ctx, typedRef, v3));
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_get(&f.ctx, (biu_ptr)typed, name) == one);
+
+    // 接口视图目标：引用保存视图本身，读写仍经既有视图穿透/只读规则。
+    biu_iface *roIface = f.mkIface(ro, {0});
+    biu_ptr ifaceRef = biu_member_ref_new(&f.ctx, (biu_ptr)roIface, (biu_ptr)name);
+    REQUIRE(ifaceRef != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    // 闭包槽 0 保存的是接口视图本身，而不是穿透后的数据对象。
+    biu_object *ifaceGetter = (biu_object *)((biu_ref *)ifaceRef)->getter;
+    REQUIRE(ifaceGetter != nullptr);
+    biu_ptr ifaceClosure = biu_slot_ptr(((biu_object *)ifaceGetter->type)->body[BIU_FUNC_CLOSURE_FIELD]);
+    REQUIRE(ifaceClosure != nullptr);
+    CHECK(biu_slot_ptr(((biu_tuple *)ifaceClosure)->value[BIU_CLOSURE_VAR_BASE + 0]) == (biu_ptr)roIface);
+    CHECK(biu_ref_resolve(&f.ctx, ifaceRef) == v1);
+    CHECK(!biu_ref_assign(&f.ctx, ifaceRef, v3));
+    CHECK(f.ctx.exception != nullptr);
+    f.ctx.exception = nullptr;
+    CHECK(biu_get(&f.ctx, (biu_ptr)ro, name) == v1);
+
+    // GC：只 pin ref 本身；目标实例和值经 getter/setter 闭包保持可达。
+    biu_object *gcCls = f.mkTestClass("Gc", {{"x", anyType}});
+    biu_ptr gcValue = biu_int_from_i64(&f.ctx, 777);
+    REQUIRE(gcValue != nullptr);
+    biu_object *gcInst = createGCObject(f.state, /*pin=*/false, (biu_ptr)gcCls, nullptr, 1);
+    REQUIRE(gcInst != nullptr);
+    object_set_field(gcInst, 0, gcValue, FIELD_TAG_COMMON);
+    biu_ptr gcRef = biu_member_ref_new(&f.ctx, (biu_ptr)gcInst, (biu_ptr)name);
+    REQUIRE(gcRef != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    pinGCItem(f.state, gcRef);
+    GCCollect(f.state, nullptr);
+    GCCollect(f.state, nullptr);
+    biu_ptr gcGot = biu_ref_resolve(&f.ctx, gcRef);
+    REQUIRE(gcGot != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(gcGot == gcValue);
+    const biu_int_impl *gcImpl = biu_int_impl_of(&f.ctx, gcGot);
+    REQUIRE(gcImpl != nullptr);
+    CHECK(gcImpl->size == 1);
+    CHECK(gcImpl->limbs[0] == 777);
+}
+
 // ---------------------------------------------------------------------------
 // Get.ClassObjectDualTable：class 对象元表未命中 → 自身 body[7] 类成员表（槽 8+）
 // ---------------------------------------------------------------------------
@@ -838,6 +1064,107 @@ TEST_CASE("Set.IfaceWriteThrough", "[ops]")
     CHECK(f.findVar(mod, "Any")->value[BIU_VAR_VALUE_FIELD] == (biu_ptr)v1);
     biu_set(&f.ctx, (biu_ptr)ivMod, makeBytes(f.state, "Any"), origAny); // 恢复锚点
     CHECK(f.ctx.exception == nullptr);
+}
+
+TEST_CASE("Ops.InterfaceViewWriteChecks", "[ops][interface]")
+{
+    OpsTestFixture f;
+    biu_object *intType = (biu_object *)f.closureVar(f.builtinMod, "Int");
+    REQUIRE(intType != nullptr);
+    biu_bytes *vName = makeBytes(f.state, "v");
+    biu_object *c = f.mkTestClass("C", {{"v", (biu_ptr)intType}});
+    biu_ptr one = biu_int_from_i64(&f.ctx, 1);
+    biu_ptr two = biu_int_from_i64(&f.ctx, 2);
+    biu_ptr three = biu_int_from_i64(&f.ctx, 3);
+
+    auto makeInterface = [&](const char *name, int64_t constMask) -> biu_ptr {
+        biu_tuple *desc = createGCTuple(f.state, true, 2);
+        desc->value[0] = (biu_ptr)makeBytes(f.state, "v");
+        desc->value[1] = (biu_ptr)intType;
+        biu_tuple *sigs = createGCTuple(f.state, true, 1);
+        sigs->value[0] = nullptr;
+        return biu_interface_new(&f.ctx, (biu_ptr)makeBytes(f.state, name), (biu_ptr)desc,
+                                 (biu_ptr)sigs, constMask);
+    };
+    biu_ptr ifaceConst = makeInterface("I", 1);
+    biu_ptr ifaceLet = makeInterface("J", 0);
+    REQUIRE(ifaceConst != nullptr);
+    REQUIRE(ifaceLet != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+
+    // 接口 const 视图：读取与 is 按底层数据；by-name / by-index 写入均在接触数据前拒绝。
+    biu_object *inst = f.mkInstance(c, 1);
+    REQUIRE(biu_member_def(&f.ctx, (biu_ptr)inst, (biu_ptr)vName, one, false));
+    CHECK(f.ctx.exception == nullptr);
+    biu_ptr viewValue = (biu_ptr)inst;
+    REQUIRE(biu_apply_type_constraint(&f.ctx, &viewValue, ifaceConst));
+    CHECK(f.ctx.exception == nullptr);
+    biu_iface *view = (biu_iface *)viewValue;
+    CHECK(view->interfaceType == (biu_object *)ifaceConst);
+    CHECK(view->data == inst);
+    CHECK(biu_obj_is_type(&f.ctx, viewValue, ifaceConst));
+    CHECK(biu_obj_is_type(&f.ctx, viewValue, (biu_ptr)c));
+    CHECK(biu_get(&f.ctx, viewValue, vName) == one);
+    CHECK(f.ctx.exception == nullptr);
+
+    biu_set(&f.ctx, viewValue, vName, two);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(biu_slot_ptr(inst->body[0]) == one);
+    f.ctx.exception = nullptr;
+    biu_set_fast(&f.ctx, viewValue, 0, two);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(biu_slot_ptr(inst->body[0]) == one);
+    f.ctx.exception = nullptr;
+
+    // 绑定到具体类约束时移除视图，直写按具体类规则成功。
+    biu_ptr concrete = viewValue;
+    REQUIRE(biu_apply_type_constraint(&f.ctx, &concrete, (biu_ptr)c));
+    CHECK(concrete == (biu_ptr)inst);
+    biu_set(&f.ctx, concrete, vName, two);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_slot_ptr(inst->body[0]) == two);
+
+    // 接口 let + 具体 let：写入成功（by-name / by-index）。
+    biu_object *inst2 = f.mkInstance(c, 1);
+    REQUIRE(biu_member_def(&f.ctx, (biu_ptr)inst2, (biu_ptr)vName, one, false));
+    biu_ptr view2 = (biu_ptr)inst2;
+    REQUIRE(biu_apply_type_constraint(&f.ctx, &view2, ifaceLet));
+    biu_set(&f.ctx, view2, vName, two);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_slot_ptr(inst2->body[0]) == two);
+    biu_set_fast(&f.ctx, view2, 0, three);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_slot_ptr(inst2->body[0]) == three);
+
+    // 接口 let + 具体 const：接口标记放行后，由具体成员只读规则拒绝。
+    biu_object *inst3 = f.mkInstance(c, 1);
+    REQUIRE(biu_member_def(&f.ctx, (biu_ptr)inst3, (biu_ptr)vName, one, true));
+    biu_ptr view3 = (biu_ptr)inst3;
+    REQUIRE(biu_apply_type_constraint(&f.ctx, &view3, ifaceLet));
+    biu_set(&f.ctx, view3, vName, two);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(biu_slot_ptr(inst3->body[0]) == one);
+    f.ctx.exception = nullptr;
+    biu_set_fast(&f.ctx, view3, 0, two);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(biu_slot_ptr(inst3->body[0]) == one);
+    f.ctx.exception = nullptr;
+
+    // 运算符分派透过空接口视图看到底层 Int（1 + 2 → 3）。
+    biu_tuple *emptyDesc = createGCTuple(f.state, true, 0);
+    biu_tuple *emptySigs = createGCTuple(f.state, true, 0);
+    biu_ptr ifaceEmpty = biu_interface_new(&f.ctx, (biu_ptr)makeBytes(f.state, "E"),
+                                           (biu_ptr)emptyDesc, (biu_ptr)emptySigs, 0);
+    REQUIRE(ifaceEmpty != nullptr);
+    biu_ptr intOne = biu_int_from_i64(&f.ctx, 1);
+    biu_ptr wrapped = intOne;
+    REQUIRE(biu_apply_type_constraint(&f.ctx, &wrapped, ifaceEmpty));
+    biu_ptr added = biu_call_op_at(&f.ctx, BIU_OP_IDX_ADD, wrapped, two);
+    CHECK(f.ctx.exception == nullptr);
+    REQUIRE(added != nullptr);
+    const biu_int_impl *impl = biu_int_impl_of(&f.ctx, added);
+    REQUIRE(impl != nullptr);
+    CHECK(impl->limbs[0] == 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,15 +2040,28 @@ TEST_CASE("Compare.OperandValidation", "[ops]")
     CmpSetup s(f);
     biu_object *cls = s.mkClassWithCmp(14);
     biu_object *x = s.mkInst(cls);
-    biu_ptr op = s.opSym("EQ");
+    biu_ptr eq = s.opSym("EQ");
+    biu_ptr neq = s.opSym("NEQ");
+    biu_ptr lt = s.opSym("LT");
 
     g_cmp = CmpRecord{};
     g_cmpMode = 0;
-    CHECK(biu_compare(&f.ctx, op, nullptr, (biu_ptr)x) == nullptr);
+    CHECK(biu_compare(&f.ctx, eq, nullptr, (biu_ptr)x) == s.falseSym());
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_compare(&f.ctx, eq, (biu_ptr)x, nullptr) == s.falseSym());
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_compare(&f.ctx, eq, nullptr, nullptr) == s.trueSym());
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_compare(&f.ctx, neq, nullptr, (biu_ptr)x) == s.trueSym());
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(g_cmp.calls == 0); // None 的判等直接按身份，不进入 Compare
+
+    f.ctx.exception = nullptr;
+    CHECK(biu_compare(&f.ctx, lt, nullptr, (biu_ptr)x) == nullptr);
     CHECK(f.ctx.exception != nullptr);
 
     f.ctx.exception = nullptr;
-    CHECK(biu_compare(&f.ctx, op, (biu_ptr)x, nullptr) == nullptr);
+    CHECK(biu_compare(&f.ctx, lt, (biu_ptr)x, nullptr) == nullptr);
     CHECK(f.ctx.exception != nullptr);
     CHECK(g_cmp.calls == 0);
 }
@@ -1784,6 +2124,84 @@ TEST_CASE("Compare.NoImplAndBuiltinInt", "[ops]")
     CHECK(lt == biu_builtin_var(&f.ctx, "True"));
     unpinGCItem(i1);
     unpinGCItem(i2);
+}
+
+TEST_CASE("Compare.IdentityFallback", "[ops]")
+{
+    OpsTestFixture f;
+    CmpSetup s(f);
+    biu_object *plainCls = s.mkClassWithCmp(-1);
+    biu_object *x = s.mkInst(plainCls);
+    biu_object *y = s.mkInst(plainCls);
+    biu_ptr eq = s.opSym("EQ");
+    biu_ptr neq = s.opSym("NEQ");
+    biu_ptr lt = s.opSym("LT");
+
+    g_cmp = CmpRecord{};
+    g_cmpMode = 0;
+
+    // 无 Compare：同一对象相等、不同对象不相等（不按内容比较）。
+    CHECK(biu_compare(&f.ctx, eq, (biu_ptr)x, (biu_ptr)x) == s.trueSym());
+    CHECK(biu_compare(&f.ctx, eq, (biu_ptr)x, (biu_ptr)y) == s.falseSym());
+    CHECK(biu_compare(&f.ctx, neq, (biu_ptr)x, (biu_ptr)x) == s.falseSym());
+    CHECK(biu_compare(&f.ctx, neq, (biu_ptr)x, (biu_ptr)y) == s.trueSym());
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(g_cmp.calls == 0);
+
+    // Bool 无 Compare，但相等的 Bool 仍按身份可判。
+    biu_ptr trueSym = s.trueSym();
+    biu_ptr falseSym = s.falseSym();
+    CHECK(biu_compare(&f.ctx, eq, trueSym, trueSym) == trueSym);
+    CHECK(biu_compare(&f.ctx, eq, trueSym, falseSym) == falseSym);
+    CHECK(biu_compare(&f.ctx, neq, trueSym, falseSym) == trueSym);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(g_cmp.calls == 0);
+
+    // None 直接按身份：即使另一侧有 Compare 实现，也不进入分派。
+    biu_object *cmpCls = s.mkClassWithCmp(14);
+    biu_object *cx = s.mkInst(cmpCls);
+    biu_object *cy = s.mkInst(cmpCls);
+    CHECK(biu_compare(&f.ctx, eq, nullptr, nullptr) == s.trueSym());
+    CHECK(biu_compare(&f.ctx, eq, nullptr, (biu_ptr)cx) == s.falseSym());
+    CHECK(biu_compare(&f.ctx, neq, nullptr, (biu_ptr)cx) == s.trueSym());
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(g_cmp.calls == 0);
+
+    // 透明接口视图先解包，再比较底层对象身份。
+    biu_iface *viewX1 = f.mkIface(x, {});
+    biu_iface *viewX2 = f.mkIface(x, {});
+    biu_iface *viewY = f.mkIface(y, {});
+    CHECK(biu_compare(&f.ctx, eq, (biu_ptr)viewX1, (biu_ptr)viewX2) == s.trueSym());
+    CHECK(biu_compare(&f.ctx, eq, (biu_ptr)viewX1, (biu_ptr)viewY) == s.falseSym());
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(g_cmp.calls == 0);
+
+    // 有匹配 Compare 时仍优先使用 Compare（不同对象也可判等），失败不回退。
+    g_cmp = CmpRecord{};
+    g_cmpMode = 0;
+    g_cmpSign = 0;
+    CHECK(biu_compare(&f.ctx, eq, (biu_ptr)cx, (biu_ptr)cy) == s.trueSym());
+    CHECK(biu_compare(&f.ctx, neq, (biu_ptr)cx, (biu_ptr)cy) == s.falseSym());
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(g_cmp.calls == 2);
+
+    g_cmp = CmpRecord{};
+    g_cmpMode = 1; // Compare 返回 native（非 builtin.Int）→ 错误必须传播
+    CHECK(biu_compare(&f.ctx, eq, (biu_ptr)cx, (biu_ptr)cy) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(g_cmp.calls == 1);
+    f.ctx.exception = nullptr;
+    g_cmpMode = 0;
+
+    // 排序比较不参与身份回退。
+    g_cmp = CmpRecord{};
+    CHECK(biu_compare(&f.ctx, lt, (biu_ptr)x, (biu_ptr)y) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(g_cmp.calls == 0);
+    f.ctx.exception = nullptr;
+    CHECK(biu_compare(&f.ctx, lt, nullptr, nullptr) == nullptr);
+    CHECK(f.ctx.exception != nullptr);
+    CHECK(g_cmp.calls == 0);
 }
 
 TEST_CASE("Compare.RequiresBuiltin", "[ops]")

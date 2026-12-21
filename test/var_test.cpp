@@ -356,12 +356,20 @@ TEST_CASE("VarSemantic.NonExportedStillRegistered", "[var]")
 
     // 三个变量都落进 $IR（非导出 ≠ 不分配）
     REQUIRE(varDefsOf(root).size() == 3);
-    // 非导出名不进模块根 scope 的公开名表（publics 仍只由 import 绑定贡献）
+    // 非导出名不进模块根 scope 的公开名表；pub 按命名约定进入。
+    bool hasPub = false;
     for (const auto &entry : ctx->publics)
+    {
         CHECK(entry.name != u8"_p");
-    for (const auto &entry : ctx->publics)
         CHECK(entry.name != u8"_k");
-    // 但它们在模块根 scope 里已登记（与 import 绑定同一张表）
+        if (entry.name == u8"pub")
+        {
+            hasPub = true;
+            CHECK(entry.rule == RuleKey{BUILTIN_RULE_SET, u8"letStmt"});
+        }
+    }
+    CHECK(hasPub);
+    // 三者在模块根 scope 里都已登记（与 import 绑定同一张表）
     const auto &rootScope = ctx->importState.rootScope;
     REQUIRE(rootScope.size() == 3);
     CHECK(rootScope[0].name == u8"_p");

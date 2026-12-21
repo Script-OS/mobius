@@ -15,12 +15,13 @@
 //   - 层 3-11 与层 13 Binary（Mul..BitOr / LT..Or / Range(:)），层 12 PreUnary await；
 //     层内多运算符按 token.data 匹配（tokenizer 已保证 <=、<<、==、-> 等为单 token）；
 //   - 原子：标识符 Var / Int / Str（wordMap 通配词形）+ 关键字 Self（含义 = 表示「当前
-//     类型」的无名 TypeVar，wordMap 按词形精确登记）。6 个词形运算符关键字
-//     not/is/and/xor/or/await 必须入 keywordSet（词法分类为 KeywordTokenId = subtype-1），
-//     否则会被 wordMap 的 {Word, IdentifierTokenId, 通配} 当 Var 原子吞掉、永不进入运算符扫描；
-//     关键字共用 subtype-1 无法区分彼此，故 Self 只能按词形登记为独立原子
-//     （Expression::wordMap 的键含词形，见 parser.hpp wordKey）——入 keywordSet 后
-//     保留后亦不可再作标识符 / 成员名 / 具名实参名（共 7 个保留字）。
+//     类型」的无名 TypeVar）与 self（读取当前函数对象 self 槽的值关键字），两者均按词形
+//     精确登记。6 个词形运算符关键字 not/is/and/xor/or/await 与 Self/self 必须入
+//     keywordSet（词法分类为 KeywordTokenId = subtype-1），否则会被 wordMap 的
+//     {Word, IdentifierTokenId, 通配} 当 Var 原子吞掉、永不进入运算符扫描；关键字共用
+//     subtype-1 无法区分彼此，故 Self/self 只能按词形登记为独立原子（Expression::wordMap
+//     的键含词形，见 parser.hpp wordKey）——入 keywordSet 后保留后亦不可再作标识符 /
+//     成员名 / 具名实参名（共 8 个保留字）。
 //
 // 列表规则忠实规格 (x (',' x)* ','?)?（FuncType/FuncCall/TypeSpec 可空；Index 取同一
 // 非空体 x (',' x)* ','?，下标列表至少 1 项、不允许为空——见 exp.md §5/§7.6）：项 =
@@ -31,10 +32,12 @@
 // Index/FuncType 项为纯 commonExp（plainItems/plainList）；FuncCall/TypeSpec 项为
 // namedValue（namedList，named 先试）。
 //
-// 引擎限制（parser.cpp Expression::parse 的忠实后果，不改引擎、不改优先级表）：
-// 连续前缀无操作数介入（not not a / - -a / ~~a）与「低层挂起二元 + await」
-// （a + await b）均整体解析失败——await 只能出现在表达式首部或 : 右操作数等
-// 无更低层挂起处；and/xor/or 同层 11 → 同优先级左结合。详见 exp.md「已知限制」。
+// 解析器限制与定向扩展（parser.cpp Expression::parse）：
+// 连续前缀无操作数介入（not not a / - -a / ~~a）仍整体解析失败；and/xor/or 同层 11
+// → 同优先级左结合。await 保持层 12 的低优先级，但 OpDesc::rightOperandPrefix 允许它
+// 作为二元运算符的右操作数（a + await b = a + (await b)，a + await b + c =
+// a + (await (b + c))）；该扩展只对显式标记的 await 开放，不改变 not/-/~ 的优先级。
+// 详见 exp.md「已知限制」。
 
 #ifndef BIUC_EXP_HPP
 #define BIUC_EXP_HPP
@@ -119,9 +122,12 @@ namespace biuc
         ListLiteral,
         DictLiteral,
         SetLiteral,
+
+        // 小写 self 关键字值原子（尾追加保持既有 id 稳定）：读取当前函数对象 self 槽。
+        SelfReceiver,
     };
 
-    // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字与 Self 关键字，
+    // 装配 commonExp（docs/grammar/exp.md）：插入 6 个词形运算符关键字与 Self/self 关键字，
     // 并填充 wordTypes / wordMap / 14 层 opTable。commonExp->rule 由调用方（compile.hpp）
     // 预先设为 builtin/expression-stmt；本函数不改动 rule。
     inline void initCommonExp(const Expression::Ptr &commonExp,
@@ -137,6 +143,8 @@ namespace biuc
         // 关键字原子 Self（表示「当前类型」的 TypeVar，docs/grammar/exp.md §4）：
         // 同样是保留字，词法分类为 subtype-1
         keywordSet->insert(u8"Self");
+        // 小写 self：读取当前函数对象 self 槽的值关键字；独立于大写 Self。
+        keywordSet->insert(u8"self");
 
         // 原子操作数：标识符（subtype-0）/ 字符串 / 整数（通配词形），以及关键字
         // `Self`（关键字共用 subtype-1，只能按词形精确登记）
@@ -149,6 +157,7 @@ namespace biuc
         commonExp->wordMap[wordKey(Tokenizer::TokenType::Int, 0)] = static_cast<size_t>(CommonExpId::Int);
         commonExp->wordMap[wordKey(Tokenizer::TokenType::Float, 0)] = static_cast<size_t>(CommonExpId::Float);
         commonExp->wordMap[wordKey(Tokenizer::TokenType::Word, KeywordTokenId, u8"Self")] = static_cast<size_t>(CommonExpId::Self);
+        commonExp->wordMap[wordKey(Tokenizer::TokenType::Word, KeywordTokenId, u8"self")] = static_cast<size_t>(CommonExpId::SelfReceiver);
 
         // namedValue（FuncCall / TypeSpec 列表项）：Identifier '=' commonExp / commonExp。
         // named 分支必须先试——若 plain 先试，`a = 1` 会被 commonExp 在 `=`（非运算符）
@@ -483,6 +492,7 @@ namespace biuc
                     .type = Expression::OpType::PreUnary,
                     .subId = static_cast<size_t>(CommonExpId::Await),
                     .subRule = TokenNode{Tokenizer::TokenType::Word, KeywordTokenId, u8"await"},
+                    .rightOperandPrefix = true, // a + await b（但仍保持 await 的低优先级）
                 },
             },
             // 层 13：Range（: 构造 builtin.Range，类型定义未定）

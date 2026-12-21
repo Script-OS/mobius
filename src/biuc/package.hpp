@@ -30,7 +30,7 @@ namespace biuc::package
     {
         Package package;                  // 目标 module 所属 package
         std::vector<std::u8string> parts; // module 名各段（不含 package 名段；空 = 包根 module）
-        std::optional<std::filesystem::path> sourceFile = std::nullopt; // 实际实现文件（*.biu）；目录形态无同名 biu、包根 module → nullopt
+        std::optional<std::filesystem::path> sourceFile = std::nullopt; // 实际实现文件（*.biu）；包根可选 <package name>.biu；目录形态无同名 biu → nullopt
         bool isDir = false;               // true = 目录形态 module；false = 文件形态
     };
 

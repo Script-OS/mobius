@@ -1196,7 +1196,7 @@ biu_object *biu_list_create_class(GCState *state, biu_object *classType, biu_obj
     protos[6] = mk_func(state, funcType, NULL, "builtin.List.size", list_size_native,
                         (biu_ptr)intClass, NULL, NULL, 0, true);
     protos[7] = mk_func(state, funcType, NULL, "builtin.List.iter", list_iter_native,
-                        (biu_ptr)anyType, NULL, NULL, 0, true);
+                        (biu_ptr)iteratorType, NULL, NULL, 0, true);
     for (size_t i = 0; i < 8; ++i)
     {
         object_set_field(listClass, BIU_CLASS_MEMBERS_BASE + (uint32_t)i, (biu_ptr)protos[i],

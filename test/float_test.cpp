@@ -302,8 +302,10 @@ TEST_CASE("Float.Compare", "[Float]")
 
     biu_ptr i = f.makeInt(1);
     f.ctx.exception = nullptr;
-    CHECK(biu_compare(&f.ctx, biu_op_symbol_at(&f.ctx, BIU_OP_POS_EQ), one, i) == nullptr);
-    CHECK(f.ctx.exception != nullptr);
+    // Float 与 Int 各自有 Compare，但都不接受另一种操作数类型：无匹配实现 →
+    // == 按对象身份回退（不同对象为 False），不置错。
+    CHECK(biu_compare(&f.ctx, biu_op_symbol_at(&f.ctx, BIU_OP_POS_EQ), one, i) == falseVal);
+    CHECK(f.ctx.exception == nullptr);
 }
 
 TEST_CASE("Float.ToInt", "[Float]")

@@ -195,6 +195,32 @@ TEST_CASE("Ref.Normalize", "[ref]")
 }
 
 // ---------------------------------------------------------------------------
+// 2.1 成员目标：ref(a.b) 的单参数形态（ref.md §4.2）
+// ---------------------------------------------------------------------------
+TEST_CASE("Ref.MemberTarget", "[ref]")
+{
+    const AST root = compileSource("let r: Any = ref(a.b)\n");
+    const auto defs = varDefsOf(root);
+    REQUIRE(defs.size() == 1);
+    const AST *init = payloadOf(*defs[0], u8"var_init");
+    REQUIRE(init != nullptr);
+    REQUIRE(init->subNodes.size() == 1);
+    REQUIRE(std::holds_alternative<AST>(init->subNodes[0]));
+    const AST &ref = std::get<AST>(init->subNodes[0]);
+    CHECK(isRefExp(ref));
+    CHECK(ref.subNodes.size() == 1);
+    const AST *member = subAst(ref, 0);
+    REQUIRE(member != nullptr);
+    CHECK(std::get<0>(member->rule) == BUILTIN_RULE_SET);
+    CHECK(std::get<1>(member->rule) == u8"expression-stmt");
+    CHECK(member->subId == static_cast<size_t>(CommonExpId::Member));
+
+    // ref 仍在既有表达式位置：初始化槽与 return 槽都接受成员目标。
+    CHECK_NOTHROW(compileSource("let m: Any = ref(a.b)\n"));
+    CHECK_NOTHROW(compileSource("def f() -> Any:\n    return ref(a.b)\n"));
+}
+
+// ---------------------------------------------------------------------------
 // 3. 与 letStmt / constStmt 接线：初始化槽 = refExp / commonExp（ref.md §7）
 // ---------------------------------------------------------------------------
 TEST_CASE("Ref.InVarInitSlot", "[ref]")
@@ -231,6 +257,7 @@ TEST_CASE("Ref.NotAnExpressionOperand", "[ref]")
     // ref(...) 目前不是 commonExp 的一部分：不能作运算符操作数 / 函数实参 / 下标。
     // 这些形状解析期失败，是 ref.md §8 记录在案的行为。
     CHECK(parseError("let x: Any = ref(a) + 1\n") != "<no exception>");
+    CHECK(parseError("let x: Any = ref(a.b) + 1\n") != "<no exception>");
     CHECK(parseError("let x: Any = f(ref(a))\n") != "<no exception>");
     CHECK(parseError("let x: Any = a[ref(b)]\n") != "<no exception>");
 }

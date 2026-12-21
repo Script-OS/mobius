@@ -1,9 +1,9 @@
-// 单元测试：commonExp 一般表达式文法（CommonExp.* 用例组，14 个用例）
+// 单元测试：commonExp 一般表达式文法（CommonExp.* 用例组，15 个用例）
 //
 // 测试基准（oracle）：
 //   docs/grammar/exp.md（commonExp 一般表达式文法全文：14 层运算符优先级表、
 //     原子、词形保留字、列表文法与已知解析限制；§8 实现与测试基准）
-//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表含 not/is/and/xor/or/await 与 Self）
+//   docs/grammar/tokenizer.md（§3.1 终结符定义：keyword 词表含 not/is/and/xor/or/await 与 Self/self；完整 35 词见该节）
 //   docs/grammar/parser.md（§5 StmtRule / §6 BlockRule / §8 顶层装配）
 //
 // 本组用例原为 test/macro_test.cpp 文末的 CommonExp.* 用例组，本轮拆分独立成
@@ -82,6 +82,34 @@ TEST_CASE("CommonExp_Keywords", "[CommonExp]")
     CHECK(toks[6] == "<Word,1@1:25> `Self`");
     CHECK(toks[7] == "<EOL,0@1:29> ``");
     CHECK(toks[8] == "<EndOfFile,0@1:29> ``");
+}
+
+TEST_CASE("CommonExp_SelfKeyword", "[CommonExp]")
+{
+    // 小写 self 与大写 Self 都是保留关键字原子，但语义分离：self 读取函数对象
+    // receiver，Self 构造当前类型占位符。
+    auto toks = collectTokenStream("self Self\n");
+    REQUIRE(toks.size() == 4);
+    CHECK(toks[0] == "<Word,1@1:1> `self`");
+    CHECK(toks[1] == "<Word,1@1:6> `Self`");
+    CHECK(toks[2] == "<EOL,0@1:10> ``");
+    CHECK(toks[3] == "<EndOfFile,0@1:10> ``");
+
+    auto selfValue = expAstOf("self");
+    CHECK(isExp(selfValue, CommonExpId::SelfReceiver));
+    REQUIRE(selfValue.subNodes.size() == 1);
+    CHECK(subToken(selfValue, 0)->data == u8"self");
+    CHECK(subToken(selfValue, 0)->subtype == KeywordTokenId);
+
+    auto selfType = expAstOf("Self");
+    CHECK(isExp(selfType, CommonExpId::Self));
+    CHECK(subToken(selfType, 0)->data == u8"Self");
+
+    // 保留字不能当参数名、局部变量名、成员名或具名实参名。
+    CHECK(parseError("def f(self: Int) -> Any:\n    return self\n") != "<no exception>");
+    CHECK(parseError("let self: Any = None\n") != "<no exception>");
+    CHECK(parseError("a.self\n") != "<no exception>");
+    CHECK(parseError("f(self = 1)\n") != "<no exception>");
 }
 
 TEST_CASE("CommonExp_Atoms", "[CommonExp]")
@@ -503,6 +531,23 @@ TEST_CASE("CommonExp_AwaitAndRange", "[CommonExp]")
     CHECK(isExp(ab, CommonExpId::Await));
     CHECK(isExp(*subAst(ab, 0), CommonExpId::Add));
 
+    // await 作为二元右操作数：a + await b → Add(a, Await(b))
+    auto ra = expAstOf("a + await b");
+    CHECK(isExp(ra, CommonExpId::Add));
+    CHECK(isExp(*subAst(ra, 0), CommonExpId::Var));
+    const AST *raRight = subAst(ra, 1);
+    REQUIRE(raRight != nullptr);
+    CHECK(isExp(*raRight, CommonExpId::Await));
+    CHECK(isExp(*subAst(*raRight, 0), CommonExpId::Var));
+
+    // 保持 await 的低优先级关联：右侧后续的 + 仍属于 await 的操作数。
+    auto chain = expAstOf("a + await b + c");
+    CHECK(isExp(chain, CommonExpId::Add));
+    const AST *chainRight = subAst(chain, 1);
+    REQUIRE(chainRight != nullptr);
+    CHECK(isExp(*chainRight, CommonExpId::Await));
+    CHECK(isExp(*subAst(*chainRight, 0), CommonExpId::Add));
+
     // 前缀可嵌套（await 比 not 松）：await not a → Await(LogicNot(a))
     auto an = expAstOf("await not a");
     CHECK(isExp(an, CommonExpId::Await));
@@ -550,10 +595,10 @@ TEST_CASE("CommonExp_ChainedPostfix", "[CommonExp]")
 
 TEST_CASE("CommonExp_InvalidForms", "[CommonExp]")
 {
-    // 引擎限制（exp.md §已知限制；不改引擎、不改优先级表）：
-    // 1) 低层挂起二元 + await（await 在层12、+ 在层4 → fold 需操作数而失败）：
-    //    await 只能出现在表达式首部或 `:` 右操作数等无更低层挂起处
-    CHECK(parseError("a + await b\n") == "test.biu:1:1: block parse failed.");
+    // 1) await 作为右操作数由专门规则解析（CommonExp_AwaitAndRange）；缺操作数或
+    //    与前缀/运算符组合不完整时仍整体失败。
+    CHECK(parseError("a + await\n") == "test.biu:1:1: block parse failed.");
+    CHECK(parseError("a + await + b\n") == "test.biu:1:1: block parse failed.");
     // 2) 连续前缀无操作数介入（fold 需 ≥2 元素）→ 需括号 not (not a)
     CHECK(parseError("not not a\n") == "test.biu:1:1: block parse failed.");
     CHECK(parseError("- -a\n") == "test.biu:1:1: block parse failed.");

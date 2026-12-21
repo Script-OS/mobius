@@ -92,7 +92,9 @@
 - 写成员 `biu_set(ctx, obj, name, value)` / `biu_set_fast(ctx, obj, index, value)`（**均返回 void**，失败仅经 `ctx->exception`）——module：**已存在变量可覆盖**（含置 NULL）、不可新增、**子模块只读**；**内部类型对象只读**（extendType != 0 且非 module）；槽 tag CONST / REF 拒绝写；约束槽非 NULL 时经 `biu_obj_is_type` 校验（NULL / 全 F = 无约束）；
 - hash map（type == NULL、extendType == 9）为运行时内部结构，**四函数不开放**（type 不可解析 → 元表定位失败；写按内部类型只读拒绝），语言层读写经 hash_map API（ops.h §0.2）；
 - import 原语 `biu_import(ctx, base_mod, name, mod_init)`——根 `builtin` 特例：`ctx->builtins` 已为合法 canonical builtin 时直接返回该对象（不建 shell、不执行 init、不查缓存；缓存可用时把根 `builtin` 条目对齐到该锚点），非空但非法锚点 error；锚点为空时继续常规路径。`base_mod` NULL = 根模块；`mod_init` 提供 `biu_module$init` 入口（NULL = 目录型空白 module：空 closure + builtin.Module 锚点）；**逐级使用**（name 不含 `.`）——链从 **package 层**起（`biu_import(NULL, pkg, NULL)` → `biu_import(pkg, 段…, init)`，故 `body[0]` = 规范全名 `pkg.a.b`；`builtin` 为无 package 段的全局名）。除该特例外，有缓存时优先返回缓存结果（`moduleCache`，命中不重复执行 init）；返回被 import 的 module（缓存不可用降级时返回对象保持 pin=true 防悬垂，ops.h §5）；
-- 比较 `biu_compare(ctx, op, left, right)`（**ops.h §6**）——六个比较运算符（`builtin.Operator.LT/LE/GT/GE/EQ/NEQ` 符号量）的求值入口：识别 `op` → 经 `ctx->builtins` 解析 `builtin.Operator.Compare` → `biu_call_op` 分派（左表优先 / 逆序匹配 / 反射右表 / 类方法调用，操作数作位置实参）→ 结果须为 `builtin.Int`，判定量取其载荷 `size` 的**符号**（负 / 零 / 正，无需大整数算术，见 [bigint.md](bigint.md) §3）→ 按运算符映射为 **`builtin.Bool.True` / `False`** 符号量返回；`Compare` 自身与其它运算符符号、非符号量 `op`、NULL 操作数、`Compare` 返回非 Int 或载荷非法、builtin 未注册均置错返回 NULL；
+- 比较 `biu_compare(ctx, op, left, right)`（**ops.h §6**）——六个比较运算符（`builtin.Operator.LT/LE/GT/GE/EQ/NEQ` 符号量）的求值入口：识别 `op` → 经 `ctx->builtins` 解析 `builtin.Operator.Compare` → `biu_call_op` 分派（左表优先 / 逆序匹配 / 反射右表 / 类方法调用，操作数作位置实参）→ 结果须为 `builtin.Int`，判定量取其载荷 `size` 的**符号**（负 / 零 / 正，无需大整数算术，见 [bigint.md](bigint.md) §3）→ 按运算符映射为 **`builtin.Bool.True` / `False`** 符号量返回；
+  - `==` / `!=` 先用 `biu_op_has_impl` 查询 Compare 是否可匹配（不调用实现）：任一操作数为 `None` 或两侧无匹配实现时按解包接口视图后的对象身份回退；匹配到 Compare 后调用并传播其结果 / 错误，匹配后失败不回退；
+  - `<` / `<=` / `>` / `>=` 仍要求可匹配 Compare，无匹配或操作数为 `None` 时置错；`Compare` 自身与其它运算符符号、非符号量 `op`、`Compare` 返回非 `Int` 或载荷非法、builtin 未注册均置错返回 NULL；
 - scope 定义与字符串字面量（**ops.h §7**，代码生成支撑，消费方 = import 语句、变量定义与模块 init 预分配的 MLIR 降级，见 [grammar/import.md](../grammar/import.md) §5/§6）：
   - `biu_bytes_new(ctx, data, len, pin)` —— 把裸字节（MLIR 的 global 常量）转成 `biu_bytes`（名字载体）；`data` 可为 NULL（`len == 0`）；失败返回 NULL 并置错；
   - `biu_scope_reserve(ctx, module, slots)` —— 模块 init 入口使用的稳定环境预分配：module 非对象 / slots 溢出 / 已有变量环境畸形 → 置错；`slots > 0` 且 `body[1]` 为空时创建 `slots + BIU_CLOSURE_VAR_BASE` 的 closure，已有 closure 容量不足时创建更大的 closure 并保留父槽和全部已有变量槽，容量足够则 no-op。成功不分配 var_desc，未初始化槽保持 NULL；`slots == 0` 且没有既有环境时保持 `body[1]` 为空（既有无模块变量布局）。返回 bool。
@@ -121,15 +123,18 @@
       → NULL + 置错；值为 NULL（`builtin.None`）是合法内容，不置错。
     - `biu_frame_closure(ctx, frame)` —— `frame[BIU_FRAME_CLOSURE]`（NULL = 本函数没有自己的 closure，纯查询）。
     - `biu_frame_open_closure(ctx, frame, parent, slots)` —— **按需创建**本函数作用域的 closure（`slots + 1` 槽、`value[0] = parent`、pin，写入 `frame[BIU_FRAME_CLOSURE]`）。编译期判定本函数有变量要分配到 closure 时才生成该调用；当前文法无变量定义语句，故运行期不会出现。
-    - `biu_builtin_var_at(ctx, biu_builtin_var_index)`（`type_sys.h`）—— builtin 导出变量按下标直取（16 个契约导出变量，顺序见 `src/biu_rt/builtin_var_enum.h`）。这是「builtin 变量默认可见」的实现路径：无需 `import builtin`，编译期解析成下标常量，运行期一次索引。按名版 `biu_builtin_var(ctx, name)` 保留（先查名字表、未命中再按名扫描 closure），供 C 侧与更宽的锚点集（Any / TypeSpec / TypeExp / Interface / Union / Intersection）使用。
+    - `biu_builtin_var_at(ctx, biu_builtin_var_index)`（`type_sys.h`）—— builtin 导出变量按下标直取（16 个契约导出变量，顺序见 `src/biu_rt/builtin_var_enum.h`）。这是「builtin 变量默认可见」的实现路径：无需 `import builtin`，编译期解析成下标常量，运行期一次索引。按名版 `biu_builtin_var(ctx, name)` 保留（先查名字表、未命中再按名扫描 closure），供 C 侧与更宽的锚点集（Any / TypeVar / TypeSpec / TypeExp / Interface / Union / Intersection）使用。
   - 两套编号（位置 / 索引）的**唯一来源是 `src/biu_rt/op_enum.h`**（零依赖头：不 include 任何东西、无函数 / 宏 / extern 数据），故前端代码生成（`src/biuc/mlir_exp.hpp`，经 `biuc_core` 的 `${src}` include 目录）与运行时共用同一份；顺序表被改错会先在该头的 `static_assert`（22 / 16）上编译失败。
 - 求值支撑原语（**ops.h §9**，同样服务表达式语句的 MLIR 降级，见 [grammar/exp.md](../grammar/exp.md) §9.3/§9.5）：
   - `biu_tuple_new(ctx, size)` / `biu_tuple_set(ctx, tuple, index, value)` —— 实参元组装配（FuncCall 的位置 / 具名实参、TypeSpec 的类型实参、FuncType 的参数类型表）；返回的新元组由生成代码**立即 push 进帧槽**；
-  - `biu_self_type_var(ctx)` —— 构造 `Self` 占位符（不带名字的 `type_var`，[type_sys.md](../type_sys.md) §8.1）；
+  - `biu_self_type_var(ctx)` —— 构造 `Self` 占位符（不带名字的 `type_var`，[type_sys.md](../type_sys.md) §8.1）；声明点、模块初始化、类预填充和默认值 thunk 使用；
+  - `biu_self_type_value(ctx, callee)` —— 用户函数体内 `Self` 表达式的值：callee 带 Self 上下文时返回当前原始 class，否则回退 `biu_self_type_var` 占位符；生成端仅在用户 `def` 函数体（`resolveSelfExpr`）调用，嵌套声明点求值临时关闭，模块 init/预填充/默认值 thunk 保持占位符路径；
+  - `biu_named_type_var(ctx, name, pin)` / `biu_gc_unpin(ctx, value)` —— 构造 `def` / `class` 声明点的命名类型参数占位符，并在声明绑定完成后解除 pin（[type_sys.md](../type_sys.md) §8.1）；
+  - `biu_func_type_arg(ctx, callee, index)` / `biu_class_type_arg(ctx, context, index)` / `biu_callee_self_context(ctx, callee)` —— 函数体 / 方法体 / 类预填充读取函数自身或所属类的实际类型实参，以及当前函数对象的 Self / 类上下文（[type_sys.md](../type_sys.md) §8.1 / §8.3）；
   - `biu_func_type_new(ctx, param_types, ret_type)` —— 构造**无实现**的函数描述对象（`FuncType` 表达式：函数指针与泛型特化描述为 NULL、参数名槽 NULL）；
   - `biu_invoke(ctx, callee, args, kwargs)` —— 语言层调用入口：class / class 的 type_spec → `biu_new`，其余 → `biu_call`；
   - `biu_bool_is_type(ctx, obj, type)` / `biu_bool_and` / `biu_bool_or` / `biu_bool_xor(ctx, l, r)` —— `is` 与逻辑三符，一律产出 `builtin.Bool.True` / `False` **符号量**（不经 C `bool` 返回 ABI）；逻辑运算**严格真值化**（只认那两个锚点）；
-  - `biu_bool_test(ctx, value)` → C `bool`（LLVM `i1`）与 `biu_bool_normalize(ctx, value)` → 符号量 —— `and` / `or` **短路**的两块底座：生成代码用前者取 `scf.if` 的条件、用后者确认分支交出的结果仍是 `builtin.Bool`；
+  - `biu_bool_test(ctx, value)` → C `bool`（LLVM `i1`）与 `biu_bool_normalize(ctx, value)` → 符号量 —— `and` / `or` **短路**的两块底座：生成代码用前者取短路 CFG 分支的条件、用后者确认分支交出的结果仍是 `builtin.Bool`；
   - 类型特化复用 type_sys 的 `biu_type_spec(ctx, callee, args)`（ops 不重复实现）。
   - 与 §7 的差别：**本组只置不清 `ctx->exception`**（参与线性生成代码，失败必须存活到函数返回）；
 - ref 对象（**ops.h §10**，规格 [grammar/ref.md](../grammar/ref.md)）：`biu_ref` 是**值代理**
@@ -173,13 +178,15 @@
   **既有**规则直接判定「用户 enum 是 `builtin.Enum` 的实例」（步骤 5b）与「符号量属于其枚举」
   （第 10 条），**不新增任何类型规则**；构造期 pin/unpin 纪律同 `biu_func_new`；
 - interface 类型对象构造（**ops.h §15**，规格 [grammar/interface.md](../grammar/interface.md) §5）：
-  `biu_interface_new(ctx, name, desc, constMask)` —— `name` 为非空 `biu_bytes`；`desc` 为
+  `biu_interface_new(ctx, name, desc, sigs, constMask)` —— `name` 为非空 `biu_bytes`；`desc` 为
   **偶数长度**的 `biu_tuple`（偶数槽 = 非空 `biu_bytes` 成员名、奇数槽 = 成员类型约束，约束
-  **可为 `NULL`** = `builtin.None` 严格约束）；`constMask` 的第 i 位 = 成员 i 是否只读
-  （`1` → `FIELD_TAG_CONST`、`0` → `FIELD_TAG_COMMON`）。产出 1 个接口对象，形状与
-  `builtin.c` 的 `mkInterface` / `mkIfaceDesc` **逐字段一致**（`type → builtin.Interface` +
-  `extendType = BIU_INTERFACE_EXTEND_TYPE`、`body[0]` 名、`body[1]` 描述表），故
-  `biu_obj_interface_check` / `biu_fill_composite` **零改动**即可工作。tag 决策留在运行期
+  **可为 `NULL`** = `builtin.None` 严格约束；方法成员该槽为返回约束）；`sigs` 为按成员索引
+  对齐的 **方法参数签名表**（长度 = 成员数，属性项 `NULL`、方法项为参数描述表）；`constMask`
+  的第 i 位 = 成员 i 是否只读（`1` → `FIELD_TAG_CONST`、`0` → `FIELD_TAG_COMMON`）。产出 1 个
+  接口对象，形状与 `builtin.c` 的 `mkInterface` / `mkIfaceDesc` / `mkIfaceNoArgMethodSigs`
+  **逐字段一致**（`type → builtin.Interface` + `extendType = BIU_INTERFACE_EXTEND_TYPE`、
+  `body[0]` 名、`body[1]` 描述表、`body[2]` 签名表），`biu_obj_interface_check` 按签名表判定
+  实例方法，`biu_fill_composite` 同时填充描述表与签名表。tag 决策留在运行期
   （生成代码只传普通指针 + 立即量），构造期 pin/unpin 纪律同 `biu_enum_new`；
 - 异常为粘性状态，六函数入口不清 `ctx->exception`；§8 / §9 / §11 / §14 / §15 原语只置不清（它们参与线性生成代码）；GC 纪律与返回对象契约见 ops.h。
 
@@ -190,7 +197,7 @@
 ```bash
 cmake -S . -B build && cmake --build build
 ls -l build/libbiu_rt.so*     # .so.0.1.0 / .so.0 / .so 三项存在
-nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_scope_var_def / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_var_def / biu_frame_var_value / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor / biu_ref_new / biu_ref_resolve / biu_ref_check / biu_call_keep_ref / biu_invoke_keep_ref / biu_frame_var_set / biu_closure_var_set / biu_ref_assign / biu_enum_new / biu_interface_new 等符号
+nm -D build/libbiu_rt.so      # 含 createGCState / GCCollect / GCLoop / createGC*、biu_frame_*、biu_closure_create、biu_var_create、biu_call、biu_new、biu_type_spec、biu_call_op、biu_vtable_create、biu_obj_is_type、biu_builtin_var、biu_int_class / biu_int_is / biu_int_impl_of / biu_int_new / biu_int_from_u64 / biu_int_from_i64 / biu_int_install_prefill、biu_module$init$builtin、biu_module$macro$builtin、biu_hash_map_*、biu_module_cache_put / biu_module_cache_get、biu_get / biu_get_fast / biu_set / biu_set_fast / biu_import / biu_compare / biu_bytes_new / biu_scope_define / biu_scope_var_def / biu_frame_current / biu_frame_enter / biu_frame_leave / biu_frame_push / biu_frame_read / biu_frame_pop / biu_frame_closure / biu_frame_open_closure / biu_callee_closure / biu_closure_var_at / biu_closure_parent / biu_var_def / biu_frame_var_value / biu_builtin_var_at / biu_op_symbol_at / biu_call_op_at / biu_bool_test / biu_bool_normalize / biu_int_from_decimal / biu_tuple_new / biu_tuple_set / biu_self_type_var / biu_self_type_value / biu_func_type_new / biu_invoke / biu_bool_is_type / biu_bool_and / biu_bool_or / biu_bool_xor / biu_ref_new / biu_ref_resolve / biu_ref_check / biu_call_keep_ref / biu_invoke_keep_ref / biu_frame_var_set / biu_closure_var_set / biu_ref_assign / biu_enum_new / biu_interface_new 等符号
 ldd build/libbiu_rt.so        # 依赖 mimalloc / atomic / gmp（libgmp.so.10）/ pthread
 ```
 

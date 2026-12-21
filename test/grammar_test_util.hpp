@@ -63,9 +63,9 @@ namespace biuc
     {
         auto commonExp = std::make_shared<Expression>();
         // commonExp 一般表达式文法（docs/grammar/exp.md）：14 层运算符优先级表 +
-        // Var/Int/Str/Self 原子 + not/is/and/xor/or/await 六个词形运算符关键字（Self
-        // 为关键字原子、亦保留）。与 compile.hpp ctor 同款调用（两处装配须同步，见
-        // exp.hpp 头注释与 exp.md §装配）。
+        // Var/Int/Str/Self/self 原子 + not/is/and/xor/or/await 六个词形运算符关键字
+        // （Self/self 为关键字原子、亦保留）。与 compile.hpp ctor 同款调用（两处装配须
+        // 同步，见 exp.hpp 头注释与 exp.md §装配）。
         initCommonExp(commonExp, keywords);
         auto expStmt = std::make_shared<StmtRule>(RuleKey{u8"builtin", u8"expression-stmt"}, 0, commonExp, nullptr);
         auto commonBlock = std::make_shared<BlockRule>(BlockRule{expStmt});

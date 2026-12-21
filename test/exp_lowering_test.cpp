@@ -213,19 +213,23 @@ namespace
         mlir::Location loc; // 该调用的源码位置（docs/compile.md §11 断言用）
     };
 
-    // 函数体内全部 llvm.call（按出现顺序）。**递归 walk**：`and` / `or` 的短路
-    // 分支把右操作数的调用放在 `scf.if` 的嵌套区域里，只扫顶层 block 会漏掉它们。
+    // 函数体内全部 llvm.call（按出现顺序）。表达式异常 guard 会把函数体拆成多个
+    // CFG 块，故必须扫描承载 region 的全部 block（并按 walk 进入嵌套区域）。
     std::vector<CallInfo> collectCalls(mlir::Block &body)
     {
         std::vector<CallInfo> out;
-        body.walk([&out](mlir::LLVM::CallOp call) {
+        auto collect = [&out](mlir::LLVM::CallOp call) {
             std::string name;
             if (auto attr = call.getCalleeAttr())
                 name = attr.getValue().str();
             out.push_back(CallInfo{name, std::vector<mlir::Value>(call.getOperands().begin(),
                                                                   call.getOperands().end()),
                                    call.getLoc()});
-        });
+        };
+        if (mlir::Region *region = body.getParent())
+            region->walk([&collect](mlir::LLVM::CallOp call) { collect(call); });
+        else
+            body.walk([&collect](mlir::LLVM::CallOp call) { collect(call); });
         return out;
     }
 
@@ -532,14 +536,19 @@ TEST_CASE("ExpLowering.MlirLiteral", "[ExpLowering]")
     mlir::Block &body = initFuncBody(*module);
     const auto calls = collectCalls(body);
 
-    // 入口：current → enter(1)；出口：leave 在 func.return 之前
+    // 入口：current → enter(1)；正常出口与表达式异常出口各一次 leave
     auto enters = callsOf(calls, "biu_frame_enter");
     REQUIRE(enters.size() == 1);
     REQUIRE(enters[0].operands.size() == 2);
     CHECK(constI64(enters[0].operands[1]) == 1);
     CHECK(countCalls(calls, "biu_frame_current") == 1);
-    CHECK(countCalls(calls, "biu_frame_leave") == 1);
-    CHECK(body.back().getName().getStringRef() == "func.return"); // 末尾返回 callee
+    CHECK(countCalls(calls, "biu_frame_leave") == 2);
+    // 入口块末尾现在是表达式异常 guard 分支；正常/异常出口块都以 func.return 收尾。
+    unsigned returnBlocks = 0;
+    for (mlir::Block &block : body.getParent()->getBlocks())
+        if (!block.empty() && block.back().getName().getStringRef() == "func.return")
+            ++returnBlocks;
+    CHECK(returnBlocks == 2);
 
     // 求值：1 次 builtin.Int 构造 + 1 次 push + 1 次 pop（语句值被丢弃）
     CHECK(countCalls(calls, "biu_int_from_i64") == 1);
@@ -547,6 +556,39 @@ TEST_CASE("ExpLowering.MlirLiteral", "[ExpLowering]")
     CHECK(slotsOf(callsOf(calls, "biu_frame_pop")) == std::vector<int64_t>{0});
     CHECK(countCalls(calls, "biu_frame_read") == 0);
     CHECK(countCalls(calls, "biu_call_op_at") == 0);
+}
+
+TEST_CASE("ExpLowering.MlirExceptionGuard", "[ExpLowering]")
+{
+    // 表达式节点后的失败检查：biu_exception_pending → cf.cond_br → 函数异常出口；
+    // 成功路径继续块可达，异常出口有前驱，所有非入口块都不悬空。
+    const std::vector<std::u8string> ambient{u8"cap"};
+    auto module = generateModule(compileSource("cap(1)\n"), "exp_demo.guard", ambient);
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+    CHECK(countCalls(calls, "biu_exception_pending") > 0);
+    CHECK(countCalls(calls, "biu_invoke") == 1);
+
+    mlir::Block *exceptionBlock = nullptr;
+    for (mlir::Block &block : body.getParent()->getBlocks())
+        for (auto call : block.getOps<mlir::LLVM::CallOp>())
+            if (auto attr = call.getCalleeAttr();
+                attr && attr.getValue() == "biu_exception_rethrow")
+                exceptionBlock = &block;
+    REQUIRE(exceptionBlock != nullptr);
+
+    bool guardBranchesToException = false;
+    for (mlir::Block &block : body.getParent()->getBlocks())
+    {
+        if (auto *term = block.getTerminator())
+            if (auto branch = mlir::dyn_cast<mlir::cf::CondBranchOp>(term))
+                if (branch.getTrueDest() == exceptionBlock)
+                    guardBranchesToException = true;
+        if (&block != &body)
+            CHECK(!block.hasNoPredecessors());
+    }
+    CHECK(guardBranchesToException);
+    CHECK(mlir::succeeded(mlir::verify(*module)));
 }
 
 TEST_CASE("ExpLowering.MlirNestedSlots", "[ExpLowering]")
@@ -646,6 +688,7 @@ TEST_CASE("ExpLowering.UnsupportedNodes", "[ExpLowering]")
     // Str 已落地；只剩 await / Range 两者。
     const std::vector<std::string> sources{
         "await 1\n", // Await：异步协议未定义
+        "let a: Any = 1\nlet b: Any = 2\na + await b\n", // 右操作数 await 仍不可求值
         "1 : 2\n",   // Range：builtin.Range 未定义
     };
     for (const auto &text : sources)
@@ -732,16 +775,23 @@ TEST_CASE("ExpLowering.SuperCall", "[ExpLowering]")
     CHECK(countOf(shadow, "llvm.call @biu_invoke") >= 1);
 }
 
-TEST_CASE("ExpLowering.MlirRefMemberRejected", "[ExpLowering][ref]")
+TEST_CASE("ExpLowering.MlirRefMember", "[ExpLowering][ref]")
 {
-    // `ref(a.b)`：**编译期**报错（ref.md §4.2/§8）。理由——成员读只走 `biu_get`，其解 ref
-    // 不可撤销，且成员槽里不可能存在 ref（`biu_set` 拒绝 REF 槽、没有代码写入该标签、
-    // ref 只来自 ref(...) 因而只进变量槽）；运行期因此没有 `biu_get_keep_ref` 这种东西。
-    //
-    // 错误优先级：形态检查**先于**子节点降级 → 即使 `a` 未定义（此例 ambientVars 为空），
-    // 报的也是「不能是成员访问」而不是「未定义标识符」。
-    CHECK_THROWS_WITH(generateText(compileSource("let r: Any = ref(a.b)\n"), "test.refmember"),
-                      Catch::Matchers::ContainsSubstring("不能是成员访问"));
+    // `ref(a.b)`：目标对象 a 只求值一次，成员名交给运行期构造器；getter/setter 由
+    // biu_member_ref_new 内部创建（不再是「保持成员读」路径）。
+    auto module = generateModule(compileSource("let r: Any = ref(a.b)\n"), "test.refmember", {u8"a"});
+    mlir::Block &body = initFuncBody(*module);
+    const auto calls = collectCalls(body);
+
+    CHECK(countCalls(calls, "biu_member_ref_new") == 1);
+    CHECK(countCalls(calls, "biu_ref_check") == 1);
+    CHECK(countCalls(calls, "biu_get") == 0);
+
+    const auto memberRefs = callsOf(calls, "biu_member_ref_new");
+    REQUIRE(memberRefs.size() == 1);
+    CHECK(memberRefs[0].operands.size() == 3); // ctx + 目标对象 + 成员名
+    // 目标对象 Var 只读一次（类型约束 Any 是 builtin，不占 closure 读）。
+    CHECK(countCalls(calls, "biu_closure_var_at") == 1);
 }
 
 TEST_CASE("ExpLowering.IntLiteralBig", "[ExpLowering]")
@@ -781,7 +831,8 @@ TEST_CASE("ExpLowering.IntLiteralBig", "[ExpLowering]")
 
 TEST_CASE("ExpLowering.ShortCircuitShape", "[ExpLowering]")
 {
-    // `a and b` / `a or b`：右侧求值被 scf.if 包住，条件经 biu_bool_test 取
+    // `a and b` / `a or b`：右侧求值放在显式 CFG 分支块中（表达式异常 guard 需要
+    // 从分支内部跳到函数级异常目标，单块 scf.if 区域不再使用）；条件经 biu_bool_test 取
     // T / f 是 mock 模块变量 → 作为 ambientVars 下发给编译期作用域表（§9.8）
     const std::vector<std::u8string> shortScope{u8"T", u8"f"};
     for (const char *source : {"T and f()\n", "T or f()\n"})
@@ -794,18 +845,22 @@ TEST_CASE("ExpLowering.ShortCircuitShape", "[ExpLowering]")
         CHECK(countCalls(calls, "biu_bool_normalize") == 1);
         CHECK(countCalls(calls, "biu_bool_and") == 0); // 不再走急切入口
         CHECK(countCalls(calls, "biu_bool_or") == 0);
-        // scf.if 存在，且右操作数的调用（f() → biu_invoke）落在它的区域里
-        unsigned ifCount = 0;
-        unsigned nestedInvokes = 0;
-        body.walk([&](mlir::scf::IfOp ifOp) {
-            ++ifCount;
-            ifOp.walk([&](mlir::LLVM::CallOp call) {
+        // 右侧调用（f() → biu_invoke）必须位于非入口的 CFG 分支块中
+        unsigned invokeBlocks = 0;
+        for (mlir::Block &block : body.getParent()->getBlocks())
+        {
+            bool hasInvoke = false;
+            block.walk([&](mlir::LLVM::CallOp call) {
                 if (auto attr = call.getCalleeAttr(); attr && attr.getValue() == "biu_invoke")
-                    ++nestedInvokes;
+                    hasInvoke = true;
             });
-        });
-        CHECK(ifCount == 1);
-        CHECK(nestedInvokes == 1); // 右操作数确实在分支内求值
+            if (hasInvoke)
+            {
+                ++invokeBlocks;
+                CHECK(&block != &body);
+            }
+        }
+        CHECK(invokeBlocks == 1);
         CHECK(countCalls(calls, "biu_invoke") == 1); // 整个函数体只有这一处（且已确认在分支内）
     }
 }
@@ -857,6 +912,7 @@ namespace
             {"biu_call_op_at_keep_ref", reinterpret_cast<void *>(&biu_call_op_at_keep_ref)},
             {"biu_ref_resolve", reinterpret_cast<void *>(&biu_ref_resolve)},
             {"biu_ref_new", reinterpret_cast<void *>(&biu_ref_new)},
+            {"biu_member_ref_new", reinterpret_cast<void *>(&biu_member_ref_new)},
             {"biu_ref_assign", reinterpret_cast<void *>(&biu_ref_assign)},
             {"biu_int_from_i64", reinterpret_cast<void *>(&biu_int_from_i64)},
             {"biu_int_from_decimal", reinterpret_cast<void *>(&biu_int_from_decimal)},
@@ -1146,6 +1202,15 @@ namespace
         biu_tuple *a = (biu_tuple *)args;
         g_refSetterArg = (a != nullptr && a->size > 0) ? a->value[0] : nullptr;
         return nullptr;
+    }
+
+    // 成员引用目标表达式单次求值：mock 返回预置目标对象并计数。
+    biu_ptr g_memberRefTarget = nullptr;
+    int g_memberRefTargetCalls = 0;
+    biu_ptr mockMemberRefTarget(runtime_ctx *, biu_ptr, biu_ptr)
+    {
+        ++g_memberRefTargetCalls;
+        return g_memberRefTarget;
     }
 
     // 函数对象（layout.md §5.1）：type → 函数描述对象（参数约束一律 Any），self 槽 NULL。
@@ -1467,6 +1532,38 @@ TEST_CASE("ExpLowering.MlirSelfAndFuncType", "[ExpLowering]")
     CHECK(countCalls(funcTypeCalls, "biu_func_type_new") == 1);
     CHECK(countCalls(funcTypeCalls, "biu_tuple_new") == 1);
     CHECK(countCalls(funcTypeCalls, "biu_tuple_set") == 1);
+}
+
+TEST_CASE("ExpLowering.SelfMethodBodyLowering", "[ExpLowering]")
+{
+    // 声明点的 Self（顶层 def 的参数约束）仍产生无名 type_var；用户函数体中的 Self
+    // 走当前函数对象上下文原语。
+    const std::string source =
+        "def f(x: Self) -> Any:\n"
+        "    return x\n"
+        "\n"
+        "class C:\n"
+        "    @classmethod\n"
+        "    def m() -> Any:\n"
+        "        return Self\n";
+    auto module = generateModule(compileSource(source), "test.self_method_body");
+
+    const auto initCalls = collectCalls(initFuncBody(*module));
+    CHECK(countCalls(initCalls, "biu_self_type_var") == 1);
+    CHECK(countCalls(initCalls, "biu_self_type_value") == 0);
+
+    unsigned methodValueCalls = 0;
+    unsigned defVarCalls = 0;
+    for (auto fn : module->getBodyRegion().front().getOps<mlir::LLVM::LLVMFuncOp>())
+    {
+        if (fn.getBody().empty())
+            continue; // runtime 函数声明没有函数体
+        const auto calls = collectCalls(fn.getBody().front());
+        methodValueCalls += countCalls(calls, "biu_self_type_value");
+        defVarCalls += countCalls(calls, "biu_self_type_var");
+    }
+    CHECK(methodValueCalls == 1);
+    CHECK(defVarCalls == 0);
 }
 
 TEST_CASE("ExpLowering.MlirFuncCallAndSpec", "[ExpLowering]")
@@ -1873,14 +1970,18 @@ TEST_CASE("ExpLowering.JitBigIntLiteral", "[ExpLowering]")
 
 namespace
 {
-    // 全部 op 的 Location 是否为 UnknownLoc（步行含嵌套区域）
+    // 全部 op 的 Location 是否为 UnknownLoc（扫描整个函数 region，含嵌套区域）
     bool allLocsUnknown(mlir::Block &body)
     {
         bool allUnknown = true;
-        body.walk([&allUnknown](mlir::Operation *op) {
+        auto check = [&allUnknown](mlir::Operation *op) {
             if (!mlir::isa<mlir::UnknownLoc>(op->getLoc()))
                 allUnknown = false;
-        });
+        };
+        if (mlir::Region *region = body.getParent())
+            region->walk(check);
+        else
+            body.walk(check);
         return allUnknown;
     }
 
@@ -2710,6 +2811,50 @@ TEST_CASE("ExpLowering.JitRef", "[ExpLowering][ref]")
     CHECK(impl->limbs[0] == 42);
 }
 
+TEST_CASE("ExpLowering.JitRefMember", "[ExpLowering][ref]")
+{
+    // 成员引用 JIT：目标表达式 make() 只执行一次；getter 读取当前成员；setter 写回；
+    // 目标对象与成员名由 ref 的 getter/setter 闭包捕获。
+    ExpFixture f;
+    g_memberRefTargetCalls = 0;
+
+    biu_object *target = f.makeModuleShell("member_target");
+    biu_ptr int7 = biu_int_from_i64(&f.ctx, 7);
+    REQUIRE(int7 != nullptr);
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)target, (biu_ptr)mkBytes(f.state, "x"),
+                             int7, /*isConst=*/false));
+    g_memberRefTarget = (biu_ptr)target;
+
+    biu_object *mod = f.makeModuleShell("exp_demo.refmember");
+    REQUIRE(biu_scope_define(&f.ctx, (biu_ptr)mod, (biu_ptr)mkBytes(f.state, "make"),
+                             (biu_ptr)makeFuncObject(f, "make", {}, &mockMemberRefTarget),
+                             /*isConst=*/false));
+
+    REQUIRE(jitRunSource(f, "let r: Any = ref(make().x)\nlet v: Int = r\n",
+                         "exp_demo.refmember", mod) == (biu_ptr)mod);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(g_memberRefTargetCalls == 1);
+    CHECK(moduleVarRaw(mod, "v") == int7);
+
+    biu_ptr rawR = moduleVarRaw(mod, "r");
+    REQUIRE(rawR != nullptr);
+    REQUIRE(((biu_object *)rawR)->head.type == GC_TYPE_REF);
+    CHECK(g_memberRefTargetCalls == 1); // 读 ref 不重跑 make()
+
+    biu_ptr int9 = biu_int_from_i64(&f.ctx, 9);
+    REQUIRE(int9 != nullptr);
+    biu_set(&f.ctx, (biu_ptr)target, mkBytes(f.state, "x"), int9);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_ref_resolve(&f.ctx, rawR) == int9);
+    CHECK(g_memberRefTargetCalls == 1);
+
+    biu_ptr int11 = biu_int_from_i64(&f.ctx, 11);
+    REQUIRE(int11 != nullptr);
+    CHECK(biu_ref_assign(&f.ctx, rawR, int11));
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_get(&f.ctx, (biu_ptr)target, mkBytes(f.state, "x")) == int11);
+}
+
 TEST_CASE("ExpLowering.JitRefCheckFails", "[ExpLowering][ref]")
 {
     // `ref(x)` 的内层表达式结果不是 ref → **运行期**被 biu_ref_check 拒绝（ref.md §2/§6）。
@@ -2919,6 +3064,9 @@ TEST_CASE("ExpLowering.JitAssignTypeMismatch", "[ExpLowering][assign]")
     REQUIRE(jitRunSource(f, "let x: Int\nx = True\n", "exp_demo.assign_type", mod) == (biu_ptr)mod);
 
     CHECK(moduleVarRaw(mod, "x") == nullptr); // 写入被拒 → 值仍是 builtin.None
+    // 该入口按“被导入模块”调用（entryDepth=1），失败异常不会被入口边界清掉；
+    // 新表达式 guard 会在后续表达式中看到它，故调用方显式清除后再跑下一个入口。
+    f.ctx.exception = nullptr;
 
     // 换成合法值则写入成功
     REQUIRE(jitRunSource(f, "let y: Int\ny = Int()\n", "exp_demo.assign_type", mod) == (biu_ptr)mod);
@@ -2977,9 +3125,15 @@ TEST_CASE("ExpLowering.JitAssignNonRefTarget", "[ExpLowering][assign]")
                              /*isConst=*/false));
 
     g_captured = nullptr;
-    REQUIRE(jitRunSource(f, "let v: Any = 1\nplain() = 5\ncap(v)\n", "exp_demo.assign_nonref", mod) ==
-            (biu_ptr)mod);
-    // v 未被触碰（赋值目标是 plain() 的返回值，不是 v）
+    REQUIRE(jitRunSource(f,
+                         "let v: Any = 1\n"
+                         "try:\n"
+                         "    plain() = 5\n"
+                         "except:\n"
+                         "    pass\n"
+                         "cap(v)\n",
+                         "exp_demo.assign_nonref", mod) == (biu_ptr)mod);
+    // 赋值目标求值失败由 try 捕获；v 未被触碰（赋值目标是 plain() 的返回值，不是 v）
     REQUIRE(g_captured != nullptr);
     const biu_int_impl *impl = biu_int_impl_of(&f.ctx, g_captured);
     REQUIRE(impl != nullptr);
@@ -3026,9 +3180,8 @@ TEST_CASE("ExpLowering.MlirIfThen", "[ExpLowering][if]")
     const std::string text = generateText(compileSource("if True:\n    pass\n"), "exp_demo.if_then");
     CHECK(text.find("cf.cond_br") != std::string::npos);
     CHECK(text.find("biu_bool_test") != std::string::npos);
-    // 只有一支 → 没有 elif 链的第二层条件跳转
-    CHECK(text.find("cf.cond_br") == text.rfind("cf.cond_br"));
-    // 单支 → 恰一次条件真值化调用（模块里另有一条 biu_bool_test 声明）
+    // 条件表达式与真值化失败都需要异常 guard 分支；这里不再断言 cf.cond_br 总数，
+    // 只要求单支 if 恰有一次条件真值化调用（模块里另有一条 biu_bool_test 声明）。
     size_t boolTests = 0;
     for (size_t pos = text.find("llvm.call @biu_bool_test"); pos != std::string::npos;
          pos = text.find("llvm.call @biu_bool_test", pos + 1))

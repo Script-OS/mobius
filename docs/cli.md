@@ -45,17 +45,17 @@ name: <name>
 `<module>` 必选 positional 参数：入口模块文件路径（相对工作目录解析），两种形态（[module.md](module.md) §2）：
 
 - **`.biu` 文件**：扩展名为 `.biu` 的普通文件；
-- **目录 module**：目录，且存在实现文件 `<dir>/<dir名>.biu`；仅有 `package.yaml` 的包根 module 无实现文件，**不能作为编译入口**（报错）。
+- **目录 module**：目录，且存在实现文件；普通目录为 `<dir>/<dir名>.biu`，含 `package.yaml` 的包根目录为 `<dir>/<package name>.biu`（package 名以 `package.yaml` 为准，可与目录名不同）。包根目录没有 `<package name>.biu` 时保持容器语义，**不能作为编译入口**（报错）。
 
 `-g` / `--debug-info` 可选：让 `biu build` 为入口及全部可达用户 `.biu` module 生成 DWARF 行表，使 LLDB/GDB 可按 `.biu` 源文件行设置断点并显示函数调用栈。该选项只影响调试信息；不生成变量/类型/词法作用域 DIE，`biu run` 不接受该选项。未提供时仍按默认路径生成不含调试信息的产物。
 
-`-o <file>` / `--output <file>` 可选：指定输出可执行文件路径。未给时输出到**当前工作目录**：`.biu` 入口取文件名去掉 `.biu` 的 stem；目录入口若自身包含 `package.yaml`，取该 package 的合法 `name`；其他目录入口取目录名（例如 `demo.biu` → `./demo`，`lib/vec` → `./vec`，含 `package.yaml`（`name: mypkg`）的 `pkgdir` → `./mypkg`）。package 目录的 `package.yaml` 无法读取、缺少 `name` 或名字不合法时构建失败。目录入口仍必须存在 `<dir>/<dir名>.biu` 实现文件。相对 `-o` 按当前工作目录解析，绝对路径原样使用；不自动添加扩展名；父目录必须已存在。目标路径是目录、入口 `.biu` 文件或入口目录 module 时拒绝；已存在的普通文件在成功时被原子替换。**本次不实现 / 不添加 `--lib` 参数**（动态库输出留待后续，`--lib` 仍为未知参数错误；未来命名约定 `lib<entry-stem>.so`）。
+`-o <file>` / `--output <file>` 可选：指定输出可执行文件路径。未给时输出到**当前工作目录**：`.biu` 入口取文件名去掉 `.biu` 的 stem；目录入口若自身包含 `package.yaml`，取该 package 的合法 `name`；其他目录入口取目录名（例如 `demo.biu` → `./demo`，`lib/vec` → `./vec`，含 `package.yaml`（`name: mypkg`）的 `pkgdir` → `./mypkg`）。package 目录的 `package.yaml` 无法读取、缺少 `name` 或名字不合法时构建失败。目录入口仍必须存在对应实现文件：包根目录为 `<dir>/<package name>.biu`，普通目录为 `<dir>/<dir名>.biu`。相对 `-o` 按当前工作目录解析，绝对路径原样使用；不自动添加扩展名；父目录必须已存在。目标路径是目录、入口 `.biu` 文件或入口目录 module 时拒绝；已存在的普通文件在成功时被原子替换。**本次不实现 / 不添加 `--lib` 参数**（动态库输出留待后续，`--lib` 仍为未知参数错误；未来命名约定 `lib<entry-stem>.so`）。
 
 **当前行为（build 流程）**：
 
-1. **入口路径解析**：`resolveBuildEntry` 确认入口形态——`.biu` 文件，或带实现的目录 module（`<dir>/<dir名>.biu`）；包根 module（仅有 `package.yaml`）无实现文件，**不能作为编译入口**（报错）。错误消息：非 `.biu` 文件「入口模块必须是 .biu 文件或带有实现的目录 module：<path>」；目录缺实现「目录 module 缺少实现文件（<impl>），不能作为编译入口」；不存在「找不到入口模块：<path>」。
+1. **入口路径解析**：`resolveBuildEntry` 确认入口形态——`.biu` 文件，或带实现的目录 module（普通目录 `<dir>/<dir名>.biu`，含 `package.yaml` 的包根目录 `<dir>/<package name>.biu`）；包根目录没有 `<package name>.biu` 时不能作为入口（报错）。包根和普通目录的 `package name` / 目录名命名区分见 [module.md](module.md) §2。错误消息：非 `.biu` 文件「入口模块必须是 .biu 文件或带有实现的目录 module：<path>」；目录缺实现「目录 module 缺少实现文件（<impl>），不能作为编译入口」；不存在「找不到入口模块：<path>」。
 2. **输出路径**：按上节规则计算并校验输出路径；校验先于编译，输出目录不存在/目标非法时直接失败。
-3. **包路径与目标 ModulePath**：从入口所在目录**逐级向上**找最近的含 `package.yaml` 的目录为包根（找不到则以入口所在目录为包根）；注意：入口目录自身的 `package.yaml` 只在默认输出命名阶段读取 package 名，包根查找仍从入口父目录开始（本次不改变 module/package 解析与规范符号名）；`parts` = 入口相对包根的分量（文件形态去掉 `.biu` 扩展名；目录形态保留目录名分量，且包根查找从入口的父目录起——避免「目录自身是包根 → parts 为空 → 包根 module 无实现」边界）；`Package.name` 经 `ModuleResolver::readPackageName` 读取（[module.md](module.md) §4/§6）。解析失败（非法段——如 `my-file` 的 `-` 非标识符；或 file-wins 严格失败）→ 「biu: 入口模块解析失败：<module>」。
+3. **包路径与目标 ModulePath**：入口目录自身含 `package.yaml` 时它就是包根（`parts` 为空）；否则从入口所在目录**逐级向上**找最近的含 `package.yaml` 的目录为包根（找不到则以入口所在目录的父目录为包根），`parts` = 入口相对包根的分量（文件形态去掉 `.biu` 扩展名；目录形态保留目录名分量）。直接传入包根实现文件 `<package name>.biu` 时规范化为包根 module（空 `parts`），不要当成子 module；`Package.name` 经 `ModuleResolver::readPackageName` 读取（[module.md](module.md) §4/§6）。解析失败（非法段——如 `my-file` 的 `-` 非标识符；或 file-wins 严格失败）→ 「biu: 入口模块解析失败：<module>」。
 4. **CompileManager 编译**：缓存目录 = 当前工作目录下 `.biu_cache`；构造 `ModuleResolver`（**单参** `libraryPath` = 当前工作目录，**无关键字列表**——段校验仅 `IdentifierRE` 全匹配，见 [module.md](module.md) §6）；基于二者构造 `CompileManager`（`--debug-info` 通过其调试信息开关进入编译），依次调用：
    - `clean()`——清理缓存（清空编译记录与队列、重建 `.biu_cache` 目录）；
    - `emit(ModulePath)`——注册入口 module 并启动编译，返回**可等待完成的对象**，随后 `.wait()` 同步等待编译完成（多 module 编译管理、`import` 语句与 macro-import 依赖处理、环检测见 [compile.md](compile.md) §6/§8/§9；import 语义见 [grammar/import.md](grammar/import.md)）。编译产物含 **MLIR 文本**（`CompileResult::mlir`，`generateIR` 生成）；`-g` 构建时该文本保留源码 Location/DI 元数据（见 [compile.md](compile.md) §11）；
@@ -123,7 +123,7 @@ $ biu build foo.biu                    # 编译后在工作目录生成 foo 与 
 
 $ cat pkgdir/package.yaml               # 目录自身是 package：默认输出使用 package 名
 name: mypkg
-$ cat pkgdir/pkgdir.biu
+$ cat pkgdir/mypkg.biu                    # 包根实现文件取 package 名，不是目录名
 pass
 $ biu build pkgdir
 已生成：/path/to/cwd/mypkg

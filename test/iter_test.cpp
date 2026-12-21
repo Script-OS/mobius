@@ -280,6 +280,24 @@ TEST_CASE("Iter.InterfaceObjects", "[iter]")
     CHECK(bytesEqCStr(biu_slot_ptr(((biu_object *)iterable)->body[BIU_INTERFACE_NAME_FIELD]), "builtin.Iterable"));
     CHECK(bytesEqCStr(biu_slot_ptr(((biu_object *)iterator)->body[BIU_INTERFACE_NAME_FIELD]), "builtin.Iterator"));
 
+    // 方法签名表：Iterator 两个无参数方法、Iterable 一个无参数方法
+    for (biu_ptr iface : {iterable, iterator})
+    {
+        biu_ptr sigsPtr = biu_slot_ptr(((biu_object *)iface)->body[BIU_INTERFACE_METHOD_SIGS_FIELD]);
+        REQUIRE(sigsPtr != nullptr);
+        REQUIRE(((biu_object *)sigsPtr)->head.type == GC_TYPE_TUPLE);
+        biu_tuple *sigs = (biu_tuple *)sigsPtr;
+        const size_t expected = iface == iterable ? 1 : 2;
+        CHECK(sigs->size == expected);
+        for (size_t i = 0; i < sigs->size; i++)
+        {
+            REQUIRE(sigs->value[i] != nullptr);
+            REQUIRE(((biu_object *)sigs->value[i])->head.type == GC_TYPE_TUPLE);
+            biu_tuple *sig = (biu_tuple *)sigs->value[i];
+            CHECK(sig->size == 0);
+        }
+    }
+
     // 成员描述表：Iterator = next → Any、done → Bool；Iterable = iter → Iterator
     const auto iteratorMembers = f.interfaceDesc(iterator);
     REQUIRE(iteratorMembers.size() == 2);
@@ -292,6 +310,26 @@ TEST_CASE("Iter.InterfaceObjects", "[iter]")
     REQUIRE(iterableMembers.size() == 1);
     CHECK(iterableMembers[0].first == "iter");
     CHECK(iterableMembers[0].second == iterator);
+    CHECK(f.ctx.exception == nullptr);
+}
+
+TEST_CASE("Iter.BuiltinInterfaceInstanceSignatures", "[iter]")
+{
+    IterTestFixture f;
+    biu_ptr listClass = f.anchor(BIU_BUILTIN_LIST);
+    biu_ptr empty = (biu_ptr)f.state->emptyTuple;
+    biu_ptr spec = biu_type_spec(&f.ctx, listClass, empty);
+    REQUIRE(spec != nullptr);
+    biu_ptr list = biu_new(&f.ctx, spec, empty, nullptr);
+    REQUIRE(list != nullptr);
+    REQUIRE(f.ctx.exception == nullptr);
+    // 实例级完整签名判定：List.iter 的返回约束是 builtin.Iterator，零参数签名对齐。
+    CHECK(biu_obj_is_type(&f.ctx, list, f.iterableType()));
+    CHECK(f.ctx.exception == nullptr);
+    biu_ptr it = biu_iter_new(&f.ctx, list);
+    REQUIRE(it != nullptr);
+    CHECK(f.ctx.exception == nullptr);
+    CHECK(biu_obj_is_type(&f.ctx, it, f.iteratorType()));
     CHECK(f.ctx.exception == nullptr);
 }
 

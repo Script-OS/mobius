@@ -14,8 +14,9 @@
 //   6. 语义检查：成员重名（iVar / iFunc 共用命名空间）、与同块 let/def/enum/interface 重名
 //   7. 代码生成：`biu_interface_new` + 描述表装配（2n 槽）+ const 绑定（模块 closure / 栈帧）
 //   8. JIT：对象形状（type → builtin.Interface、extendType = BIU_INTERFACE_EXTEND_TYPE、
-//      body[0] 名、body[1] 描述表）、`let` / `const` / 方法三者的可读写性 tag、
-//      duck-typing 判定（齐全 / 缺成员 / 类型不符 / 空接口）、嵌套落栈帧、const 赋值报错
+//      body[0] 名、body[1] 描述表、body[2] 方法签名表）、`let` / `const` / 方法三者的
+//      可读写性 tag、duck-typing 判定（属性成员 / 方法完整签名 / 空接口）、嵌套落栈帧、
+//      const 赋值报错
 //
 // 测试框架：Catch2 v3；MLIR 部分用 C++ API（libMLIR.so），JIT 走 convert-scf-to-cf +
 // convert-to-llvm（与 enum_test.cpp / def_test.cpp 同一通路）。
@@ -434,6 +435,12 @@ namespace
                 {"biu_enum_new", reinterpret_cast<void *>(&biu_enum_new)},
                 // §15 interface 类型对象构造
                 {"biu_interface_new", reinterpret_cast<void *>(&biu_interface_new)},
+                // class 定义 / 成员（接口实例判定测试需要定义类与实例）
+                {"biu_class_new", reinterpret_cast<void *>(&biu_class_new)},
+                {"biu_member_def", reinterpret_cast<void *>(&biu_member_def)},
+                {"biu_func_obj_bind_self", reinterpret_cast<void *>(&biu_func_obj_bind_self)},
+                {"biu_func_obj_bind_self_type", reinterpret_cast<void *>(&biu_func_obj_bind_self_type)},
+                {"biu_op_impl_add", reinterpret_cast<void *>(&biu_op_impl_add)},
                 {"biu_module$init$builtin", reinterpret_cast<void *>(&BIU_MODULE_INIT_FN(builtin))},
             };
 
@@ -767,8 +774,8 @@ TEST_CASE("Interface.MlirStructure", "[interface]")
 
     // 构造原语只调用一次
     CHECK(countOf(text, "llvm.call @biu_interface_new") == 1);
-    // 描述表 = 3 成员 × 2 槽 → 6 次 biu_tuple_set
-    CHECK(countOf(text, "llvm.call @biu_tuple_set") == 6);
+    // 描述表 = 3 成员 × 2 槽（6）；方法签名表 = 3 项（3）；方法参数表 = 1 参数 × 3 槽（3）
+    CHECK(countOf(text, "llvm.call @biu_tuple_set") == 12);
     // 模块级 → 走 biu_scope_var_def（不是 biu_var_def）
     CHECK(countOf(text, "llvm.call @biu_scope_var_def") == 1);
     CHECK(countOf(text, "llvm.call @biu_var_def") == 0);
@@ -817,7 +824,7 @@ TEST_CASE("Interface.JitObjectShape", "[interface]")
     // 对象形状：type → builtin.Interface、extendType = BIU_INTERFACE_EXTEND_TYPE
     CHECK(itf->extendType == BIU_INTERFACE_EXTEND_TYPE);
     CHECK(biu_slot_ptr((biu_ptr)itf->type) == biu_builtin_var(&f.ctx, "Interface"));
-    CHECK(itf->size == 2);
+    CHECK(itf->size == 3);
 
     // body[0] = 接口名
     biu_ptr namePtr = biu_slot_ptr(itf->body[BIU_INTERFACE_NAME_FIELD]);
@@ -835,6 +842,28 @@ TEST_CASE("Interface.JitObjectShape", "[interface]")
     CHECK(descNameAt(desc, 0) == "name");
     CHECK(descNameAt(desc, 1) == "count");
     CHECK(descNameAt(desc, 2) == "greet");
+
+    // body[2] = 方法参数签名表（3 成员 → 3 项；属性 NULL、方法 greet 一个参数）
+    biu_ptr sigsPtr = biu_slot_ptr(itf->body[BIU_INTERFACE_METHOD_SIGS_FIELD]);
+    REQUIRE(sigsPtr != nullptr);
+    REQUIRE(((biu_object *)sigsPtr)->head.type == GC_TYPE_TUPLE);
+    biu_tuple *sigs = (biu_tuple *)sigsPtr;
+    CHECK(sigs->size == 3);
+    CHECK(sigs->value[0] == nullptr);
+    CHECK(sigs->value[1] == nullptr);
+    biu_ptr greetSigPtr = sigs->value[2];
+    REQUIRE(greetSigPtr != nullptr);
+    REQUIRE(((biu_object *)greetSigPtr)->head.type == GC_TYPE_TUPLE);
+    biu_tuple *greetSig = (biu_tuple *)greetSigPtr;
+    CHECK(greetSig->size == BIU_PARAM_STRIDE);
+    biu_ptr paramNamePtr = greetSig->value[BIU_PARAM_NAME_OFF];
+    REQUIRE(paramNamePtr != nullptr);
+    REQUIRE(((biu_object *)paramNamePtr)->head.type == GC_TYPE_BYTES);
+    CHECK(std::string((const char *)((biu_bytes *)paramNamePtr)->value,
+                      ((biu_bytes *)paramNamePtr)->size) == "x");
+    CHECK(biu_slot_ptr(greetSig->value[BIU_PARAM_TYPE_OFF]) ==
+          biu_builtin_var(&f.ctx, "Any"));
+    CHECK(biu_slot_ptr(greetSig->value[BIU_PARAM_DEFAULT_OFF]) == nullptr);
 
     // 可读写性 tag：`const` → CONST / `let` → COMMON / 方法 → CONST
     CHECK(descTagAt(desc, 0) == FIELD_TAG_CONST);
@@ -924,7 +953,12 @@ TEST_CASE("Interface.RuntimeDuckTyping", "[interface]")
             desc->value[0] = (biu_ptr)mkBytes(f.state, memberName);
             desc->value[1] = constraint;
         }
-        biu_ptr itf = biu_interface_new(&ctx, (biu_ptr)mkBytes(f.state, "HasX"), (biu_ptr)desc, constMask);
+        // 这些用例都是属性接口：签名表与成员索引对齐，每项为 NULL。
+        biu_tuple *sigs = createGCTuple(f.state, /*pin=*/true, memberCount);
+        for (size_t i = 0; i < memberCount; i++)
+            sigs->value[i] = nullptr;
+        biu_ptr itf = biu_interface_new(&ctx, (biu_ptr)mkBytes(f.state, "HasX"), (biu_ptr)desc,
+                                        (biu_ptr)sigs, constMask);
         REQUIRE(itf != nullptr);
         CHECK(ctx.exception == nullptr);
         return (biu_object *)itf;
@@ -980,11 +1014,12 @@ TEST_CASE("Interface.RuntimeRejectsBadDesc", "[interface]")
     InterfaceFixture f;
     runtime_ctx &ctx = f.ctx;
     biu_bytes *name = mkBytes(f.state, "Bad");
+    biu_tuple *emptySigs = createGCTuple(f.state, /*pin=*/true, 0);
 
     // 描述表长度必须是偶数
     biu_tuple *odd = createGCTuple(f.state, /*pin=*/true, 1);
     odd->value[0] = (biu_ptr)mkBytes(f.state, "x");
-    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)odd, 0) == nullptr);
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)odd, (biu_ptr)emptySigs, 0) == nullptr);
     CHECK(ctx.exception != nullptr);
     ctx.exception = nullptr;
 
@@ -992,28 +1027,115 @@ TEST_CASE("Interface.RuntimeRejectsBadDesc", "[interface]")
     biu_tuple *badName = createGCTuple(f.state, /*pin=*/true, 2);
     badName->value[0] = nullptr;
     badName->value[1] = nullptr;
-    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)badName, 0) == nullptr);
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)badName, (biu_ptr)emptySigs, 0) == nullptr);
     CHECK(ctx.exception != nullptr);
     ctx.exception = nullptr;
 
     // 接口名不能为空
     biu_bytes *emptyName = createGCBytes(f.state, /*pin=*/true, 0);
     biu_tuple *empty = createGCTuple(f.state, /*pin=*/true, 0);
-    CHECK(biu_interface_new(&ctx, (biu_ptr)emptyName, (biu_ptr)empty, 0) == nullptr);
+    CHECK(biu_interface_new(&ctx, (biu_ptr)emptyName, (biu_ptr)empty, (biu_ptr)emptySigs, 0) == nullptr);
     CHECK(ctx.exception != nullptr);
     ctx.exception = nullptr;
 
     // 非元组描述表 → NULL
-    CHECK(biu_interface_new(&ctx, (biu_ptr)name, nullptr, 0) == nullptr);
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, nullptr, (biu_ptr)emptySigs, 0) == nullptr);
     CHECK(ctx.exception != nullptr);
     ctx.exception = nullptr;
 
     // 合法：0 成员的接口可以构造（空接口）
     ctx.exception = nullptr;
-    biu_ptr ok = biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)empty, 0);
+    biu_ptr ok = biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)empty, (biu_ptr)emptySigs, 0);
     REQUIRE(ok != nullptr);
     CHECK(ctx.exception == nullptr);
     CHECK(((biu_object *)ok)->extendType == BIU_INTERFACE_EXTEND_TYPE);
+}
+
+TEST_CASE("Interface.RuntimeRejectsBadSigs", "[interface]")
+{
+    InterfaceFixture f;
+    runtime_ctx &ctx = f.ctx;
+    biu_bytes *name = mkBytes(f.state, "BadSigs");
+    biu_ptr anyType = biu_builtin_var_at(&ctx, BIU_BUILTIN_ANY);
+    biu_ptr paramName = (biu_ptr)mkBytes(f.state, "x");
+
+    // 一个方法成员的合法描述表；签名表按成员索引对齐。
+    biu_tuple *desc = createGCTuple(f.state, /*pin=*/true, 2);
+    desc->value[0] = (biu_ptr)mkBytes(f.state, "f");
+    desc->value[1] = anyType;
+    biu_tuple *emptySig = createGCTuple(f.state, /*pin=*/true, 0);
+    biu_tuple *validSigs = createGCTuple(f.state, /*pin=*/true, 1);
+    validSigs->value[0] = (biu_ptr)emptySig;
+
+    // 签名表本身必须是非空元组
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)desc, (biu_ptr)name, 0) == nullptr);
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
+
+    // 签名表项数必须与成员数对齐
+    biu_tuple *wrongLen = createGCTuple(f.state, /*pin=*/true, 2);
+    wrongLen->value[0] = (biu_ptr)emptySig;
+    wrongLen->value[1] = nullptr;
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)desc, (biu_ptr)wrongLen, 0) == nullptr);
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
+
+    // 方法签名项必须是元组（NULL 才表示属性）
+    biu_tuple *notTuple = createGCTuple(f.state, /*pin=*/true, 1);
+    notTuple->value[0] = paramName;
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)desc, (biu_ptr)notTuple, 0) == nullptr);
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
+
+    // 参数描述表长度必须是 BIU_PARAM_STRIDE 的倍数
+    biu_tuple *badShape = createGCTuple(f.state, /*pin=*/true, 1);
+    biu_tuple *oneItemSigSigs = createGCTuple(f.state, /*pin=*/true, 1);
+    oneItemSigSigs->value[0] = (biu_ptr)badShape;
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)desc, (biu_ptr)oneItemSigSigs, 0) == nullptr);
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
+
+    // 参数名必须是非空 biu_bytes
+    biu_tuple *badParamName = createGCTuple(f.state, /*pin=*/true, 3);
+    badParamName->value[BIU_PARAM_NAME_OFF] = nullptr;
+    badParamName->value[BIU_PARAM_TYPE_OFF] = anyType;
+    badParamName->value[BIU_PARAM_DEFAULT_OFF] = nullptr;
+    biu_tuple *badParamNameSigs = createGCTuple(f.state, /*pin=*/true, 1);
+    badParamNameSigs->value[0] = (biu_ptr)badParamName;
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)desc, (biu_ptr)badParamNameSigs, 0) ==
+          nullptr);
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
+
+    // 参数约束不是类型对象
+    biu_tuple *badParamType = createGCTuple(f.state, /*pin=*/true, 3);
+    badParamType->value[BIU_PARAM_NAME_OFF] = paramName;
+    badParamType->value[BIU_PARAM_TYPE_OFF] = paramName;
+    badParamType->value[BIU_PARAM_DEFAULT_OFF] = nullptr;
+    biu_tuple *badParamTypeSigs = createGCTuple(f.state, /*pin=*/true, 1);
+    badParamTypeSigs->value[0] = (biu_ptr)badParamType;
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)desc, (biu_ptr)badParamTypeSigs, 0) ==
+          nullptr);
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
+
+    // 接口方法参数不允许默认值
+    biu_tuple *badDefault = createGCTuple(f.state, /*pin=*/true, 3);
+    badDefault->value[BIU_PARAM_NAME_OFF] = paramName;
+    badDefault->value[BIU_PARAM_TYPE_OFF] = anyType;
+    badDefault->value[BIU_PARAM_DEFAULT_OFF] = anyType;
+    biu_tuple *badDefaultSigs = createGCTuple(f.state, /*pin=*/true, 1);
+    badDefaultSigs->value[0] = (biu_ptr)badDefault;
+    CHECK(biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)desc, (biu_ptr)badDefaultSigs, 0) ==
+          nullptr);
+    CHECK(ctx.exception != nullptr);
+    ctx.exception = nullptr;
+
+    // 合法：一个无参数方法
+    biu_ptr ok = biu_interface_new(&ctx, (biu_ptr)name, (biu_ptr)desc, (biu_ptr)validSigs, 0);
+    REQUIRE(ok != nullptr);
+    CHECK(ctx.exception == nullptr);
+    CHECK(((biu_object *)ok)->size == 3);
 }
 
 TEST_CASE("Interface.JitNestedInDef", "[interface]")
@@ -1044,4 +1166,181 @@ TEST_CASE("Interface.JitNestedInDef", "[interface]")
     CHECK(descNameAt(desc, 1) == "run");
     CHECK(descTagAt(desc, 0) == FIELD_TAG_CONST);
     CHECK(descTagAt(desc, 1) == FIELD_TAG_CONST);
+}
+
+TEST_CASE("Interface.JitMethodReturnCovariance", "[interface]")
+{
+    InterfaceFixture f;
+    biu_object *mod = f.jitRun(
+        "interface IAnyRet:\n"
+        "    def describe_int() -> Any\n"
+        "interface IIntRet:\n"
+        "    def describe_any() -> Int\n"
+        "class CInt:\n"
+        "    def describe_int() -> Int:\n"
+        "        return 1\n"
+        "class CAny:\n"
+        "    def describe_any() -> Any:\n"
+        "        return 1\n"
+        "let c_int: Any = CInt()\n"
+        "let c_any: Any = CAny()\n"
+        "let ok_any: Any = c_int is IAnyRet\n"
+        "let ok_int: Any = c_any is IIntRet\n",
+        "sig_return");
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(f.moduleVarValue(mod, "ok_any") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(f.moduleVarValue(mod, "ok_int") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+}
+
+TEST_CASE("Interface.JitMethodParameterContravariance", "[interface]")
+{
+    InterfaceFixture f;
+    biu_object *mod = f.jitRun(
+        "interface IIntParam:\n"
+        "    def consume_wide(x: Int) -> Bool\n"
+        "interface IAnyParam:\n"
+        "    def consume_narrow(x: Any) -> Bool\n"
+        "class Wide:\n"
+        "    def consume_wide(x: Any) -> Bool:\n"
+        "        return True\n"
+        "class Narrow:\n"
+        "    def consume_narrow(x: Int) -> Bool:\n"
+        "        return True\n"
+        "let w: Any = Wide()\n"
+        "let n: Any = Narrow()\n"
+        "let ok_wide: Any = w is IIntParam\n"
+        "let ok_narrow: Any = n is IAnyParam\n",
+        "sig_param");
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(f.moduleVarValue(mod, "ok_wide") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(f.moduleVarValue(mod, "ok_narrow") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+}
+
+TEST_CASE("Interface.JitMethodParameterNamesAndDefaults", "[interface]")
+{
+    InterfaceFixture f;
+    biu_object *mod = f.jitRun(
+        "interface INamed:\n"
+        "    def m_name(x: Int) -> Any\n"
+        "interface IDefault:\n"
+        "    def m_default(x: Int) -> Any\n"
+        "interface IMethod:\n"
+        "    def f(x: Int) -> Any\n"
+        "interface ICount:\n"
+        "    def two(x: Int, y: Int) -> Any\n"
+        "class Renamed:\n"
+        "    def m_name(y: Int) -> Any:\n"
+        "        return 1\n"
+        "class Defaulted:\n"
+        "    def m_default(x: Int = 1) -> Any:\n"
+        "        return 1\n"
+        "class NotFunc:\n"
+        "    let f: Int = 1\n"
+        "class One:\n"
+        "    def two(x: Int) -> Any:\n"
+        "        return 1\n"
+        "let r: Any = Renamed()\n"
+        "let d: Any = Defaulted()\n"
+        "let nf: Any = NotFunc()\n"
+        "let o: Any = One()\n"
+        "let ok_name: Any = r is INamed\n"
+        "let ok_default: Any = d is IDefault\n"
+        "let ok_nonfunc: Any = nf is IMethod\n"
+        "let ok_count: Any = o is ICount\n",
+        "sig_names");
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(f.moduleVarValue(mod, "ok_name") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+    CHECK(f.moduleVarValue(mod, "ok_default") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+    CHECK(f.moduleVarValue(mod, "ok_nonfunc") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+    CHECK(f.moduleVarValue(mod, "ok_count") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+}
+
+TEST_CASE("Interface.JitMethodSelfAndTypeSpec", "[interface]")
+{
+    InterfaceFixture f;
+    biu_object *mod = f.jitRun(
+        "interface ICopy:\n"
+        "    def copy(other: Self) -> Self\n"
+        "class C:\n"
+        "    def copy(other: Self) -> Self:\n"
+        "        return other\n"
+        "interface ILists:\n"
+        "    def merge(xs: List{Int}) -> List{Int}\n"
+        "interface IListStr:\n"
+        "    def merge_str(xs: List{Str}) -> List{Str}\n"
+        "class Lists:\n"
+        "    def merge(xs: List{Int}) -> List{Int}:\n"
+        "        return xs\n"
+        "class ListsMismatch:\n"
+        "    def merge_str(xs: List{Int}) -> List{Int}:\n"
+        "        return xs\n"
+        "let c: Any = C()\n"
+        "let l: Any = Lists()\n"
+        "let lm: Any = ListsMismatch()\n"
+        "let ok_copy: Any = c is ICopy\n"
+        "let ok_spec: Any = l is ILists\n"
+        "let ok_spec_mismatch: Any = lm is IListStr\n",
+        "sig_self_spec");
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(f.moduleVarValue(mod, "ok_copy") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(f.moduleVarValue(mod, "ok_spec") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(f.moduleVarValue(mod, "ok_spec_mismatch") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_FALSE));
+}
+
+TEST_CASE("Interface.JitMethodSelfResolution", "[interface]")
+{
+    InterfaceFixture f;
+    biu_object *mod = f.jitRun(
+        "class CSelf:\n"
+        "    def clone(other: Self) -> Self:\n"
+        "        return other\n"
+        "interface IConcrete:\n"
+        "    def clone(other: CSelf) -> CSelf\n"
+        "class CConcrete:\n"
+        "    def clone2(other: CConcrete) -> CConcrete:\n"
+        "        return other\n"
+        "interface ISelf:\n"
+        "    def clone2(other: Self) -> Self\n"
+        "let cs: Any = CSelf()\n"
+        "let cc: Any = CConcrete()\n"
+        "let ok_self_to_concrete: Any = cs is IConcrete\n"
+        "let ok_concrete_to_self: Any = cc is ISelf\n",
+        "sig_self_resolution");
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(f.moduleVarValue(mod, "ok_self_to_concrete") ==
+          biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(f.moduleVarValue(mod, "ok_concrete_to_self") ==
+          biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+}
+
+TEST_CASE("Interface.JitPropertyStillDuckTyped", "[interface]")
+{
+    InterfaceFixture f;
+    biu_object *mod = f.jitRun(
+        "interface IX:\n"
+        "    let x: Int\n"
+        "class CX:\n"
+        "    let x: Int = 1\n"
+        "let cx: Any = CX()\n"
+        "let ok: Any = cx is IX\n",
+        "duck_property");
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(f.moduleVarValue(mod, "ok") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+}
+
+TEST_CASE("Interface.JitBuiltinIterableSignatures", "[interface]")
+{
+    InterfaceFixture f;
+    biu_object *mod = f.jitRun(
+        "let l: Any = List{Int}()\n"
+        "let s: Any = Str.char(97)\n"
+        "let it: Any = l.iter()\n"
+        "let ok_list: Any = l is Iterable\n"
+        "let ok_str: Any = s is Iterable\n"
+        "let ok_iter: Any = it is Iterator\n",
+        "builtin_iter_sigs");
+    REQUIRE(f.ctx.exception == nullptr);
+    CHECK(f.moduleVarValue(mod, "ok_list") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(f.moduleVarValue(mod, "ok_str") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
+    CHECK(f.moduleVarValue(mod, "ok_iter") == biu_builtin_var_at(&f.ctx, BIU_BUILTIN_TRUE));
 }

@@ -1,2 +1,0 @@
-macro block demo
-macro stmt dbgStmt None Keyword("debugger")
