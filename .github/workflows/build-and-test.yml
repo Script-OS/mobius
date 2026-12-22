@@ -1,0 +1,180 @@
+name: Build and Test
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: C++ build, test, and packages
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare container
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            gnupg \
+            lsb-release \
+            software-properties-common \
+            wget
+
+      - uses: actions/checkout@v7
+
+      - name: Install C++ dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          install -d -m 0755 /usr/share/keyrings
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor --yes -o /usr/share/keyrings/llvm-snapshot.gpg.key
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg.key] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" \
+            > /etc/apt/sources.list.d/llvm-20.list
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            dpkg-dev \
+            file \
+            gcc-13 \
+            g++-13 \
+            libgmp-dev \
+            libmimalloc-dev \
+            libmlir-20-dev \
+            libpcre2-dev \
+            libyaml-cpp-dev \
+            lldb-20 \
+            llvm-20-dev \
+            mlir-20-tools \
+            ninja-build \
+            python3 \
+            python3-pip
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          python3 -m pip install --no-cache-dir cmake==3.31.10
+
+          git clone --depth 1 --branch v2.1.1 https://github.com/microsoft/mimalloc.git /tmp/mimalloc
+          cmake -S /tmp/mimalloc -B /tmp/mimalloc/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DMI_BUILD_TESTS=OFF
+          cmake --build /tmp/mimalloc/build --parallel
+          cmake --install /tmp/mimalloc/build
+          ldconfig
+
+          git clone --depth 1 --branch v3.14.0 https://github.com/catchorg/Catch2.git /tmp/Catch2
+          cmake -S /tmp/Catch2 -B /tmp/Catch2/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCATCH_INSTALL_DOCS=OFF
+          cmake --build /tmp/Catch2/build --parallel
+          cmake --install /tmp/Catch2/build
+
+          git clone --depth 1 --branch v3.1 https://github.com/p-ranav/argparse.git /tmp/argparse
+          cmake -S /tmp/argparse -B /tmp/argparse/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DARGPARSE_BUILD_TESTS=OFF \
+            -DARGPARSE_BUILD_SAMPLES=OFF
+          cmake --build /tmp/argparse/build --parallel
+          cmake --install /tmp/argparse/build
+
+      - name: Configure, build, and test
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build build-release
+          ctest --test-dir build-release --output-on-failure
+
+      - name: Package installation tree and Debian package
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^project(mobius VERSION \([^)]*\)).*/\1/p' CMakeLists.txt)"
+          stage="$PWD/build-release/install-tree"
+          rm -rf "$stage"
+          DESTDIR="$stage" cmake --install build-release --prefix /usr
+          mkdir -p dist
+          tar -C "$stage" -czf "dist/mobius-${version}-linux-x86_64.tar.gz" usr
+          (cd build-release && cpack -G DEB)
+          cp "build-release/mobius_${version}_amd64.deb" dist/
+          test -f "dist/mobius-${version}-linux-x86_64.tar.gz"
+          test -f "dist/mobius_${version}_amd64.deb"
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobius-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  vscode:
+    name: VSCode extension and LLDB plugin
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tools/vscode/package-lock.json
+
+      - name: Install extension dependencies
+        run: npm --prefix tools/vscode ci
+
+      - name: Test extension
+        run: npm --prefix tools/vscode test
+
+      - name: Package extension
+        run: npm --prefix tools/vscode run package
+
+      - name: Package LLDB plugin and collect outputs
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^project(mobius VERSION \([^)]*\)).*/\1/p' CMakeLists.txt)"
+          ext_version="$(node -p "require('./tools/vscode/package.json').version")"
+          mkdir -p dist
+          tar -C tools/lldb -czf "dist/mobius-lldb-plugin-${version}.tar.gz" \
+            biu_lldb.py biu_codelldb_ui.py README.md
+          cp "tools/vscode/mobius-language-${ext_version}.vsix" dist/
+          test -f "dist/mobius-lldb-plugin-${version}.tar.gz"
+          test -f "dist/mobius-language-${ext_version}.vsix"
+
+      - name: Upload LLDB plugin
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobius-lldb-plugin
+          path: dist/mobius-lldb-plugin-*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload VSCode extension
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobius-vscode
+          path: dist/*.vsix
+          if-no-files-found: error
+          retention-days: 30
